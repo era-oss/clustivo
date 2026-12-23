@@ -20,10 +20,10 @@ use clustivo_analysis::{
     scan_orphaned_resources_with_verified_crds, scan_upgrade_readiness, sweep_all_resources,
 };
 use clustivo_helm::{
-    LocalDriftOptions, argo_rollout_action_patch, argocd_refresh_patch, argocd_terminate_patch,
-    build_argo_cd_dashboard_report, build_flux_dashboard_report, build_gitops_fleet_matrix,
-    diff_local_directory_against_cluster, extract_flux_source_ref, flux_force_at_patch,
-    flux_reconcile_patch,
+    FluxExtendedInputs, LocalDriftOptions, argo_rollout_action_patch, argocd_refresh_patch,
+    argocd_terminate_patch, build_argo_cd_dashboard_report, build_flux_dashboard_report_full,
+    build_gitops_fleet_matrix, diff_local_directory_against_cluster, extract_flux_source_ref,
+    flux_force_at_patch, flux_reconcile_patch,
 };
 use clustivo_k8s::codec::strip_neat_gitops_yaml;
 use clustivo_platform::updater::crypto::sha256_hex;
@@ -6021,6 +6021,20 @@ impl MockCoreBackend {
                         .await
                 })
             }
+            ref cmd_ref @ CoreCommand::FluxPullSource { ref key } => {
+                let cmd_owned = cmd_ref.clone();
+                let key_owned = key.clone();
+                Box::pin(async move {
+                    self.mock_flux_pull_source(&cmd_owned, &key_owned, &events)
+                        .await
+                })
+            }
+            CoreCommand::LoadFavorites => {
+                Box::pin(async move { self.mock_load_favorites(&events).await })
+            }
+            CoreCommand::ToggleFavorite(fav) => {
+                Box::pin(async move { self.mock_toggle_favorite(fav, &events).await })
+            }
             CoreCommand::InspectExternalSecrets {
                 cluster_id,
                 namespace,
@@ -6436,6 +6450,7 @@ impl MockCoreBackend {
         namespace: Option<String>,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
+        let snap = self.mock_cluster_snapshot(&cluster_id).ok();
         let report = {
             let world = self
                 .world
@@ -6446,14 +6461,24 @@ impl MockCoreBackend {
                 .get(&cluster_id)
                 .ok_or_else(|| AppError::not_found(format!("unknown cluster `{cluster_id}`")))?;
             let ns = namespace.as_deref();
-            let sources = mock_extract_group_json(cluster, "source.toolkit.fluxcd.io", ns);
+            let mut sources = mock_extract_group_json(cluster, "source.toolkit.fluxcd.io", ns);
+            sources.extend(mock_extract_group_json(
+                cluster,
+                "source.extensions.fluxcd.io",
+                ns,
+            ));
             let kustomizations =
                 mock_extract_group_json(cluster, "kustomize.toolkit.fluxcd.io", ns);
             let helm_releases = mock_extract_group_json(cluster, "helm.toolkit.fluxcd.io", ns);
             let notifications =
                 mock_extract_group_json(cluster, "notification.toolkit.fluxcd.io", ns);
+            let flux_instances = mock_extract_kind_json(cluster, "FluxInstance", ns);
+            let flux_reports = mock_extract_kind_json(cluster, "FluxReport", ns);
+            let resource_sets = mock_extract_kind_json(cluster, "ResourceSet", ns);
+            let input_providers = mock_extract_kind_json(cluster, "ResourceSetInputProvider", ns);
+            let image_automations = mock_extract_group_json(cluster, "image.toolkit.fluxcd.io", ns);
             let evs = mock_extract_kind_json(cluster, "Event", ns);
-            build_flux_dashboard_report(
+            build_flux_dashboard_report_full(
                 &cluster_id,
                 ns,
                 &sources,
@@ -6461,9 +6486,127 @@ impl MockCoreBackend {
                 &helm_releases,
                 &notifications,
                 &evs,
+                FluxExtendedInputs {
+                    flux_instances_raw: &flux_instances,
+                    flux_reports_raw: &flux_reports,
+                    resource_sets_raw: &resource_sets,
+                    input_providers_raw: &input_providers,
+                    image_automations_raw: &image_automations,
+                    snapshot: snap.as_ref(),
+                },
             )
         };
         drop(events.send(CoreEvent::FluxCdDashboardReady(report)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn mock_flux_pull_source(
+        &self,
+        cmd: &CoreCommand,
+        key: &ObjectKey,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let now_rfc3339 = format_rfc3339_utc(current_epoch_ms());
+        let pulled_label = {
+            let mut world = self
+                .world
+                .write()
+                .map_err(|_| AppError::internal("mock world lock poisoned"))?;
+            let cluster = world.clusters.get_mut(&key.cluster_id).ok_or_else(|| {
+                AppError::not_found(format!("unknown cluster `{}`", key.cluster_id))
+            })?;
+            let src_patch = flux_reconcile_patch(&now_rfc3339);
+            if matches!(
+                key.kind.kind.as_str(),
+                "GitRepository" | "HelmRepository" | "HelmChart" | "OCIRepository" | "Bucket"
+            ) {
+                let _ = mock_patch_record(
+                    cluster,
+                    &key.kind.kind,
+                    key.namespace.as_deref(),
+                    &key.name,
+                    &src_patch,
+                )
+                .ok_or_else(|| {
+                    AppError::not_found(format!(
+                        "unknown Flux source `{}`",
+                        key.display_qualified()
+                    ))
+                })?;
+                key.display_qualified()
+            } else {
+                let current_obj = cluster
+                    .resources
+                    .values()
+                    .flat_map(|rs| rs.iter())
+                    .find(|r| {
+                        r.key.kind.kind == key.kind.kind
+                            && r.key.namespace == key.namespace
+                            && r.key.name == key.name
+                    })
+                    .and_then(|r| r.summary_json.clone());
+                let Some(ref obj) = current_obj else {
+                    return Err(AppError::not_found(format!(
+                        "unknown Flux resource `{}`",
+                        key.display_qualified()
+                    )));
+                };
+                let Some((src_kind, src_ns_opt, src_name)) = extract_flux_source_ref(obj) else {
+                    return Err(AppError::validation(format!(
+                        "{} does not declare a spec.sourceRef",
+                        key.display_qualified()
+                    )));
+                };
+                if src_kind == "ExternalArtifact" {
+                    return Err(AppError::validation(
+                        "ExternalArtifact cannot be pulled directly",
+                    ));
+                }
+                let src_ns = src_ns_opt.or_else(|| key.namespace.clone());
+                let _ =
+                    mock_patch_record(cluster, &src_kind, src_ns.as_deref(), &src_name, &src_patch)
+                        .ok_or_else(|| {
+                            AppError::not_found(format!(
+                                "unknown upstream source `{src_kind}/{}/{src_name}`",
+                                src_ns.as_deref().unwrap_or("")
+                            ))
+                        })?;
+                format!("{src_kind}/{}/{src_name}", src_ns.as_deref().unwrap_or(""))
+            }
+        };
+        let summary = format!("Pulled Flux source {pulled_label}");
+        self.audit(cmd, &summary);
+        drop(
+            events
+                .send(CoreEvent::MutationCompleted {
+                    action: "flux_pull_source".to_owned(),
+                    summary,
+                })
+                .await,
+        );
+        self.mock_inspect_fluxcd(key.cluster_id.clone(), None, events)
+            .await
+    }
+
+    pub(crate) async fn mock_load_favorites(
+        &self,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let favs = self.store().list_favorites(None)?;
+        drop(events.send(CoreEvent::FavoritesUpdated(favs)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn mock_toggle_favorite(
+        &self,
+        mut fav: clustivo_types::FavoriteResourceRef,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        if fav.pinned_at_epoch_ms == 0 {
+            fav.pinned_at_epoch_ms = current_epoch_ms();
+        }
+        let (_added, all) = self.store().toggle_favorite(&fav)?;
+        drop(events.send(CoreEvent::FavoritesUpdated(all)).await);
         Ok(())
     }
 

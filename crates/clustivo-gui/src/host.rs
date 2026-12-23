@@ -1162,6 +1162,11 @@ fn enqueue_cluster_hydration_cmds(
         CoreCommand::LoadSavedPortForwards,
     ));
     cmds.push((
+        TaskSlot::WorkspaceState,
+        SpawnPolicy::IgnoreIfRunning,
+        CoreCommand::LoadFavorites,
+    ));
+    cmds.push((
         slot.clone(),
         SpawnPolicy::ReplacePrevious,
         CoreCommand::LoadAuditHistory {
@@ -7705,6 +7710,88 @@ fn apply_action_local_inner(
         }
         GuiAction::SetFluxCdSubTab(tab) => {
             gui.fluxcd_sub_tab = tab;
+            gui.bump_revision();
+        }
+        GuiAction::ToggleFavoriteResource(key) => {
+            let fav = clustivo_types::FavoriteResourceRef::from_object_key(
+                &key,
+                crate::state::now_epoch_ms(),
+            );
+            // Optimistic local toggle for immediate UI feedback & headless unit tests
+            if let Some(pos) = gui
+                .favorites
+                .iter()
+                .position(|f| f.matches_object_key(&key))
+            {
+                gui.favorites.remove(pos);
+            } else {
+                gui.favorites.insert(0, fav.clone());
+            }
+            cmds.push((
+                TaskSlot::WorkspaceState,
+                SpawnPolicy::AlwaysRun,
+                CoreCommand::ToggleFavorite(fav),
+            ));
+            gui.bump_revision();
+        }
+        GuiAction::SetFluxSearchQuery(q) => {
+            gui.flux_search_query = q;
+            gui.bump_revision();
+        }
+        GuiAction::SetFluxStatusFilter(f) => {
+            gui.flux_status_filter = f;
+            gui.bump_revision();
+        }
+        GuiAction::SetFluxSourceKindFilter(k) => {
+            gui.flux_source_kind_filter = k;
+            gui.bump_revision();
+        }
+        GuiAction::SetFluxEventFilter(q) => {
+            gui.flux_event_filter = q;
+            gui.bump_revision();
+        }
+        GuiAction::ToggleFluxEventsWarningsOnly => {
+            gui.flux_events_warnings_only = !gui.flux_events_warnings_only;
+            gui.bump_revision();
+        }
+        GuiAction::SetFluxEventKindFilter(k) => {
+            gui.flux_event_kind_filter = k;
+            gui.bump_revision();
+        }
+        GuiAction::ToggleFluxReconcilerExpanded(id) => {
+            if !gui.flux_expanded_reconcilers.remove(&id) {
+                gui.flux_expanded_reconcilers.insert(id);
+            }
+            gui.bump_revision();
+        }
+        GuiAction::SetFluxDagSelectedNode(id) => {
+            gui.flux_dag_selected_node_id = id;
+            gui.bump_revision();
+        }
+        GuiAction::SetFluxDagHoveredNode(id) => {
+            if gui.flux_dag_hovered_node_id != id {
+                gui.flux_dag_hovered_node_id = id;
+                gui.bump_revision();
+            }
+        }
+        GuiAction::SetFluxLineageMode(mode) => {
+            gui.flux_lineage_mode = mode;
+            gui.bump_revision();
+        }
+        GuiAction::ResetFluxDagZoom => {
+            #[cfg(feature = "rune-ui")]
+            {
+                gui.widgets.flux_dag_zoom = rune_kit::zoom_pan::ZoomPan::new();
+            }
+            gui.flux_dag_selected_node_id = None;
+            gui.bump_revision();
+        }
+        GuiAction::SetArgoSearchQuery(q) => {
+            gui.argo_search_query = q;
+            gui.bump_revision();
+        }
+        GuiAction::SetArgoStatusFilter(f) => {
+            gui.argo_status_filter = f;
             gui.bump_revision();
         }
         GuiAction::InspectExternalSecrets => {

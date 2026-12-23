@@ -1,5 +1,7 @@
 //! Native Helm v3 release inspection, revision diff, and GitOps (Argo CD / Flux) DTOs.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::identity::{ClusterId, ObjectKey};
@@ -98,6 +100,9 @@ pub enum GitOpsTool {
     ArgoCd,
     FluxKustomization,
     FluxHelmRelease,
+    FluxSource,
+    FluxResourceSet,
+    FluxImageAutomation,
 }
 
 /// Unified summary for an Argo CD Application or Flux Kustomization/HelmRelease.
@@ -494,7 +499,7 @@ pub struct ArgoCdDashboardReport {
     pub settings: ArgoSettingsSnapshot,
 }
 
-/// Flux CD Source resource family (`source.toolkit.fluxcd.io`).
+/// Flux CD Source resource family (`source.toolkit.fluxcd.io` & `source.extensions.fluxcd.io`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FluxSourceKind {
@@ -504,6 +509,8 @@ pub enum FluxSourceKind {
     HelmChart,
     OciRepository,
     Bucket,
+    ExternalArtifact,
+    ArtifactGenerator,
 }
 
 impl FluxSourceKind {
@@ -515,6 +522,8 @@ impl FluxSourceKind {
             Self::HelmChart => "HelmChart",
             Self::OciRepository => "OCIRepository",
             Self::Bucket => "Bucket",
+            Self::ExternalArtifact => "ExternalArtifact",
+            Self::ArtifactGenerator => "ArtifactGenerator",
         }
     }
 }
@@ -542,6 +551,16 @@ pub struct FluxSourceSummary {
     pub message: Option<String>,
     #[serde(default)]
     pub health: HealthLevel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_size_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_updated: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspended_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspended_at: Option<String>,
 }
 
 /// Flux CD Notification resource family (`notification.toolkit.fluxcd.io`).
@@ -586,7 +605,18 @@ pub struct FluxNotificationSummary {
     pub health: HealthLevel,
 }
 
-/// Node in the Flux CD Source -> Reconciler -> Dependent lineage graph.
+/// Tier column for a node in the full-stack Flux GitOps DAG (`FL-04`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FluxLineageTier {
+    Source,
+    #[default]
+    Reconciler,
+    Workload,
+    Pod,
+}
+
+/// Node in the Flux CD `Source -> Reconciler -> Workload -> Pod` lineage graph (`FL-04`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FluxLineageNode {
     pub id: String,
@@ -601,6 +631,10 @@ pub struct FluxLineageNode {
     pub health: HealthLevel,
     #[serde(default)]
     pub suspended: bool,
+    #[serde(default)]
+    pub tier: FluxLineageTier,
+    #[serde(default)]
+    pub downstream_impacted: bool,
 }
 
 /// Directed edge inside the Flux CD lineage graph.
@@ -611,7 +645,7 @@ pub struct FluxLineageEdge {
     pub relation: String,
 }
 
-/// Source -> Reconciler lineage graph rendered on the Flux CD Dashboard.
+/// Source -> Reconciler -> Workload -> Pod lineage graph rendered on the Flux CD Dashboard.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FluxLineageGraph {
     #[serde(default)]
@@ -633,6 +667,306 @@ pub struct FluxEventRow {
     pub message: String,
     #[serde(default)]
     pub count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+}
+
+/// Health status of a single Flux controller (`FL-01`, from `FluxReport` or agentless Deployment fallback).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FluxControllerHealth {
+    pub name: String,
+    pub namespace: String,
+    #[serde(default)]
+    pub ready_replicas: u32,
+    #[serde(default)]
+    pub desired_replicas: u32,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub digest: String,
+    pub status: String,
+    #[serde(default)]
+    pub health: HealthLevel,
+    /// Data source tag (`"FluxReport"` or `"Deployment"`).
+    #[serde(default)]
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod_name: Option<String>,
+}
+
+/// Distribution and root-sync metadata extracted from `FluxReport` / `FluxInstance` or sources (`FL-01`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FluxDistributionInfo {
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub managed_by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_status: Option<String>,
+    #[serde(default)]
+    pub total_artifact_bytes: u64,
+    #[serde(default)]
+    pub artifact_summary: Vec<(String, u64)>,
+}
+
+/// Live-joined managed inventory entry for a Flux reconciler (`FL-03`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FluxManagedResourceStatus {
+    #[serde(default)]
+    pub group: String,
+    #[serde(default)]
+    pub version: String,
+    pub kind: String,
+    #[serde(default)]
+    pub namespace: String,
+    pub name: String,
+    /// `kstatus`-compatible label: `Current`, `InProgress`, `Failed`, `Terminating`, `NotFound`, `Unknown`.
+    pub kstatus: String,
+    #[serde(default)]
+    pub health: HealthLevel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_key: Option<ObjectKey>,
+}
+
+/// Condition row extracted from `status.conditions[]` of a Flux object (`FL-06`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FluxConditionRow {
+    pub condition_type: String,
+    pub status: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_transition_time: Option<String>,
+}
+
+/// Reconciliation history entry from Flux `HelmRelease.status.history[]` (`FL-06`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FluxHelmHistoryEntry {
+    pub version: u32,
+    #[serde(default)]
+    pub chart_name: String,
+    #[serde(default)]
+    pub chart_version: String,
+    #[serde(default)]
+    pub app_version: String,
+    #[serde(default)]
+    pub config_digest: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub first_deployed: String,
+    #[serde(default)]
+    pub last_deployed: String,
+}
+
+/// Redacted `spec.valuesFrom[]` reference for a Flux `HelmRelease` (`FL-06`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FluxValuesFromRef {
+    pub kind: String,
+    pub name: String,
+    #[serde(default)]
+    pub namespace: String,
+    #[serde(default)]
+    pub values_key: String,
+    #[serde(default)]
+    pub optional: bool,
+    #[serde(default)]
+    pub redacted_note: String,
+}
+
+/// Deep-dive diagnostics attached to each Flux `Kustomization` or `HelmRelease` (`FL-03`, `FL-06`, `FL-07`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FluxReconcilerDeepDive {
+    pub object_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_namespace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_applied_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_attempted_revision: Option<String>,
+    #[serde(default)]
+    pub has_revision_drift: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ref_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ref_namespace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ref_name: Option<String>,
+    #[serde(default)]
+    pub source_suspended: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspended_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspended_at: Option<String>,
+    #[serde(default)]
+    pub conditions: Vec<FluxConditionRow>,
+    #[serde(default)]
+    pub history: Vec<FluxHelmHistoryEntry>,
+    #[serde(default)]
+    pub values_from: Vec<FluxValuesFromRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_values_redacted: Option<String>,
+    #[serde(default)]
+    pub inventory: Vec<FluxManagedResourceStatus>,
+}
+
+/// Summary row for a Flux Operator `ResourceSet` (`fluxcd.controlplane.io/v1`) (`FL-02`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FluxResourceSetSummary {
+    pub key: ObjectKey,
+    pub namespace: String,
+    pub name: String,
+    #[serde(default)]
+    pub ready: bool,
+    #[serde(default)]
+    pub suspended: bool,
+    pub status: String,
+    #[serde(default)]
+    pub health: HealthLevel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub input_count: usize,
+    #[serde(default)]
+    pub providers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_applied_revision: Option<String>,
+    #[serde(default)]
+    pub inventory: Vec<FluxManagedResourceStatus>,
+}
+
+/// Summary row for a Flux Operator `ResourceSetInputProvider` (`FL-02`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FluxInputProviderSummary {
+    pub key: ObjectKey,
+    pub namespace: String,
+    pub name: String,
+    #[serde(default)]
+    pub provider_type: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub ready: bool,
+    #[serde(default)]
+    pub suspended: bool,
+    pub status: String,
+    #[serde(default)]
+    pub health: HealthLevel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub exported_count: usize,
+}
+
+/// Flux Image Automation resource kind (`image.toolkit.fluxcd.io/*`) (`FL-02`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FluxImageAutomationKind {
+    #[default]
+    ImageRepository,
+    ImagePolicy,
+    ImageUpdateAutomation,
+}
+
+impl FluxImageAutomationKind {
+    #[must_use]
+    pub const fn as_kind_str(self) -> &'static str {
+        match self {
+            Self::ImageRepository => "ImageRepository",
+            Self::ImagePolicy => "ImagePolicy",
+            Self::ImageUpdateAutomation => "ImageUpdateAutomation",
+        }
+    }
+}
+
+/// Summary row for `ImageRepository`, `ImagePolicy`, or `ImageUpdateAutomation` (`FL-02`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FluxImageAutomationSummary {
+    pub key: ObjectKey,
+    pub kind: FluxImageAutomationKind,
+    pub api_version: String,
+    pub namespace: String,
+    pub name: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_scan_or_push: Option<String>,
+    #[serde(default)]
+    pub ready: bool,
+    #[serde(default)]
+    pub suspended: bool,
+    pub status: String,
+    #[serde(default)]
+    pub health: HealthLevel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// GitOps provenance origin classified by `clustivo_analysis::gitops_trace` (`FL-03`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitOpsProvenanceTool {
+    FluxCd,
+    ArgoCd,
+    Helm,
+    #[default]
+    Unmanaged,
+}
+
+/// Single hop in a reverse GitOps provenance breadcrumb (`Source -> Reconciler -> Workload -> Pod`) (`FL-03`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitOpsProvenanceHop {
+    pub kind: String,
+    #[serde(default)]
+    pub namespace: Option<String>,
+    pub name: String,
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub health: HealthLevel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<ObjectKey>,
+}
+
+/// Full reverse GitOps provenance chain from upstream Source down to the inspected resource (`FL-03`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitOpsProvenanceChain {
+    pub tool: GitOpsProvenanceTool,
+    #[serde(default)]
+    pub hops: Vec<GitOpsProvenanceHop>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconciler_key: Option<ObjectKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconciler_tool: Option<GitOpsTool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    #[serde(default)]
+    pub unmanaged: bool,
 }
 
 /// Top-level KPI counters for the dedicated Flux CD module.
@@ -652,6 +986,20 @@ pub struct FluxKpis {
     pub helm_releases_failed: usize,
     pub helm_releases_suspended: usize,
     pub notifications_total: usize,
+    #[serde(default)]
+    pub resource_sets_total: usize,
+    #[serde(default)]
+    pub resource_sets_ready: usize,
+    #[serde(default)]
+    pub resource_sets_failed: usize,
+    #[serde(default)]
+    pub image_automations_total: usize,
+    #[serde(default)]
+    pub image_automations_ready: usize,
+    #[serde(default)]
+    pub controllers_healthy: usize,
+    #[serde(default)]
+    pub controllers_total: usize,
 }
 
 /// Complete report emitted for the dedicated `Flux CD` module.
@@ -663,9 +1011,19 @@ pub struct FluxDashboardReport {
     #[serde(default)]
     pub kpis: FluxKpis,
     #[serde(default)]
+    pub controllers: Vec<FluxControllerHealth>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distribution: Option<FluxDistributionInfo>,
+    #[serde(default)]
     pub helm_releases: Vec<GitOpsAppSummary>,
     #[serde(default)]
     pub kustomizations: Vec<GitOpsAppSummary>,
+    #[serde(default)]
+    pub resource_sets: Vec<FluxResourceSetSummary>,
+    #[serde(default)]
+    pub input_providers: Vec<FluxInputProviderSummary>,
+    #[serde(default)]
+    pub image_automations: Vec<FluxImageAutomationSummary>,
     #[serde(default)]
     pub sources: Vec<FluxSourceSummary>,
     #[serde(default)]
@@ -674,4 +1032,6 @@ pub struct FluxDashboardReport {
     pub lineage: FluxLineageGraph,
     #[serde(default)]
     pub recent_events: Vec<FluxEventRow>,
+    #[serde(default)]
+    pub reconciler_details: BTreeMap<String, FluxReconcilerDeepDive>,
 }

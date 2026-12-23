@@ -424,14 +424,69 @@ pub fn flux_reconcile_patch(timestamp_rfc3339: &str) -> Value {
     })
 }
 
-/// Builds a merge-patch toggling `spec.suspend` on a Flux resource.
+/// Builds a merge-patch toggling `spec.suspend` on a Flux resource (`FL-07`).
+///
+/// When resuming (`suspended == false`), also sets `reconcile.fluxcd.io/requestedAt` to the
+/// current UTC RFC 3339 timestamp so Flux reconciles immediately instead of waiting for the next
+/// `spec.interval`, and clears local/operator suspension attribution annotations.
 #[must_use]
 pub fn flux_suspend_patch(suspended: bool) -> Value {
-    json!({
-        "spec": {
-            "suspend": suspended
-        }
-    })
+    let now = utc_now_rfc3339();
+    flux_suspend_patch_at(suspended, &now)
+}
+
+/// Deterministic variant of [`flux_suspend_patch`] accepting an explicit RFC 3339 UTC timestamp (`FL-07`).
+#[must_use]
+pub fn flux_suspend_patch_at(suspended: bool, timestamp_rfc3339: &str) -> Value {
+    if suspended {
+        json!({
+            "metadata": {
+                "annotations": {
+                    "clustivo.io/suspendedAt": timestamp_rfc3339,
+                    "clustivo.io/suspendedBy": "clustivo"
+                }
+            },
+            "spec": {
+                "suspend": true
+            }
+        })
+    } else {
+        json!({
+            "metadata": {
+                "annotations": {
+                    "reconcile.fluxcd.io/requestedAt": timestamp_rfc3339,
+                    "clustivo.io/suspendedAt": null,
+                    "clustivo.io/suspendedBy": null,
+                    "fluxcd.controlplane.io/suspended-by": null
+                }
+            },
+            "spec": {
+                "suspend": false
+            }
+        })
+    }
+}
+
+fn utc_now_rfc3339() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs()) as i64;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let sec = rem % 60;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
 }
 
 /// Summary of a single generator entry on an Argo CD `ApplicationSet`.
@@ -873,7 +928,7 @@ fn extract_ready_condition(obj: &Value) -> (String, Option<String>) {
 ///
 /// Uses `split_once('_')` for `namespace` and `rsplit_once('_')` twice for `(group, kind)` so
 /// resource names containing `_` remain intact.
-fn parse_flux_inventory(obj: &Value) -> Vec<GitOpsManagedResource> {
+pub(crate) fn parse_flux_inventory(obj: &Value) -> Vec<GitOpsManagedResource> {
     let Some(entries) = obj
         .pointer("/status/inventory/entries")
         .and_then(Value::as_array)

@@ -58,6 +58,7 @@ pub mod compliance;
 pub mod device_resources;
 pub mod eso;
 pub mod federation;
+pub mod gitops_trace;
 pub mod heatmap;
 mod helpers;
 pub mod hubble_flows;
@@ -114,6 +115,7 @@ pub use compliance::evaluate_compliance_scorecard;
 pub use device_resources::{analyze_device_resources, analyze_device_resources_raw};
 pub use eso::{analyze_external_secrets, analyze_external_secrets_raw};
 pub use federation::inspect_federation;
+pub use gitops_trace::trace_gitops_provenance;
 pub use heatmap::{
     HeatmapColorBy, HeatmapGroup, HeatmapGroupBy, HeatmapSeverity, HeatmapTile, PodHeatmap,
     build_node_heatmap, build_pod_heatmap,

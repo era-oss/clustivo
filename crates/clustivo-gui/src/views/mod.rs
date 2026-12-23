@@ -16,6 +16,7 @@ pub mod error_logs;
 pub mod external_secrets;
 pub mod federation;
 pub mod fleet;
+pub mod flux_dag;
 pub mod fluxcd;
 pub mod gitops_pr;
 pub mod heatmap;

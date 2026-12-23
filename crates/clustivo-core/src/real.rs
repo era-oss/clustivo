@@ -3654,6 +3654,9 @@ impl RealCoreBackend {
                 } else {
                     None
                 };
+                let provenance =
+                    clustivo_analysis::trace_gitops_provenance(&snap, &key, Some(&raw_json));
+                let prov_key = key.clone();
                 drop(
                     events
                         .send(CoreEvent::ResourceFullLoaded {
@@ -3662,6 +3665,14 @@ impl RealCoreBackend {
                             triage,
                             used_by,
                             raw_json,
+                        })
+                        .await,
+                );
+                drop(
+                    events
+                        .send(CoreEvent::GitOpsProvenanceReady {
+                            key: prov_key,
+                            chain: provenance,
                         })
                         .await,
                 );
@@ -5664,6 +5675,20 @@ impl RealCoreBackend {
                     self.handle_flux_force_sync(&cmd_owned, &key_owned, &events)
                         .await
                 })
+            }
+            ref cmd_ref @ CoreCommand::FluxPullSource { ref key } => {
+                let cmd_owned = cmd_ref.clone();
+                let key_owned = key.clone();
+                Box::pin(async move {
+                    self.handle_flux_pull_source(&cmd_owned, &key_owned, &events)
+                        .await
+                })
+            }
+            CoreCommand::LoadFavorites => {
+                Box::pin(async move { self.handle_load_favorites(&events).await })
+            }
+            CoreCommand::ToggleFavorite(fav) => {
+                Box::pin(async move { self.handle_toggle_favorite(fav, &events).await })
             }
             CoreCommand::InspectExternalSecrets {
                 cluster_id,

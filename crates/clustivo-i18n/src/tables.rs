@@ -2553,20 +2553,38 @@ define_i18n_catalog! {
 
     // Flux CD
     FluxTabDashboard => ("flux.tab_dashboard", "Dashboard", "Tổng quan"),
+    FluxTabFavorites => ("flux.tab_favorites", "★ Favorites", "★ Yêu thích"),
     FluxTabHelmReleases => ("flux.tab_helm_releases", "Helm Releases", "Helm Releases"),
     FluxTabKustomizations => ("flux.tab_kustomizations", "Kustomizations", "Kustomizations"),
+    FluxTabResourceSets => ("flux.tab_resource_sets", "ResourceSets", "ResourceSets"),
+    FluxTabImageAuto => ("flux.tab_image_auto", "Image Auto", "Ảnh tự động"),
     FluxTabNotifications => ("flux.tab_notifications", "Notifications", "Thông báo"),
     FluxTabSources => ("flux.tab_sources", "Sources", "Nguồn (Sources)"),
+    FluxTabGraph => ("flux.tab_graph", "Graph", "Đồ thị DAG"),
     FluxLineageTitle => (
         "flux.lineage_title",
         "Source → Reconciler Lineage",
         "Luồng Nguồn → Bộ Đồng Bộ"
     ),
     FluxActionReconcile => ("flux.action_reconcile", "Reconcile", "Đồng bộ lại"),
+    FluxActionPullSource => ("flux.action_pull_source", "Pull Source", "Kéo nguồn"),
     FluxActionForceSync => ("flux.action_force_sync", "Force-Sync", "Ép đồng bộ kèm nguồn"),
     FluxActionSuspend => ("flux.action_suspend", "Suspend", "Tạm dừng"),
     FluxActionResume => ("flux.action_resume", "Resume", "Tiếp tục"),
     FluxOpenDecodedHelm => ("flux.open_decoded_helm", "Open Helm Release", "Mở Helm Release"),
+    FluxControllersTitle => ("flux.controllers_title", "Flux Controllers", "Flux Controllers"),
+    FluxInventoryTitle => ("flux.inventory_title", "Managed Inventory", "Tài nguyên quản lý"),
+    FluxDeepDiveTitle => (
+        "flux.deep_dive_title",
+        "Conditions, History & Values",
+        "Điều kiện, Lịch sử & Values"
+    ),
+    GitOpsProvenanceTitle => (
+        "gitops.provenance_title",
+        "GitOps Provenance",
+        "Nguồn gốc GitOps"
+    ),
+    ArgoTabFavorites => ("argo.tab_favorites", "★ Favorites", "★ Yêu thích"),
     FluxNotInstalledTitle => (
         "flux.not_installed_title",
         "Flux CD is not installed on this cluster",

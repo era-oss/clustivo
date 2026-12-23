@@ -4372,6 +4372,12 @@ fn append_addons_sidebar_section<S: GuiHost>(
                 &sidebar_icons::ICON_PULSE,
             ),
             (
+                Tab::Favorites,
+                "flux.tab_favorites",
+                "favorites",
+                &sidebar_icons::ICON_PULSE,
+            ),
+            (
                 Tab::HelmReleases,
                 "flux.tab_helm_releases",
                 "helm-releases",
@@ -4393,6 +4399,12 @@ fn append_addons_sidebar_section<S: GuiHost>(
                 Tab::Sources,
                 "flux.tab_sources",
                 "sources",
+                &sidebar_icons::ICON_GLOBE,
+            ),
+            (
+                Tab::Graph,
+                "flux.tab_graph",
+                "graph",
                 &sidebar_icons::ICON_GLOBE,
             ),
         ];
