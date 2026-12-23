@@ -160,7 +160,8 @@ impl MutationAction {
             | CoreCommand::GitOpsSuspend { .. }
             | CoreCommand::PauseKedaScaledObject { .. }
             | CoreCommand::ArgoCdHardRefresh { .. }
-            | CoreCommand::FluxForceSync { .. } => Some(Self::GitOpsReconcile),
+            | CoreCommand::FluxForceSync { .. }
+            | CoreCommand::FluxPullSource { .. } => Some(Self::GitOpsReconcile),
             CoreCommand::ArgoRolloutMutate { action, .. } if action.is_high_risk() => {
                 Some(Self::ArgoRolloutHighRisk)
             }
@@ -1160,6 +1161,7 @@ impl SafetyGuard {
             | CoreCommand::ArgoCdHardRefresh { key }
             | CoreCommand::ArgoCdTerminateOperation { key }
             | CoreCommand::FluxForceSync { key }
+            | CoreCommand::FluxPullSource { key }
             | CoreCommand::ExternalSecretForceRefresh { key } => (
                 format!("{}/{}", key.kind.kind, key.display_qualified()),
                 Self::redact_yaml_secrets(summary),

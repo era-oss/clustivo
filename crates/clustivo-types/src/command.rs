@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::autoscaling::{AutoScalingReport, DetectedEcosystemModules};
 use crate::config::{
     AppConfig, BreakGlassDuration, BreakGlassUnlockState, ClusterWorkspaceDef,
-    ExternalPrometheusConfig, KeymapBinding,
+    ExternalPrometheusConfig, FavoriteResourceRef, KeymapBinding,
 };
 use crate::daemon::DaemonStatusInfo;
 use crate::dra::DeviceResourcesReport;
@@ -34,8 +34,8 @@ use crate::expansion::{
 };
 use crate::helm::{
     ArgoCdDashboardReport, ArgoRolloutAction, ArgoSyncOptions, FluxDashboardReport,
-    GitOpsFleetMatrix, GitOpsTool, HelmChartReadme, HelmChartSearchHit, HelmInstallSpec,
-    HelmReleaseDetail, HelmReleaseSummary, HelmRepoEntry, HelmRevisionDiff,
+    GitOpsFleetMatrix, GitOpsProvenanceChain, GitOpsTool, HelmChartReadme, HelmChartSearchHit,
+    HelmInstallSpec, HelmReleaseDetail, HelmReleaseSummary, HelmRepoEntry, HelmRevisionDiff,
     HelmTemplateDryRunResult, HelmUpgradeSpec,
 };
 use crate::identity::{ClusterId, ObjectKey, ResourceKindRef, ResourceUid};
@@ -848,6 +848,11 @@ pub enum CoreCommand {
     FluxForceSync {
         key: ObjectKey,
     },
+    FluxPullSource {
+        key: ObjectKey,
+    },
+    LoadFavorites,
+    ToggleFavorite(FavoriteResourceRef),
     InspectExternalSecrets {
         cluster_id: ClusterId,
         namespace: Option<String>,
@@ -971,6 +976,7 @@ impl CoreCommand {
             | Self::ArgoCdHardRefresh { .. }
             | Self::ArgoCdTerminateOperation { .. }
             | Self::FluxForceSync { .. }
+            | Self::FluxPullSource { .. }
             | Self::ExternalSecretForceRefresh { .. }
             | Self::VeleroTriggerBackup { .. }
             | Self::FlaggerCanaryAction { .. }
@@ -1019,6 +1025,8 @@ impl CoreCommand {
             | Self::SavePortForwardPreset(_)
             | Self::DeletePortForwardPreset { .. }
             | Self::LoadSavedPortForwards
+            | Self::LoadFavorites
+            | Self::ToggleFavorite(_)
             | Self::RunHttpBenchmark(_)
             | Self::BuildChangeTimeline { .. }
             | Self::BuildNodeTopology { .. }
@@ -1288,6 +1296,7 @@ impl CoreCommand {
             | Self::ArgoCdHardRefresh { key }
             | Self::ArgoCdTerminateOperation { key }
             | Self::FluxForceSync { key }
+            | Self::FluxPullSource { key }
             | Self::ExternalSecretForceRefresh { key }
             | Self::FlaggerCanaryAction { key, .. }
             | Self::TailContainerFile { key, .. }
@@ -1336,6 +1345,8 @@ impl CoreCommand {
             | Self::StopPortForward { .. }
             | Self::DeletePortForwardPreset { .. }
             | Self::LoadSavedPortForwards
+            | Self::LoadFavorites
+            | Self::ToggleFavorite(_)
             | Self::RunHttpBenchmark(_)
             | Self::DiffConfigSnapshots { .. }
             | Self::SaveAppProject(_)
@@ -1739,6 +1750,11 @@ pub enum CoreEvent {
     DeviceResourcesReportReady(DeviceResourcesReport),
     ArgoCdDashboardReady(ArgoCdDashboardReport),
     FluxCdDashboardReady(FluxDashboardReport),
+    FavoritesUpdated(Vec<FavoriteResourceRef>),
+    GitOpsProvenanceReady {
+        key: ObjectKey,
+        chain: GitOpsProvenanceChain,
+    },
     ExternalSecretsDashboardReady(EsoDashboardReport),
 
     // v0.2.0 Expansion Events (F-21.1–F-21.8, F-22.1–F-22.4)
@@ -2308,6 +2324,12 @@ impl std::fmt::Debug for CoreEvent {
             Self::FluxCdDashboardReady(v) => {
                 f.debug_tuple("FluxCdDashboardReady").field(v).finish()
             }
+            Self::FavoritesUpdated(v) => f.debug_tuple("FavoritesUpdated").field(v).finish(),
+            Self::GitOpsProvenanceReady { key, chain } => f
+                .debug_struct("GitOpsProvenanceReady")
+                .field("key", key)
+                .field("chain", chain)
+                .finish(),
             Self::ExternalSecretsDashboardReady(v) => f
                 .debug_tuple("ExternalSecretsDashboardReady")
                 .field(v)

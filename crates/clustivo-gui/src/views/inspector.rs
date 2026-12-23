@@ -269,7 +269,28 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
 
     let copy_name = key.name.clone();
     let full_name_help = format!("{} (click to copy)", key.name);
-    let mut win_controls = row().gap(2.0).shrink_by(0.0).center_y();
+    let is_fav = gui.is_favorite(&key);
+    let fav_key = key.clone();
+    let mut win_controls = row().gap(2.0).shrink_by(0.0).center_y().child(
+        Button::new(if is_fav { "★" } else { "☆" })
+            .variant(if is_fav {
+                ButtonVariant::Submit
+            } else {
+                ButtonVariant::Ghost
+            })
+            .control_size(ControlSize::Small)
+            .help(if is_fav {
+                "Remove from ★ Favorites watchlist"
+            } else {
+                "Add to ★ Favorites watchlist"
+            })
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ToggleFavoriteResource(fav_key.clone()));
+            })
+            .build(k)
+            .key("inspector-favorite-btn")
+            .label("Toggle Favorite"),
+    );
     if !is_wide {
         win_controls = win_controls.child(
             Button::new("⤢")
@@ -1443,6 +1464,121 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
     let record = gui.find_record(key);
 
     let mut content = col().w_full().min_w(0.0).padding(12.0).gap(10.0);
+
+    // FL-03: Unified GitOps Provenance Breadcrumb (Flux CD / Argo CD / Native Helm)
+    if let Some(chain) = &gui.inspector.gitops_provenance
+        && !chain.unmanaged
+        && !chain.hops.is_empty()
+    {
+        let tool_badge = match chain.tool {
+            clustivo_types::GitOpsProvenanceTool::FluxCd => "Flux CD",
+            clustivo_types::GitOpsProvenanceTool::ArgoCd => "Argo CD",
+            clustivo_types::GitOpsProvenanceTool::Helm => "Helm",
+            clustivo_types::GitOpsProvenanceTool::Unmanaged => "Unmanaged",
+        };
+        let ro = gui.is_read_only(Some(&key.cluster_id));
+        let mut hdr = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .flex_wrap()
+            .shrink()
+            .center_y()
+            .child(
+                text(tr(lang, "gitops.provenance_title"))
+                    .font(theme.ty_overline)
+                    .color(k.c.text_muted),
+            )
+            .child(status_pill(tool_badge, theme.k8s.running, theme));
+        if let Some(rev) = &chain.revision {
+            hdr = hdr.child(chip_pill(rev, theme));
+        }
+        if let (Some(rec_key), Some(rec_tool)) = (&chain.reconciler_key, chain.reconciler_tool) {
+            let rk = rec_key.clone();
+            hdr = hdr.child(spacer()).child(
+                Button::new("Pull & Reconcile")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .disabled(ro)
+                    .help(if ro {
+                        "Blocked by Read-Only Lock (SafetyGuard)"
+                    } else {
+                        "Trigger GitOps reconciliation on managing controller"
+                    })
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        let action = match rec_tool {
+                            clustivo_types::GitOpsTool::FluxKustomization
+                            | clustivo_types::GitOpsTool::FluxHelmRelease => {
+                                ConfirmActionKind::FluxForceSync { key: rk.clone() }
+                            }
+                            _ => ConfirmActionKind::GitOpsReconcile {
+                                key: rk.clone(),
+                                tool: rec_tool,
+                            },
+                        };
+                        dispatch(s, tx, GuiAction::RequestMutation(action));
+                    })
+                    .build(k)
+                    .key("inspector-gitops-reconcile-btn"),
+            );
+        }
+
+        let mut trail = row()
+            .key("inspector-gitops-provenance-trail")
+            .w_full()
+            .min_w(0.0)
+            .gap(4.0)
+            .flex_wrap()
+            .shrink()
+            .center_y();
+        for (h_idx, hop) in chain.hops.iter().enumerate() {
+            if h_idx > 0 {
+                trail = trail.child(
+                    text("›")
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .shrink_by(0.0),
+                );
+            }
+            let hop_label = match hop.detail.as_deref().filter(|d| !d.is_empty()) {
+                Some(det) => format!("{}: {} ({det})", hop.kind, hop.name),
+                None => format!("{}: {}", hop.kind, hop.name),
+            };
+            if let Some(hop_key) = hop.key.clone() {
+                trail = trail.child(
+                    Button::new(hop_label)
+                        .variant(if h_idx + 1 == chain.hops.len() {
+                            ButtonVariant::Submit
+                        } else {
+                            ButtonVariant::Outline
+                        })
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::OpenInspector {
+                                    key: hop_key.clone(),
+                                    tab: InspectorTab::Overview,
+                                },
+                            );
+                        })
+                        .build(k)
+                        .key(format!("inspector-prov-hop-{h_idx}")),
+                );
+            } else {
+                trail = trail.child(chip_pill(&hop_label, theme));
+            }
+        }
+
+        content = content.child(
+            card_shell(theme)
+                .key("inspector-gitops-provenance-card")
+                .gap(6.0)
+                .child(hdr)
+                .child(trail),
+        );
+    }
 
     // F-23.8 Active Runtime Security Alerts Banner for this Pod/Workload
     if let Some(cs) = gui.clusters.get(&key.cluster_id)

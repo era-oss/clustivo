@@ -1660,6 +1660,11 @@ impl CoreBackend for MockCoreBackend {
             } => {
                 let (yaml, triage, used_by, raw_json) =
                     self.build_resource_full_payload(&key, strip_managed_fields)?;
+                let provenance = self
+                    .mock_cluster_snapshot(&key.cluster_id)
+                    .ok()
+                    .map(|s| clustivo_analysis::trace_gitops_provenance(&s, &key, Some(&raw_json)));
+                let prov_key = key.clone();
                 drop(
                     events
                         .send(CoreEvent::ResourceFullLoaded {
@@ -1671,6 +1676,16 @@ impl CoreBackend for MockCoreBackend {
                         })
                         .await,
                 );
+                if let Some(chain) = provenance {
+                    drop(
+                        events
+                            .send(CoreEvent::GitOpsProvenanceReady {
+                                key: prov_key,
+                                chain,
+                            })
+                            .await,
+                    );
+                }
                 Ok(())
             }
             CoreCommand::DiffResources {
@@ -3888,6 +3903,9 @@ impl CoreBackend for MockCoreBackend {
             | CoreCommand::ArgoCdTerminateOperation { .. }
             | CoreCommand::InspectFluxCd { .. }
             | CoreCommand::FluxForceSync { .. }
+            | CoreCommand::FluxPullSource { .. }
+            | CoreCommand::LoadFavorites
+            | CoreCommand::ToggleFavorite(_)
             | CoreCommand::InspectExternalSecrets { .. }
             | CoreCommand::ExternalSecretForceRefresh { .. }) => {
                 self.execute_lens_2026_command(other, events).await

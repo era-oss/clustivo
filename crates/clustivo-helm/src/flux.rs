@@ -2,17 +2,22 @@
 //! Source -> Reconciler -> Dependent lineage graph builder, dashboard report aggregator, and
 //! force-reconcile patch builder.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use clustivo_types::{
-    ClusterId, FluxDashboardReport, FluxEventRow, FluxKpis, FluxLineageEdge, FluxLineageGraph,
-    FluxLineageNode, FluxNotificationKind, FluxNotificationSummary, FluxSourceKind,
-    FluxSourceSummary, GitOpsAppSummary, HealthLevel, ObjectKey, ResourceCategory, ResourceKindRef,
-    ResourceUid,
+    ClusterId, ClusterSnapshot, FluxDashboardReport, FluxEventRow, FluxKpis, FluxLineageEdge,
+    FluxLineageGraph, FluxLineageNode, FluxLineageTier, FluxNotificationKind,
+    FluxNotificationSummary, FluxReconcilerDeepDive, FluxSourceKind, FluxSourceSummary,
+    GitOpsAppSummary, HealthLevel, ObjectKey, ResourceCategory, ResourceKindRef, ResourceUid,
 };
 use serde_json::{Value, json};
 
 use crate::decoder::parse_rfc3339_epoch_ms;
+use crate::flux_ext::{
+    build_reconciler_deep_dive, enrich_flux_lineage_full_stack,
+    extract_flux_controllers_and_distribution, extract_suspension_attribution,
+    parse_flux_image_automation, parse_flux_input_provider, parse_flux_resource_set,
+};
 use crate::gitops::{parse_flux_helm_release, parse_flux_kustomization};
 
 const MAX_FLUX_EVENTS: usize = 100;
@@ -23,11 +28,20 @@ const FLUX_KINDS: &[&str] = &[
     "HelmChart",
     "OCIRepository",
     "Bucket",
+    "ExternalArtifact",
+    "ArtifactGenerator",
     "Kustomization",
     "HelmRelease",
     "Alert",
     "Provider",
     "Receiver",
+    "FluxInstance",
+    "FluxReport",
+    "ResourceSet",
+    "ResourceSetInputProvider",
+    "ImageRepository",
+    "ImagePolicy",
+    "ImageUpdateAutomation",
 ];
 
 const FLUX_CONTROLLERS: &[&str] = &[
@@ -35,6 +49,9 @@ const FLUX_CONTROLLERS: &[&str] = &[
     "kustomize-controller",
     "helm-controller",
     "notification-controller",
+    "image-reflector-controller",
+    "image-automation-controller",
+    "flux-operator",
 ];
 
 const FLUX_REASONS: &[&str] = &[
@@ -51,23 +68,65 @@ const FLUX_REASONS: &[&str] = &[
     "UpgradeFailed",
     "RollbackSucceeded",
     "UninstallSucceeded",
+    "WebAction",
 ];
 
-/// Parses any Flux CD Source object (`source.toolkit.fluxcd.io/*`: `GitRepository`,
-/// `HelmRepository`, `HelmChart`, `OCIRepository`, `Bucket`) across `v1`/`v1beta2`.
+/// Parses any Flux CD Source object (`source.toolkit.fluxcd.io/*` & `source.extensions.fluxcd.io/*`:
+/// `GitRepository`, `HelmRepository`, `HelmChart`, `OCIRepository`, `Bucket`, `ExternalArtifact`,
+/// `ArtifactGenerator`) across `v1`/`v1beta2`/`v1beta1`.
 #[must_use]
 pub fn parse_flux_source(cluster_id: &ClusterId, raw: &Value) -> Option<FluxSourceSummary> {
     let api_version = str_at(raw, "/apiVersion").unwrap_or("");
-    if !api_version.is_empty() && !api_version.starts_with("source.toolkit.fluxcd.io/") {
+    if !api_version.is_empty()
+        && !api_version.starts_with("source.toolkit.fluxcd.io/")
+        && !api_version.starts_with("source.extensions.fluxcd.io/")
+    {
         return None;
     }
     let kind_str = str_at(raw, "/kind")?;
-    let (kind, plural) = match kind_str {
-        "GitRepository" => (FluxSourceKind::GitRepository, "gitrepositories"),
-        "HelmRepository" => (FluxSourceKind::HelmRepository, "helmrepositories"),
-        "HelmChart" => (FluxSourceKind::HelmChart, "helmcharts"),
-        "OCIRepository" => (FluxSourceKind::OciRepository, "ocirepositories"),
-        "Bucket" => (FluxSourceKind::Bucket, "buckets"),
+    let (kind, plural, default_group, default_ver) = match kind_str {
+        "GitRepository" => (
+            FluxSourceKind::GitRepository,
+            "gitrepositories",
+            "source.toolkit.fluxcd.io",
+            "v1",
+        ),
+        "HelmRepository" => (
+            FluxSourceKind::HelmRepository,
+            "helmrepositories",
+            "source.toolkit.fluxcd.io",
+            "v1",
+        ),
+        "HelmChart" => (
+            FluxSourceKind::HelmChart,
+            "helmcharts",
+            "source.toolkit.fluxcd.io",
+            "v1",
+        ),
+        "OCIRepository" => (
+            FluxSourceKind::OciRepository,
+            "ocirepositories",
+            "source.toolkit.fluxcd.io",
+            "v1",
+        ),
+        "Bucket" => (
+            FluxSourceKind::Bucket,
+            "buckets",
+            "source.toolkit.fluxcd.io",
+            "v1",
+        ),
+        "ExternalArtifact" => (
+            FluxSourceKind::ExternalArtifact,
+            "externalartifacts",
+            "source.extensions.fluxcd.io",
+            "v1beta1",
+        ),
+        "ArtifactGenerator" => (
+            FluxSourceKind::ArtifactGenerator,
+            "artifactgenerators",
+            "source.extensions.fluxcd.io",
+            "v1beta1",
+        ),
         _ => return None,
     };
     let name = str_at(raw, "/metadata/name")
@@ -77,16 +136,16 @@ pub fn parse_flux_source(cluster_id: &ClusterId, raw: &Value) -> Option<FluxSour
         .filter(|s| !s.is_empty())
         .unwrap_or("flux-system")
         .to_owned();
-    let version = api_version_suffix(api_version, "v1");
+    let version = api_version_suffix(api_version, default_ver);
     let effective_api_version = if api_version.is_empty() {
-        format!("source.toolkit.fluxcd.io/{version}")
+        format!("{default_group}/{version}")
     } else {
         api_version.to_owned()
     };
 
     let key = make_flux_key(
         cluster_id,
-        "source.toolkit.fluxcd.io",
+        default_group,
         &version,
         kind_str,
         plural,
@@ -158,11 +217,46 @@ pub fn parse_flux_source(cluster_id: &ClusterId, raw: &Value) -> Option<FluxSour
                 .to_owned();
             (url, reference)
         }
+        FluxSourceKind::ExternalArtifact => {
+            let src_kind = str_at(raw, "/spec/sourceRef/kind").unwrap_or("");
+            let src_name = str_at(raw, "/spec/sourceRef/name").unwrap_or("");
+            let url = if src_kind.is_empty() && src_name.is_empty() {
+                str_at(raw, "/status/artifact/url").unwrap_or("").to_owned()
+            } else {
+                format!("{src_kind}/{src_name}")
+            };
+            let reference = str_at(raw, "/status/artifact/revision")
+                .unwrap_or("external")
+                .to_owned();
+            (url, reference)
+        }
+        FluxSourceKind::ArtifactGenerator => {
+            let src_count = raw
+                .pointer("/spec/sources")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            let out_count = raw
+                .pointer("/spec/outputArtifacts")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            (
+                format!("{src_count} source(s) -> {out_count} artifact(s)"),
+                "generator".to_owned(),
+            )
+        }
     };
 
     let revision = str_at(raw, "/status/artifact/revision")
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let artifact_size_bytes = raw.pointer("/status/artifact/size").and_then(Value::as_u64);
+    let artifact_digest = str_at(raw, "/status/artifact/digest")
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let last_updated = str_at(raw, "/status/artifact/lastUpdateTime")
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let (suspended_by, suspended_at) = extract_suspension_attribution(raw);
 
     let (ready, status, message, health) = evaluate_flux_status(raw, suspended, false);
 
@@ -180,6 +274,11 @@ pub fn parse_flux_source(cluster_id: &ClusterId, raw: &Value) -> Option<FluxSour
         status,
         message,
         health,
+        artifact_size_bytes,
+        artifact_digest,
+        last_updated,
+        suspended_by,
+        suspended_at,
     })
 }
 
@@ -352,6 +451,8 @@ pub fn build_flux_lineage_graph(
                 status: src.status.clone(),
                 health: src.health,
                 suspended: src.suspended,
+                tier: FluxLineageTier::Source,
+                downstream_impacted: false,
             });
         }
     }
@@ -396,6 +497,8 @@ pub fn build_flux_lineage_graph(
                     detail.summary.suspended,
                 ),
                 suspended: detail.summary.suspended,
+                tier: FluxLineageTier::Reconciler,
+                downstream_impacted: false,
             });
         }
 
@@ -463,6 +566,8 @@ pub fn build_flux_lineage_graph(
                     detail.summary.suspended,
                 ),
                 suspended: detail.summary.suspended,
+                tier: FluxLineageTier::Reconciler,
+                downstream_impacted: false,
             });
         }
 
@@ -518,6 +623,11 @@ pub fn build_flux_lineage_graph(
                     "{group}/{default_ver}/{from_kind}/{ns}/{from_name}"
                 )),
             };
+            let tier = match from_kind.as_str() {
+                "GitRepository" | "HelmRepository" | "HelmChart" | "OCIRepository" | "Bucket"
+                | "ExternalArtifact" | "ArtifactGenerator" => FluxLineageTier::Source,
+                _ => FluxLineageTier::Reconciler,
+            };
             nodes.push(FluxLineageNode {
                 id: from_id.clone(),
                 key,
@@ -528,6 +638,8 @@ pub fn build_flux_lineage_graph(
                 status: "Unknown".to_owned(),
                 health: HealthLevel::Unknown,
                 suspended: false,
+                tier,
+                downstream_impacted: false,
             });
         }
         let edge_key = (from_id.clone(), to_id.clone(), relation.clone());
@@ -543,6 +655,18 @@ pub fn build_flux_lineage_graph(
     FluxLineageGraph { nodes, edges }
 }
 
+/// Extended Flux Operator, Image Automation, and live-snapshot inputs for
+/// [`build_flux_dashboard_report_full`] (`FL-01`, `FL-02`, `FL-03`, `FL-04`, `FL-06`).
+#[derive(Clone, Debug, Default)]
+pub struct FluxExtendedInputs<'a> {
+    pub flux_instances_raw: &'a [Value],
+    pub flux_reports_raw: &'a [Value],
+    pub resource_sets_raw: &'a [Value],
+    pub input_providers_raw: &'a [Value],
+    pub image_automations_raw: &'a [Value],
+    pub snapshot: Option<&'a ClusterSnapshot>,
+}
+
 /// Aggregates raw multi-version Flux CD objects and Kubernetes Events into a complete
 /// [`FluxDashboardReport`].
 #[must_use]
@@ -556,6 +680,34 @@ pub fn build_flux_dashboard_report(
     notifications_raw: &[Value],
     events_raw: &[Value],
 ) -> FluxDashboardReport {
+    build_flux_dashboard_report_full(
+        cluster_id,
+        namespace,
+        sources_raw,
+        kustomizations_raw,
+        helm_releases_raw,
+        notifications_raw,
+        events_raw,
+        FluxExtendedInputs::default(),
+    )
+}
+
+/// Aggregates classic toolkit CRDs plus Flux Operator (`FluxReport`, `FluxInstance`, `ResourceSet`,
+/// `ResourceSetInputProvider`), `image.toolkit.fluxcd.io/*`, live `ClusterSnapshot` inventory join
+/// (`FL-03`), controller health (`FL-01`), deep-dive conditions/history/values (`FL-06`), and
+/// full-stack `Source -> Reconciler -> Workload -> Pod` lineage (`FL-04`).
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn build_flux_dashboard_report_full(
+    cluster_id: &ClusterId,
+    namespace: Option<&str>,
+    sources_raw: &[Value],
+    kustomizations_raw: &[Value],
+    helm_releases_raw: &[Value],
+    notifications_raw: &[Value],
+    events_raw: &[Value],
+    ext: FluxExtendedInputs<'_>,
+) -> FluxDashboardReport {
     let sources: Vec<FluxSourceSummary> = sources_raw
         .iter()
         .filter_map(|s| parse_flux_source(cluster_id, s))
@@ -564,11 +716,47 @@ pub fn build_flux_dashboard_report(
         .iter()
         .filter_map(|n| parse_flux_notification(cluster_id, n))
         .collect();
+    let resource_sets = ext
+        .resource_sets_raw
+        .iter()
+        .filter_map(|rs| parse_flux_resource_set(cluster_id, rs, ext.snapshot))
+        .collect::<Vec<_>>();
+    let input_providers = ext
+        .input_providers_raw
+        .iter()
+        .filter_map(|ip| parse_flux_input_provider(cluster_id, ip))
+        .collect::<Vec<_>>();
+    let image_automations = ext
+        .image_automations_raw
+        .iter()
+        .filter_map(|ia| parse_flux_image_automation(cluster_id, ia))
+        .collect::<Vec<_>>();
+
+    let (controllers, distribution) = extract_flux_controllers_and_distribution(
+        ext.snapshot,
+        ext.flux_reports_raw,
+        ext.flux_instances_raw,
+        &sources,
+    );
 
     let mut kustomizations: Vec<GitOpsAppSummary> = Vec::with_capacity(kustomizations_raw.len());
+    let mut reconciler_details: BTreeMap<String, FluxReconcilerDeepDive> = BTreeMap::new();
     let mut kpis = FluxKpis {
         sources_total: sources.len(),
         notifications_total: notifications.len(),
+        resource_sets_total: resource_sets.len(),
+        resource_sets_ready: resource_sets.iter().filter(|r| r.ready).count(),
+        resource_sets_failed: resource_sets
+            .iter()
+            .filter(|r| !r.suspended && r.health == HealthLevel::Error)
+            .count(),
+        image_automations_total: image_automations.len(),
+        image_automations_ready: image_automations.iter().filter(|i| i.ready).count(),
+        controllers_total: controllers.len(),
+        controllers_healthy: controllers
+            .iter()
+            .filter(|c| c.health == HealthLevel::Healthy)
+            .count(),
         ..FluxKpis::default()
     };
 
@@ -597,6 +785,11 @@ pub fn build_flux_dashboard_report(
         } else if app.sync_status == "OutOfSync" || app.health_status == "Degraded" {
             kpis.kustomizations_failed += 1;
         }
+        if let Some(deep) =
+            build_reconciler_deep_dive(cluster_id, "Kustomization", raw, &sources, ext.snapshot)
+        {
+            reconciler_details.insert(deep.object_id.clone(), deep);
+        }
         kustomizations.push(app);
     }
 
@@ -614,11 +807,22 @@ pub fn build_flux_dashboard_report(
         } else if app.sync_status == "Failed" || app.health_status == "Degraded" {
             kpis.helm_releases_failed += 1;
         }
+        if let Some(deep) =
+            build_reconciler_deep_dive(cluster_id, "HelmRelease", raw, &sources, ext.snapshot)
+        {
+            reconciler_details.insert(deep.object_id.clone(), deep);
+        }
         helm_releases.push(app);
     }
 
-    let lineage =
+    let mut lineage =
         build_flux_lineage_graph(cluster_id, &sources, kustomizations_raw, helm_releases_raw);
+    enrich_flux_lineage_full_stack(
+        &mut lineage,
+        &reconciler_details,
+        &resource_sets,
+        ext.snapshot,
+    );
 
     let mut recent_events: Vec<FluxEventRow> =
         events_raw.iter().filter_map(parse_flux_event).collect();
@@ -629,12 +833,18 @@ pub fn build_flux_dashboard_report(
         cluster_id: cluster_id.clone(),
         namespace: namespace.map(str::to_owned),
         kpis,
+        controllers,
+        distribution,
         helm_releases,
         kustomizations,
+        resource_sets,
+        input_providers,
+        image_automations,
         sources,
         notifications,
         lineage,
         recent_events,
+        reconciler_details,
     }
 }
 
@@ -758,6 +968,16 @@ fn parse_flux_event(raw: &Value) -> Option<FluxEventRow> {
         .and_then(Value::as_u64)
         .and_then(|c| u32::try_from(c).ok())
         .unwrap_or(1);
+    let actor = raw
+        .pointer("/metadata/annotations")
+        .and_then(Value::as_object)
+        .and_then(|anns| {
+            anns.get("event.toolkit.fluxcd.io/username")
+                .or_else(|| anns.get("web.fluxcd.io/username"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
 
     Some(FluxEventRow {
         timestamp_epoch_ms,
@@ -768,6 +988,7 @@ fn parse_flux_event(raw: &Value) -> Option<FluxEventRow> {
         involved_namespace,
         message,
         count,
+        actor,
     })
 }
 
@@ -794,10 +1015,37 @@ fn flux_kind_coords(kind: &str) -> (&'static str, &'static str, &'static str) {
         "HelmChart" => ("source.toolkit.fluxcd.io", "helmcharts", "v1"),
         "OCIRepository" => ("source.toolkit.fluxcd.io", "ocirepositories", "v1"),
         "Bucket" => ("source.toolkit.fluxcd.io", "buckets", "v1"),
+        "ExternalArtifact" => (
+            "source.extensions.fluxcd.io",
+            "externalartifacts",
+            "v1beta1",
+        ),
+        "ArtifactGenerator" => (
+            "source.extensions.fluxcd.io",
+            "artifactgenerators",
+            "v1beta1",
+        ),
         "Kustomization" => ("kustomize.toolkit.fluxcd.io", "kustomizations", "v1"),
         "HelmRelease" => ("helm.toolkit.fluxcd.io", "helmreleases", "v2"),
+        "ResourceSet" => ("fluxcd.controlplane.io", "resourcesets", "v1"),
         _ => ("toolkit.fluxcd.io", "resources", "v1"),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn make_flux_key_pub(
+    cluster_id: &ClusterId,
+    group: &str,
+    version: &str,
+    kind: &str,
+    plural: &str,
+    namespace: &str,
+    name: &str,
+    raw: &Value,
+) -> ObjectKey {
+    make_flux_key(
+        cluster_id, group, version, kind, plural, namespace, name, raw,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

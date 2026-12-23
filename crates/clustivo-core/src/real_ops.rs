@@ -22,12 +22,12 @@ use clustivo_analysis::{
     run_sanitizer_with_options, scan_orphaned_resources_with_verified_crds, scan_upgrade_readiness,
 };
 use clustivo_helm::{
-    HelmChartOptions, HelmCli, LocalDriftOptions, VersionSkewLevel, argo_rollout_action_patch,
-    argocd_refresh_patch, argocd_sync_patch, argocd_terminate_patch,
-    build_argo_cd_dashboard_report, build_flux_dashboard_report, build_gitops_fleet_matrix,
+    FluxExtendedInputs, HelmChartOptions, HelmCli, LocalDriftOptions, VersionSkewLevel,
+    argo_rollout_action_patch, argocd_refresh_patch, argocd_sync_patch, argocd_terminate_patch,
+    build_argo_cd_dashboard_report, build_flux_dashboard_report_full, build_gitops_fleet_matrix,
     compute_local_drift, extract_flux_source_ref, flux_force_at_patch, flux_reconcile_patch,
-    flux_suspend_patch, parse_yaml_documents as parse_drift_yaml_documents, render_local_manifests,
-    render_template_preview,
+    flux_suspend_patch_at, parse_yaml_documents as parse_drift_yaml_documents,
+    render_local_manifests, render_template_preview,
 };
 use clustivo_k8s::codec::json_to_yaml;
 use clustivo_k8s::metrics::{
@@ -1267,9 +1267,11 @@ impl RealCoreBackend {
         let now_rfc3339 = format_rfc3339_utc(current_epoch_ms());
         let patch = match tool {
             GitOpsTool::ArgoCd => argocd_refresh_patch(false),
-            GitOpsTool::FluxKustomization | GitOpsTool::FluxHelmRelease => {
-                flux_reconcile_patch(&now_rfc3339)
-            }
+            GitOpsTool::FluxKustomization
+            | GitOpsTool::FluxHelmRelease
+            | GitOpsTool::FluxSource
+            | GitOpsTool::FluxResourceSet
+            | GitOpsTool::FluxImageAutomation => flux_reconcile_patch(&now_rfc3339),
         };
         self.apply_gitops_patch_object(key, patch, false).await?;
         let summary = format!("Triggered GitOps reconcile on {}", key.display_qualified());
@@ -1293,6 +1295,7 @@ impl RealCoreBackend {
         suspend: bool,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
+        let now_rfc3339 = format_rfc3339_utc(current_epoch_ms());
         let patch = match tool {
             GitOpsTool::ArgoCd => {
                 // Only toggle `spec.syncPolicy.automated` so `syncOptions` & `retry` survive (`BUG-08`).
@@ -1304,9 +1307,11 @@ impl RealCoreBackend {
                     }
                 })
             }
-            GitOpsTool::FluxKustomization | GitOpsTool::FluxHelmRelease => {
-                flux_suspend_patch(suspend)
-            }
+            GitOpsTool::FluxKustomization
+            | GitOpsTool::FluxHelmRelease
+            | GitOpsTool::FluxSource
+            | GitOpsTool::FluxResourceSet
+            | GitOpsTool::FluxImageAutomation => flux_suspend_patch_at(suspend, &now_rfc3339),
         };
         self.apply_gitops_patch_object(key, patch, false).await?;
         let summary = format!(
@@ -3144,6 +3149,7 @@ impl RealCoreBackend {
             | CoreCommand::ArgoCdTerminateOperation { .. }
             | CoreCommand::InspectFluxCd { .. }
             | CoreCommand::FluxForceSync { .. }
+            | CoreCommand::FluxPullSource { .. }
             | CoreCommand::DiffLocalManifests { .. } => (AppErrorSource::Helm, "clustivo_helm"),
             CoreCommand::OpenTerminal { .. }
             | CoreCommand::AttachPod { .. }
@@ -5929,8 +5935,13 @@ fn flux_source_kind_ref(
         "GitRepository" | "HelmRepository" | "HelmChart" | "OCIRepository" | "Bucket" => {
             "source.toolkit.fluxcd.io"
         }
+        "ExternalArtifact" | "ArtifactGenerator" => "source.extensions.fluxcd.io",
         "Kustomization" => "kustomize.toolkit.fluxcd.io",
         "HelmRelease" => "helm.toolkit.fluxcd.io",
+        "ResourceSet" | "ResourceSetInputProvider" | "FluxInstance" | "FluxReport" => {
+            "fluxcd.controlplane.io"
+        }
+        "ImageRepository" | "ImagePolicy" | "ImageUpdateAutomation" => "image.toolkit.fluxcd.io",
         _ => "source.toolkit.fluxcd.io",
     };
     let (plural, fallback_version) = match kind_name {
@@ -5939,8 +5950,15 @@ fn flux_source_kind_ref(
         "HelmChart" => ("helmcharts", "v1"),
         "OCIRepository" => ("ocirepositories", "v1"),
         "Bucket" => ("buckets", "v1"),
+        "ExternalArtifact" => ("externalartifacts", "v1beta1"),
+        "ArtifactGenerator" => ("artifactgenerators", "v1beta1"),
         "Kustomization" => ("kustomizations", "v1"),
         "HelmRelease" => ("helmreleases", "v2"),
+        "ResourceSet" => ("resourcesets", "v1"),
+        "ResourceSetInputProvider" => ("resourcesetinputproviders", "v1"),
+        "ImageRepository" => ("imagerepositories", "v1"),
+        "ImagePolicy" => ("imagepolicies", "v1"),
+        "ImageUpdateAutomation" => ("imageupdateautomations", "v1"),
         _ => ("gitrepositories", "v1"),
     };
     let candidate = ResourceKindRef {
@@ -6225,13 +6243,17 @@ impl RealCoreBackend {
                     + raw.helm_repositories.len()
                     + raw.helm_charts.len()
                     + raw.oci_repositories.len()
-                    + raw.buckets.len(),
+                    + raw.buckets.len()
+                    + raw.artifact_generators.len()
+                    + raw.external_artifacts.len(),
             );
             sources_raw.extend(raw.git_repositories);
             sources_raw.extend(raw.helm_repositories);
             sources_raw.extend(raw.helm_charts);
             sources_raw.extend(raw.oci_repositories);
             sources_raw.extend(raw.buckets);
+            sources_raw.extend(raw.artifact_generators);
+            sources_raw.extend(raw.external_artifacts);
 
             let mut notifications_raw =
                 Vec::with_capacity(raw.alerts.len() + raw.providers.len() + raw.receivers.len());
@@ -6239,7 +6261,16 @@ impl RealCoreBackend {
             notifications_raw.extend(raw.providers);
             notifications_raw.extend(raw.receivers);
 
-            build_flux_dashboard_report(
+            let mut image_automations_raw = Vec::with_capacity(
+                raw.image_repositories.len()
+                    + raw.image_policies.len()
+                    + raw.image_update_automations.len(),
+            );
+            image_automations_raw.extend(raw.image_repositories);
+            image_automations_raw.extend(raw.image_policies);
+            image_automations_raw.extend(raw.image_update_automations);
+
+            build_flux_dashboard_report_full(
                 &cluster_id,
                 namespace.as_deref(),
                 &sources_raw,
@@ -6247,11 +6278,125 @@ impl RealCoreBackend {
                 &raw.helm_releases,
                 &notifications_raw,
                 &events_raw,
+                FluxExtendedInputs {
+                    flux_instances_raw: &raw.flux_instances,
+                    flux_reports_raw: &raw.flux_reports,
+                    resource_sets_raw: &raw.resource_sets,
+                    input_providers_raw: &raw.resource_set_input_providers,
+                    image_automations_raw: &image_automations_raw,
+                    snapshot: Some(&snap),
+                },
             )
         })
         .await
         .map_err(|e| AppError::internal(format!("Flux CD dashboard task failed: {e}")))?;
         drop(events.send(CoreEvent::FluxCdDashboardReady(report)).await);
+        Ok(())
+    }
+
+    /// Reconciles ONLY the upstream Flux source referenced by a reconciler (`FL-07` `Pull Source`),
+    /// or reconciles a Source directly. Refuses `ExternalArtifact` (read-only managed output).
+    pub(crate) async fn handle_flux_pull_source(
+        &self,
+        cmd: &CoreCommand,
+        key: &ObjectKey,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let now_rfc3339 = format_rfc3339_utc(current_epoch_ms());
+        let target_key = if matches!(
+            key.kind.kind.as_str(),
+            "GitRepository" | "HelmRepository" | "HelmChart" | "OCIRepository" | "Bucket"
+        ) {
+            key.clone()
+        } else if key.kind.kind == "ExternalArtifact" {
+            return Err(AppError::validation(
+                "ExternalArtifact is managed by an ArtifactGenerator and cannot be pulled directly",
+            ));
+        } else {
+            let reconciler_json: Option<Value> =
+                match self.pool.fetch_resource_yaml(key, false).await {
+                    Ok((_yaml, json_val)) => Some(json_val),
+                    Err(_) => self
+                        .snapshot_or_empty(&key.cluster_id)
+                        .resources_by_kind
+                        .get(&key.kind.canonical_key())
+                        .and_then(|list| {
+                            list.iter().find(|r| {
+                                r.key.namespace == key.namespace && r.key.name == key.name
+                            })
+                        })
+                        .and_then(|r| r.summary_json.clone()),
+                };
+            let Some(ref obj) = reconciler_json else {
+                return Err(AppError::not_found(format!(
+                    "could not resolve upstream sourceRef for {}",
+                    key.display_qualified()
+                )));
+            };
+            let Some((src_kind, src_ns_opt, src_name)) = extract_flux_source_ref(obj) else {
+                return Err(AppError::validation(format!(
+                    "{} does not declare a spec.sourceRef / spec.chartRef",
+                    key.display_qualified()
+                )));
+            };
+            if src_kind == "ExternalArtifact" {
+                return Err(AppError::validation(
+                    "Upstream source is an ExternalArtifact and cannot be pulled directly",
+                ));
+            }
+            let session = self.pool.session(&key.cluster_id)?;
+            ObjectKey {
+                cluster_id: key.cluster_id.clone(),
+                kind: flux_source_kind_ref(&src_kind, &session.discovery),
+                namespace: src_ns_opt.or_else(|| key.namespace.clone()),
+                name: src_name,
+                uid: ResourceUid::default(),
+            }
+        };
+
+        let src_patch = flux_reconcile_patch(&now_rfc3339);
+        let _ = self
+            .pool
+            .merge_patch_object(&target_key, src_patch, false)
+            .await?;
+        let summary = format!("Pulled Flux source {}", target_key.display_qualified());
+        drop(self.audit_mutation(cmd, &summary));
+        drop(
+            events
+                .send(CoreEvent::MutationCompleted {
+                    action: "flux_pull_source".to_owned(),
+                    summary,
+                })
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn handle_load_favorites(
+        &self,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let store = self.store().clone();
+        let favs = tokio::task::spawn_blocking(move || store.list_favorites(None))
+            .await
+            .map_err(|e| AppError::internal(format!("favorites load task failed: {e}")))??;
+        drop(events.send(CoreEvent::FavoritesUpdated(favs)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn handle_toggle_favorite(
+        &self,
+        mut fav: clustivo_types::FavoriteResourceRef,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        if fav.pinned_at_epoch_ms == 0 {
+            fav.pinned_at_epoch_ms = current_epoch_ms();
+        }
+        let store = self.store().clone();
+        let (_added, all) = tokio::task::spawn_blocking(move || store.toggle_favorite(&fav))
+            .await
+            .map_err(|e| AppError::internal(format!("favorites toggle task failed: {e}")))??;
+        drop(events.send(CoreEvent::FavoritesUpdated(all)).await);
         Ok(())
     }
 

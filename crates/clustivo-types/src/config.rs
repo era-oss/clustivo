@@ -6,10 +6,88 @@ use serde::{Deserialize, Serialize};
 
 use crate::command::RedactedSecret;
 use crate::expansion::{TeamSyncConfig, WebServerConfig};
-use crate::identity::{ClusterId, ResourceKindRef};
+use crate::identity::{ClusterId, ObjectKey, ResourceCategory, ResourceKindRef, ResourceUid};
 use crate::ops::AppProject;
 use crate::update::UpdateSettings;
 use crate::v020::DesktopNotificationSettings;
+
+/// Persisted object-level Favorite / Watchlist pin (`FL-05`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct FavoriteResourceRef {
+    pub cluster_id: ClusterId,
+    #[serde(default)]
+    pub group: String,
+    #[serde(default)]
+    pub version: String,
+    pub kind: String,
+    #[serde(default)]
+    pub plural: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_note: Option<String>,
+    #[serde(default)]
+    pub pinned_at_epoch_ms: i64,
+}
+
+impl FavoriteResourceRef {
+    /// Constructs a [`FavoriteResourceRef`] from an [`ObjectKey`].
+    #[must_use]
+    pub fn from_object_key(key: &ObjectKey, pinned_at_epoch_ms: i64) -> Self {
+        Self {
+            cluster_id: key.cluster_id.clone(),
+            group: key.kind.group.clone(),
+            version: key.kind.version.clone(),
+            kind: key.kind.kind.clone(),
+            plural: key.kind.plural.clone(),
+            namespace: key.namespace.clone(),
+            name: key.name.clone(),
+            label_note: None,
+            pinned_at_epoch_ms,
+        }
+    }
+
+    /// Returns `true` if this favorite pin refers to the same cluster/kind/namespace/name object.
+    #[must_use]
+    pub fn matches_object_key(&self, key: &ObjectKey) -> bool {
+        self.cluster_id == key.cluster_id
+            && self.kind == key.kind.kind
+            && self.namespace == key.namespace
+            && self.name == key.name
+            && (self.group.is_empty() || key.kind.group.is_empty() || self.group == key.kind.group)
+    }
+
+    /// Converts this favorite pin into a navigable [`ObjectKey`].
+    #[must_use]
+    pub fn to_object_key(&self) -> ObjectKey {
+        let plural = if self.plural.is_empty() {
+            format!("{}s", self.kind.to_ascii_lowercase())
+        } else {
+            self.plural.clone()
+        };
+        let version = if self.version.is_empty() {
+            "v1".to_owned()
+        } else {
+            self.version.clone()
+        };
+        ObjectKey {
+            cluster_id: self.cluster_id.clone(),
+            kind: ResourceKindRef {
+                group: self.group.clone(),
+                version,
+                kind: self.kind.clone(),
+                plural,
+                namespaced: self.namespace.is_some(),
+                short_names: Vec::new(),
+                category: ResourceCategory::Custom,
+            },
+            namespace: self.namespace.clone(),
+            name: self.name.clone(),
+            uid: ResourceUid::default(),
+        }
+    }
+}
 
 /// Supported UI languages (Layer 2.5 `clustivo-i18n` guarantees 100% key parity).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -38,9 +38,10 @@ pub use command::{CoreCommand, CoreEvent, RedactedSecret};
 pub use config::{
     AiConfig, AiProviderKind, AliasRule, AppConfig, BreakGlassDuration, BreakGlassUnlockState,
     ClusterEnvironment, ClusterUserSettings, ClusterWorkspaceDef, ExternalLinkKind,
-    ExternalLinkTemplate, ExternalPrometheusConfig, KeymapBinding, KeymapEntry, KubeBinaryOverride,
-    Language, LocalPricingConfig, McpConfig, NetworkProfile, NetworkTransport, OsKind,
-    PlatformProfile, PrometheusAuthKind, PrometheusConfig, SidebarPersona, ThemeKind,
+    ExternalLinkTemplate, ExternalPrometheusConfig, FavoriteResourceRef, KeymapBinding,
+    KeymapEntry, KubeBinaryOverride, Language, LocalPricingConfig, McpConfig, NetworkProfile,
+    NetworkTransport, OsKind, PlatformProfile, PrometheusAuthKind, PrometheusConfig,
+    SidebarPersona, ThemeKind,
 };
 pub use daemon::{DaemonClientKind, DaemonStatusInfo};
 pub use dra::{
@@ -84,9 +85,13 @@ pub use helm::{
     ArgoAnalysisSummary, ArgoAppSetRow, ArgoCdDashboardReport, ArgoCdKpis, ArgoClusterSettingRow,
     ArgoConfigEntry, ArgoExperimentSummary, ArgoProjectRow, ArgoRepoSettingRow, ArgoRolloutAction,
     ArgoRolloutStep, ArgoRolloutStrategy, ArgoRolloutSummary, ArgoSettingsSnapshot,
-    ArgoSyncOptions, FluxDashboardReport, FluxEventRow, FluxKpis, FluxLineageEdge,
-    FluxLineageGraph, FluxLineageNode, FluxNotificationKind, FluxNotificationSummary,
-    FluxSourceKind, FluxSourceSummary, GitOpsAppSummary, GitOpsFleetCell, GitOpsFleetMatrix,
+    ArgoSyncOptions, FluxConditionRow, FluxControllerHealth, FluxDashboardReport,
+    FluxDistributionInfo, FluxEventRow, FluxHelmHistoryEntry, FluxImageAutomationKind,
+    FluxImageAutomationSummary, FluxInputProviderSummary, FluxKpis, FluxLineageEdge,
+    FluxLineageGraph, FluxLineageNode, FluxLineageTier, FluxManagedResourceStatus,
+    FluxNotificationKind, FluxNotificationSummary, FluxReconcilerDeepDive, FluxResourceSetSummary,
+    FluxSourceKind, FluxSourceSummary, FluxValuesFromRef, GitOpsAppSummary, GitOpsFleetCell,
+    GitOpsFleetMatrix, GitOpsProvenanceChain, GitOpsProvenanceHop, GitOpsProvenanceTool,
     GitOpsTool, HelmChartReadme, HelmChartSearchHit, HelmDiffLine, HelmDiffLineKind,
     HelmHookSummary, HelmInstallSpec, HelmReleaseDetail, HelmReleaseSummary, HelmRepoEntry,
     HelmRevisionDiff, HelmStorageDriver, HelmTemplateDryRunResult, HelmUpgradeSpec,

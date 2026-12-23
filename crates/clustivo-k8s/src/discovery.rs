@@ -1306,7 +1306,8 @@ pub async fn fetch_argocd_resources(
     })
 }
 
-/// Raw Flux CD resources across all 10 toolkit kinds with multi-version API fallback.
+/// Raw Flux CD resources across classic toolkit, Flux Operator (`fluxcd.controlplane.io`),
+/// source extensions (`source.extensions.fluxcd.io`), and image automation (`image.toolkit.fluxcd.io`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FluxRawSnapshot {
     pub detected: bool,
@@ -1320,6 +1321,16 @@ pub struct FluxRawSnapshot {
     pub alerts: Vec<serde_json::Value>,
     pub providers: Vec<serde_json::Value>,
     pub receivers: Vec<serde_json::Value>,
+    // FL-02: Flux Operator, Source Extensions & Image Automation CRDs
+    pub flux_instances: Vec<serde_json::Value>,
+    pub flux_reports: Vec<serde_json::Value>,
+    pub resource_sets: Vec<serde_json::Value>,
+    pub resource_set_input_providers: Vec<serde_json::Value>,
+    pub artifact_generators: Vec<serde_json::Value>,
+    pub external_artifacts: Vec<serde_json::Value>,
+    pub image_repositories: Vec<serde_json::Value>,
+    pub image_policies: Vec<serde_json::Value>,
+    pub image_update_automations: Vec<serde_json::Value>,
 }
 
 impl FluxRawSnapshot {
@@ -1336,7 +1347,16 @@ impl FluxRawSnapshot {
                 + self.buckets.len()
                 + self.alerts.len()
                 + self.providers.len()
-                + self.receivers.len(),
+                + self.receivers.len()
+                + self.flux_instances.len()
+                + self.flux_reports.len()
+                + self.resource_sets.len()
+                + self.resource_set_input_providers.len()
+                + self.artifact_generators.len()
+                + self.external_artifacts.len()
+                + self.image_repositories.len()
+                + self.image_policies.len()
+                + self.image_update_automations.len(),
         );
         out.extend(self.kustomizations.iter().cloned());
         out.extend(self.helm_releases.iter().cloned());
@@ -1348,12 +1368,22 @@ impl FluxRawSnapshot {
         out.extend(self.alerts.iter().cloned());
         out.extend(self.providers.iter().cloned());
         out.extend(self.receivers.iter().cloned());
+        out.extend(self.flux_instances.iter().cloned());
+        out.extend(self.flux_reports.iter().cloned());
+        out.extend(self.resource_sets.iter().cloned());
+        out.extend(self.resource_set_input_providers.iter().cloned());
+        out.extend(self.artifact_generators.iter().cloned());
+        out.extend(self.external_artifacts.iter().cloned());
+        out.extend(self.image_repositories.iter().cloned());
+        out.extend(self.image_policies.iter().cloned());
+        out.extend(self.image_update_automations.iter().cloned());
         out
     }
 }
 
-/// Gracefully probes and fetches all 10 Flux CD toolkit kinds across preferred and fallback API
-/// versions (`v1`/`v1beta2`, `v2`/`v2beta2`/`v2beta1`, `v1beta3`/`v1beta2`).
+/// Gracefully probes and fetches all Flux CD toolkit, Flux Operator (`fluxcd.controlplane.io/v1`),
+/// source extension (`source.extensions.fluxcd.io/v1beta1`), and image automation
+/// (`image.toolkit.fluxcd.io`) kinds across preferred and fallback API versions.
 pub async fn fetch_flux_resources(
     client: &Client,
     namespace: Option<&str>,
@@ -1362,100 +1392,197 @@ pub async fn fetch_flux_resources(
     const HELM_VERS: &[&str] = &["v2", "v2beta2", "v2beta1"];
     const SOURCE_VERS: &[&str] = &["v1", "v1beta2"];
     const NOTIF_VERS: &[&str] = &["v1beta3", "v1beta2"];
+    const CONTROLPLANE_VERS: &[&str] = &["v1"];
+    const SOURCE_EXT_VERS: &[&str] = &["v1beta1", "v1"];
+    const IMAGE_VERS: &[&str] = &["v1", "v1beta2", "v1beta1"];
+
+    let core_fut = async {
+        tokio::try_join!(
+            list_optional_resource_with_version_fallback(
+                client,
+                "kustomize.toolkit.fluxcd.io",
+                KUSTOMIZE_VERS,
+                "Kustomization",
+                "kustomizations",
+                namespace,
+            ),
+            list_optional_resource_with_version_fallback(
+                client,
+                "helm.toolkit.fluxcd.io",
+                HELM_VERS,
+                "HelmRelease",
+                "helmreleases",
+                namespace,
+            ),
+            list_optional_resource_with_version_fallback(
+                client,
+                "source.toolkit.fluxcd.io",
+                SOURCE_VERS,
+                "GitRepository",
+                "gitrepositories",
+                namespace,
+            ),
+            list_optional_resource_with_version_fallback(
+                client,
+                "source.toolkit.fluxcd.io",
+                SOURCE_VERS,
+                "HelmRepository",
+                "helmrepositories",
+                namespace,
+            ),
+            list_optional_resource_with_version_fallback(
+                client,
+                "source.toolkit.fluxcd.io",
+                SOURCE_VERS,
+                "HelmChart",
+                "helmcharts",
+                namespace,
+            ),
+            list_optional_resource_with_version_fallback(
+                client,
+                "source.toolkit.fluxcd.io",
+                SOURCE_VERS,
+                "OCIRepository",
+                "ocirepositories",
+                namespace,
+            ),
+            list_optional_resource_with_version_fallback(
+                client,
+                "source.toolkit.fluxcd.io",
+                SOURCE_VERS,
+                "Bucket",
+                "buckets",
+                namespace,
+            ),
+            list_optional_resource_with_version_fallback(
+                client,
+                "notification.toolkit.fluxcd.io",
+                NOTIF_VERS,
+                "Alert",
+                "alerts",
+                namespace,
+            ),
+            list_optional_resource_with_version_fallback(
+                client,
+                "notification.toolkit.fluxcd.io",
+                NOTIF_VERS,
+                "Provider",
+                "providers",
+                namespace,
+            ),
+            list_optional_resource_with_version_fallback(
+                client,
+                "notification.toolkit.fluxcd.io",
+                NOTIF_VERS,
+                "Receiver",
+                "receivers",
+                namespace,
+            ),
+        )
+    };
+
+    let ext_fut = async {
+        tokio::try_join!(
+            list_optional_resource_with_version_fallback(
+                client,
+                "fluxcd.controlplane.io",
+                CONTROLPLANE_VERS,
+                "FluxInstance",
+                "fluxinstances",
+                namespace,
+            ),
+            list_optional_resource_with_version_fallback(
+                client,
+                "fluxcd.controlplane.io",
+                CONTROLPLANE_VERS,
+                "FluxReport",
+                "fluxreports",
+                namespace,
+            ),
+            list_optional_resource_with_version_fallback(
+                client,
+                "fluxcd.controlplane.io",
+                CONTROLPLANE_VERS,
+                "ResourceSet",
+                "resourcesets",
+                namespace,
+            ),
+            list_optional_resource_with_version_fallback(
+                client,
+                "fluxcd.controlplane.io",
+                CONTROLPLANE_VERS,
+                "ResourceSetInputProvider",
+                "resourcesetinputproviders",
+                namespace,
+            ),
+            list_optional_resource_with_version_fallback(
+                client,
+                "source.extensions.fluxcd.io",
+                SOURCE_EXT_VERS,
+                "ArtifactGenerator",
+                "artifactgenerators",
+                namespace,
+            ),
+            list_optional_resource_with_version_fallback(
+                client,
+                "source.extensions.fluxcd.io",
+                SOURCE_EXT_VERS,
+                "ExternalArtifact",
+                "externalartifacts",
+                namespace,
+            ),
+            list_optional_resource_with_version_fallback(
+                client,
+                "image.toolkit.fluxcd.io",
+                IMAGE_VERS,
+                "ImageRepository",
+                "imagerepositories",
+                namespace,
+            ),
+            list_optional_resource_with_version_fallback(
+                client,
+                "image.toolkit.fluxcd.io",
+                IMAGE_VERS,
+                "ImagePolicy",
+                "imagepolicies",
+                namespace,
+            ),
+            list_optional_resource_with_version_fallback(
+                client,
+                "image.toolkit.fluxcd.io",
+                IMAGE_VERS,
+                "ImageUpdateAutomation",
+                "imageupdateautomations",
+                namespace,
+            ),
+        )
+    };
 
     let (
-        kustomizations,
-        helm_releases,
-        git_repositories,
-        helm_repositories,
-        helm_charts,
-        oci_repositories,
-        buckets,
-        alerts,
-        providers,
-        receivers,
-    ) = tokio::try_join!(
-        list_optional_resource_with_version_fallback(
-            client,
-            "kustomize.toolkit.fluxcd.io",
-            KUSTOMIZE_VERS,
-            "Kustomization",
-            "kustomizations",
-            namespace,
+        (
+            kustomizations,
+            helm_releases,
+            git_repositories,
+            helm_repositories,
+            helm_charts,
+            oci_repositories,
+            buckets,
+            alerts,
+            providers,
+            receivers,
         ),
-        list_optional_resource_with_version_fallback(
-            client,
-            "helm.toolkit.fluxcd.io",
-            HELM_VERS,
-            "HelmRelease",
-            "helmreleases",
-            namespace,
+        (
+            flux_instances,
+            flux_reports,
+            resource_sets,
+            resource_set_input_providers,
+            artifact_generators,
+            external_artifacts,
+            image_repositories,
+            image_policies,
+            image_update_automations,
         ),
-        list_optional_resource_with_version_fallback(
-            client,
-            "source.toolkit.fluxcd.io",
-            SOURCE_VERS,
-            "GitRepository",
-            "gitrepositories",
-            namespace,
-        ),
-        list_optional_resource_with_version_fallback(
-            client,
-            "source.toolkit.fluxcd.io",
-            SOURCE_VERS,
-            "HelmRepository",
-            "helmrepositories",
-            namespace,
-        ),
-        list_optional_resource_with_version_fallback(
-            client,
-            "source.toolkit.fluxcd.io",
-            SOURCE_VERS,
-            "HelmChart",
-            "helmcharts",
-            namespace,
-        ),
-        list_optional_resource_with_version_fallback(
-            client,
-            "source.toolkit.fluxcd.io",
-            SOURCE_VERS,
-            "OCIRepository",
-            "ocirepositories",
-            namespace,
-        ),
-        list_optional_resource_with_version_fallback(
-            client,
-            "source.toolkit.fluxcd.io",
-            SOURCE_VERS,
-            "Bucket",
-            "buckets",
-            namespace,
-        ),
-        list_optional_resource_with_version_fallback(
-            client,
-            "notification.toolkit.fluxcd.io",
-            NOTIF_VERS,
-            "Alert",
-            "alerts",
-            namespace,
-        ),
-        list_optional_resource_with_version_fallback(
-            client,
-            "notification.toolkit.fluxcd.io",
-            NOTIF_VERS,
-            "Provider",
-            "providers",
-            namespace,
-        ),
-        list_optional_resource_with_version_fallback(
-            client,
-            "notification.toolkit.fluxcd.io",
-            NOTIF_VERS,
-            "Receiver",
-            "receivers",
-            namespace,
-        ),
-    )?;
+    ) = tokio::try_join!(core_fut, ext_fut)?;
 
     let detected = !kustomizations.is_empty()
         || !helm_releases.is_empty()
@@ -1466,7 +1593,16 @@ pub async fn fetch_flux_resources(
         || !buckets.is_empty()
         || !alerts.is_empty()
         || !providers.is_empty()
-        || !receivers.is_empty();
+        || !receivers.is_empty()
+        || !flux_instances.is_empty()
+        || !flux_reports.is_empty()
+        || !resource_sets.is_empty()
+        || !resource_set_input_providers.is_empty()
+        || !artifact_generators.is_empty()
+        || !external_artifacts.is_empty()
+        || !image_repositories.is_empty()
+        || !image_policies.is_empty()
+        || !image_update_automations.is_empty();
 
     Ok(FluxRawSnapshot {
         detected,
@@ -1480,6 +1616,15 @@ pub async fn fetch_flux_resources(
         alerts,
         providers,
         receivers,
+        flux_instances,
+        flux_reports,
+        resource_sets,
+        resource_set_input_providers,
+        artifact_generators,
+        external_artifacts,
+        image_repositories,
+        image_policies,
+        image_update_automations,
     })
 }
 

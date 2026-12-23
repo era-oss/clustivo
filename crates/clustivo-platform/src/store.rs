@@ -9,8 +9,8 @@ use clustivo_types::{
     AppConfig, AppError, AppErrorLogEntry, AppErrorLogFilter, AppErrorLogOrigin,
     AppErrorSessionFilter, AppErrorSeverity, AppErrorSource, AppProject, AppProjectSelector,
     ChangeTimelineEntry, ChangeTimelineKind, ClusterId, ConfigSnapshotMeta, CustomGvkViewConfig,
-    CustomThemeSpec, ErrorKind, HealthLevel, KeymapEntry, PluginActionDef, PolicyPack,
-    PortForwardId, PortForwardSpec, PortForwardTarget, ResourceUid, SavedPromQlSnippet,
+    CustomThemeSpec, ErrorKind, FavoriteResourceRef, HealthLevel, KeymapEntry, PluginActionDef,
+    PolicyPack, PortForwardId, PortForwardSpec, PortForwardTarget, ResourceUid, SavedPromQlSnippet,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::de::DeserializeOwned;
@@ -400,7 +400,133 @@ impl LocalStore {
                 .map_err(|e| AppError::storage(format!("schema v3 commit failed: {e}")))?;
         }
 
+        // Additive idempotent table for object-level ★ Favorites watchlist (`FL-05`),
+        // created without bumping `user_version` so existing v3 DBs & daemons remain compatible.
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS favorite_resources (
+                cluster_id TEXT NOT NULL,
+                group_name TEXT NOT NULL DEFAULT '',
+                version TEXT NOT NULL DEFAULT '',
+                kind TEXT NOT NULL,
+                plural TEXT NOT NULL DEFAULT '',
+                namespace TEXT NOT NULL DEFAULT '',
+                name TEXT NOT NULL,
+                label_note TEXT,
+                pinned_at_epoch_ms INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (cluster_id, group_name, kind, namespace, name)
+            );
+            CREATE INDEX IF NOT EXISTS idx_favorite_resources_cluster
+                ON favorite_resources (cluster_id, pinned_at_epoch_ms DESC);
+            ",
+        )
+        .map_err(|e| AppError::storage(format!("favorite_resources table setup failed: {e}")))?;
+
         Ok(())
+    }
+
+    /// Lists all persisted object-level `★ Favorites` ordered newest-first (`FL-05`).
+    pub fn list_favorites(
+        &self,
+        cluster_id: Option<&ClusterId>,
+    ) -> Result<Vec<FavoriteResourceRef>, AppError> {
+        self.with_read_conn(|conn| {
+            let mut out = Vec::new();
+            let map_row = |row: &rusqlite::Row<'_>| {
+                let ns_raw: String = row.get(5)?;
+                Ok(FavoriteResourceRef {
+                    cluster_id: ClusterId::from(row.get::<_, String>(0)?),
+                    group: row.get(1)?,
+                    version: row.get(2)?,
+                    kind: row.get(3)?,
+                    plural: row.get(4)?,
+                    namespace: (!ns_raw.is_empty()).then_some(ns_raw),
+                    name: row.get(6)?,
+                    label_note: row.get(7)?,
+                    pinned_at_epoch_ms: row.get(8)?,
+                })
+            };
+            if let Some(cid) = cluster_id {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT cluster_id, group_name, version, kind, plural, namespace, name, label_note, pinned_at_epoch_ms
+                         FROM favorite_resources
+                         WHERE cluster_id = ?1
+                         ORDER BY pinned_at_epoch_ms DESC, kind ASC, namespace ASC, name ASC",
+                    )
+                    .map_err(|e| AppError::storage(format!("favorites query prepare failed: {e}")))?;
+                let rows = stmt
+                    .query_map(params![cid.as_str()], map_row)
+                    .map_err(|e| AppError::storage(format!("favorites query failed: {e}")))?;
+                for row in rows {
+                    out.push(
+                        row.map_err(|e| AppError::storage(format!("favorites row decode failed: {e}")))?,
+                    );
+                }
+            } else {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT cluster_id, group_name, version, kind, plural, namespace, name, label_note, pinned_at_epoch_ms
+                         FROM favorite_resources
+                         ORDER BY pinned_at_epoch_ms DESC, cluster_id ASC, kind ASC, namespace ASC, name ASC",
+                    )
+                    .map_err(|e| AppError::storage(format!("favorites query prepare failed: {e}")))?;
+                let rows = stmt
+                    .query_map([], map_row)
+                    .map_err(|e| AppError::storage(format!("favorites query failed: {e}")))?;
+                for row in rows {
+                    out.push(
+                        row.map_err(|e| AppError::storage(format!("favorites row decode failed: {e}")))?,
+                    );
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Toggles an object-level `★ Favorite` pin in SQLite and returns `(is_now_favorite, all_favorites)` (`FL-05`).
+    pub fn toggle_favorite(
+        &self,
+        fav: &FavoriteResourceRef,
+    ) -> Result<(bool, Vec<FavoriteResourceRef>), AppError> {
+        let is_now_fav = {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|_| AppError::storage("sqlite connection mutex poisoned"))?;
+            let ns = fav.namespace.as_deref().unwrap_or("");
+            let deleted = conn
+                .execute(
+                    "DELETE FROM favorite_resources
+                     WHERE cluster_id = ?1 AND group_name = ?2 AND kind = ?3 AND namespace = ?4 AND name = ?5",
+                    params![fav.cluster_id.as_str(), &fav.group, &fav.kind, ns, &fav.name],
+                )
+                .map_err(|e| AppError::storage(format!("favorite delete failed: {e}")))?;
+            if deleted > 0 {
+                false
+            } else {
+                conn.execute(
+                    "INSERT OR REPLACE INTO favorite_resources
+                     (cluster_id, group_name, version, kind, plural, namespace, name, label_note, pinned_at_epoch_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        fav.cluster_id.as_str(),
+                        &fav.group,
+                        &fav.version,
+                        &fav.kind,
+                        &fav.plural,
+                        ns,
+                        &fav.name,
+                        &fav.label_note,
+                        fav.pinned_at_epoch_ms,
+                    ],
+                )
+                .map_err(|e| AppError::storage(format!("favorite insert failed: {e}")))?;
+                true
+            }
+        };
+        let all = self.list_favorites(None)?;
+        Ok((is_now_fav, all))
     }
 
     /// Returns the current SQLite `PRAGMA user_version`.
@@ -2885,5 +3011,47 @@ mod tests {
             assert_eq!(loaded_after.len(), 1);
             assert_eq!(loaded_after[0].id, "solarized-dark");
         }
+    }
+
+    #[test]
+    fn favorite_resources_persist_and_toggle_in_sqlite() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("favorites.db");
+        let cid = ClusterId::from("prod-us-east-eks");
+        let fav = FavoriteResourceRef {
+            cluster_id: cid.clone(),
+            group: "kustomize.toolkit.fluxcd.io".to_owned(),
+            version: "v1".to_owned(),
+            kind: "Kustomization".to_owned(),
+            plural: "kustomizations".to_owned(),
+            namespace: Some("payments".to_owned()),
+            name: "apps".to_owned(),
+            label_note: Some("critical".to_owned()),
+            pinned_at_epoch_ms: 1_735_000_000_000,
+        };
+
+        {
+            let store = LocalStore::open_path(&db_path).unwrap();
+            assert_eq!(store.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
+            assert!(store.list_favorites(None).unwrap().is_empty());
+
+            let (added, all) = store.toggle_favorite(&fav).unwrap();
+            assert!(added);
+            assert_eq!(all.len(), 1);
+            assert_eq!(all[0].name, "apps");
+            store.checkpoint_wal().unwrap();
+        }
+
+        // Reopen DB from disk to verify persistence across restarts
+        let reopened = LocalStore::open_path(&db_path).unwrap();
+        let loaded = reopened.list_favorites(Some(&cid)).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].namespace.as_deref(), Some("payments"));
+        assert_eq!(loaded[0].label_note.as_deref(), Some("critical"));
+
+        // Toggle again removes the favorite
+        let (added_again, after_remove) = reopened.toggle_favorite(&fav).unwrap();
+        assert!(!added_again);
+        assert!(after_remove.is_empty());
     }
 }

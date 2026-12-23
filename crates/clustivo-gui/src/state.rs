@@ -25,12 +25,13 @@ use clustivo_types::{
     CustomGvkViewConfig, CustomThemeSpec, DaemonStatusInfo, DetectedEcosystemModules,
     DeviceResourcesReport, DiagnosticExportFormat, DiscoveredCloudCluster, DrainOptions,
     EphemeralContainerSpec, ErrorKind, EsoDashboardReport, FalcoWebhookReceiverState,
-    FederationReport, FluxDashboardReport, GitOpsFleetMatrix, GitOpsPrRequest, GitOpsPrResult,
-    GitOpsTool, GlobalSearchQuery, HealthLevel, HelmChartReadme, HelmChartSearchHit, HelmDiffLine,
-    HelmDiffLineKind, HelmInstallSpec, HelmReleaseDetail, HelmReleaseSummary, HelmRepoEntry,
-    HelmRevisionDiff, HelmTemplateDryRunResult, HelmUpgradeSpec, HttpBenchmarkResult,
-    HubbleFlowBatch, HubbleStreamFilter, ImageInventoryReport, KeymapBinding, KubeletNodeStats,
-    Language, LocalClusterActionResult, LocalClusterActionSpec, LocalClusterProviderStatus,
+    FavoriteResourceRef, FederationReport, FluxDashboardReport, GitOpsFleetMatrix, GitOpsPrRequest,
+    GitOpsPrResult, GitOpsProvenanceChain, GitOpsTool, GlobalSearchQuery, HealthLevel,
+    HelmChartReadme, HelmChartSearchHit, HelmDiffLine, HelmDiffLineKind, HelmInstallSpec,
+    HelmReleaseDetail, HelmReleaseSummary, HelmRepoEntry, HelmRevisionDiff,
+    HelmTemplateDryRunResult, HelmUpgradeSpec, HttpBenchmarkResult, HubbleFlowBatch,
+    HubbleStreamFilter, ImageInventoryReport, KeymapBinding, KubeletNodeStats, Language,
+    LocalClusterActionResult, LocalClusterActionSpec, LocalClusterProviderStatus,
     LocalDevClusterInfo, LocalDriftEntry, LogChunk, LogLine, LogSeverity, LogStreamId,
     McpServerState, MetricsSeries, NamespaceScope, NodeTaintLabelPatch, NodeTopology, ObjectKey,
     OpenApiSchemaDoc, OpenCostAllocation, OperatorKind, OperatorMicroViewSummary, OptimizationPlan,
@@ -57,22 +58,22 @@ pub use crate::state_models::{
     CapacitySubTab, CatalogSortBy, CatalogStatusFilter, CatalogSubTab, CatalogViewMode,
     ConflictMergeState, ContainerFileBrowserState, DeviceResourcesSubTab, DiffSubMode,
     DirtyYamlGuardAction, DrainDialogState, ExternalSecretsSubTab, FluxCdSubTab,
-    GlobalSearchModalState, HeatmapColorBy, HeatmapGroupBy, InspectorPresentationMode,
-    InspectorYamlSubMode, JsonPathBarState, LARGE_YAML_DEBOUNCE_THRESHOLD_BYTES,
-    LogContainerOption, LogsPresentationMode, PersistedUiWorkspaceState, PodResizeModalState,
-    PromQlSubTab, PromQlWindowMode, RbacPerm, SecretEditRow, SecuritySubTab, SettingsSubTab,
-    SidebarPinnedItem, SidebarSectionId, SignInHint, StructuredResourceForm, SweepAllState,
-    TimelineSubTab, TrafficInterceptModalState, TrivyScanMode, WorkspaceTab, YamlCrossRef,
-    active_view_from_slug, active_view_to_slug, apply_form_to_json_value, apply_form_to_yaml,
-    build_rightsizing_patch_yaml, collect_dynamic_extra_columns, crd_domain_for_group,
-    csv_escape_cell, default_promql_snippets, derive_workload_name_from_raw_json,
-    expand_external_link_template, expand_external_link_template_full,
-    expand_external_link_template_with_context, export_jsonpath_csv_safe, export_topology_pdf,
-    export_topology_svg, extract_node_taints, extract_pod_containers, extract_pod_log_containers,
-    extract_pod_resizable_containers, extract_yaml_cross_refs, format_utc_hms, match_traffic_edge,
-    merge_helm_schema_field_into_yaml, parse_log_timestamp_epoch_ms, parse_sign_in_hint,
-    parse_yaml_to_form, remove_filter_chip, strip_distro_version, tokenize_filter_chips,
-    validate_yaml_syntax,
+    FluxLineageDisplayMode, FluxStatusFilter, GlobalSearchModalState, HeatmapColorBy,
+    HeatmapGroupBy, InspectorPresentationMode, InspectorYamlSubMode, JsonPathBarState,
+    LARGE_YAML_DEBOUNCE_THRESHOLD_BYTES, LogContainerOption, LogsPresentationMode,
+    PersistedUiWorkspaceState, PodResizeModalState, PromQlSubTab, PromQlWindowMode, RbacPerm,
+    SecretEditRow, SecuritySubTab, SettingsSubTab, SidebarPinnedItem, SidebarSectionId, SignInHint,
+    StructuredResourceForm, SweepAllState, TimelineSubTab, TrafficInterceptModalState,
+    TrivyScanMode, WorkspaceTab, YamlCrossRef, active_view_from_slug, active_view_to_slug,
+    apply_form_to_json_value, apply_form_to_yaml, build_rightsizing_patch_yaml,
+    collect_dynamic_extra_columns, crd_domain_for_group, csv_escape_cell, default_promql_snippets,
+    derive_workload_name_from_raw_json, expand_external_link_template,
+    expand_external_link_template_full, expand_external_link_template_with_context,
+    export_jsonpath_csv_safe, export_topology_pdf, export_topology_svg, extract_node_taints,
+    extract_pod_containers, extract_pod_log_containers, extract_pod_resizable_containers,
+    extract_yaml_cross_refs, format_utc_hms, match_traffic_edge, merge_helm_schema_field_into_yaml,
+    parse_log_timestamp_epoch_ms, parse_sign_in_hint, parse_yaml_to_form, remove_filter_chip,
+    strip_distro_version, tokenize_filter_chips, validate_yaml_syntax,
 };
 
 #[cfg(feature = "rune-ui")]
@@ -694,6 +695,9 @@ pub enum ConfirmActionKind {
     FluxForceSync {
         key: ObjectKey,
     },
+    FluxPullSource {
+        key: ObjectKey,
+    },
     ExternalSecretForceRefresh {
         key: ObjectKey,
     },
@@ -871,6 +875,7 @@ impl ConfirmActionKind {
                 CoreCommand::ArgoCdTerminateOperation { key: key.clone() }
             }
             Self::FluxForceSync { key } => CoreCommand::FluxForceSync { key: key.clone() },
+            Self::FluxPullSource { key } => CoreCommand::FluxPullSource { key: key.clone() },
             Self::ExternalSecretForceRefresh { key } => {
                 CoreCommand::ExternalSecretForceRefresh { key: key.clone() }
             }
@@ -901,6 +906,7 @@ impl ConfirmActionKind {
             | Self::ArgoCdHardRefresh { key }
             | Self::ArgoCdTerminateOperation { key }
             | Self::FluxForceSync { key }
+            | Self::FluxPullSource { key }
             | Self::ExternalSecretForceRefresh { key }
             | Self::AttachEphemeralContainer { key, .. } => key.name.clone(),
             Self::ApplyYaml { cluster_id, .. } => cluster_id.0.clone(),
@@ -946,6 +952,7 @@ impl ConfirmActionKind {
             | Self::ArgoCdHardRefresh { key }
             | Self::ArgoCdTerminateOperation { key }
             | Self::FluxForceSync { key }
+            | Self::FluxPullSource { key }
             | Self::ExternalSecretForceRefresh { key }
             | Self::AttachEphemeralContainer { key, .. } => &key.cluster_id,
             Self::HelmInstall(spec) => &spec.cluster_id,
@@ -1359,6 +1366,8 @@ pub struct InspectorState {
     pub yaml_sub_mode: InspectorYamlSubMode,
     pub expanded_containers: BTreeSet<String>,
     pub overflow_menu_open: bool,
+    /// Reverse GitOps provenance breadcrumb (`FL-03`: Flux / Argo / Helm).
+    pub gitops_provenance: Option<GitOpsProvenanceChain>,
 }
 
 impl Default for InspectorState {
@@ -1428,6 +1437,7 @@ impl Default for InspectorState {
             yaml_sub_mode: InspectorYamlSubMode::Manifest,
             expanded_containers: BTreeSet::new(),
             overflow_menu_open: false,
+            gitops_provenance: None,
         }
     }
 }
@@ -1473,6 +1483,7 @@ impl InspectorState {
         self.yaml_editing = false;
         self.ego_graph = None;
         self.triage = None;
+        self.gitops_provenance = None;
         self.used_by.clear();
         self.raw_json = None;
         self.file_browser.container.clear();
@@ -2273,6 +2284,20 @@ pub enum GuiAction {
     SetArgoCdSubTab(ArgoCdSubTab),
     InspectFluxCd,
     SetFluxCdSubTab(FluxCdSubTab),
+    ToggleFavoriteResource(ObjectKey),
+    SetFluxSearchQuery(String),
+    SetFluxStatusFilter(FluxStatusFilter),
+    SetFluxSourceKindFilter(Option<String>),
+    SetFluxEventFilter(String),
+    ToggleFluxEventsWarningsOnly,
+    SetFluxEventKindFilter(Option<String>),
+    ToggleFluxReconcilerExpanded(String),
+    SetFluxDagSelectedNode(Option<String>),
+    SetFluxDagHoveredNode(Option<String>),
+    SetFluxLineageMode(FluxLineageDisplayMode),
+    ResetFluxDagZoom,
+    SetArgoSearchQuery(String),
+    SetArgoStatusFilter(FluxStatusFilter),
     InspectExternalSecrets,
     SetExternalSecretsSubTab(ExternalSecretsSubTab),
     OpenTargetSecret {
@@ -2761,6 +2786,21 @@ pub struct GuiState {
     pub fluxcd_sub_tab: FluxCdSubTab,
     pub external_secrets_sub_tab: ExternalSecretsSubTab,
 
+    // Flux Operator Web UI & Object Favorites (`FL-01`–`FL-08`)
+    pub favorites: Vec<FavoriteResourceRef>,
+    pub flux_search_query: String,
+    pub flux_status_filter: FluxStatusFilter,
+    pub flux_source_kind_filter: Option<String>,
+    pub flux_event_filter: String,
+    pub flux_events_warnings_only: bool,
+    pub flux_event_kind_filter: Option<String>,
+    pub flux_expanded_reconcilers: BTreeSet<String>,
+    pub flux_dag_selected_node_id: Option<String>,
+    pub flux_dag_hovered_node_id: Option<String>,
+    pub flux_lineage_mode: FluxLineageDisplayMode,
+    pub argo_search_query: String,
+    pub argo_status_filter: FluxStatusFilter,
+
     // Wave 4a: Catalog Redesign & v0.2.0 Global State
     pub catalog_sub_tab: CatalogSubTab,
     pub catalog_view_mode: CatalogViewMode,
@@ -3056,6 +3096,19 @@ impl GuiState {
             argocd_sub_tab: ArgoCdSubTab::Dashboard,
             fluxcd_sub_tab: FluxCdSubTab::Dashboard,
             external_secrets_sub_tab: ExternalSecretsSubTab::Dashboard,
+            favorites: Vec::new(),
+            flux_search_query: String::new(),
+            flux_status_filter: FluxStatusFilter::All,
+            flux_source_kind_filter: None,
+            flux_event_filter: String::new(),
+            flux_events_warnings_only: false,
+            flux_event_kind_filter: None,
+            flux_expanded_reconcilers: BTreeSet::new(),
+            flux_dag_selected_node_id: None,
+            flux_dag_hovered_node_id: None,
+            flux_lineage_mode: FluxLineageDisplayMode::Graph,
+            argo_search_query: String::new(),
+            argo_status_filter: FluxStatusFilter::All,
             catalog_sub_tab: CatalogSubTab::Clusters,
             catalog_view_mode: CatalogViewMode::Grid,
             catalog_status_filter: CatalogStatusFilter::All,
@@ -4409,6 +4462,20 @@ impl GuiState {
 
     /// Opens the Inspector Drawer for `key`, saving previous key into `back_stack` and resetting
     /// all stale object-scoped state + zeroizing secrets (`GUI-06`).
+    #[must_use]
+    pub fn is_favorite(&self, key: &ObjectKey) -> bool {
+        self.favorites.iter().any(|f| f.matches_object_key(key))
+    }
+
+    /// Returns persisted `★ Favorites` scoped to `cluster_id` (or all clusters when `None`) (`FL-05`).
+    #[must_use]
+    pub fn favorites_for_cluster(&self, cid: Option<&ClusterId>) -> Vec<&FavoriteResourceRef> {
+        self.favorites
+            .iter()
+            .filter(|f| cid.is_none_or(|c| &f.cluster_id == c))
+            .collect()
+    }
+
     pub fn open_inspector_local(&mut self, key: ObjectKey, tab: InspectorTab) {
         if let Some(prev) = self.inspector.key.clone()
             && prev != key
@@ -5745,6 +5812,27 @@ impl GuiState {
                     });
                 }
             }
+        }
+
+        // ★ Favorites watchlist entries in Command Palette (`FL-05`)
+        for fav in &self.favorites {
+            let fav_key = fav.to_object_key();
+            let ns_label = fav.namespace.as_deref().unwrap_or("cluster");
+            let cname = self.cluster_display_name(&fav.cluster_id);
+            items.push(CommandPaletteItem {
+                id: format!(
+                    "fav:{}:{}:{}:{}",
+                    fav.cluster_id.0, fav.kind, ns_label, fav.name
+                ),
+                title: format!("★ {}/{}", fav.kind, fav.name),
+                subtitle: format!("Favorite • {cname} • ns: {ns_label}"),
+                badge: "★".to_owned(),
+                shortcut: None,
+                action: GuiAction::OpenInspector {
+                    key: fav_key,
+                    tab: InspectorTab::Overview,
+                },
+            });
         }
 
         // Open workspace tabs
@@ -7400,6 +7488,14 @@ impl GuiState {
                 let cid = report.cluster_id.clone();
                 let cs = self.clusters.entry(cid).or_default();
                 cs.fluxcd = Some(report);
+            }
+            CoreEvent::FavoritesUpdated(favs) => {
+                self.favorites = favs;
+            }
+            CoreEvent::GitOpsProvenanceReady { key, chain } => {
+                if self.inspector.key.as_ref() == Some(&key) {
+                    self.inspector.gitops_provenance = Some(chain);
+                }
             }
             CoreEvent::ExternalSecretsDashboardReady(report) => {
                 let cid = report.cluster_id.clone();

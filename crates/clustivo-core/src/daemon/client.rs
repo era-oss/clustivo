@@ -258,6 +258,7 @@ pub const fn is_idempotent_retryable_command(cmd: &CoreCommand) -> bool {
         | CoreCommand::InspectDeviceResources { .. }
         | CoreCommand::InspectArgoCd { .. }
         | CoreCommand::InspectFluxCd { .. }
+        | CoreCommand::LoadFavorites
         // v0.2.0 read-only queries (F-21.1–F-21.8, F-22.1–F-22.4)
         | CoreCommand::BuildImageInventory { .. }
         | CoreCommand::CheckOutdatedImagesAndCharts { .. }
@@ -323,6 +324,8 @@ pub const fn is_idempotent_retryable_command(cmd: &CoreCommand) -> bool {
         | CoreCommand::ArgoCdHardRefresh { .. }
         | CoreCommand::ArgoCdTerminateOperation { .. }
         | CoreCommand::FluxForceSync { .. }
+        | CoreCommand::FluxPullSource { .. }
+        | CoreCommand::ToggleFavorite(_)
         | CoreCommand::ExternalSecretForceRefresh { .. }
         | CoreCommand::ConfigureExternalPrometheus { .. }
         | CoreCommand::ExportServiceAccountKubeconfig { .. }

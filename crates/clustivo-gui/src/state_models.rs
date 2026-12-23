@@ -3580,6 +3580,7 @@ pub enum DeviceResourcesSubTab {
 pub enum ArgoCdSubTab {
     #[default]
     Dashboard,
+    Favorites,
     Applications,
     AppSets,
     Projects,
@@ -3592,10 +3593,34 @@ pub enum ArgoCdSubTab {
 pub enum FluxCdSubTab {
     #[default]
     Dashboard,
+    Favorites,
     HelmReleases,
     Kustomizations,
+    ResourceSets,
+    ImageAuto,
     Notifications,
     Sources,
+    Graph,
+}
+
+/// Status filter chips shared by Flux CD & Argo CD search bars (`FL-08`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FluxStatusFilter {
+    #[default]
+    All,
+    Failing,
+    Reconciling,
+    Suspended,
+    Ready,
+    Favorites,
+}
+
+/// Lineage presentation toggle on the Flux CD Dashboard (`FL-04`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FluxLineageDisplayMode {
+    #[default]
+    Graph,
+    Tree,
 }
 
 /// Active sub-tab inside `ActiveView::ExternalSecrets`.
