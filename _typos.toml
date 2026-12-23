@@ -19,6 +19,8 @@ unwatch = "unwatch"
 unwatching = "unwatching"
 AKS = "AKS"
 ratatui = "ratatui"
+thay = "thay"
+Thay = "Thay"
 
 [default.extend-identifiers]
 PNGs = "PNGs"

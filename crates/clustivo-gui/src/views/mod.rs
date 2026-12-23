@@ -10,6 +10,7 @@ pub mod attack_paths;
 pub mod autoscaling;
 pub mod capacity;
 pub mod catalog;
+pub mod compliance;
 pub mod device_resources;
 pub mod error_logs;
 pub mod external_secrets;
@@ -19,6 +20,7 @@ pub mod fluxcd;
 pub mod gitops_pr;
 pub mod heatmap;
 pub mod helm;
+pub mod images;
 pub mod inspector;
 pub mod local_clusters;
 pub mod logs;
@@ -112,6 +114,8 @@ pub fn render_view_by_kind<S: GuiHost>(
         ActiveView::Sanitizer => sanitizer::render(ctx, layer),
         ActiveView::Upgrade => upgrade::render(ctx, layer),
         ActiveView::Security => security::render(ctx, layer),
+        ActiveView::Images => images::render(ctx, layer),
+        ActiveView::Compliance => compliance::render(ctx, layer),
         ActiveView::Capacity => capacity::render(ctx, layer),
         ActiveView::Rbac => rbac::render(ctx, layer),
         ActiveView::Reachability => reachability::render(ctx, layer),

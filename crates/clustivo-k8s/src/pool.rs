@@ -514,6 +514,34 @@ impl ClusterPool {
         }
     }
 
+    /// Configures or clears a per-cluster explicit TLS SNI `server-name` override (`F-21.8`),
+    /// atomically preserving any other existing [`TlsOverrideOptions`] flags for the cluster.
+    pub fn set_cluster_tls_server_name_override(
+        &self,
+        cluster_id: &ClusterId,
+        tls_server_name: Option<String>,
+    ) {
+        let normalized = tls_server_name
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        match normalized {
+            Some(sni) => {
+                self.tls_overrides
+                    .entry(cluster_id.clone())
+                    .and_modify(|opts| opts.tls_server_name = Some(sni.clone()))
+                    .or_insert_with(|| TlsOverrideOptions {
+                        tls_server_name: Some(sni),
+                        ..TlsOverrideOptions::default()
+                    });
+            }
+            None => {
+                if let Some(mut entry) = self.tls_overrides.get_mut(cluster_id) {
+                    entry.tls_server_name = None;
+                }
+            }
+        }
+    }
+
     /// Returns the currently configured [`TlsOverrideOptions`] for `cluster_id`, if any.
     #[must_use]
     pub fn cluster_tls_override(&self, cluster_id: &ClusterId) -> Option<TlsOverrideOptions> {

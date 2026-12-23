@@ -5,8 +5,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use clustivo_types::{
-    ClusterSnapshot, ColumnFilterExpr, GlobalSearchHit, GlobalSearchQuery, JsonPathQueryResult,
-    JsonPathQueryRow, ResourceRecord, SweepAllFilter, SweepAllResult,
+    ClusterSnapshot, ColumnFilterExpr, CustomColumnFormatHint, CustomViewColumnDef,
+    GlobalSearchHit, GlobalSearchQuery, JsonPathQueryResult, JsonPathQueryRow, ResourceRecord,
+    SweepAllFilter, SweepAllResult,
 };
 use serde_json::{Map, Value, json};
 
@@ -1566,4 +1567,69 @@ fn is_known_filter_column(col: &str) -> bool {
         }
     }
     false
+}
+
+/// Projects declarative [`CustomViewColumnDef`] columns against a [`ResourceRecord`] using
+/// [`eval_jsonpath`] with `Text`, `Number`, and `Duration` formatting (`F-21.5`).
+#[must_use]
+pub fn project_custom_view_columns(
+    rec: &ResourceRecord,
+    defs: &[CustomViewColumnDef],
+) -> Vec<(String, String)> {
+    let doc = synthesize_record_json(rec);
+    defs.iter()
+        .map(|def| {
+            let value = match eval_jsonpath(&doc, &def.jsonpath) {
+                Ok(hits) if !hits.is_empty() => hits
+                    .into_iter()
+                    .map(|v| format_custom_column_value(v, def.format_hint))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                _ => "-".to_owned(),
+            };
+            (def.header.clone(), value)
+        })
+        .collect()
+}
+
+fn format_custom_column_value(val: &Value, hint: CustomColumnFormatHint) -> String {
+    match hint {
+        CustomColumnFormatHint::Text => format_json_scalar(val),
+        CustomColumnFormatHint::Number => {
+            if let Some(n) = val.as_i64() {
+                n.to_string()
+            } else if let Some(u) = val.as_u64() {
+                u.to_string()
+            } else if let Some(f) = val.as_f64() {
+                if (f.fract()).abs() < f64::EPSILON {
+                    format!("{f:.0}")
+                } else {
+                    format!("{f:.2}")
+                }
+            } else {
+                format_json_scalar(val)
+            }
+        }
+        CustomColumnFormatHint::Duration => {
+            if let Some(secs) = val.as_u64() {
+                format_duration_compact(secs)
+            } else if let Some(s) = val.as_str() {
+                s.to_owned()
+            } else {
+                format_json_scalar(val)
+            }
+        }
+    }
+}
+
+fn format_duration_compact(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h", secs / 3600)
+    } else {
+        format!("{}d", secs / 86_400)
+    }
 }

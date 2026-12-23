@@ -113,6 +113,11 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         }
     }
 
+    // F-21.3: Stranded Capacity & Scheduling Blockers card
+    content = render_stranded_capacity_card(content, ctx);
+    // F-22.1: AI / LLM Workloads & Idle GPUs card
+    content = render_ai_workloads_card(content, ctx);
+
     col()
         .key("capacity-view")
         .w_full()
@@ -870,6 +875,387 @@ fn legend_swatch(label: &str, color: Color, theme: &crate::theme::ClustivoTheme)
                 .font(theme.ty_overline)
                 .color(theme.kit.c.text_muted),
         )
+}
+
+fn render_stranded_capacity_card<S: GuiHost>(content: El, ctx: &ViewRenderCtx<'_, S>) -> El {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let lang = ctx.lang;
+    let dispatch = ctx.dispatch;
+
+    let mut card = card_shell(theme)
+        .key("capacity-stranded-card")
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    text(tr(lang, "capacity.stranded_title"))
+                        .font(theme.ty_section)
+                        .color(k.c.text_base)
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    Button::new("Analyze")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::AnalyzeStrandedCapacity);
+                        })
+                        .build(k)
+                        .key("capacity-stranded-analyze-btn"),
+                ),
+        );
+
+    let Some(rep) = gui
+        .active_cluster_state()
+        .and_then(|c| c.stranded_capacity.as_ref())
+    else {
+        return content.child(
+            card.child(
+                text("Click Analyze to detect eviction blockers, taint mismatches, and unschedulable Pending pods.")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            ),
+        );
+    };
+
+    card = card.child(
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .flex_wrap()
+            .shrink()
+            .child(finops_kpi(
+                "BLOCKED NODES",
+                &rep.blocked_node_count.to_string(),
+                if rep.blocked_node_count > 0 {
+                    theme.k8s.failed.fg
+                } else {
+                    theme.k8s.running.fg
+                },
+                theme,
+            ))
+            .child(finops_kpi(
+                "PENDING PODS",
+                &rep.pending_pod_count.to_string(),
+                if rep.pending_pod_count > 0 {
+                    theme.k8s.pending.fg
+                } else {
+                    theme.k8s.running.fg
+                },
+                theme,
+            ))
+            .child(finops_kpi(
+                "STRANDED CPU",
+                &format_millicores(lang, rep.total_stranded_cpu_m),
+                theme.k8s.pending.fg,
+                theme,
+            ))
+            .child(finops_kpi(
+                "STRANDED MEM",
+                &format_bytes(lang, rep.total_stranded_mem_bytes),
+                theme.k8s.pending.fg,
+                theme,
+            )),
+    );
+
+    for f in &rep.findings {
+        let mut hdr = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .flex_wrap()
+            .shrink()
+            .center_y()
+            .child(status_pill(
+                &format!("{:?}", f.kind),
+                theme.k8s.pending,
+                theme,
+            ))
+            .child(
+                text(f.target.display_qualified())
+                    .font(theme.ty_mono_num)
+                    .color(k.c.text_base)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
+            );
+        if let Some(node) = &f.node_name {
+            hdr = hdr.child(chip_pill(&format!("node: {node}"), theme));
+        }
+        card = card.child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .padding(8.0)
+                .gap(4.0)
+                .radius(6.0)
+                .fill(k.c.bg_base)
+                .border(1.0, k.c.border_weak)
+                .child(hdr)
+                .child(
+                    text(f.reason.clone())
+                        .font(k.ty.small)
+                        .color(k.c.text_base)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                )
+                .child(
+                    text(format!("Remediation: {}", f.remediation))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                ),
+        );
+    }
+
+    for fit in &rep.pending_fits {
+        let mut hdr = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .flex_wrap()
+            .shrink()
+            .center_y()
+            .child(status_pill("Pending Fit", k.c.info, theme))
+            .child(
+                text(fit.pod_key.display_qualified())
+                    .font(theme.ty_mono_num)
+                    .color(k.c.text_base)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
+            )
+            .child(chip_pill(
+                &format!(
+                    "{} nodes / {} taints ok / {} fit",
+                    fit.nodes_checked, fit.nodes_matching_taints, fit.nodes_with_cpu_mem
+                ),
+                theme,
+            ));
+        if let Some(nom) = &fit.nominated_node {
+            hdr = hdr.child(chip_pill(&format!("nominated: {nom}"), theme));
+        }
+        card = card.child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .padding(8.0)
+                .gap(4.0)
+                .radius(6.0)
+                .fill(k.c.bg_base)
+                .border(1.0, k.c.border_weak)
+                .child(hdr)
+                .child(
+                    text(fit.detail.clone())
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                ),
+        );
+    }
+
+    content.child(card)
+}
+
+fn render_ai_workloads_card<S: GuiHost>(content: El, ctx: &ViewRenderCtx<'_, S>) -> El {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let lang = ctx.lang;
+    let dispatch = ctx.dispatch;
+
+    let mut card = card_shell(theme)
+        .key("capacity-ai-workloads-card")
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    text(tr(lang, "ai_workloads.title"))
+                        .font(theme.ty_section)
+                        .color(k.c.text_base)
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    Button::new("Inspect AI Workloads")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::InspectAiWorkloads);
+                        })
+                        .build(k)
+                        .key("capacity-ai-inspect-btn"),
+                ),
+        );
+
+    let Some(rep) = gui
+        .active_cluster_state()
+        .and_then(|c| c.ai_workloads.as_ref())
+    else {
+        return content.child(
+            card.child(
+                text("Click Inspect AI Workloads to discover InferencePool/LeaderWorkerSet/KubeRay CRDs and idle GPU waste.")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            ),
+        );
+    };
+
+    card = card.child(
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .flex_wrap()
+            .shrink()
+            .child(finops_kpi(
+                "TOTAL GPUS",
+                &rep.total_allocated_gpus.to_string(),
+                k.c.info.fg,
+                theme,
+            ))
+            .child(finops_kpi(
+                "IDLE GPUS",
+                &rep.idle_gpu_count.to_string(),
+                if rep.idle_gpu_count > 0 {
+                    theme.k8s.failed.fg
+                } else {
+                    theme.k8s.running.fg
+                },
+                theme,
+            ))
+            .child(finops_kpi(
+                "EST. MONTHLY WASTE",
+                &format!("${:.2}/mo", rep.est_monthly_waste_usd),
+                if rep.est_monthly_waste_usd > 0.0 {
+                    theme.k8s.pending.fg
+                } else {
+                    theme.k8s.running.fg
+                },
+                theme,
+            )),
+    );
+
+    if !rep.has_dcgm_metrics {
+        card = card.child(chip_pill(
+            "DCGM metrics unavailable (heuristic mode)",
+            theme,
+        ));
+    }
+
+    for wl in &rep.workloads {
+        card = card.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .padding(8.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .radius(6.0)
+                .fill(k.c.bg_base)
+                .border(1.0, k.c.border_weak)
+                .child(chip_pill(&wl.workload_kind, theme))
+                .child(
+                    text(wl.key.display_qualified())
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(status_pill(
+                    &wl.status,
+                    theme.status_colors(&wl.status, wl.health),
+                    theme,
+                ))
+                .child(chip_pill(&wl.replicas_summary, theme))
+                .child(chip_pill(&format!("{} GPUs", wl.gpu_count), theme)),
+        );
+    }
+
+    for idle in &rep.idle_waste_rows {
+        let mut r = row()
+            .w_full()
+            .min_w(0.0)
+            .padding(8.0)
+            .gap(6.0)
+            .flex_wrap()
+            .shrink()
+            .center_y()
+            .radius(6.0)
+            .fill(k.c.bg_base)
+            .border(1.0, k.c.border_weak)
+            .child(status_pill(
+                if idle.is_idle {
+                    "Idle GPU"
+                } else {
+                    "Active GPU"
+                },
+                if idle.is_idle {
+                    theme.k8s.pending
+                } else {
+                    theme.k8s.running
+                },
+                theme,
+            ))
+            .child(
+                text(idle.node_or_pod.display_qualified())
+                    .font(theme.ty_mono_num)
+                    .color(k.c.text_base)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
+            )
+            .child(chip_pill(&format!("{} GPUs", idle.allocated_gpus), theme));
+        if let Some(pct) = idle.gpu_utilization_pct {
+            r = r.child(chip_pill(&format!("util {pct:.0}%"), theme));
+        }
+        r = r.child(chip_pill(
+            &format!("~${:.2}/mo", idle.est_monthly_waste_usd),
+            theme,
+        ));
+        card = card.child(
+            col().w_full().min_w(0.0).gap(3.0).child(r).child(
+                text(idle.note.clone())
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            ),
+        );
+    }
+
+    content.child(card)
 }
 
 /// Selects a single non-overlapping hierarchy level for overprovisioned monthly savings

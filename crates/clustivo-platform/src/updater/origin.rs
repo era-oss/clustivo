@@ -18,7 +18,7 @@ pub fn detect_install_origin(exe: &Path, profile: &PlatformProfile) -> InstallOr
     let flatpak_id = live_flatpak_id();
     let snap_active = std::env::var_os("SNAP").is_some_and(|v| !v.is_empty());
     let canonical = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
-    detect_install_origin_with_probes(
+    let detected = detect_install_origin_with_probes(
         &canonical,
         profile,
         appimage_env.as_deref(),
@@ -27,7 +27,110 @@ pub fn detect_install_origin(exe: &Path, profile: &PlatformProfile) -> InstallOr
         live_homebrew_cask_for_bundle,
         is_live_readonly_macos_volume,
         |can| probe_linux_package_owner(exe, can),
-    )
+    );
+    if !matches!(detected, InstallOrigin::CargoInstall { .. }) {
+        return detected;
+    }
+    // `cargo-dist` installer.sh/ps1 places binaries in `$CARGO_HOME/bin` (default
+    // `~/.cargo/bin`) and writes `clustivo-gui-receipt.json`; `cargo binstall` installs from
+    // the same prebuilt artifacts without Cargo build metadata. Treat those as standalone so
+    // the in-app atomic swap works instead of misclassifying them as `cargo install` (which
+    // would disable self-update and print a `cargo install` command).
+    if cargo_dist_receipt_matches_exe(&canonical, &live_cargo_dist_receipt_paths()) {
+        return InstallOrigin::StandaloneBinary {
+            exe_path: canonical.to_string_lossy().into_owned(),
+        };
+    }
+    detected
+}
+
+/// Parses the cargo-dist install receipt JSON and returns its `install_prefix` when the
+/// receipt belongs to Clustivo.
+#[must_use]
+pub fn cargo_dist_install_prefix_from_receipt(receipt_json: &str) -> Option<PathBuf> {
+    let value: serde_json::Value = serde_json::from_str(receipt_json).ok()?;
+    let source_name = value
+        .get("source")
+        .and_then(|source| source.get("name"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    if !source_name.eq_ignore_ascii_case("clustivo") {
+        return None;
+    }
+    let raw_prefix = value
+        .get("install_prefix")
+        .and_then(serde_json::Value::as_str)?
+        .trim();
+    if raw_prefix.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(raw_prefix))
+}
+
+/// Returns `true` when `exe` lives in `<install_prefix>/bin` (cargo-home layout) or
+/// `<install_prefix>` (flat layout) for any Clustivo cargo-dist receipt path.
+#[must_use]
+pub fn cargo_dist_receipt_matches_exe(exe: &Path, receipt_paths: &[PathBuf]) -> bool {
+    let Some(parent) = exe.parent() else {
+        return false;
+    };
+    let parent_norm = parent
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    for path in receipt_paths {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let Some(prefix) = cargo_dist_install_prefix_from_receipt(&raw) else {
+            continue;
+        };
+        let prefix_norm = prefix
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        if prefix_norm.is_empty() {
+            continue;
+        }
+        let bin_dir = format!("{prefix_norm}/bin");
+        if parent_norm == bin_dir || parent_norm == prefix_norm {
+            return true;
+        }
+    }
+    false
+}
+
+fn live_cargo_dist_receipt_paths() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        dirs.push(xdg);
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        dirs.push(local);
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        dirs.push(home.join(".config"));
+    }
+    let mut paths = Vec::new();
+    for dir in dirs {
+        let candidate = dir.join("clustivo-gui").join("clustivo-gui-receipt.json");
+        if !paths.contains(&candidate) {
+            paths.push(candidate);
+        }
+    }
+    paths
 }
 
 /// Full injectable-probe variant of [`detect_install_origin`] for deterministic cross-OS tests.
@@ -414,14 +517,69 @@ pub fn is_windows_per_user_msi_path(exe: &Path) -> bool {
     false
 }
 
-/// Detects binaries installed via Cargo (`~/.cargo/bin/...`).
+/// Detects binaries installed by `cargo install` (`~/.cargo/bin/...` listed in Cargo's
+/// `.crates.toml` / `.crates2.json` metadata).
+///
+/// Prebuilt `cargo-dist` installers also place binaries under `$CARGO_HOME/bin`, but without
+/// Cargo install metadata; those must stay self-updatable standalone binaries.
 #[must_use]
 pub fn detect_cargo_install(exe: &Path) -> Option<String> {
     let norm = exe.to_string_lossy().replace('\\', "/");
-    if !norm.to_ascii_lowercase().contains("/.cargo/bin/") {
+    let lower = norm.to_ascii_lowercase();
+    let idx = lower.find("/.cargo/bin/")?;
+    let cargo_home = PathBuf::from(&norm[..idx + "/.cargo".len()]);
+    let bin_name = exe.file_name().map(|n| {
+        n.to_string_lossy()
+            .trim_end_matches(".exe")
+            .to_ascii_lowercase()
+    })?;
+    if bin_name.is_empty() {
         return None;
     }
-    Some("clustivo-gui".to_owned())
+    let crates2 = cargo_home.join(".crates2.json");
+    if let Ok(raw) = std::fs::read_to_string(&crates2)
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let Some(installs) = value.get("installs").and_then(serde_json::Value::as_object)
+    {
+        for (spec, install) in installs {
+            let listed = install
+                .get("bins")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|bins| {
+                    bins.iter().any(|bin| {
+                        bin.as_str().is_some_and(|name| {
+                            name.trim_end_matches(".exe").to_ascii_lowercase() == bin_name
+                        })
+                    })
+                });
+            if listed {
+                let pkg = spec.split_whitespace().next().unwrap_or("clustivo-gui");
+                return Some(pkg.to_owned());
+            }
+        }
+        return None;
+    }
+    let crates_toml = cargo_home.join(".crates.toml");
+    if let Ok(raw) = std::fs::read_to_string(&crates_toml)
+        && let Ok(value) = raw.parse::<toml::Value>()
+        && let Some(table) = value.get("v1").and_then(toml::Value::as_table)
+    {
+        for (spec, bins) in table {
+            let listed = bins.as_array().is_some_and(|bins| {
+                bins.iter().any(|bin| {
+                    bin.as_str().is_some_and(|name| {
+                        name.trim_end_matches(".exe").to_ascii_lowercase() == bin_name
+                    })
+                })
+            });
+            if listed {
+                let pkg = spec.split_whitespace().next().unwrap_or("clustivo-gui");
+                return Some(pkg.to_owned());
+            }
+        }
+        return None;
+    }
+    None
 }
 
 /// Returns `true` when `exe` sits inside a root-owned Linux system bin directory.
@@ -845,10 +1003,65 @@ mod tests {
             InstallOrigin::WindowsInstaller { .. }
         ));
 
-        // 12. Cargo install
+        // 12. Binaries under `~/.cargo/bin` without Cargo install metadata are prebuilt
+        // cargo-dist / cargo-binstall payloads and must stay self-updatable standalone binaries.
         assert_eq!(
             detect_install_origin_with_probes(
                 Path::new("/home/dev/.cargo/bin/clustivo"),
+                &linux,
+                None,
+                None,
+                false,
+                |_| None,
+                |_| false,
+                |_| None,
+            ),
+            InstallOrigin::StandaloneBinary {
+                exe_path: "/home/dev/.cargo/bin/clustivo".to_owned(),
+            }
+        );
+
+        // 12b. cargo-dist shell/ps1 installer writes a receipt in $CARGO_HOME/bin; the
+        // hosted installer must remain self-updatable even though the path contains `/.cargo/bin/`.
+        let receipt = r#"{"install_prefix":"/home/dev/.cargo","install_layout":"cargo-home","binaries":["clustivo"],"source":{"release_type":"github","owner":"era-oss","name":"clustivo","app_name":"clustivo-gui"},"version":"0.1.3"}"#;
+        assert_eq!(
+            cargo_dist_install_prefix_from_receipt(receipt),
+            Some(PathBuf::from("/home/dev/.cargo"))
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let receipt_path = tmp.path().join("clustivo-gui-receipt.json");
+        std::fs::write(&receipt_path, receipt).unwrap();
+        assert!(cargo_dist_receipt_matches_exe(
+            Path::new("/home/dev/.cargo/bin/clustivo"),
+            std::slice::from_ref(&receipt_path),
+        ));
+        assert!(!cargo_dist_receipt_matches_exe(
+            Path::new("/home/dev/.local/bin/clustivo"),
+            std::slice::from_ref(&receipt_path),
+        ));
+        assert_eq!(
+            cargo_dist_install_prefix_from_receipt(
+                r#"{"source":{"name":"other"},"install_prefix":"/x"}"#
+            ),
+            None
+        );
+
+        // 12c. `cargo install` metadata marks the binary as externally managed (cargo install).
+        let cargo_home = tmp.path().join(".cargo");
+        let cargo_bin = cargo_home.join("bin");
+        std::fs::create_dir_all(&cargo_bin).unwrap();
+        let exe = cargo_bin.join("clustivo");
+        std::fs::write(&exe, b"bin").unwrap();
+        assert_eq!(detect_cargo_install(&exe), None);
+        std::fs::write(
+            cargo_home.join(".crates2.json"),
+            r#"{"installs":{"clustivo-gui 0.1.3 (path+file:///repo)":{"bins":["clustivo"]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(detect_cargo_install(&exe), Some("clustivo-gui".to_owned()));
+        assert_eq!(
+            detect_install_origin_with_probes(
+                &exe,
                 &linux,
                 None,
                 None,

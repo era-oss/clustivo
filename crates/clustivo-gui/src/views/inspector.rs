@@ -18,7 +18,7 @@ use rune::{El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::diff::DiffView;
 use rune_kit::{
     Button, ButtonVariant, CodeEditor, CodeView, Collapsible, ControlSize, DescriptionList,
-    ScrollBar, TextInput,
+    ScrollBar, SegmentedControl, TextInput,
 };
 
 use crate::host::GuiHost;
@@ -359,6 +359,18 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         } else {
                             tr(lang, "inspector.pin_drawer")
                         }),
+                )
+                .child(
+                    Button::new("⧉")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .help(tr(lang, "inspector.tear_out"))
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::TearOutCurrentTabToWindow);
+                        })
+                        .build(k)
+                        .key("inspector-tear-out-btn")
+                        .label(tr(lang, "inspector.tear_out")),
                 )
                 .child(
                     Button::new("×")
@@ -1992,23 +2004,78 @@ fn render_overview_summary_list<S: GuiHost>(
     list.build(k)
 }
 
-/// Single-row wrapping Conditions Pill Strip extracted from `/status/conditions`.
-fn render_conditions_strip<S: GuiHost>(
-    ctx: &ViewRenderCtx<'_, S>,
-    raw_json: Option<&serde_json::Value>,
-) -> Option<El> {
-    let theme = ctx.theme;
-    let k = &theme.kit;
-    let lang = ctx.lang;
-    let conds = raw_json
-        .and_then(|v| v.pointer("/status/conditions"))
-        .and_then(serde_json::Value::as_array)?;
-    if conds.is_empty() {
-        return None;
-    }
+/// Semantic display bucket for a `/status/conditions` entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConditionBucket {
+    /// Condition is actively failing or occurring (`inverted && True`, or `!inverted && False`).
+    ActiveIssue,
+    /// Condition status is `Unknown` or unrecognized (needs attention).
+    Unknown,
+    /// Positive condition is healthy (`!inverted && True`, e.g. `Ready=True`).
+    HealthyPositive,
+    /// Inverted condition is not occurring (`inverted && False`, e.g. `MemoryPressure=False`).
+    InactiveNegative,
+}
 
-    let mut pills = row().w_full().min_w(0.0).gap(5.0).flex_wrap().shrink();
-    let mut rendered = 0usize;
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedCondition {
+    ctype: String,
+    status: String,
+    reason: String,
+    message: String,
+    last_transition: String,
+    inverted: bool,
+    bucket: ConditionBucket,
+}
+
+/// Returns true for Kubernetes conditions where `status == "False"` is healthy
+/// and `status == "True"` signals an active fault or pressure condition.
+fn is_inverted_condition(ctype: &str) -> bool {
+    ctype.ends_with("Pressure")
+        || ctype.starts_with("Frequent")
+        || matches!(
+            ctype,
+            "ReplicaFailure"
+                | "NetworkUnavailable"
+                | "KernelDeadlock"
+                | "ReadonlyFilesystem"
+                | "CorruptDockerOverlay2"
+                | "DiskFull"
+                | "ContainerRuntimeUnhealthy"
+                | "Unschedulable"
+                | "Degraded"
+                | "Stalled"
+        )
+}
+
+fn classify_condition(ctype: &str, status: &str) -> (bool, ConditionBucket) {
+    let inverted = is_inverted_condition(ctype);
+    let bucket = if status.eq_ignore_ascii_case("True") {
+        if inverted {
+            ConditionBucket::ActiveIssue
+        } else {
+            ConditionBucket::HealthyPositive
+        }
+    } else if status.eq_ignore_ascii_case("False") {
+        if inverted {
+            ConditionBucket::InactiveNegative
+        } else {
+            ConditionBucket::ActiveIssue
+        }
+    } else {
+        ConditionBucket::Unknown
+    };
+    (inverted, bucket)
+}
+
+fn parse_status_conditions(raw_json: Option<&serde_json::Value>) -> Vec<ParsedCondition> {
+    let Some(conds) = raw_json
+        .and_then(|v| v.pointer("/status/conditions"))
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(conds.len());
     for c in conds {
         let Some(ctype) = c.get("type").and_then(serde_json::Value::as_str) else {
             continue;
@@ -2025,65 +2092,326 @@ fn render_conditions_strip<S: GuiHost>(
             .get("message")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("");
-
-        // For Pressure / ReplicaFailure / NetworkUnavailable, "False" is healthy and "True" is bad.
-        let inverted = ctype.ends_with("Pressure")
-            || ctype == "ReplicaFailure"
-            || ctype == "NetworkUnavailable";
-        let is_good = if inverted {
-            status.eq_ignore_ascii_case("False")
-        } else {
-            status.eq_ignore_ascii_case("True")
-        };
-        let is_unknown = status.eq_ignore_ascii_case("Unknown");
-
-        let (label, colors) = if is_good {
-            (format!("{ctype} ✓"), theme.k8s.running)
-        } else if is_unknown {
-            let lbl = if reason.is_empty() {
-                format!("{ctype} ?")
-            } else {
-                format!("{ctype} ? {reason}")
-            };
-            (lbl, theme.k8s.pending)
-        } else {
-            let lbl = if reason.is_empty() {
-                format!("{ctype} ✕")
-            } else {
-                format!("{ctype} ✕ {reason}")
-            };
-            (lbl, theme.k8s.failed)
-        };
-
-        let tooltip = if !message.is_empty() {
-            format!("{ctype}={status} ({reason}): {message}")
-        } else if !reason.is_empty() {
-            format!("{ctype}={status} ({reason})")
-        } else {
-            format!("{ctype}={status}")
-        };
-        pills = pills.child(status_pill(&label, colors, theme).help(tooltip));
-        rendered += 1;
+        let last_transition = c
+            .get("lastTransitionTime")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let (inverted, bucket) = classify_condition(ctype, status);
+        out.push(ParsedCondition {
+            ctype: ctype.to_owned(),
+            status: status.to_owned(),
+            reason: reason.to_owned(),
+            message: message.to_owned(),
+            last_transition: last_transition.to_owned(),
+            inverted,
+            bucket,
+        });
     }
+    out
+}
 
-    if rendered == 0 {
+fn format_condition_tooltip(cond: &ParsedCondition) -> String {
+    let mut tip = if cond.reason.is_empty() {
+        format!("{} = {}", cond.ctype, cond.status)
+    } else {
+        format!("{} = {} ({})", cond.ctype, cond.status, cond.reason)
+    };
+    if !cond.message.is_empty() {
+        tip.push('\n');
+        tip.push_str(&cond.message);
+    }
+    if !cond.last_transition.is_empty() {
+        tip.push_str("\nLast transition: ");
+        tip.push_str(&cond.last_transition);
+    }
+    tip
+}
+
+/// Structured Conditions section separating active issues, unknown states,
+/// healthy positive conditions (`Ready = True`), and inactive negative conditions
+/// (`MemoryPressure = False`, `DiskPressure = False`, etc.).
+fn render_conditions_strip<S: GuiHost>(
+    ctx: &ViewRenderCtx<'_, S>,
+    raw_json: Option<&serde_json::Value>,
+) -> Option<El> {
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let lang = ctx.lang;
+    let parsed = parse_status_conditions(raw_json);
+    if parsed.is_empty() {
         return None;
     }
 
-    Some(
-        col()
-            .key("inspector-conditions-strip")
+    let mut active_issues = Vec::new();
+    let mut unknown_conds = Vec::new();
+    let mut healthy_positive = Vec::new();
+    let mut inactive_negative = Vec::new();
+
+    for cond in parsed {
+        match cond.bucket {
+            ConditionBucket::ActiveIssue => active_issues.push(cond),
+            ConditionBucket::Unknown => unknown_conds.push(cond),
+            ConditionBucket::HealthyPositive => healthy_positive.push(cond),
+            ConditionBucket::InactiveNegative => inactive_negative.push(cond),
+        }
+    }
+
+    let active_count = active_issues.len();
+    let unknown_count = unknown_conds.len();
+    let issue_count = active_count + unknown_count;
+    let healthy_count = healthy_positive.len() + inactive_negative.len();
+    let total = issue_count + healthy_count;
+
+    // Header row: overline + immediate health summary badge
+    let mut header = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .flex_wrap()
+        .shrink()
+        .center_y()
+        .child(
+            text(tr(lang, "inspector.conditions"))
+                .font(theme.ty_overline)
+                .color(k.c.text_muted),
+        )
+        .child(spacer());
+
+    if issue_count == 0 {
+        header = header.child(status_pill(
+            &format!(
+                "{} ({total}/{total})",
+                tr(lang, "inspector.conditions.all_healthy")
+            ),
+            theme.k8s.running,
+            theme,
+        ));
+    } else {
+        let badge_colors = if active_count > 0 {
+            theme.k8s.failed
+        } else {
+            theme.k8s.pending
+        };
+        header = header.child(status_pill(
+            &format!(
+                "{} ({issue_count})",
+                tr(lang, "inspector.conditions.active_issues")
+            ),
+            badge_colors,
+            theme,
+        ));
+        if healthy_count > 0 {
+            header = header.child(chip_pill(&format!("{healthy_count}/{total}"), theme));
+        }
+    }
+
+    let mut section = col()
+        .key("inspector-conditions-strip")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(h_divider(k.c.border_weak))
+        .child(header);
+
+    // 1. Active / Abnormal / Unknown conditions rendered as full-width alert rows with inline reason & message.
+    if issue_count > 0 {
+        let mut issues_col = col()
+            .key("inspector-conditions-active")
             .w_full()
             .min_w(0.0)
-            .gap(5.0)
-            .child(h_divider(k.c.border_weak))
+            .gap(5.0);
+        for cond in active_issues.into_iter().chain(unknown_conds) {
+            let (badge_label, colors) = match cond.bucket {
+                ConditionBucket::Unknown => (
+                    tr(lang, "inspector.conditions.state_unknown"),
+                    theme.k8s.pending,
+                ),
+                ConditionBucket::ActiveIssue if cond.inverted => (
+                    tr(lang, "inspector.conditions.state_active"),
+                    theme.k8s.failed,
+                ),
+                _ => (
+                    tr(lang, "inspector.conditions.state_false"),
+                    theme.k8s.failed,
+                ),
+            };
+            let mut top = row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(status_pill(badge_label, colors, theme))
+                .child(
+                    text(&cond.ctype)
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(
+                    text(format!("= {}", cond.status))
+                        .font(theme.ty_mono_num)
+                        .color(colors.fg),
+                );
+            if !cond.reason.is_empty() {
+                top = top.child(
+                    text(&cond.reason)
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_muted)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                );
+            }
+            let mut body = col()
+                .grow(1.0)
+                .min_w(0.0)
+                .px(9.0)
+                .py(7.0)
+                .gap(3.0)
+                .child(top);
+            if !cond.message.is_empty() {
+                body = body.child(
+                    text(&cond.message)
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                );
+            }
+            let issue_row = row()
+                .w_full()
+                .min_w(0.0)
+                .radius(6.0)
+                .fill(colors.bg)
+                .border(1.0, colors.border)
+                .child(el().w(3.0).radius(2.0).fill(colors.fg).a11y_hidden())
+                .child(body)
+                .help(format_condition_tooltip(&cond));
+            issues_col = issues_col.child(issue_row);
+        }
+        section = section.child(issues_col);
+    }
+
+    // 2. Healthy positive conditions (`Ready = True`, `PodScheduled = True`, etc.).
+    let show_group_labels = issue_count > 0 || !inactive_negative.is_empty();
+    if !healthy_positive.is_empty() {
+        let mut group = col()
+            .key("inspector-conditions-healthy")
+            .w_full()
+            .min_w(0.0)
+            .gap(4.0);
+        if show_group_labels {
+            group = group.child(
+                text(format!(
+                    "{} ({})",
+                    tr(lang, "inspector.conditions.healthy"),
+                    healthy_positive.len()
+                ))
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+            );
+        }
+        let mut chips = row().w_full().min_w(0.0).gap(5.0).flex_wrap().shrink();
+        for cond in &healthy_positive {
+            let chip = row()
+                .shrink()
+                .min_w(0.0)
+                .center_y()
+                .gap(5.0)
+                .px(7.0)
+                .py(2.0)
+                .radius(999.0)
+                .fill(theme.k8s.running.bg)
+                .border(1.0, theme.k8s.running.border)
+                .child(
+                    el().size(6.0, 6.0)
+                        .radius(3.0)
+                        .fill(theme.k8s.running.fg)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(&cond.ctype)
+                        .font(k.ty.small_medium)
+                        .color(theme.k8s.running.fg)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(
+                    text(&cond.status)
+                        .font(theme.ty_mono_num)
+                        .color(theme.k8s.running.fg)
+                        .opacity(0.8),
+                )
+                .help(format_condition_tooltip(cond));
+            chips = chips.child(chip);
+        }
+        section = section.child(group.child(chips));
+    }
+
+    // 3. Inactive negative conditions (`MemoryPressure = False`, `DiskPressure = False`, etc.)
+    //    rendered quietly in neutral style so they are never confused with active faults or `Ready ✓`.
+    if !inactive_negative.is_empty() {
+        let mut group = col()
+            .key("inspector-conditions-inactive")
+            .w_full()
+            .min_w(0.0)
+            .gap(4.0)
             .child(
-                text(tr(lang, "inspector.conditions"))
-                    .font(theme.ty_overline)
-                    .color(k.c.text_muted),
-            )
-            .child(pills),
-    )
+                text(format!(
+                    "{} ({})",
+                    tr(lang, "inspector.conditions.not_occurring"),
+                    inactive_negative.len()
+                ))
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+            );
+        let mut chips = row().w_full().min_w(0.0).gap(5.0).flex_wrap().shrink();
+        for cond in &inactive_negative {
+            let chip = row()
+                .shrink()
+                .min_w(0.0)
+                .center_y()
+                .gap(5.0)
+                .px(7.0)
+                .py(2.0)
+                .radius(6.0)
+                .fill(k.c.layer_02)
+                .border(1.0, k.c.border_weak)
+                .child(
+                    el().size(6.0, 6.0)
+                        .radius(3.0)
+                        .border(1.0, k.c.text_muted)
+                        .opacity(0.65)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(&cond.ctype)
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(
+                    text(&cond.status)
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_muted)
+                        .opacity(0.75),
+                )
+                .help(format_condition_tooltip(cond));
+            chips = chips.child(chip);
+        }
+        group = group.child(chips);
+        section = section.child(group);
+    }
+
+    Some(section)
 }
 
 struct PodContainerDetail {
@@ -3370,95 +3698,52 @@ fn render_yaml_sub_mode_bar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &Object
         _ => InspectorYamlSubMode::Manifest,
     };
 
-    let mut bar = row()
+    let has_form = supports_structured_form(&key.kind.kind);
+    let mut modes: Vec<(InspectorYamlSubMode, String)> = vec![(
+        InspectorYamlSubMode::Manifest,
+        tr(lang, "inspector.yaml_mode_manifest").to_owned(),
+    )];
+    if has_form {
+        modes.push((
+            InspectorYamlSubMode::Form,
+            tr(lang, "inspector.form").to_owned(),
+        ));
+    }
+    modes.push((
+        InspectorYamlSubMode::Diff,
+        tr(lang, "inspector.diff").to_owned(),
+    ));
+    modes.push((
+        InspectorYamlSubMode::Blame,
+        tr(lang, "inspector.yaml_mode_blame").to_owned(),
+    ));
+
+    let labels: Vec<String> = modes.iter().map(|(_, l)| l.clone()).collect();
+    let mode_ids: Vec<InspectorYamlSubMode> = modes.iter().map(|(m, _)| *m).collect();
+    let selected = mode_ids.iter().position(|m| *m == active_mode).unwrap_or(0);
+
+    let seg = SegmentedControl::new(&labels, Some(selected))
+        .label(tr(lang, "inspector.yaml"))
+        .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
+            if let Some(&m) = mode_ids.get(idx) {
+                dispatch(s, tx, GuiAction::SetInspectorYamlSubMode(m));
+            }
+        })
+        .build(k)
+        .key("inspector-yaml-submode-segmented");
+
+    row()
         .key("inspector-yaml-submode-bar")
         .w_full()
         .min_w(0.0)
         .px(10.0)
         .py(5.0)
-        .gap(4.0)
+        .gap(6.0)
         .flex_wrap()
         .shrink()
         .center_y()
         .fill(k.c.bg_deep)
-        .child(
-            Button::new(tr(lang, "inspector.yaml_mode_manifest"))
-                .variant(if active_mode == InspectorYamlSubMode::Manifest {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Ghost
-                })
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(
-                        s,
-                        tx,
-                        GuiAction::SetInspectorYamlSubMode(InspectorYamlSubMode::Manifest),
-                    );
-                })
-                .build(k)
-                .key("inspector-yaml-submode-manifest"),
-        );
-
-    if supports_structured_form(&key.kind.kind) {
-        bar = bar.child(
-            Button::new(tr(lang, "inspector.form"))
-                .variant(if active_mode == InspectorYamlSubMode::Form {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Ghost
-                })
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(
-                        s,
-                        tx,
-                        GuiAction::SetInspectorYamlSubMode(InspectorYamlSubMode::Form),
-                    );
-                })
-                .build(k)
-                .key("inspector-yaml-submode-form"),
-        );
-    }
-
-    bar = bar
-        .child(
-            Button::new(tr(lang, "inspector.diff"))
-                .variant(if active_mode == InspectorYamlSubMode::Diff {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Ghost
-                })
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(
-                        s,
-                        tx,
-                        GuiAction::SetInspectorYamlSubMode(InspectorYamlSubMode::Diff),
-                    );
-                })
-                .build(k)
-                .key("inspector-yaml-submode-diff"),
-        )
-        .child(
-            Button::new(tr(lang, "inspector.yaml_mode_blame"))
-                .variant(if active_mode == InspectorYamlSubMode::Blame {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Ghost
-                })
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(
-                        s,
-                        tx,
-                        GuiAction::SetInspectorYamlSubMode(InspectorYamlSubMode::Blame),
-                    );
-                })
-                .build(k)
-                .key("inspector-yaml-submode-blame"),
-        );
-    bar
+        .child(seg)
 }
 
 /// Bidirectional Form <-> YAML Editor tab (`F-06.9`) for Deployment, Service, Ingress, and ConfigMap.
@@ -5255,6 +5540,17 @@ fn render_file_browser<S: GuiHost>(
         }
     };
 
+    let write_disabled = gui.is_read_only(Some(&key.cluster_id))
+        || gui
+            .action_gate_reason(Some(&key.cluster_id), RbacPerm::MutateWorkloads, true)
+            .is_some();
+    let k_tail = key.clone();
+    let k_tar = key.clone();
+    let k_up = key.clone();
+    let tail_container = fb.container.clone();
+    let tar_container = fb.container.clone();
+    let up_container = fb.container.clone();
+
     let bar = row()
         .w_full()
         .min_w(0.0)
@@ -5292,6 +5588,68 @@ fn render_file_browser<S: GuiHost>(
                     dispatch(s, tx, GuiAction::ListContainerFiles { path: p });
                 })
                 .build(k),
+        )
+        .child(
+            Button::new("Follow (tail -F)")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .disabled(exec_gate.is_some())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    let p = s.gui().widgets.file_browser_path_edit.text.clone();
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::TailContainerFile {
+                            key: k_tail.clone(),
+                            container: tail_container.clone(),
+                            path: p,
+                        },
+                    );
+                })
+                .build(k)
+                .key("inspector-files-tail-btn"),
+        )
+        .child(
+            Button::new("Download .tar")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .disabled(exec_gate.is_some())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    let p = s.gui().widgets.file_browser_path_edit.text.clone();
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::DownloadContainerTarArchive {
+                            key: k_tar.clone(),
+                            container: tar_container.clone(),
+                            paths: vec![p],
+                            output_path: "archive.tar".to_owned(),
+                        },
+                    );
+                })
+                .build(k)
+                .key("inspector-files-tar-btn"),
+        )
+        .child(
+            Button::new("Upload")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .disabled(exec_gate.is_some() || write_disabled)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    let p = s.gui().widgets.file_browser_path_edit.text.clone();
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::UploadContainerFile {
+                            key: k_up.clone(),
+                            container: up_container.clone(),
+                            remote_path: p,
+                            content_base64: String::new(),
+                        },
+                    );
+                })
+                .build(k)
+                .key("inspector-files-upload-btn"),
         );
 
     let mut content = col().w_full().min_w(0.0).padding(10.0).gap(8.0);
@@ -5480,6 +5838,30 @@ fn render_file_browser<S: GuiHost>(
                         ),
                 )
                 .child(CodeView::new(preview_text).line_numbers(true).build(k)),
+        );
+    }
+
+    if let Some(cs) = gui.clusters.get(&key.cluster_id)
+        && !cs.tail_chunks.is_empty()
+    {
+        let tail_text = cs
+            .tail_chunks
+            .iter()
+            .rev()
+            .take(8)
+            .rev()
+            .flat_map(|c| c.lines.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        content = content.child(
+            card_shell(theme)
+                .key("inspector-files-tail-card")
+                .child(
+                    text(format!("tail -F ({} chunks)", cs.tail_chunks.len()))
+                        .font(theme.ty_section)
+                        .color(k.c.text_base),
+                )
+                .child(CodeView::new(&tail_text).line_numbers(false).build(k)),
         );
     }
 
@@ -6080,7 +6462,7 @@ fn render_actions<S: GuiHost>(
         );
     }
 
-    // Read-only operational & debugging shortcuts scoped by resource kind & RBAC (`GUI-10`, `GUI-22`)
+    // 5 crisp intent-grouped Action List sections (`actions.group_*`)
     let kind_str = key.kind.kind.as_str();
     let supports_logs = matches!(
         kind_str,
@@ -6089,141 +6471,297 @@ fn render_actions<S: GuiHost>(
     let supports_exec = kind_str == "Pod";
     let supports_pf = matches!(kind_str, "Pod" | "Service" | "Deployment" | "StatefulSet");
 
-    if supports_logs || supports_exec || supports_pf {
-        let mut ops_row = row().w_full().min_w(0.0).gap(6.0).flex_wrap().shrink();
-        if supports_logs {
-            ops_row = ops_row
-                .child(
-                    Button::new(tr(lang, "action.logs"))
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(
-                                s,
-                                tx,
-                                GuiAction::StartLogsForKey {
-                                    key: k_logs.clone(),
-                                    previous: false,
-                                },
-                            );
-                        })
-                        .build(k),
-                )
-                .child(
-                    Button::new(tr(lang, "logs.previous"))
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(
-                                s,
-                                tx,
-                                GuiAction::StartLogsForKey {
-                                    key: k_prev_logs.clone(),
-                                    previous: true,
-                                },
-                            );
-                        })
-                        .build(k),
-                );
+    let action_list_row = |title: &str,
+                           subtitle: &str,
+                           shortcut: Option<&str>,
+                           blocked_reason: Option<&str>,
+                           btn: El| {
+        let mut title_row = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .flex_wrap()
+            .shrink()
+            .center_y();
+        title_row = title_row.child(
+            text(title)
+                .font(k.ty.small_medium)
+                .color(k.c.text_base)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        );
+        if let Some(sc) = shortcut {
+            title_row = title_row.child(chip_pill(sc, theme));
         }
-        if supports_exec {
-            let k_resize = key.clone();
-            ops_row = ops_row
-                .child(
-                    Button::new(tr(lang, "action.exec"))
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .disabled(exec_gate.is_some())
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(
-                                s,
-                                tx,
-                                GuiAction::OpenTerminalForPod {
-                                    key: k_exec.clone(),
-                                },
-                            );
-                        })
-                        .build(k),
-                )
-                .child(
-                    Button::new(tr(lang, "resize.btn"))
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::OpenPodResizeModal(k_resize.clone()));
-                        })
-                        .build(k)
-                        .key("inspector-actions-pod-resize-btn"),
-                )
-                .child(
-                    Button::new(tr(lang, "action.attach_pod"))
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .disabled(exec_gate.is_some())
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(
-                                s,
-                                tx,
-                                GuiAction::AttachPodTerminal {
-                                    key: k_attach.clone(),
-                                },
-                            );
-                        })
-                        .build(k),
-                )
-                .child(
-                    Button::new(tr(lang, "action.debug_ephemeral"))
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .disabled(exec_gate.is_some() || write_disabled)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(
-                                s,
-                                tx,
-                                GuiAction::AttachDebugContainer {
-                                    key: k_debug.clone(),
-                                },
-                            );
-                        })
-                        .build(k),
-                );
+        if let Some(reason) = blocked_reason {
+            title_row = title_row.child(status_pill(reason, theme.k8s.read_only, theme));
         }
-        if supports_pf {
-            let k_intercept = key.clone();
-            ops_row = ops_row
-                .child(
-                    Button::new(tr(lang, "action.port_forward"))
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .disabled(pf_gate.is_some())
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::StartPortForwardForKey(k_pf.clone()));
-                        })
-                        .build(k),
-                )
-                .child(
-                    Button::new(tr(lang, "intercept.btn"))
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(
-                                s,
-                                tx,
-                                GuiAction::OpenTrafficInterceptModal(k_intercept.clone()),
-                            );
-                        })
-                        .build(k)
-                        .key("inspector-actions-intercept-btn"),
-                );
-        }
-        let ops_card = card_shell(theme)
+        row()
+            .w_full()
+            .min_w(0.0)
+            .px(8.0)
+            .py(7.0)
+            .gap(10.0)
+            .flex_wrap()
+            .shrink()
+            .center_y()
+            .radius(6.0)
+            .fill(k.c.bg_deep)
+            .border(1.0, k.c.border_weak)
             .child(
-                text("Inspection & Debugging")
+                col()
+                    .grow(1.0)
+                    .min_w(160.0)
+                    .gap(2.0)
+                    .child(title_row)
+                    .child(
+                        text(subtitle)
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .wrap()
+                            .w_full()
+                            .min_w(0.0),
+                    ),
+            )
+            .child(btn)
+    };
+
+    // Group 1: Observability & Logs
+    if supports_logs {
+        let logs_card = card_shell(theme)
+            .key("actions-group-logs")
+            .gap(6.0)
+            .child(
+                text(tr(lang, "actions.group_logs"))
                     .font(theme.ty_section)
                     .color(k.c.text_base),
             )
-            .child(ops_row);
-        content = content.child(ops_card);
+            .child(action_list_row(
+                tr(lang, "action.logs"),
+                tr(lang, "actions.logs_desc"),
+                Some("l"),
+                None,
+                Button::new(tr(lang, "action.logs"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::StartLogsForKey {
+                                key: k_logs.clone(),
+                                previous: false,
+                            },
+                        );
+                    })
+                    .build(k),
+            ))
+            .child(action_list_row(
+                tr(lang, "logs.previous"),
+                tr(lang, "actions.prev_logs_desc"),
+                Some("p"),
+                None,
+                Button::new(tr(lang, "logs.previous"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::StartLogsForKey {
+                                key: k_prev_logs.clone(),
+                                previous: true,
+                            },
+                        );
+                    })
+                    .build(k),
+            ));
+        content = content.child(logs_card);
+    }
+
+    // Group 2: Interactive Debugging
+    if supports_exec {
+        let debug_blocked = if exec_gate.is_some() {
+            exec_gate
+        } else if write_disabled {
+            mutate_gate.or(Some(tr(lang, "shell.read_only_badge")))
+        } else {
+            None
+        };
+        let debug_card = card_shell(theme)
+            .key("actions-group-debug")
+            .gap(6.0)
+            .child(
+                text(tr(lang, "actions.group_debug"))
+                    .font(theme.ty_section)
+                    .color(k.c.text_base),
+            )
+            .child(action_list_row(
+                tr(lang, "action.exec"),
+                tr(lang, "actions.exec_desc"),
+                Some("s"),
+                exec_gate,
+                Button::new(tr(lang, "action.exec"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .disabled(exec_gate.is_some())
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::OpenTerminalForPod {
+                                key: k_exec.clone(),
+                            },
+                        );
+                    })
+                    .build(k),
+            ))
+            .child(action_list_row(
+                tr(lang, "action.attach_pod"),
+                tr(lang, "actions.attach_desc"),
+                None,
+                exec_gate,
+                Button::new(tr(lang, "action.attach_pod"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .disabled(exec_gate.is_some())
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::AttachPodTerminal {
+                                key: k_attach.clone(),
+                            },
+                        );
+                    })
+                    .build(k),
+            ))
+            .child(action_list_row(
+                tr(lang, "action.debug_ephemeral"),
+                tr(lang, "actions.debug_desc"),
+                None,
+                debug_blocked,
+                Button::new(tr(lang, "action.debug_ephemeral"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .disabled(exec_gate.is_some() || write_disabled)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::AttachDebugContainer {
+                                key: k_debug.clone(),
+                            },
+                        );
+                    })
+                    .build(k),
+            ));
+        content = content.child(debug_card);
+    }
+
+    // Group 3: Networking
+    if supports_pf {
+        let k_intercept = key.clone();
+        let net_card = card_shell(theme)
+            .key("actions-group-network")
+            .gap(6.0)
+            .child(
+                text(tr(lang, "actions.group_network"))
+                    .font(theme.ty_section)
+                    .color(k.c.text_base),
+            )
+            .child(action_list_row(
+                tr(lang, "action.port_forward"),
+                tr(lang, "actions.pf_desc"),
+                Some("f"),
+                pf_gate,
+                Button::new(tr(lang, "action.port_forward"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .disabled(pf_gate.is_some())
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::StartPortForwardForKey(k_pf.clone()));
+                    })
+                    .build(k),
+            ))
+            .child(action_list_row(
+                tr(lang, "intercept.btn"),
+                tr(lang, "actions.intercept_desc"),
+                None,
+                None,
+                Button::new(tr(lang, "intercept.btn"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::OpenTrafficInterceptModal(k_intercept.clone()),
+                        );
+                    })
+                    .build(k)
+                    .key("inspector-actions-intercept-btn"),
+            ));
+        content = content.child(net_card);
+    }
+
+    // Group 4: Resource & Lifecycle (Pod quick rows; kind cards follow below)
+    if supports_exec {
+        let k_resize = key.clone();
+        let k_evict_pod = k_evict.clone();
+        let pod_life_card = card_shell(theme)
+            .key("actions-group-lifecycle")
+            .gap(6.0)
+            .child(
+                text(tr(lang, "actions.group_lifecycle"))
+                    .font(theme.ty_section)
+                    .color(k.c.text_base),
+            )
+            .child(action_list_row(
+                tr(lang, "resize.btn"),
+                tr(lang, "actions.resize_desc"),
+                None,
+                if write_disabled {
+                    mutate_gate.or(Some(tr(lang, "shell.read_only_badge")))
+                } else {
+                    None
+                },
+                Button::new(tr(lang, "resize.btn"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .disabled(write_disabled)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::OpenPodResizeModal(k_resize.clone()));
+                    })
+                    .build(k)
+                    .key("inspector-actions-pod-resize-btn"),
+            ))
+            .child(action_list_row(
+                tr(lang, "action.evict_pod"),
+                tr(lang, "actions.evict_desc"),
+                None,
+                if write_disabled {
+                    mutate_gate.or(Some(tr(lang, "shell.read_only_badge")))
+                } else {
+                    None
+                },
+                Button::new(tr(lang, "action.evict_pod"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .disabled(write_disabled)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::RequestMutation(ConfirmActionKind::EvictPod {
+                                key: k_evict_pod.clone(),
+                            }),
+                        );
+                    })
+                    .build(k),
+            ));
+        content = content.child(pod_life_card);
     }
 
     // Kind-specific Action Dialogs: Node Cordon/Uncordon/Drain (`F-04.6`, `F-14.3`)
@@ -6868,7 +7406,7 @@ fn render_actions<S: GuiHost>(
     let supports_pause = kind_str == "Deployment";
     let supports_cronjob = kind_str == "CronJob";
     let supports_suspend = matches!(kind_str, "CronJob" | "Job");
-    let supports_evict = kind_str == "Pod";
+    let supports_evict = false;
 
     if supports_scale || supports_rollout || supports_cronjob || supports_suspend || supports_evict
     {
@@ -7095,71 +7633,91 @@ fn render_actions<S: GuiHost>(
         content = content.child(workload_card);
     }
 
-    // Destructive actions (require ConfirmModal / typed resource name in Prod)
+    // Group 5: Danger Zone (SafetyGuard) with crimson-tinted border & 3 distinct intent rows
+    let danger_blocked = if write_disabled {
+        mutate_gate.or(Some(tr(lang, "shell.read_only_badge")))
+    } else {
+        None
+    };
     let danger_card = card_shell(theme)
+        .key("actions-group-danger")
+        .gap(6.0)
+        .border(1.0, theme.k8s.failed.border)
         .child(
-            text("Destructive Operations (SafetyGuard)")
+            text(tr(lang, "actions.group_danger"))
                 .font(theme.ty_section)
                 .color(theme.k8s.failed.fg),
         )
         .child(
-            row()
+            text(tr(lang, "actions.danger_note"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
                 .w_full()
-                .min_w(0.0)
-                .gap(6.0)
-                .flex_wrap()
-                .shrink()
-                .child(
-                    Button::new(tr(lang, "action.delete"))
-                        .variant(ButtonVariant::Danger)
-                        .control_size(ControlSize::Small)
-                        .disabled(write_disabled)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(
-                                s,
-                                tx,
-                                GuiAction::RequestMutation(ConfirmActionKind::DeleteResource {
-                                    key: k_delete.clone(),
-                                    force: false,
-                                }),
-                            );
-                        })
-                        .build(k),
-                )
-                .child(
-                    Button::new("Force Delete")
-                        .variant(ButtonVariant::Danger)
-                        .control_size(ControlSize::Small)
-                        .disabled(write_disabled)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(
-                                s,
-                                tx,
-                                GuiAction::RequestMutation(ConfirmActionKind::DeleteResource {
-                                    key: k_force_delete.clone(),
-                                    force: true,
-                                }),
-                            );
-                        })
-                        .build(k),
-                )
-                .child(
-                    Button::new(tr(lang, "action.force_finalize"))
-                        .variant(ButtonVariant::Danger)
-                        .control_size(ControlSize::Small)
-                        .disabled(write_disabled)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(
-                                s,
-                                tx,
-                                GuiAction::RequestMutation(ConfirmActionKind::ForceFinalize {
-                                    key: k_finalize.clone(),
-                                }),
-                            );
-                        })
-                        .build(k),
-                ),
-        );
+                .min_w(0.0),
+        )
+        .child(action_list_row(
+            tr(lang, "action.delete"),
+            tr(lang, "actions.delete_desc"),
+            Some("Ctrl+D"),
+            danger_blocked,
+            Button::new(tr(lang, "action.delete"))
+                .variant(ButtonVariant::Danger)
+                .control_size(ControlSize::Small)
+                .disabled(write_disabled)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::RequestMutation(ConfirmActionKind::DeleteResource {
+                            key: k_delete.clone(),
+                            force: false,
+                        }),
+                    );
+                })
+                .build(k),
+        ))
+        .child(action_list_row(
+            tr(lang, "actions.force_delete"),
+            tr(lang, "actions.force_delete_desc"),
+            Some("Ctrl+Shift+D"),
+            danger_blocked,
+            Button::new(tr(lang, "actions.force_delete"))
+                .variant(ButtonVariant::Danger)
+                .control_size(ControlSize::Small)
+                .disabled(write_disabled)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::RequestMutation(ConfirmActionKind::DeleteResource {
+                            key: k_force_delete.clone(),
+                            force: true,
+                        }),
+                    );
+                })
+                .build(k),
+        ))
+        .child(action_list_row(
+            tr(lang, "action.force_finalize"),
+            tr(lang, "actions.force_finalize_desc"),
+            None,
+            danger_blocked,
+            Button::new(tr(lang, "action.force_finalize"))
+                .variant(ButtonVariant::Danger)
+                .control_size(ControlSize::Small)
+                .disabled(write_disabled)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::RequestMutation(ConfirmActionKind::ForceFinalize {
+                            key: k_finalize.clone(),
+                        }),
+                    );
+                })
+                .build(k),
+        ));
 
     content = content.child(danger_card);
 
@@ -7699,5 +8257,97 @@ mod tests {
         assert_eq!(details[1].role, "init");
         assert_eq!(details[2].name, "envoy");
         assert_eq!(details[2].role, "sidecar");
+    }
+
+    #[test]
+    fn node_conditions_separate_active_unknown_healthy_and_not_occurring() {
+        let raw = serde_json::json!({
+            "status": {
+                "conditions": [
+                    {
+                        "type": "MemoryPressure",
+                        "status": "True",
+                        "reason": "KubeletHasInsufficientMemory",
+                        "message": "kubelet has insufficient memory available",
+                        "lastTransitionTime": "2026-12-23T06:00:00Z"
+                    },
+                    {
+                        "type": "DiskPressure",
+                        "status": "False",
+                        "reason": "KubeletHasNoDiskPressure"
+                    },
+                    {
+                        "type": "PIDPressure",
+                        "status": "False"
+                    },
+                    {
+                        "type": "NetworkUnavailable",
+                        "status": "False"
+                    },
+                    {
+                        "type": "KernelDeadlock",
+                        "status": "False"
+                    },
+                    {
+                        "type": "FrequentKubeletRestart",
+                        "status": "Unknown"
+                    },
+                    {
+                        "type": "Ready",
+                        "status": "True",
+                        "reason": "KubeletReady"
+                    }
+                ]
+            }
+        });
+        let parsed = parse_status_conditions(Some(&raw));
+        let by_type = |name: &str| parsed.iter().find(|c| c.ctype == name).unwrap();
+
+        assert_eq!(
+            by_type("MemoryPressure").bucket,
+            ConditionBucket::ActiveIssue
+        );
+        assert!(by_type("MemoryPressure").inverted);
+        assert_eq!(
+            by_type("DiskPressure").bucket,
+            ConditionBucket::InactiveNegative
+        );
+        assert_eq!(
+            by_type("PIDPressure").bucket,
+            ConditionBucket::InactiveNegative
+        );
+        assert_eq!(
+            by_type("NetworkUnavailable").bucket,
+            ConditionBucket::InactiveNegative
+        );
+        assert_eq!(
+            by_type("KernelDeadlock").bucket,
+            ConditionBucket::InactiveNegative
+        );
+        assert_eq!(
+            by_type("FrequentKubeletRestart").bucket,
+            ConditionBucket::Unknown
+        );
+        assert_eq!(by_type("Ready").bucket, ConditionBucket::HealthyPositive);
+        assert!(!by_type("Ready").inverted);
+
+        let tip = format_condition_tooltip(by_type("MemoryPressure"));
+        assert!(tip.contains("MemoryPressure = True (KubeletHasInsufficientMemory)"));
+        assert!(tip.contains("kubelet has insufficient memory available"));
+        assert!(tip.contains("2026-12-23T06:00:00Z"));
+
+        // Positive condition with False and unrecognized status strings classify safely.
+        assert_eq!(
+            classify_condition("Ready", "False").1,
+            ConditionBucket::ActiveIssue
+        );
+        assert_eq!(
+            classify_condition("Ready", "Bogus").1,
+            ConditionBucket::Unknown
+        );
+        assert_eq!(
+            classify_condition("Initialized", "True").1,
+            ConditionBucket::HealthyPositive
+        );
     }
 }

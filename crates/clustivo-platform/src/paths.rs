@@ -159,6 +159,16 @@ impl StandardPaths {
     }
 
     #[must_use]
+    pub fn views_toml_path(&self) -> PathBuf {
+        self.config_dir.join("views.toml")
+    }
+
+    #[must_use]
+    pub fn themes_dir(&self) -> PathBuf {
+        self.config_dir.join("themes")
+    }
+
+    #[must_use]
     pub fn sqlite_db_path(&self) -> PathBuf {
         self.data_dir.join("clustivo.db")
     }

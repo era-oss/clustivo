@@ -60,11 +60,32 @@ pub static ICON_SERVICE: Icon = Icon {
     body: r#"<circle cx="8" cy="3.6" r="1.8" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/><circle cx="3.6" cy="12" r="1.8" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/><circle cx="12.4" cy="12" r="1.8" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M7.1 5.2L4.5 10.4M8.9 5.2L11.5 10.4M5.4 12H10.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
 
-/// Ingresses & Gateways entry arrow.
+/// Ingresses entry arrow.
 pub static ICON_INGRESS: Icon = Icon {
     name: "clustivo-sidebar-ingress",
     view: 16.0,
     body: r#"<path d="M9.2 2.5H12.3A1.2 1.2 0 0 1 13.5 3.7V12.3A1.2 1.2 0 0 1 12.3 13.5H9.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M2.2 8H9.8M7 5.2L9.8 8L7 10.8" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+/// Gateway API portal splitting traffic across backend routes.
+pub static ICON_GATEWAY_API: Icon = Icon {
+    name: "clustivo-sidebar-gateway-api",
+    view: 16.0,
+    body: r#"<path d="M1.8 8H4.8" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/><rect x="4.8" y="2.6" width="2.8" height="10.8" rx="1.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M7.6 5.4L10.6 3.4H12.6M7.6 8H12.6M7.6 10.6L10.6 12.6H12.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/><circle cx="13.6" cy="3.4" r="1" stroke="currentColor" stroke-width="1.35" fill="none"/><circle cx="13.6" cy="8" r="1" stroke="currentColor" stroke-width="1.35" fill="none"/><circle cx="13.6" cy="12.6" r="1" stroke="currentColor" stroke-width="1.35" fill="none"/>"#,
+};
+
+/// Argo CD astronaut/octopus helmet silhouette.
+pub static ICON_ARGOCD: Icon = Icon {
+    name: "clustivo-sidebar-argocd",
+    view: 16.0,
+    body: r#"<path d="M3.2 8A4.8 4.8 0 0 1 12.8 8V11.8C12.8 12.6 11.7 13.1 11 12.6L9.8 11.7L8.6 12.8C8.2 13.2 7.8 13.2 7.4 12.8L6.2 11.7L5 12.6C4.3 13.1 3.2 12.6 3.2 11.8Z" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M1.9 7.2V9.2M14.1 7.2V9.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/><circle cx="6.2" cy="7.7" r="0.95" fill="currentColor"/><circle cx="9.8" cy="7.7" r="0.95" fill="currentColor"/><path d="M6.8 9.8C7.4 10.4 8.6 10.4 9.2 9.8" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" fill="none"/>"#,
+};
+
+/// Flux CD continuous-sync GitOps loop around a central diamond.
+pub static ICON_FLUXCD: Icon = Icon {
+    name: "clustivo-sidebar-fluxcd",
+    view: 16.0,
+    body: r#"<path d="M3.1 6.9A5.1 5.1 0 0 1 12.1 4.4" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M12.6 2.2V4.7H10.1" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M12.9 9.1A5.1 5.1 0 0 1 3.9 11.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M3.4 13.8V11.3H5.9" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M8 5.6L10.4 8L8 10.4L5.6 8Z" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
 
 /// Compute Nodes stacked server blades.

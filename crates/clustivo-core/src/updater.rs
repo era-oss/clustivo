@@ -901,7 +901,14 @@ where
 fn map_http_err(err: HttpClientError) -> AppError {
     if matches!(err, HttpClientError::Cancelled) {
         AppError::cancelled()
-    } else if err.is_network_unavailable() {
+    } else if err.is_network_unavailable()
+        || matches!(
+            err,
+            HttpClientError::Timeout(_)
+                | HttpClientError::Transport(_)
+                | HttpClientError::DnsResolutionFailed(_)
+        )
+    {
         AppError::update_check_unavailable(err.to_string())
     } else {
         AppError::internal(err.to_string())
@@ -2049,6 +2056,34 @@ pub fn build_active_sessions_warning_with_dirty(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_and_timeout_http_errors_classify_as_update_check_unavailable() {
+        use clustivo_platform::updater::http::HttpClientError;
+        let unavailable = [
+            HttpClientError::DnsResolutionFailed("dns down".to_owned()),
+            HttpClientError::Timeout("timed out".to_owned()),
+            HttpClientError::Transport("connection reset".to_owned()),
+            HttpClientError::Io(std::io::Error::from(std::io::ErrorKind::NetworkUnreachable)),
+        ];
+        for err in unavailable {
+            let mapped = map_http_err(err);
+            assert_eq!(
+                mapped.kind,
+                clustivo_types::ErrorKind::UpdateCheckUnavailable,
+                "network failure must map to UpdateCheckUnavailable: {mapped:?}"
+            );
+        }
+        let cancelled = map_http_err(HttpClientError::Cancelled);
+        assert_eq!(cancelled.kind, clustivo_types::ErrorKind::Cancelled);
+        let policy = map_http_err(HttpClientError::RedirectHostNotAllowed {
+            host: "evil.example".to_owned(),
+        });
+        assert_ne!(
+            policy.kind,
+            clustivo_types::ErrorKind::UpdateCheckUnavailable
+        );
+    }
 
     #[test]
     fn semver_comparison_handles_prerelease_precedence() {

@@ -79,6 +79,9 @@ pub struct TlsOverrideOptions {
     pub insecure_skip_tls_verify: Option<bool>,
     /// When `true`, appends custom CA certs to existing kubeconfig roots instead of replacing them.
     pub merge_with_existing_roots: bool,
+    /// Optional explicit TLS SNI server name override (`F-21.8`, honoring kubeconfig
+    /// `cluster.tls-server-name` or per-cluster `tls_server_name_override`).
+    pub tls_server_name: Option<String>,
 }
 
 impl TlsOverrideOptions {
@@ -99,6 +102,15 @@ impl TlsOverrideOptions {
             .as_deref()
             .or(self.custom_ca_path.as_deref())
             .filter(|p| !p.as_os_str().is_empty() && !p.to_string_lossy().trim().is_empty())
+    }
+
+    /// Returns the trimmed explicit TLS SNI server name override, if non-empty.
+    #[must_use]
+    pub fn effective_tls_server_name(&self) -> Option<&str> {
+        self.tls_server_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     }
 }
 
@@ -193,6 +205,9 @@ pub fn apply_tls_override_to_kube_config(
 
     if let Some(insecure) = tls.insecure_skip_tls_verify {
         kube_config.accept_invalid_certs = insecure;
+    }
+    if let Some(sni) = tls.effective_tls_server_name() {
+        kube_config.tls_server_name = Some(sni.to_owned());
     }
     Ok(())
 }

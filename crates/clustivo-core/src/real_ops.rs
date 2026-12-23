@@ -2953,6 +2953,114 @@ impl RealCoreBackend {
         {
             snap.discovered_kinds = kinds;
         }
+        // Hydrate live operator CRs for installed families when not already watched.
+        if let Ok(session) = self.pool.session(&cluster_id) {
+            let mut extra_recs = Vec::new();
+            let has_group = |grp: &str| snap.discovered_kinds.iter().any(|k| k.group.contains(grp));
+            if (has_group("keda.sh") || has_group("karpenter.sh"))
+                && let Ok(raw) =
+                    clustivo_k8s::fetch_autoscaling_resources(&session.client, None).await
+            {
+                extra_recs.extend(raw.scaled_objects);
+                extra_recs.extend(raw.scaled_jobs);
+                extra_recs.extend(raw.node_pools);
+                extra_recs.extend(raw.node_claims);
+            }
+            if has_group("external-secrets.io")
+                && let Ok(raw) = clustivo_k8s::fetch_eso_resources(
+                    &session.client,
+                    None,
+                    Some(&session.discovery),
+                )
+                .await
+            {
+                extra_recs.extend(raw.external_secrets);
+                extra_recs.extend(raw.secret_stores);
+                extra_recs.extend(raw.cluster_secret_stores);
+                extra_recs.extend(raw.cluster_external_secrets);
+                extra_recs.extend(raw.push_secrets);
+            }
+            if has_group("velero.io")
+                && let Ok(raw) = clustivo_k8s::fetch_velero_resources(&session.client, None).await
+            {
+                extra_recs.extend(raw.backups);
+                extra_recs.extend(raw.restores);
+                extra_recs.extend(raw.schedules);
+            }
+            if has_group("flagger.app")
+                && let Ok(raw) = clustivo_k8s::fetch_flagger_resources(&session.client, None).await
+            {
+                extra_recs.extend(raw.canaries);
+            }
+            if (has_group("inference.networking")
+                || has_group("leaderworkerset")
+                || has_group("ray.io"))
+                && let Ok(raw) =
+                    clustivo_k8s::fetch_ai_workload_resources(&session.client, None).await
+            {
+                extra_recs.extend(raw.inference_pools);
+                extra_recs.extend(raw.leader_worker_sets);
+                extra_recs.extend(raw.ray_clusters);
+                extra_recs.extend(raw.ray_services);
+            }
+            for val in extra_recs {
+                let api_ver = val.get("apiVersion").and_then(Value::as_str).unwrap_or("");
+                let kind_name = val.get("kind").and_then(Value::as_str).unwrap_or("");
+                let name = val
+                    .pointer("/metadata/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if kind_name.is_empty() || name.is_empty() {
+                    continue;
+                }
+                let ns = val
+                    .pointer("/metadata/namespace")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let uid = val
+                    .pointer("/metadata/uid")
+                    .and_then(Value::as_str)
+                    .unwrap_or(name);
+                let rv = val
+                    .pointer("/metadata/resourceVersion")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let (grp, ver) = api_ver.split_once('/').unwrap_or(("", api_ver));
+                let gvk_key = if grp.is_empty() {
+                    format!("/{ver}/{kind_name}")
+                } else {
+                    format!("{grp}/{ver}/{kind_name}")
+                };
+                let rec = ResourceRecord {
+                    key: ObjectKey {
+                        cluster_id: cluster_id.clone(),
+                        kind: ResourceKindRef {
+                            group: grp.to_owned(),
+                            version: ver.to_owned(),
+                            kind: kind_name.to_owned(),
+                            plural: format!("{}s", kind_name.to_ascii_lowercase()),
+                            namespaced: ns.is_some(),
+                            short_names: Vec::new(),
+                            category: ResourceCategory::Custom,
+                        },
+                        namespace: ns,
+                        name: name.to_owned(),
+                        uid: ResourceUid::from(uid),
+                    },
+                    resource_version: rv,
+                    summary_json: Some(val),
+                    ..ResourceRecord::default()
+                };
+                let bucket = snap.resources_by_kind.entry(gvk_key).or_default();
+                if !bucket
+                    .iter()
+                    .any(|r| r.key.name == rec.key.name && r.key.namespace == rec.key.namespace)
+                {
+                    bucket.push(rec);
+                }
+            }
+        }
         let summaries = detect_operators(&snap, current_epoch_ms());
         drop(
             events
@@ -5112,6 +5220,8 @@ impl RealCoreBackend {
                     max_concurrent_streams: 4,
                     include_init_containers: false,
                     watch_rollout: false,
+                    additional_namespaces: Vec::new(),
+                    additional_cluster_ids: Vec::new(),
                 };
                 let parser_cancel = pod_cancel.clone();
                 let parser_cid = cid.clone();

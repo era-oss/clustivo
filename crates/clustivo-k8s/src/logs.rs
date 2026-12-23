@@ -104,13 +104,95 @@ pub struct ResolvedLogTarget {
     pub container_name: String,
 }
 
+/// Deduplicates `spec.namespace` followed by `spec.additional_namespaces`, trimming whitespace
+/// and dropping empty entries while preserving first-seen order (`F-07.1`).
+#[must_use]
+pub fn deduplicated_log_namespaces(spec: &LogStreamSpec) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for raw in std::iter::once(spec.namespace.as_str())
+        .chain(spec.additional_namespaces.iter().map(String::as_str))
+    {
+        let ns = raw.trim();
+        if !ns.is_empty() && seen.insert(ns.to_owned()) {
+            out.push(ns.to_owned());
+        }
+    }
+    if out.is_empty() && !spec.namespace.trim().is_empty() {
+        out.push(spec.namespace.trim().to_owned());
+    }
+    out
+}
+
 /// Streams single- or multi-pod/container logs for `spec`, emitting [`LogChunk`] frames onto `tx`
 /// until all streams finish or `cancel` is triggered.
 ///
 /// When `spec.follow` is `true` and `spec.target` is a `Workload` or `LabelSelector`, this
 /// automatically watches Pod additions/removals during rolling updates and dynamically attaches
 /// newly spawned Pods while detaching terminated ones (respecting `max_concurrent_streams`).
+///
+/// Honors `spec.additional_namespaces` (deduplicated) while strictly enforcing the global
+/// `max_concurrent_streams` cap (`F-07.1`).
 pub async fn stream_logs(
+    client: Client,
+    discovery: &DiscoveryCache,
+    spec: LogStreamSpec,
+    tx: mpsc::Sender<LogChunk>,
+    cancel: CancellationToken,
+) -> Result<(), AppError> {
+    let namespaces = deduplicated_log_namespaces(&spec);
+    if namespaces.len() > 1 {
+        let max_streams = if spec.max_concurrent_streams == 0 {
+            DEFAULT_MAX_LOG_STREAMS
+        } else {
+            spec.max_concurrent_streams
+        };
+        let mut join_set = JoinSet::new();
+        let ns_count = namespaces.len();
+        let base_budget = max_streams / ns_count;
+        let extra = max_streams % ns_count;
+        for (idx, ns) in namespaces.into_iter().enumerate() {
+            let budget = base_budget + usize::from(idx < extra);
+            if budget == 0 {
+                break;
+            }
+            let mut ns_spec = spec.clone();
+            ns_spec.namespace = ns;
+            ns_spec.additional_namespaces.clear();
+            ns_spec.max_concurrent_streams = budget;
+            let client_cloned = client.clone();
+            let discovery_cloned = discovery.clone_snapshot();
+            let tx_cloned = tx.clone();
+            let cancel_cloned = cancel.child_token();
+            join_set.spawn(async move {
+                stream_logs_single_namespace(
+                    client_cloned,
+                    &discovery_cloned,
+                    ns_spec,
+                    tx_cloned,
+                    cancel_cloned,
+                )
+                .await
+            });
+        }
+        let mut first_err = None;
+        while let Some(res) = join_set.join_next().await {
+            if let Ok(Err(err)) = res
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+        return match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        };
+    }
+
+    stream_logs_single_namespace(client, discovery, spec, tx, cancel).await
+}
+
+async fn stream_logs_single_namespace(
     client: Client,
     discovery: &DiscoveryCache,
     spec: LogStreamSpec,
@@ -1724,5 +1806,38 @@ mod tests {
 
         let parsed = parse_log_line(3, "api-0", "app", 0, "before \x1bé after", false);
         assert_eq!(parsed.plain_text, "before é after");
+    }
+
+    #[test]
+    fn deduplicates_primary_and_additional_namespaces() {
+        use clustivo_types::{ClusterId, LogStreamId};
+        let mut spec = LogStreamSpec {
+            stream_id: LogStreamId::new("test-multi-ns"),
+            cluster_id: ClusterId::from("local"),
+            namespace: "prod".to_owned(),
+            target: LogTarget::LabelSelector("app=api".to_owned()),
+            follow: false,
+            previous: false,
+            timestamps: false,
+            tail_lines: None,
+            since_seconds: None,
+            max_concurrent_streams: 10,
+            include_init_containers: false,
+            watch_rollout: false,
+            additional_namespaces: vec![
+                "staging".to_owned(),
+                "prod".to_owned(),
+                " ".to_owned(),
+                "staging".to_owned(),
+                "dev".to_owned(),
+            ],
+            additional_cluster_ids: Vec::new(),
+        };
+        assert_eq!(
+            deduplicated_log_namespaces(&spec),
+            vec!["prod", "staging", "dev"]
+        );
+        spec.additional_namespaces.clear();
+        assert_eq!(deduplicated_log_namespaces(&spec), vec!["prod"]);
     }
 }

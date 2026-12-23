@@ -76,6 +76,7 @@ pub enum SidebarSectionId {
     Pinned,
     K8sWorkloads,
     K8sNetworking,
+    K8sGatewayApi,
     K8sCluster,
     K8sConfig,
     K8sStorage,
@@ -116,6 +117,7 @@ impl SidebarSectionId {
             Self::Pinned => "sidebar-section-pinned",
             Self::K8sWorkloads => "sidebar-section-workloads",
             Self::K8sNetworking => "sidebar-section-networking",
+            Self::K8sGatewayApi => "sidebar-section-gateway-api",
             Self::K8sCluster => "sidebar-section-cluster",
             Self::K8sConfig => "sidebar-section-config",
             Self::K8sStorage => "sidebar-section-storage",
@@ -141,6 +143,7 @@ impl SidebarSectionId {
             Self::Pinned => "pinned",
             Self::K8sWorkloads => "k8s_workloads",
             Self::K8sNetworking => "k8s_networking",
+            Self::K8sGatewayApi => "k8s_gateway_api",
             Self::K8sCluster => "k8s_cluster",
             Self::K8sConfig => "k8s_config",
             Self::K8sStorage => "k8s_storage",
@@ -166,6 +169,7 @@ impl SidebarSectionId {
             "pinned" => Self::Pinned,
             "k8s_workloads" => Self::K8sWorkloads,
             "k8s_networking" => Self::K8sNetworking,
+            "k8s_gateway_api" => Self::K8sGatewayApi,
             "k8s_cluster" => Self::K8sCluster,
             "k8s_config" => Self::K8sConfig,
             "k8s_storage" => Self::K8sStorage,
@@ -3468,6 +3472,8 @@ pub fn active_view_to_slug(view: ActiveView) -> &'static str {
         ActiveView::Sanitizer => "sanitizer",
         ActiveView::Upgrade => "upgrade",
         ActiveView::Security => "security",
+        ActiveView::Images => "images",
+        ActiveView::Compliance => "compliance",
         ActiveView::Capacity => "capacity",
         ActiveView::Rbac => "rbac",
         ActiveView::Reachability => "reachability",
@@ -3510,6 +3516,8 @@ pub fn active_view_from_slug(slug: &str) -> Option<ActiveView> {
         "sanitizer" => ActiveView::Sanitizer,
         "upgrade" => ActiveView::Upgrade,
         "security" => ActiveView::Security,
+        "images" | "img" => ActiveView::Images,
+        "compliance" | "scorecard" | "cis" => ActiveView::Compliance,
         "capacity" => ActiveView::Capacity,
         "rbac" => ActiveView::Rbac,
         "reachability" => ActiveView::Reachability,
@@ -3592,6 +3600,45 @@ pub enum ExternalSecretsSubTab {
     ClusterExternalSecrets,
     PushSecrets,
     Generators,
+}
+
+/// Active sub-tab inside the redesigned `ActiveView::Catalog`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CatalogSubTab {
+    #[default]
+    Clusters,
+    Projects,
+    Workspaces,
+}
+
+/// Layout view mode inside `ActiveView::Catalog`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CatalogViewMode {
+    #[default]
+    Grid,
+    Table,
+}
+
+/// Status filter pill inside `ActiveView::Catalog`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CatalogStatusFilter {
+    #[default]
+    All,
+    Connected,
+    Attention,
+    Production,
+    Local,
+    Pinned,
+}
+
+/// Sort key inside `ActiveView::Catalog`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CatalogSortBy {
+    #[default]
+    Name,
+    Environment,
+    Status,
+    Version,
 }
 
 /// Crisp embedded 5×7 ASCII bitmap font rasterizer for headless PNG exports (`T4-35`).

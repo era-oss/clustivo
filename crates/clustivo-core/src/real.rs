@@ -1613,6 +1613,15 @@ impl RealCoreBackend {
             .filter(|s| !s.is_empty())
             .map(std::path::PathBuf::from);
         self.pool.set_cluster_ca_bundle_path(cluster_id, ca_path);
+        let tls_sni = cfg
+            .cluster_overrides
+            .get(cluster_id)
+            .and_then(|ov| ov.tls_server_name_override.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        self.pool
+            .set_cluster_tls_server_name_override(cluster_id, tls_sni);
         if let Some(ov) = cfg.cluster_overrides.get(cluster_id) {
             self.pool.apply_cluster_user_settings(cluster_id, ov);
         }
@@ -1877,6 +1886,11 @@ impl RealCoreBackend {
         let mut used_fallback_discovery = false;
         if let Ok(session) = self.pool.session(cluster_id) {
             session.set_fallback_namespaces(fallback_ns.clone());
+            if let Some(ov) = self.config().cluster_overrides.get(cluster_id)
+                && !ov.pinned_gvks.is_empty()
+            {
+                session.discovery.merge_pinned_gvks(&ov.pinned_gvks);
+            }
             used_fallback_discovery = session.discovery.used_fallback();
         }
 
@@ -2338,6 +2352,20 @@ impl RealCoreBackend {
             } => {
                 let spec = NodeDebugPodSpec::for_node(node_name.clone(), image.clone());
                 let (ns, pod_name) = self.pool.create_node_debug_pod(&cluster_id, &spec).await?;
+                // Register the privileged pod for teardown *before* any other awaiting work:
+                // `DisconnectCluster` could otherwise slip in before the registry insert and
+                // leak the pod with no cleanup owner (`CONC-06`).
+                let replaced_dp = self.debug_pods.write().ok().and_then(|mut guard| {
+                    guard.insert(
+                        session_id.clone(),
+                        DebugPodCleanup {
+                            gen_id: term_gen,
+                            cluster_id: cluster_id.clone(),
+                            namespace: ns.clone(),
+                            pod_name: pod_name.clone(),
+                        },
+                    )
+                });
                 {
                     let store = Arc::clone(&self.store);
                     let cid_audit = cluster_id.clone();
@@ -2360,17 +2388,27 @@ impl RealCoreBackend {
                         .await,
                     );
                 }
-                let replaced_dp = self.debug_pods.write().ok().and_then(|mut guard| {
-                    guard.insert(
-                        session_id.clone(),
-                        DebugPodCleanup {
-                            gen_id: term_gen,
-                            cluster_id: cluster_id.clone(),
-                            namespace: ns.clone(),
-                            pod_name: pod_name.clone(),
-                        },
-                    )
-                });
+                // The session's cluster disconnected while the audit write was in flight:
+                // nothing will close this session later, so delete the pod here.
+                if !self
+                    .connected_clusters
+                    .read()
+                    .is_ok_and(|guard| guard.contains(&cluster_id))
+                {
+                    if let Ok(mut guard) = self.debug_pods.write()
+                        && matches!(guard.get(&session_id), Some(dp) if dp.gen_id == term_gen)
+                    {
+                        guard.remove(&session_id);
+                    }
+                    drop(
+                        self.pool
+                            .delete_node_debug_pod(&cluster_id, &ns, &pod_name)
+                            .await,
+                    );
+                    return Err(AppError::unsupported(
+                        "cluster disconnected while opening node debug shell",
+                    ));
+                }
                 if let Some(prev_dp) = replaced_dp {
                     drop(
                         tokio::time::timeout(
@@ -3077,6 +3115,12 @@ impl RealCoreBackend {
         affected.extend(next_cfg.cluster_overrides.keys().cloned());
         for cid in &affected {
             self.apply_cluster_ca_bundle_override(cid, &next_cfg);
+            if let Ok(session) = self.pool.session(cid)
+                && let Some(ov) = next_cfg.cluster_overrides.get(cid)
+                && !ov.pinned_gvks.is_empty()
+            {
+                session.discovery.merge_pinned_gvks(&ov.pinned_gvks);
+            }
         }
         self.replace_in_memory_config(next_cfg);
         if kubeconfig_paths_changed {
@@ -3233,23 +3277,23 @@ impl RealCoreBackend {
             })
             .unwrap_or_default();
         if !debug_pods.is_empty() {
+            // Bound each delete individually and await them all: aborting a shared join set at
+            // 2 s could drop a privileged pod before its DELETE was sent, leaking it past
+            // `DisconnectCluster` on loaded runners (`CONC-06`).
             let mut join_set = JoinSet::new();
             for dp in debug_pods {
                 let pool = Arc::clone(&self.pool);
                 join_set.spawn(async move {
                     drop(
-                        pool.delete_node_debug_pod(&dp.cluster_id, &dp.namespace, &dp.pod_name)
-                            .await,
+                        tokio::time::timeout(
+                            Duration::from_secs(10),
+                            pool.delete_node_debug_pod(&dp.cluster_id, &dp.namespace, &dp.pod_name),
+                        )
+                        .await,
                     );
                 });
             }
-            drop(
-                tokio::time::timeout(Duration::from_secs(2), async {
-                    while join_set.join_next().await.is_some() {}
-                })
-                .await,
-            );
-            join_set.abort_all();
+            while join_set.join_next().await.is_some() {}
         }
     }
 
@@ -3698,20 +3742,37 @@ impl RealCoreBackend {
                         spec.target,
                         LogTarget::Workload { .. } | LogTarget::LabelSelector(_)
                     );
-                let result = if use_rollout_watch {
-                    // Use bidirectional `link_cancellation` + RAII guard so bridge tasks never leak
-                    // (`CONC-11`).
-                    let (linked, _link_guard) = link_cancellation(&session.cancel, &child_cancel);
-                    stream_logs_watching_rollout(
-                        session.client.clone(),
-                        &session.discovery,
-                        spec,
-                        log_tx,
-                        linked,
-                    )
-                    .await
+                let primary_tx = log_tx.clone();
+                let primary_fut = async {
+                    if use_rollout_watch {
+                        // Use bidirectional `link_cancellation` + RAII guard so bridge tasks never
+                        // leak (`CONC-11`).
+                        let (linked, _link_guard) =
+                            link_cancellation(&session.cancel, &child_cancel);
+                        stream_logs_watching_rollout(
+                            session.client.clone(),
+                            &session.discovery,
+                            spec.clone(),
+                            primary_tx,
+                            linked,
+                        )
+                        .await
+                    } else {
+                        self.pool
+                            .stream_logs(spec.clone(), primary_tx, child_cancel.clone())
+                            .await
+                    }
+                };
+                let result = if !spec.additional_cluster_ids.is_empty() {
+                    let (res, ()) = tokio::join!(
+                        primary_fut,
+                        self.stream_additional_cluster_logs(&spec, log_tx, child_cancel.clone())
+                    );
+                    res
                 } else {
-                    self.pool.stream_logs(spec, log_tx, child_cancel).await
+                    let res = primary_fut.await;
+                    drop(log_tx);
+                    res
                 };
                 if tokio::time::timeout(Duration::from_secs(2), &mut fwd)
                     .await
@@ -4670,7 +4731,7 @@ impl RealCoreBackend {
                 let settings = cfg.update_settings.clone();
                 let keychain = Arc::clone(&self.keychain);
                 let cancel_bg = cancel.clone();
-                let state = tokio::task::spawn_blocking(move || {
+                let checked = tokio::task::spawn_blocking(move || {
                     let proxy_url = resolve_updater_proxy_url(
                         &cfg,
                         "https://api.github.com",
@@ -4685,8 +4746,16 @@ impl RealCoreBackend {
                         &cancel_bg,
                     )
                 })
-                .await
-                .map_err(|e| AppError::internal(format!("update check task join error: {e}")))??;
+                .await;
+                let state = match checked {
+                    Ok(Ok(state)) => state,
+                    Ok(Err(err)) => clustivo_types::UpdateState::Error {
+                        message: err.message,
+                    },
+                    Err(err) => clustivo_types::UpdateState::Error {
+                        message: format!("update check task join error: {err}"),
+                    },
+                };
                 let snapshot = self.updater.status_snapshot(state.clone());
                 drop(
                     events
@@ -4742,7 +4811,9 @@ impl RealCoreBackend {
                         self.updater
                             .cancel_active_update(&self.config().update_settings)
                     }
-                    Err(err) => return Err(err),
+                    Err(err) => clustivo_types::UpdateState::Error {
+                        message: err.message,
+                    },
                 };
                 let snapshot = self.updater.status_snapshot(state.clone());
                 drop(
@@ -4843,9 +4914,8 @@ impl RealCoreBackend {
                 tokio::task::spawn_blocking(move || save_config_atomic(&paths, &cfg_save))
                     .await
                     .map_err(|e| AppError::internal(format!("save_config task failed: {e}")))??;
-                let snapshot = self
-                    .updater
-                    .status_snapshot(clustivo_types::UpdateState::Idle);
+                let state = self.updater.cancel_active_update(&next_cfg.update_settings);
+                let snapshot = self.updater.status_snapshot(state);
                 self.replace_in_memory_config(next_cfg);
                 drop(
                     events
@@ -4982,6 +5052,26 @@ impl RealCoreBackend {
             }
 
             // --- F-20 & F-23 boxed dispatcher (keeps `execute_inner` stack frame compact on 2 MiB debug threads) ---
+            other @ (CoreCommand::BuildImageInventory { .. }
+            | CoreCommand::CheckOutdatedImagesAndCharts { .. }
+            | CoreCommand::RunComplianceScorecard { .. }
+            | CoreCommand::AnalyzeStrandedCapacity { .. }
+            | CoreCommand::VeleroTriggerBackup { .. }
+            | CoreCommand::FlaggerCanaryAction { .. }
+            | CoreCommand::LoadCustomViews
+            | CoreCommand::SaveCustomViews { .. }
+            | CoreCommand::TailContainerFile { .. }
+            | CoreCommand::DownloadContainerTarArchive { .. }
+            | CoreCommand::UploadContainerFile { .. }
+            | CoreCommand::ExportSlicedGitOpsDirectory { .. }
+            | CoreCommand::ListCustomThemes
+            | CoreCommand::SaveCustomTheme(_)
+            | CoreCommand::InspectAiWorkloads { .. }
+            | CoreCommand::GenerateAutoFixPatch { .. }
+            | CoreCommand::InspectVClusterLineage { .. }
+            | CoreCommand::TestDesktopNotification { .. }) => {
+                self.execute_v020_command(other, events, cancel).await
+            }
             other => self.execute_f20_f23_command(other, events, cancel).await,
         }
     }
@@ -5537,7 +5627,7 @@ impl CoreBackend for RealCoreBackend {
         // 2. Close all local/remote terminals (reaping PTYs and deleting ephemeral kubeconfigs).
         drop(self.terminals.close_all().await);
 
-        // 3. Best-effort delete all active privileged debug pods in parallel (2 s timeout)
+        // 3. Delete all active privileged debug pods in parallel with a per-pod timeout
         //    BEFORE disconnecting ClusterPool sessions so API clients remain usable (`CONC-06`).
         let debug_pods: Vec<DebugPodCleanup> = self
             .debug_pods
@@ -5551,18 +5641,15 @@ impl CoreBackend for RealCoreBackend {
                 let pool = Arc::clone(&self.pool);
                 join_set.spawn(async move {
                     drop(
-                        pool.delete_node_debug_pod(&dp.cluster_id, &dp.namespace, &dp.pod_name)
-                            .await,
+                        tokio::time::timeout(
+                            Duration::from_secs(10),
+                            pool.delete_node_debug_pod(&dp.cluster_id, &dp.namespace, &dp.pod_name),
+                        )
+                        .await,
                     );
                 });
             }
-            drop(
-                tokio::time::timeout(Duration::from_secs(2), async {
-                    while join_set.join_next().await.is_some() {}
-                })
-                .await,
-            );
-            join_set.abort_all();
+            while join_set.join_next().await.is_some() {}
         }
 
         // 4. Shut down all ClusterPool sessions (killing & reaping SSH bastion tunnels).
@@ -6168,6 +6255,7 @@ mod r3_polish_tests {
                 "echo 'To sign in, open https://device.sso.local and enter code ABCD-1234' >&2; exit 0".to_owned(),
             ],
             exec_env: BTreeMap::new(),
+            tls_server_name: None,
         };
         backend.pool.register_contexts(vec![ctx]);
 

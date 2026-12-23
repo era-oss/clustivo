@@ -35,10 +35,10 @@ modules:
       - install -Dm644 LICENSE /app/share/licenses/dev.clustivo.app/LICENSE
     sources:
       - type: archive
-        url: https://github.com/era-oss/clustivo/archive/refs/tags/v0.1.3.tar.gz
+        url: https://github.com/era-oss/clustivo/archive/refs/tags/v0.2.0.tar.gz
         sha256: 0000000000000000000000000000000000000000000000000000000000000000
       - type: archive
-        url: https://github.com/era-oss/clustivo/releases/download/v0.1.3/clustivo-v0.1.3-vendor.tar.xz
+        url: https://github.com/era-oss/clustivo/releases/download/v0.2.0/clustivo-v0.2.0-vendor.tar.xz
         sha256: 0000000000000000000000000000000000000000000000000000000000000000
         dest: vendor
       - type: inline

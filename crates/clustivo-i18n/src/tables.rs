@@ -100,8 +100,9 @@ define_i18n_catalog! {
     NavDaemonSets => ("nav.daemonsets", "DaemonSets", "DaemonSets"),
     NavJobs => ("nav.jobs", "Jobs & CronJobs", "Jobs & CronJobs"),
     NavNetworking => ("nav.networking", "Networking", "Mạng"),
+    NavGatewayApi => ("nav.gateway_api", "Gateway API", "Gateway API"),
     NavServices => ("nav.services", "Services", "Services"),
-    NavIngresses => ("nav.ingresses", "Ingresses & Gateways", "Ingresses & Gateways"),
+    NavIngresses => ("nav.ingresses", "Ingresses", "Ingresses"),
     NavReachability => ("nav.reachability", "Reachability Matrix", "Ma Trận Kết Nối"),
     NavStorage => ("nav.storage", "Storage", "Lưu Trữ"),
     NavConfig => ("nav.config", "Config & Secrets", "Cấu Hình & Secrets"),
@@ -654,6 +655,91 @@ define_i18n_catalog! {
         "update.open_modal_btn",
         "Open Update Details",
         "Mở Chi Tiết Cập Nhật"
+    ),
+    UpdateCurrentVersionLabel => (
+        "update.current_version",
+        "Current version",
+        "Phiên bản hiện tại"
+    ),
+    UpdateLatestVersionLabel => (
+        "update.latest_version",
+        "Latest release",
+        "Bản phát hành mới nhất"
+    ),
+    UpdateNotChecked => (
+        "update.not_checked",
+        "Not checked yet",
+        "Chưa kiểm tra"
+    ),
+    UpdateErrorTitle => (
+        "update.error_title",
+        "Update check failed",
+        "Kiểm tra cập nhật thất bại"
+    ),
+    UpdateRetryBtn => (
+        "update.retry_btn",
+        "Retry",
+        "Thử Lại"
+    ),
+    UpdateAssetLabel => (
+        "update.asset_label",
+        "Download asset",
+        "Gói tải xuống"
+    ),
+    UpdateChecksumLabel => (
+        "update.checksum_label",
+        "SHA-256 / Minisign",
+        "SHA-256 / Minisign"
+    ),
+    UpdateNotPublished => (
+        "update.not_published",
+        "Not published",
+        "Chưa có"
+    ),
+    UpdateVerifiedNote => (
+        "update.verified_note",
+        "Every download is verified with Ed25519 Minisign + SHA-256 before install.",
+        "Mọi gói tải xuống đều được xác minh bằng Ed25519 Minisign + SHA-256 trước khi cài."
+    ),
+    UpdateCheckIntervalLabel => (
+        "update.check_interval_label",
+        "Check every {hours}h",
+        "Kiểm tra mỗi {hours} giờ"
+    ),
+    UpdateUpToDateCheckedAt => (
+        "update.up_to_date_checked_at",
+        "Latest version v{ver} checked {age} ago",
+        "Phiên bản mới nhất v{ver} đã kiểm tra {age} trước"
+    ),
+    UpdateInstallProgressTitle => (
+        "update.install_progress_title",
+        "Update progress",
+        "Tiến trình cập nhật"
+    ),
+    UpdateCancelledToast => (
+        "update.cancelled_toast",
+        "Update cancelled",
+        "Đã hủy cập nhật"
+    ),
+    UpdateDownloadingTitle => (
+        "update.downloading_title",
+        "Downloading Clustivo v{ver}",
+        "Đang tải Clustivo v{ver}"
+    ),
+    UpdateStagedTitle => (
+        "update.staged_title",
+        "Clustivo v{ver} is staged and verified",
+        "Clustivo v{ver} đã được xác minh và chuẩn bị"
+    ),
+    UpdateVerifiedBadge => (
+        "update.verified_badge",
+        "Signed & verified",
+        "Đã ký và xác minh"
+    ),
+    UpdateReleaseNotesEmptyHint => (
+        "update.release_notes_empty_hint",
+        "See the GitHub release page for details.",
+        "Xem trang phát hành GitHub để biết chi tiết."
     ),
 
     // Admission Webhooks & ValidatingAdmissionPolicy Inspector (F-05.8)
@@ -2227,6 +2313,46 @@ define_i18n_catalog! {
         "Conditions",
         "Trạng thái điều kiện"
     ),
+    InspectorConditionsAllHealthy => (
+        "inspector.conditions.all_healthy",
+        "All Healthy",
+        "Bình thường"
+    ),
+    InspectorConditionsActiveIssues => (
+        "inspector.conditions.active_issues",
+        "Active Issues",
+        "Đang xảy ra"
+    ),
+    InspectorConditionsHealthy => (
+        "inspector.conditions.healthy",
+        "Healthy",
+        "Ổn định"
+    ),
+    InspectorConditionsNotOccurring => (
+        "inspector.conditions.not_occurring",
+        "Not Occurring",
+        "Chưa xảy ra"
+    ),
+    InspectorConditionsStateActive => (
+        "inspector.conditions.state_active",
+        "Active",
+        "Đang xảy ra"
+    ),
+    InspectorConditionsStateFalse => (
+        "inspector.conditions.state_false",
+        "Not Met",
+        "Không đạt"
+    ),
+    InspectorConditionsStateUnknown => (
+        "inspector.conditions.state_unknown",
+        "Unknown",
+        "Không rõ"
+    ),
+    InspectorConditionsNoneActive => (
+        "inspector.conditions.none_active",
+        "No active pressure conditions",
+        "Không có cảnh báo áp lực tài nguyên"
+    ),
     InspectorContainers => (
         "inspector.containers",
         "Containers",
@@ -2448,6 +2574,207 @@ define_i18n_catalog! {
         "module.open_overview",
         "Open Cluster Overview",
         "Mở Tổng Quan Cụm"
+    ),
+
+    // v0.2.0 Navigation & Features (F-21.1–F-21.8, F-22.1–F-22.4, UX Phase 2)
+    NavImages => ("nav.images", "Images & Charts", "Images & Charts"),
+    NavCompliance => ("nav.compliance", "Compliance Scorecard", "Điểm tuân thủ"),
+    ImagesTitle => (
+        "images.title",
+        "Container Image & Helm Chart Inventory",
+        "Kho Container Image & Helm Chart"
+    ),
+    ImagesCheckFreshness => (
+        "images.check_freshness",
+        "Check Upstream Freshness",
+        "Kiểm tra phiên bản mới"
+    ),
+    ImagesOfflineNote => (
+        "images.offline_note",
+        "Inventory is 100% offline. Freshness checks only run when you click the button.",
+        "Thống kê chạy 100% offline. Kiểm tra bản mới chỉ chạy khi bạn bấm nút."
+    ),
+    ImagesTagSkew => ("images.tag_skew", "Tag Skew", "Lệch phiên bản tag"),
+    ImagesMutable => ("images.mutable", "Mutable Tag", "Tag thay đổi được"),
+    ComplianceTitle => (
+        "compliance.title",
+        "Hardening Compliance Scorecard",
+        "Bảng điểm Tuân thủ Bảo mật"
+    ),
+    ComplianceExportSarif => (
+        "compliance.export_sarif",
+        "Export SARIF 2.1.0",
+        "Xuất SARIF 2.1.0"
+    ),
+    CompliancePreviewFix => (
+        "compliance.preview_fix",
+        "Preview Fix Diff",
+        "Xem trước bản vá"
+    ),
+    StrandedTitle => (
+        "capacity.stranded_title",
+        "Stranded Capacity & Scheduling Blockers",
+        "Tài nguyên bị kẹt & Vật cản lập lịch"
+    ),
+    AiWorkloadsTitle => (
+        "ai_workloads.title",
+        "AI / LLM Workloads & Idle GPUs",
+        "Workload AI / LLM & GPU nhàn rỗi"
+    ),
+    VClusterLineageTitle => (
+        "vcluster.lineage_title",
+        "vCluster Host ↔ Virtual Lineage",
+        "Liên kết vCluster Host ↔ Virtual"
+    ),
+    SliceExportAction => (
+        "slice.export_action",
+        "Export GitOps Directory",
+        "Xuất thư mục GitOps (Sliced)"
+    ),
+    FilesFollowTail => ("files.follow_tail", "Follow (tail -F)", "Theo dõi (tail -F)"),
+    FilesDownloadTar => ("files.download_tar", "Download .tar", "Tải .tar"),
+    FilesUpload => ("files.upload", "Upload File", "Tải tệp lên"),
+    ViewsWideMode => ("views.wide_mode", "Wide", "Rộng"),
+    ViewsCustomColumns => ("views.custom_columns", "Custom Columns", "Cột tuỳ chỉnh"),
+    ThemesCustomTitle => ("themes.custom_title", "Community Theme Packs", "Gói giao diện cộng đồng"),
+    ThemesVibrancy => ("themes.vibrancy", "Sidebar Vibrancy", "Hiệu ứng mờ Sidebar"),
+    NotifyTitle => (
+        "notify.title",
+        "Background Desktop Notifications",
+        "Thông báo nền hệ điều hành"
+    ),
+    NotifyEnabled => (
+        "notify.enabled",
+        "Enable opt-in desktop alerts",
+        "Bật thông báo cảnh báo desktop"
+    ),
+    NotifyTest => ("notify.test", "Send Test Alert", "Gửi thông báo thử"),
+    SidebarPinnedTitle => ("sidebar.pinned_section", "PINNED", "ĐÃ GHIM"),
+    InspectorOverflowMenu => ("inspector.more_actions", "More", "Thêm"),
+    InspectorTearOut => ("inspector.tear_out", "Pop out window", "Tách cửa sổ riêng"),
+    LogsClearBuffer => ("logs.clear_buffer", "Clear", "Xoá log"),
+    LogsContainerSelect => ("logs.container", "Container", "Container"),
+
+    // Cluster Catalog Redesign
+    CatalogTabClusters => ("catalog.tab_clusters", "Clusters", "Cụm"),
+    CatalogTabProjects => ("catalog.tab_projects", "Projects", "Dự án"),
+    CatalogTabWorkspaces => ("catalog.tab_workspaces", "Workspaces", "Không gian làm việc"),
+    CatalogKpiTotal => ("catalog.kpi_total", "Total", "Tổng"),
+    CatalogKpiConnected => ("catalog.kpi_connected", "Connected", "Đã kết nối"),
+    CatalogKpiAttention => ("catalog.kpi_attention", "Attention", "Cần chú ý"),
+    CatalogKpiProd => ("catalog.kpi_prod", "Prod / Locked", "Prod / Khoá"),
+    CatalogKpiLocal => ("catalog.kpi_local", "Local Dev", "Cục bộ"),
+    CatalogFilterAll => ("catalog.filter_all", "All", "Tất cả"),
+    CatalogFilterPinned => ("catalog.filter_pinned", "Pinned", "Đã ghim"),
+    CatalogViewGrid => ("catalog.view_grid", "Grid", "Lưới"),
+    CatalogViewTable => ("catalog.view_table", "Table", "Bảng"),
+    CatalogSortName => ("catalog.sort_name", "Name", "Tên"),
+    CatalogSortEnv => ("catalog.sort_env", "Env", "Môi trường"),
+    CatalogSortStatus => ("catalog.sort_status", "Status", "Trạng thái"),
+    CatalogSortVersion => ("catalog.sort_version", "Version", "Phiên bản"),
+    CatalogAddKubeconfig => ("catalog.add_kubeconfig", "+ Kubeconfig", "+ Kubeconfig"),
+    CatalogConnectAll => ("catalog.connect_all", "Connect All", "Kết nối tất cả"),
+    CatalogQuickEdit => ("catalog.quick_edit", "Edit", "Sửa"),
+    CatalogSaveMeta => ("catalog.save_meta", "Save", "Lưu"),
+    CatalogCancelEdit => ("catalog.cancel_edit", "Cancel", "Huỷ"),
+    CatalogFieldName => ("catalog.field_name", "Display Name", "Tên hiển thị"),
+    CatalogFieldFolder => ("catalog.field_folder", "Folder", "Thư mục"),
+    CatalogFieldEnv => ("catalog.field_env", "Environment", "Môi trường"),
+    CatalogEmptyTitle => ("catalog.empty_title", "No Matching Clusters", "Không tìm thấy cụm"),
+    CatalogEmptyBody => (
+        "catalog.empty_body",
+        "Adjust your filters or add a kubeconfig path in Settings.",
+        "Thay đổi bộ lọc hoặc thêm đường dẫn kubeconfig trong Cài đặt."
+    ),
+    CatalogUngrouped => ("catalog.ungrouped", "General", "Chung"),
+    CatalogRemoveProject => ("catalog.remove_project", "Remove", "Xoá"),
+    CatalogProjectNamePlaceholder => (
+        "catalog.project_name_placeholder",
+        "Project name (e.g. Payments Platform)",
+        "Tên dự án (vd: Nền tảng Thanh toán)"
+    ),
+    CatalogProjectDescPlaceholder => (
+        "catalog.project_desc_placeholder",
+        "Description (optional)",
+        "Mô tả (tuỳ chọn)"
+    ),
+    CatalogWorkspacesEmpty => (
+        "catalog.workspaces_empty",
+        "No saved multi-cluster workspaces yet. Group clusters in Settings to open them in one click.",
+        "Chưa có không gian làm việc đa cụm. Gom nhóm cụm trong Cài đặt để mở nhanh bằng 1 cú nhấp."
+    ),
+
+    // Inspector Actions Tab Redesign (Pod & Workload clarity)
+    ActionsGroupLogs => ("actions.group_logs", "Observability & Logs", "Theo dõi & Log"),
+    ActionsGroupDebug => ("actions.group_debug", "Interactive Debugging", "Gỡ lỗi tương tác"),
+    ActionsGroupNetwork => ("actions.group_network", "Networking", "Mạng & Kết nối"),
+    ActionsGroupLifecycle => ("actions.group_lifecycle", "Resource & Lifecycle", "Tài nguyên & Vòng đời"),
+    ActionsGroupDanger => ("actions.group_danger", "Danger Zone (SafetyGuard)", "Vùng nguy hiểm (SafetyGuard)"),
+    ActionsLogsDesc => (
+        "actions.logs_desc",
+        "Stream live stdout/stderr from running containers.",
+        "Xem log stdout/stderr trực tiếp từ các container đang chạy."
+    ),
+    ActionsPrevLogsDesc => (
+        "actions.prev_logs_desc",
+        "Inspect logs from the last terminated container instance.",
+        "Xem log của container vừa bị khởi động lại / dừng trước đó."
+    ),
+    ActionsExecDesc => (
+        "actions.exec_desc",
+        "Open an interactive shell (bash / sh / ash) inside the container.",
+        "Mở shell tương tác (bash / sh / ash) bên trong container."
+    ),
+    ActionsAttachDesc => (
+        "actions.attach_desc",
+        "Attach stdin/stdout directly to PID 1 without starting a shell.",
+        "Gắn trực tiếp vào luồng stdin/stdout của PID 1 (không mở shell mới)."
+    ),
+    ActionsDebugDesc => (
+        "actions.debug_desc",
+        "Inject a temporary debug container (ideal for distroless images).",
+        "Chèn container gỡ lỗi tạm thời (hữu ích cho image distroless)."
+    ),
+    ActionsPfDesc => (
+        "actions.pf_desc",
+        "Tunnel a local loopback port to this pod or service.",
+        "Mở tunnel cổng cục bộ (localhost) tới pod hoặc service này."
+    ),
+    ActionsInterceptDesc => (
+        "actions.intercept_desc",
+        "Mirror or intercept live traffic locally via MirrorD / Telepresence.",
+        "Phản chiếu hoặc chặn luồng traffic về máy cục bộ qua MirrorD / Telepresence."
+    ),
+    ActionsResizeDesc => (
+        "actions.resize_desc",
+        "Adjust CPU/Memory requests & limits in place (K8s 1.35).",
+        "Điều chỉnh CPU/Memory requests & limits trực tiếp (K8s 1.35)."
+    ),
+    ActionsEvictDesc => (
+        "actions.evict_desc",
+        "Gracefully evict the pod while respecting PodDisruptionBudgets.",
+        "Di tản pod an toàn, tuân thủ PodDisruptionBudget."
+    ),
+    ActionsDeleteDesc => (
+        "actions.delete_desc",
+        "Request graceful termination respecting terminationGracePeriodSeconds.",
+        "Xoá pod an toàn theo thời gian chờ terminationGracePeriodSeconds."
+    ),
+    ActionsForceDeleteLabel => ("actions.force_delete", "Force Delete", "Xoá cưỡng bức"),
+    ActionsForceDeleteDesc => (
+        "actions.force_delete_desc",
+        "Remove immediately with gracePeriodSeconds=0 (typed confirmation).",
+        "Xoá ngay lập tức với gracePeriodSeconds=0 (yêu cầu gõ tên xác nhận)."
+    ),
+    ActionsForceFinalizeDesc => (
+        "actions.force_finalize_desc",
+        "Strip stuck metadata.finalizers so terminating objects clear (typed confirm).",
+        "Gỡ bỏ metadata.finalizers bị kẹt để giải phóng tài nguyên (yêu cầu xác nhận)."
+    ),
+    ActionsDangerNote => (
+        "actions.danger_note",
+        "Protected by SafetyGuard: blocked in Read-Only mode; Production requires typing the resource name.",
+        "Được bảo vệ bởi SafetyGuard: bị khoá ở chế độ Chỉ-đọc; Production bắt buộc nhập tên tài nguyên."
     ),
 }
 

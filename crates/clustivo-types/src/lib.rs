@@ -27,6 +27,7 @@ pub mod sanitizer;
 pub mod terminal;
 pub mod topology;
 pub mod update;
+pub mod v020;
 
 pub use autoscaling::{
     AutoScalingKpis, AutoScalingOperatorState, AutoScalingOperatorStatus, AutoScalingOverallStatus,
@@ -155,6 +156,15 @@ pub use update::{
     DEFAULT_UPDATE_REPO, InstallOrigin, ReleaseAsset, RollbackState, UpdateChannel,
     UpdateHandoffManifest, UpdateProgress, UpdateReleaseInfo, UpdateSettings, UpdateStage,
     UpdateState, UpdateStatusSnapshot,
+};
+pub use v020::{
+    AiWorkloadRow, AiWorkloadsReport, AutoFixPatchProposal, ComplianceControlResult,
+    ComplianceFramework, ComplianceScorecard, ComplianceSeverity, ContainerTailChunk,
+    CustomColumnFormatHint, CustomGvkViewConfig, CustomThemeSpec, CustomViewColumnDef,
+    DesktopAlertPayload, DesktopNotificationSettings, HelmChartInventoryRow, IdleGpuWasteRow,
+    ImageInventoryReport, ImageInventoryRow, ImageUsageRole, PendingPodFitReport, PinnedGvkRef,
+    ProgressiveDeliveryAction, SchedulingBlockerKind, SlicedExportResult, StrandedCapacityFinding,
+    StrandedCapacityReport, VClusterLineageEntry, VClusterLineageReport,
 };
 
 #[cfg(test)]
@@ -442,7 +452,7 @@ mod tests {
         assert_eq!(ExportFormat::Json.file_extension(), "json");
         assert_eq!(ExportFormat::NeatYaml.file_extension(), "yaml");
 
-        assert_eq!(OperatorKind::ALL.len(), 8);
+        assert_eq!(OperatorKind::ALL.len(), 14);
         for op in OperatorKind::ALL {
             assert!(!op.display_name().is_empty());
             assert!(!op.primary_api_group().is_empty());

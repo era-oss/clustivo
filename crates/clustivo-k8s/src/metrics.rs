@@ -715,6 +715,7 @@ impl ExternalPrometheusClient {
             custom_ca_path: ca_path,
             insecure_skip_tls_verify: Some(config.insecure_skip_tls_verify),
             merge_with_existing_roots: false,
+            tls_server_name: None,
         };
         apply_tls_override_to_kube_config(&mut kube_cfg, &tls_opts)?;
 

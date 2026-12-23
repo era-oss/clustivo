@@ -13,7 +13,9 @@ use clustivo_types::{
     FluxSourceSummary, GitOpsAppSummary, GitOpsTool, HealthLevel, ObjectKey, ResourceCategory,
     ResourceKindRef, ResourceUid,
 };
-use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
+use rune::{
+    Color, El, LineCap, Path, ScrollSpec, Shape, Tx, canvas_with, col, el, row, spacer, text,
+};
 use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, StateColors};
 
 use crate::host::GuiHost;
@@ -124,12 +126,109 @@ fn state_colors(
     }
 }
 
+fn arc_path_range(cx: f32, cy: f32, r: f32, start_frac: f32, end_frac: f32) -> Path {
+    let steps = 40_usize.max(((end_frac - start_frac).abs() * 64.0).ceil() as usize);
+    let a0 = start_frac * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+    let a1 = end_frac * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+    let mut path = Path::new();
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let a = a0 + (a1 - a0) * t;
+        let x = cx + r * a.cos();
+        let y = cy + r * a.sin();
+        if i == 0 {
+            path = path.move_to([x, y]);
+        } else {
+            path = path.line_to([x, y]);
+        }
+    }
+    path
+}
+
+fn flux_stacked_bar(key: &str, segments: Vec<(usize, Color)>, track_color: Color) -> El {
+    let total: usize = segments.iter().map(|(c, _)| *c).sum();
+    let mut bar = row()
+        .key(key.to_owned())
+        .w_full()
+        .min_w(0.0)
+        .h(7.0)
+        .gap(1.0)
+        .radius(3.5)
+        .fill(track_color);
+    if total > 0 {
+        for (count, col) in segments {
+            if count > 0 {
+                bar = bar.child(el().h(7.0).grow(count as f32).radius(2.0).fill(col));
+            }
+        }
+    }
+    bar
+}
+
+fn flux_donut_gauge(
+    key: &str,
+    segments: Vec<(usize, Color)>,
+    center_value: String,
+    center_color: Color,
+    track_color: Color,
+    theme: &ClustivoTheme,
+) -> El {
+    let total: usize = segments.iter().map(|(c, _)| *c).sum();
+    let sub_color = theme.kit.c.text_muted;
+    let size = 72.0_f32;
+    let canvas = canvas_with(move |[w, h], _scale| {
+        let mut shape = Shape::new();
+        let cx = w * 0.5;
+        let cy = h * 0.5;
+        let r = 29.0_f32.min(w.min(h) * 0.42);
+        let sw = 7.0_f32;
+        let track_path = arc_path_range(cx, cy, r, 0.0, 1.0);
+        shape = shape.stroke_path(&track_path, sw, LineCap::Butt, track_color.alpha(0.22));
+        if total > 0 {
+            let mut start_frac = 0.0_f32;
+            for (count, col) in &segments {
+                if *count == 0 {
+                    continue;
+                }
+                let f = *count as f32 / total as f32;
+                let end_frac = (start_frac + f).min(1.0);
+                let p = arc_path_range(cx, cy, r, start_frac, end_frac);
+                shape = shape.stroke_path(&p, sw, LineCap::Butt, *col);
+                start_frac = end_frac;
+            }
+        }
+        shape
+    })
+    .size(size, size)
+    .a11y_hidden();
+
+    el().key(key.to_owned())
+        .role("progressbar")
+        .label("Ready")
+        .size(size, size)
+        .shrink_by(0.0)
+        .child(canvas.absolute(0.0, 0.0))
+        .child(
+            col()
+                .size(size, size)
+                .absolute(0.0, 0.0)
+                .center()
+                .child(
+                    text(center_value)
+                        .font(theme.ty_mono_num)
+                        .color(center_color),
+                )
+                .child(text("Ready").font(theme.ty_overline).color(sub_color)),
+        )
+}
+
 fn domain_kpi_card(
     key: &str,
     title: &str,
     total: usize,
     summary_line: String,
     accent: StateColors,
+    segments: Vec<(usize, Color)>,
     theme: &ClustivoTheme,
 ) -> El {
     let k = &theme.kit;
@@ -137,28 +236,38 @@ fn domain_kpi_card(
         .key(key.to_owned())
         .shrink()
         .grow(1.0)
-        .min_w(140.0)
+        .min_w(150.0)
         .padding(10.0)
-        .gap(4.0)
+        .gap(5.0)
         .radius(6.0)
         .fill(k.c.layer_02)
         .border(1.0, accent.border)
         .child(
-            text(title)
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .truncate()
-                .shrink()
-                .min_w(0.0),
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text(title)
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    text(total.to_string())
+                        .font(theme.ty_kpi)
+                        .color(accent.fg)
+                        .shrink_by(0.0),
+                ),
         )
-        .child(
-            text(total.to_string())
-                .font(theme.ty_page_title)
-                .color(accent.fg)
-                .truncate()
-                .shrink()
-                .min_w(0.0),
-        )
+        .child(flux_stacked_bar(
+            &format!("{key}-bar"),
+            segments,
+            k.c.bg_deep,
+        ))
         .child(
             text(summary_line)
                 .font(k.ty.small)
@@ -423,57 +532,125 @@ fn render_dashboard<S: GuiHost>(
         theme.k8s.neutral
     };
 
-    let kpi_strip = row()
-        .key("flux-domain-kpis")
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .flex_wrap()
-        .shrink()
-        .child(domain_kpi_card(
-            "flux-kpi-sources",
-            "Sources",
-            kpis.sources_total,
-            format!(
-                "{} ready · {} fail · {} susp",
-                kpis.sources_ready, kpis.sources_failed, kpis.sources_suspended
+    let overall_ready = kpis.sources_ready + kpis.kustomizations_ready + kpis.helm_releases_ready;
+    let overall_failed =
+        kpis.sources_failed + kpis.kustomizations_failed + kpis.helm_releases_failed;
+    let overall_suspended =
+        kpis.sources_suspended + kpis.kustomizations_suspended + kpis.helm_releases_suspended;
+    let overall_rec = kpis.kustomizations_reconciling;
+    let overall_total = overall_ready + overall_failed + overall_suspended + overall_rec;
+    let overall_pct = if overall_total > 0 {
+        format!(
+            "{:.0}%",
+            (overall_ready as f64 / overall_total as f64) * 100.0
+        )
+    } else {
+        "—".to_owned()
+    };
+    let overall_accent = if overall_failed > 0 {
+        theme.k8s.failed.fg
+    } else if overall_rec > 0 || overall_suspended > 0 {
+        theme.k8s.pending.fg
+    } else if overall_ready > 0 {
+        theme.k8s.running.fg
+    } else {
+        k.c.text_muted
+    };
+    let overall_segs = vec![
+        (overall_ready, theme.k8s.running.fg),
+        (overall_rec, k.c.info.fg),
+        (overall_suspended, theme.k8s.pending.fg),
+        (overall_failed, theme.k8s.failed.fg),
+    ];
+
+    let kpi_strip = card_shell(theme).key("flux-domain-kpis").gap(10.0).child(
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(12.0)
+            .flex_wrap()
+            .shrink()
+            .center_y()
+            .child(flux_donut_gauge(
+                "flux-overall-donut",
+                overall_segs,
+                overall_pct,
+                overall_accent,
+                k.c.bg_deep,
+                theme,
+            ))
+            .child(
+                row()
+                    .grow(1.0)
+                    .min_w(260.0)
+                    .gap(8.0)
+                    .flex_wrap()
+                    .shrink()
+                    .child(domain_kpi_card(
+                        "flux-kpi-sources",
+                        "Sources",
+                        kpis.sources_total,
+                        format!(
+                            "{} ready · {} fail · {} susp",
+                            kpis.sources_ready, kpis.sources_failed, kpis.sources_suspended
+                        ),
+                        sources_accent,
+                        vec![
+                            (kpis.sources_ready, theme.k8s.running.fg),
+                            (kpis.sources_suspended, theme.k8s.pending.fg),
+                            (kpis.sources_failed, theme.k8s.failed.fg),
+                        ],
+                        theme,
+                    ))
+                    .child(domain_kpi_card(
+                        "flux-kpi-kustomizations",
+                        "Kustomizations",
+                        kpis.kustomizations_total,
+                        format!(
+                            "{} ready · {} rec · {} fail · {} susp",
+                            kpis.kustomizations_ready,
+                            kpis.kustomizations_reconciling,
+                            kpis.kustomizations_failed,
+                            kpis.kustomizations_suspended
+                        ),
+                        kust_accent,
+                        vec![
+                            (kpis.kustomizations_ready, theme.k8s.running.fg),
+                            (kpis.kustomizations_reconciling, k.c.info.fg),
+                            (kpis.kustomizations_suspended, theme.k8s.pending.fg),
+                            (kpis.kustomizations_failed, theme.k8s.failed.fg),
+                        ],
+                        theme,
+                    ))
+                    .child(domain_kpi_card(
+                        "flux-kpi-helm-releases",
+                        "Helm Releases",
+                        kpis.helm_releases_total,
+                        format!(
+                            "{} ready · {} fail · {} susp",
+                            kpis.helm_releases_ready,
+                            kpis.helm_releases_failed,
+                            kpis.helm_releases_suspended
+                        ),
+                        hr_accent,
+                        vec![
+                            (kpis.helm_releases_ready, theme.k8s.running.fg),
+                            (kpis.helm_releases_suspended, theme.k8s.pending.fg),
+                            (kpis.helm_releases_failed, theme.k8s.failed.fg),
+                        ],
+                        theme,
+                    ))
+                    .child(domain_kpi_card(
+                        "flux-kpi-notifications",
+                        "Notifications",
+                        kpis.notifications_total,
+                        "Alerts, Providers & Receivers".to_owned(),
+                        theme.k8s.neutral,
+                        vec![(kpis.notifications_total, k.c.info.fg)],
+                        theme,
+                    )),
             ),
-            sources_accent,
-            theme,
-        ))
-        .child(domain_kpi_card(
-            "flux-kpi-kustomizations",
-            "Kustomizations",
-            kpis.kustomizations_total,
-            format!(
-                "{} ready · {} rec · {} fail · {} susp",
-                kpis.kustomizations_ready,
-                kpis.kustomizations_reconciling,
-                kpis.kustomizations_failed,
-                kpis.kustomizations_suspended
-            ),
-            kust_accent,
-            theme,
-        ))
-        .child(domain_kpi_card(
-            "flux-kpi-helm-releases",
-            "Helm Releases",
-            kpis.helm_releases_total,
-            format!(
-                "{} ready · {} fail · {} susp",
-                kpis.helm_releases_ready, kpis.helm_releases_failed, kpis.helm_releases_suspended
-            ),
-            hr_accent,
-            theme,
-        ))
-        .child(domain_kpi_card(
-            "flux-kpi-notifications",
-            "Notifications",
-            kpis.notifications_total,
-            "Alerts, Providers & Receivers".to_owned(),
-            theme.k8s.neutral,
-            theme,
-        ));
+    );
 
     // Source -> Reconciler Lineage card
     let lineage_card = render_lineage_card(report, ctx);

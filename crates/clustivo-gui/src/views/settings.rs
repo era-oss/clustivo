@@ -1123,11 +1123,455 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .min_w(0.0)
         .gap(12.0)
         .child(appearance_card)
+        .child(render_v020_theme_and_tls_card(ctx))
+        .child(render_v020_custom_gvks_card(ctx))
+        .child(render_v020_notifications_card(ctx))
         .child(daemon_card)
         .child(web_card)
         .child(workspaces_card)
         .child(kubeconfig_card)
         .child(diagnostics_card)
+}
+
+fn render_v020_theme_and_tls_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let dispatch = ctx.dispatch;
+    let active_cid = gui.active_cluster.clone();
+    let current_sni = active_cid
+        .as_ref()
+        .and_then(|c| gui.config.cluster_overrides.get(c))
+        .and_then(|p| p.tls_server_name_override.clone())
+        .unwrap_or_default();
+
+    let mut theme_chips = row().w_full().min_w(0.0).gap(6.0).flex_wrap().shrink();
+    theme_chips = theme_chips.child(
+        Button::new("Built-in")
+            .variant(if gui.config.active_custom_theme_id.is_none() {
+                ButtonVariant::Submit
+            } else {
+                ButtonVariant::Outline
+            })
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::SetActiveCustomThemeId(None));
+            })
+            .build(k),
+    );
+    for pack in &gui.custom_themes {
+        let tid = pack.id.clone();
+        let active = gui.config.active_custom_theme_id.as_deref() == Some(pack.id.as_str());
+        theme_chips = theme_chips.child(
+            Button::new(pack.name.clone())
+                .variant(if active {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetActiveCustomThemeId(Some(tid.clone())));
+                })
+                .build(k),
+        );
+    }
+
+    card_shell(theme)
+        .key("settings-v020-theme-card")
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    text("Theme Packs, Accent & Vibrancy (F-21.8)")
+                        .font(theme.ty_section)
+                        .color(k.c.text_base)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(160.0),
+                )
+                .child(
+                    Button::new("Reload Themes")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::ListCustomThemes);
+                        })
+                        .build(k),
+                ),
+        )
+        .child(theme_chips)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    TextInput::new(&gui.widgets.settings_custom_accent_edit)
+                        .placeholder("#38BDF8")
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.settings_custom_accent_edit)
+                        .build(k)
+                        .w(140.0),
+                )
+                .child(
+                    Button::new("Apply Accent")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            let val = s.gui().widgets.settings_custom_accent_edit.text.clone();
+                            dispatch(s, tx, GuiAction::SetCustomAccentHex(Some(val)));
+                        })
+                        .build(k),
+                )
+                .child(
+                    Button::new("Clear Accent")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            s.gui_mut().widgets.settings_custom_accent_edit.text.clear();
+                            dispatch(s, tx, GuiAction::SetCustomAccentHex(None));
+                        })
+                        .build(k),
+                )
+                .child(
+                    Switch::new(gui.config.sidebar_vibrancy)
+                        .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::ToggleSidebarVibrancy);
+                        })
+                        .build(k),
+                )
+                .child(
+                    text("Sidebar vibrancy (native translucency)")
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .min_w(0.0),
+                ),
+        )
+        .child(h_divider(k.c.border_weak))
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    text(format!(
+                        "Cluster TLS SNI override ({})",
+                        if current_sni.is_empty() {
+                            "default"
+                        } else {
+                            &current_sni
+                        }
+                    ))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .grow(1.0)
+                    .min_w(160.0),
+                )
+                .child(
+                    TextInput::new(&gui.widgets.settings_tls_sni_edit)
+                        .placeholder("kubernetes.default.svc")
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.settings_tls_sni_edit)
+                        .build(k)
+                        .w(180.0),
+                )
+                .child(
+                    Button::new("Set SNI")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            if let Some(cid) = s.gui().active_cluster.clone() {
+                                let val = s.gui().widgets.settings_tls_sni_edit.text.clone();
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::SetClusterTlsSniOverride {
+                                        cluster_id: cid,
+                                        sni: Some(val),
+                                    },
+                                );
+                            }
+                        })
+                        .build(k),
+                ),
+        )
+}
+
+fn render_v020_custom_gvks_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let dispatch = ctx.dispatch;
+    let active_cid = gui.active_cluster.clone();
+    let pinned: Vec<clustivo_types::ResourceKindRef> = active_cid
+        .as_ref()
+        .and_then(|c| gui.config.cluster_overrides.get(c))
+        .map(|p| p.pinned_gvks.clone())
+        .unwrap_or_default();
+
+    let mut chips = row().w_full().min_w(0.0).gap(6.0).flex_wrap().shrink();
+    for gvk in pinned {
+        let key = gvk.canonical_key();
+        let label = format!("{} ×", gvk.kind);
+        let cid_opt = active_cid.clone();
+        chips = chips.child(
+            Button::new(label)
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    if let Some(cid) = cid_opt.clone() {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::RemoveClusterPinnedGvk {
+                                cluster_id: cid,
+                                gvk_key: key.clone(),
+                            },
+                        );
+                    }
+                })
+                .build(k),
+        );
+    }
+
+    card_shell(theme)
+        .key("settings-v020-gvks-card")
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    text(format!(
+                        "Custom GVKs & views.toml ({} view configs)",
+                        gui.custom_views.len()
+                    ))
+                    .font(theme.ty_section)
+                    .color(k.c.text_base)
+                    .wrap()
+                    .grow(1.0)
+                    .min_w(160.0),
+                )
+                .child(
+                    Button::new("Reload views.toml")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::LoadCustomViews);
+                        })
+                        .build(k),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    TextInput::new(&gui.widgets.settings_pinned_gvk_group_edit)
+                        .placeholder("group (e.g. apps)")
+                        .on_edit(|s: &mut S| {
+                            &mut s.gui_mut().widgets.settings_pinned_gvk_group_edit
+                        })
+                        .build(k)
+                        .w(130.0),
+                )
+                .child(
+                    TextInput::new(&gui.widgets.settings_pinned_gvk_version_edit)
+                        .placeholder("v1")
+                        .on_edit(|s: &mut S| {
+                            &mut s.gui_mut().widgets.settings_pinned_gvk_version_edit
+                        })
+                        .build(k)
+                        .w(72.0),
+                )
+                .child(
+                    TextInput::new(&gui.widgets.settings_pinned_gvk_kind_edit)
+                        .placeholder("Kind (e.g. Rollout)")
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.settings_pinned_gvk_kind_edit)
+                        .build(k)
+                        .w(150.0),
+                )
+                .child(
+                    Button::new("Pin GVK")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            if let Some(cid) = s.gui().active_cluster.clone() {
+                                let group = s
+                                    .gui()
+                                    .widgets
+                                    .settings_pinned_gvk_group_edit
+                                    .text
+                                    .trim()
+                                    .to_owned();
+                                let version = s
+                                    .gui()
+                                    .widgets
+                                    .settings_pinned_gvk_version_edit
+                                    .text
+                                    .trim()
+                                    .to_owned();
+                                let kind = s
+                                    .gui()
+                                    .widgets
+                                    .settings_pinned_gvk_kind_edit
+                                    .text
+                                    .trim()
+                                    .to_owned();
+                                if !kind.is_empty() && !version.is_empty() {
+                                    let plural = format!("{}s", kind.to_ascii_lowercase());
+                                    dispatch(
+                                        s,
+                                        tx,
+                                        GuiAction::AddClusterPinnedGvk {
+                                            cluster_id: cid,
+                                            gvk: clustivo_types::ResourceKindRef {
+                                                group,
+                                                version,
+                                                kind,
+                                                plural,
+                                                namespaced: true,
+                                                short_names: Vec::new(),
+                                                category: clustivo_types::ResourceCategory::Custom,
+                                            },
+                                        },
+                                    );
+                                }
+                            }
+                        })
+                        .build(k),
+                ),
+        )
+        .child(chips)
+}
+
+fn render_v020_notifications_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let dispatch = ctx.dispatch;
+    let n = &gui.config.desktop_notifications;
+
+    card_shell(theme)
+        .key("settings-v020-notifications-card")
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    text("Background Desktop Notifications (F-22.4)")
+                        .font(theme.ty_section)
+                        .color(k.c.text_base)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(180.0),
+                )
+                .child(
+                    Button::new("Send Test Alert")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::TestDesktopNotification {
+                                    title: "Clustivo Test Alert".to_owned(),
+                                    body: "Desktop notifications are configured and working."
+                                        .to_owned(),
+                                },
+                            );
+                        })
+                        .build(k),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(12.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            Switch::new(n.enabled)
+                                .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::ToggleDesktopNotificationsEnabled);
+                                })
+                                .build(k),
+                        )
+                        .child(text("Enabled").font(k.ty.small).color(k.c.text_base)),
+                )
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            Switch::new(n.notify_crashloop)
+                                .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::ToggleDesktopNotifyCrashLoop);
+                                })
+                                .build(k),
+                        )
+                        .child(
+                            text("CrashLoopBackOff")
+                                .font(k.ty.small)
+                                .color(k.c.text_muted),
+                        ),
+                )
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            Switch::new(n.notify_node_not_ready)
+                                .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::ToggleDesktopNotifyNodeNotReady);
+                                })
+                                .build(k),
+                        )
+                        .child(text("Node NotReady").font(k.ty.small).color(k.c.text_muted)),
+                )
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            Switch::new(n.notify_firing_alerts)
+                                .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::ToggleDesktopNotifyFiringAlerts);
+                                })
+                                .build(k),
+                        )
+                        .child(text("Firing Alerts").font(k.ty.small).color(k.c.text_muted)),
+                ),
+        )
 }
 
 fn scale_btn<S: GuiHost>(label: &str, scale: f32, ctx: &ViewRenderCtx<'_, S>) -> El {
@@ -3538,6 +3982,193 @@ fn render_updates<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     theme,
                 )),
         );
+
+    // Version comparison tiles (current vs latest) + result/error line.
+    let current_ver = env!("CARGO_PKG_VERSION");
+    let (status_label, latest_text) = match &gui.update_state {
+        UpdateState::Checking => (
+            status_pill(tr(lang, "update.checking"), k.c.info, theme),
+            "…".to_owned(),
+        ),
+        UpdateState::Available(info) => (
+            status_pill(
+                &tr_fmt(lang, "update.available", &[("ver", &info.latest_version)]),
+                k.c.info,
+                theme,
+            ),
+            format!("v{}", info.latest_version),
+        ),
+        UpdateState::UpToDate {
+            current_version, ..
+        } => (
+            status_pill(tr(lang, "update.up_to_date"), theme.k8s.running, theme),
+            format!("v{current_version}"),
+        ),
+        UpdateState::StagedReady { target_version, .. } => (
+            status_pill(tr(lang, "update.stage.completed"), theme.k8s.running, theme),
+            format!("v{target_version}"),
+        ),
+        UpdateState::Unavailable { .. } => (
+            status_pill(tr(lang, "update.unavailable"), theme.k8s.pending, theme),
+            tr(lang, "update.not_checked").to_owned(),
+        ),
+        UpdateState::Error { .. } => (
+            status_pill(tr(lang, "update.error_title"), theme.k8s.failed, theme),
+            tr(lang, "update.not_checked").to_owned(),
+        ),
+        UpdateState::ExternallyManaged { origin, .. } => (
+            status_pill(
+                &tr_fmt(
+                    lang,
+                    "update.external_title",
+                    &[(
+                        "manager",
+                        origin
+                            .manager_name()
+                            .unwrap_or_else(|| tr(lang, "update.package_manager_fallback")),
+                    )],
+                ),
+                theme.k8s.pending,
+                theme,
+            ),
+            "—".to_owned(),
+        ),
+        _ => (
+            status_pill(tr(lang, "update.not_checked"), theme.k8s.neutral, theme),
+            "—".to_owned(),
+        ),
+    };
+    card = card
+        .child(
+            row()
+                .key("settings-update-status-row")
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(status_label)
+                .child(chip_pill(
+                    &format!("{}: v{current_ver}", tr(lang, "update.current_version")),
+                    theme,
+                ))
+                .child(chip_pill(
+                    &format!("{}: {}", tr(lang, "update.latest_version"), latest_text),
+                    theme,
+                )),
+        )
+        .child(
+            text(tr(lang, "update.verified_note"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+
+    if let UpdateState::Error { message } = &gui.update_state {
+        card = card.child(
+            row()
+                .key("settings-update-error-row")
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .padding(8.0)
+                .radius(6.0)
+                .fill(theme.k8s.failed.bg)
+                .border(1.0, theme.k8s.failed.border)
+                .child(
+                    text(message.clone())
+                        .font(k.ty.small)
+                        .color(theme.k8s.failed.fg)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(140.0),
+                )
+                .child(
+                    Button::new(tr(lang, "update.retry_btn"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::CheckForUpdates { force: true });
+                        })
+                        .build(k)
+                        .key("settings-update-retry-btn"),
+                ),
+        );
+    }
+
+    if let UpdateState::Available(info) = &gui.update_state {
+        let size_str = info
+            .asset_size
+            .map(|b| clustivo_i18n::format_bytes(lang, b))
+            .unwrap_or_else(|| "—".to_owned());
+        let mut details = card_shell(theme)
+            .key("settings-update-details-card")
+            .gap(4.0)
+            .child(kv_row(
+                tr(lang, "update.available"),
+                &format!("v{} → v{}", info.current_version, info.latest_version),
+                theme,
+            ))
+            .child(kv_row(
+                tr(lang, "update.asset_label"),
+                &format!("{} ({size_str})", info.asset_name.as_deref().unwrap_or("—")),
+                theme,
+            ))
+            .child(kv_row(
+                tr(lang, "update.checksum_label"),
+                info.sha256_url
+                    .as_deref()
+                    .unwrap_or(tr(lang, "update.not_published")),
+                theme,
+            ));
+        let skip_ver = info.latest_version.clone();
+        let release_url = info.release_url.clone();
+        details = details.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    Button::new(tr(lang, "update.download_btn"))
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::DownloadAndStageUpdate);
+                        })
+                        .build(k)
+                        .key("settings-update-download-btn"),
+                )
+                .child(
+                    Button::new(tr(lang, "update.open_release_btn"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::OpenExternalUrl(release_url.clone()));
+                        })
+                        .build(k),
+                )
+                .child(spacer())
+                .child(
+                    Button::new(tr(lang, "update.skip_version_btn"))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SkipUpdateVersion(skip_ver.clone()));
+                        })
+                        .build(k),
+                ),
+        );
+        card = card.child(details);
+    }
 
     if let Some(warn) = &snap.signing_warning {
         card = card.child(

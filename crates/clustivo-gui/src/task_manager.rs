@@ -961,6 +961,16 @@ fn flush_batch(
                 }
                 continue;
             }
+            if let CoreEvent::Error(ref err) = ev
+                && err.kind == clustivo_types::ErrorKind::Network
+                && err.message.contains("is not connected")
+                && let Some(cid) = extract_disconnected_cluster_id(&err.message)
+                && let Some(cs) = state.gui.clusters.get_mut(&cid)
+                && cs.entry.connection_state == ClusterConnectionState::Connected
+            {
+                cs.entry.connection_state = ClusterConnectionState::Disconnected;
+                changed = true;
+            }
             if state.gui.apply_core_event(ev) {
                 changed = true;
             }
@@ -992,6 +1002,21 @@ fn flush_batch(
         state.gui.active_task_count = state.tasks.active_count();
         changed
     });
+}
+
+/// Extracts a cluster ID from network errors formatted like `"cluster <id> is not connected"`
+/// or `"cluster '<id>' is not connected"` so UI connection state stays synchronized.
+fn extract_disconnected_cluster_id(message: &str) -> Option<ClusterId> {
+    let idx = message.find("is not connected")?;
+    let prefix = message[..idx].trim_end();
+    let raw = prefix
+        .rsplit_once("cluster")
+        .map(|(_, tail)| tail.trim())
+        .unwrap_or_else(|| prefix.split_whitespace().last().unwrap_or(""));
+    let cleaned = raw
+        .trim_matches(|c: char| matches!(c, '\'' | '"' | '`' | ':' | ','))
+        .trim();
+    (!cleaned.is_empty()).then(|| ClusterId::from(cleaned))
 }
 
 #[cfg(test)]
@@ -1866,6 +1891,8 @@ mod concurrency_regression_tests {
                 max_concurrent_streams: 4,
                 include_init_containers: false,
                 watch_rollout: true,
+                additional_namespaces: Vec::new(),
+                additional_cluster_ids: Vec::new(),
             })],
         );
 

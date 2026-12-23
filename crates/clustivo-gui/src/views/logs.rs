@@ -592,7 +592,7 @@ pub fn render_with_mode<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, mode: LogsRender
                 .key("logs-export-file-btn"),
         )
         .child(
-            Button::new(tr(lang, "logs.clear"))
+            Button::new(tr(lang, "logs.clear_buffer"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .disabled(logs.lines.is_empty())
@@ -603,12 +603,122 @@ pub fn render_with_mode<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, mode: LogsRender
                 .key("logs-clear-btn"),
         );
 
-    let toolbar = col()
+    let mut scope_strip_items: Vec<El> = Vec::new();
+    if !logs.available_containers.is_empty() {
+        let mut c_chips = row()
+            .key("logs-container-filter-chips")
+            .gap(4.0)
+            .flex_wrap()
+            .shrink()
+            .min_w(0.0)
+            .center_y()
+            .child(
+                text(format!("{}:", tr(lang, "logs.container")))
+                    .font(theme.ty_overline)
+                    .color(k.c.text_faint),
+            )
+            .child(
+                Button::new(tr(lang, "logs.all_containers"))
+                    .variant(if gui.log_container_filter.is_none() {
+                        ButtonVariant::Submit
+                    } else {
+                        ButtonVariant::Ghost
+                    })
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SetLogContainerFilter(None));
+                    })
+                    .build(k),
+            );
+        for opt in &logs.available_containers {
+            let active = gui.log_container_filter.as_deref() == Some(opt.name.as_str());
+            let label = if opt.is_sidecar {
+                format!("{} [sidecar]", opt.name)
+            } else if opt.is_init {
+                format!("{} [init]", opt.name)
+            } else {
+                opt.name.clone()
+            };
+            let cname = opt.name.clone();
+            c_chips = c_chips.child(
+                Button::new(label)
+                    .variant(if active {
+                        ButtonVariant::Submit
+                    } else {
+                        ButtonVariant::Outline
+                    })
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SetLogContainerFilter(Some(cname.clone())));
+                    })
+                    .build(k),
+            );
+        }
+        scope_strip_items.push(c_chips);
+    }
+
+    if let Some(cs) = gui.active_cluster_state()
+        && cs.namespaces.len() > 1
+    {
+        let mut ns_chips = row()
+            .key("logs-multi-ns-chips")
+            .gap(4.0)
+            .flex_wrap()
+            .shrink()
+            .min_w(0.0)
+            .center_y()
+            .child(text("NS:").font(theme.ty_overline).color(k.c.text_faint));
+        for ns in cs.namespaces.iter().take(12) {
+            let active = gui.log_additional_namespaces.iter().any(|n| n == ns);
+            let ns_clone = ns.clone();
+            ns_chips = ns_chips.child(
+                Button::new(if active {
+                    format!("+ {ns} ●")
+                } else {
+                    ns.clone()
+                })
+                .variant(if active {
+                    ButtonVariant::Outline
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::ToggleLogAdditionalNamespace(ns_clone.clone()),
+                    );
+                })
+                .build(k),
+            );
+        }
+        scope_strip_items.push(ns_chips);
+    }
+
+    let mut toolbar = col()
         .w_full()
         .min_w(0.0)
         .child(row1)
         .child(h_divider(k.c.border_muted))
         .child(row2);
+    if !scope_strip_items.is_empty() {
+        let mut strip = row()
+            .key("logs-toolbar-scope-strip")
+            .w_full()
+            .min_w(0.0)
+            .px(10.0)
+            .py(4.0)
+            .gap(8.0)
+            .flex_wrap()
+            .shrink()
+            .center_y()
+            .fill(k.c.layer_01);
+        for item in scope_strip_items {
+            strip = strip.child(item);
+        }
+        toolbar = toolbar.child(h_divider(k.c.border_muted)).child(strip);
+    }
 
     let cursor_ms = gui.synced_time_cursor_ms;
     let mut lines_col = col().w_full().min_w(0.0).padding(8.0).gap(2.0);
@@ -647,6 +757,12 @@ pub fn render_with_mode<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, mode: LogsRender
             if !matches_sev {
                 continue;
             }
+        }
+        if let Some(ref c_filter) = gui.log_container_filter
+            && !c_filter.is_empty()
+            && line.container_name != *c_filter
+        {
+            continue;
         }
         if let Ok(ref inc) = include_matcher
             && !inc.is_empty()

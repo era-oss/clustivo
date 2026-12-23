@@ -5,6 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0](https://github.com/era-oss/clustivo/releases/tag/v0.2.0) - 2026-12-23
+
+Major desktop expansion delivering `F-21` / `F-22` features, UX Phase 2 upgrades across Cluster Catalog, Cluster Overview, Argo CD / Flux CD Dashboards, Inspector Actions, Logs, and live table workflows, plus Tier-2 KWOK E2E support and live runtime fixes — with zero new external crates.
+
+### Added
+
+- **Container Image & Helm Chart Inventory (`ActiveView::Images`, `F-21.1`)**: 100% offline inventory (mutable tags, missing digests, cross-namespace tag skew, Helm chart correlation) plus opt-in SSRF-hardened online OCI freshness checks.
+- **Compliance Scorecard (`ActiveView::Compliance`, `F-21.2`) & Safe Auto-Fix (`F-22.2`)**: Offline `NSA-CISA`, `CIS K8s API`, and `MITRE ATT&CK` scorecards (12 controls each, OASIS SARIF 2.1.0 export) with diff-gated `"Preview Fix Diff"` strategic-merge patches in both Compliance and Sanitizer.
+- **Stranded Capacity (`F-21.3`), AI/LLM Workloads & Idle GPUs (`F-22.1`), `vCluster` Lineage (`F-22.3`)**: Blocking PDBs, `safe-to-evict: false` / `do-not-disrupt`, local-storage pins, Pending-Pod fit diagnostics, `InferencePool` / `LeaderWorkerSet` / `KubeRay` + idle-GPU waste attribution, and host↔virtual `vCluster` lineage.
+- **Expanded Operators (`OperatorKind` 8 → 14, `F-21.4`, `F-22.1`)**: `Velero`, `Flagger`, `SealedSecrets`, `InferenceExtension`, `LeaderWorkerSet`, `KubeRay`, plus `SafetyGuard`-gated `VeleroTriggerBackup` and `FlaggerCanaryAction`.
+- **Custom Columns & Restricted-RBAC CRDs (`F-21.5`)**: `views.toml` custom JSONPath columns, `Wide` mode toggle, and manual `pinned_gvks`.
+- **Container Files & GitOps Export (`F-21.6`)**: `tail -F`, bounded `.tar` download, `SafetyGuard`-gated upload, and symlink-safe `kubectl-slice` GitOps directory export.
+- **Themes, SNI, Notifications, Multi-Window & Multi-NS Logs (`F-21.8`, `F-22.4`, `F-02.6`, `F-07.1`)**: Community `themes/*.toml`, custom accent swatch, opt-in `SystemMaterial::Sidebar` vibrancy, kubeconfig `tls-server-name` SNI preservation, opt-in OS desktop notifications with quiet hours, secondary OS window tear-out (`rune::open_window`), and multi-namespace/multi-cluster log fan-out.
+- **Cluster Catalog Redesign, GPU Charts & Pod Actions UX**: KPI filter strip, `Clusters | Projects | Workspaces`, `Grid | Table`, folder counts, inline quick-edit, **double-click to open cluster**; GPU Concentric Donut + 5-bar comparison charts on Cluster Overview (`CPU`/`Memory`/`Pods`) and Donut + stacked bars on Argo CD / Flux CD Dashboards; 5-group Pod `Actions` tab; `Logs` container filter, `Clear`, and multi-namespace scope chips.
+- **Tier-2 KWOK E2E (`mise run test:kwok`)**: Pinned `github:kubernetes-sigs/kwok@0.8.0` and `scripts/kwok_smoke.sh` (plus `mise run test:k3d` and live `v0.1.3`/`v0.2.0` smoke test).
+
+### Fixed
+
+- **Daemon IPC `BrokenPipe` Noise**: Downgraded normal client disconnects (`BrokenPipe | ConnectionReset | ConnectionAborted | UnexpectedEof`) in `daemon/server.rs` from `WARN` to `debug!`.
+- **Premature `"cluster is not connected"` Hydration Race**: Always route `needs_hydration` through the `<1ms` warm-daemon `ConnectCluster` fast-path and sync `Disconnected` state on backend `is not connected` errors.
+- **`InspectOperators` Cold Live Fetch**: Hydrate installed operator CRs (`KEDA`, `Karpenter`, `ESO`, `Velero`, `Flagger`, `AI/LLM`) directly when not yet watched.
+- **Pods Status Clarity & Live Updates**: Distinct sky-cyan color for `ContainerCreating`/`PodInitializing`/`Init:` vs amber `Pending`, plus `Live: Newest` toggle on `Pods`/`Deployments` without stealing scroll position.
+- **Security Hardening**: Fixed IPv6/IPv4-mapped SSRF parsing in `is_safe_public_oci_host`, added Secret/ESO redaction defense-in-depth inside `ExportSlicedGitOpsDirectory` and `GenerateAutoFixPatch`, and normalized notification whitespace.
+
 ## [0.1.3](https://github.com/era-oss/clustivo/releases/tag/v0.1.3) - 2026-12-23
 
 Lens 2026 Sprints 2–3 release adding five dedicated cluster-scoped views and dashboards — 100% free, native, zero-agent, and local-first — with automatic per-cluster CRD/GPU detection, strict `SafetyGuard` gating, and zero new external crates.

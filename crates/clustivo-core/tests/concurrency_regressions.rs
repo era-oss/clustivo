@@ -30,14 +30,14 @@ use clustivo_platform::process::command_no_window;
 use clustivo_platform::{KeychainBackend, MockKeychainBackend, StandardPaths, save_config_atomic};
 use clustivo_types::{
     AiActionProposal, AiSessionId, AppConfig, AppError, ClusterConnectionState, ClusterEnvironment,
-    ClusterId, ClusterSnapshot, ClusterUserSettings, CoreCommand, CoreEvent, ErrorKind,
-    InstallOrigin, LogStreamId, LogStreamSpec, LogTarget, McpConfig, ObjectKey, PortForwardId,
-    PortForwardSpec, PortForwardState, PortForwardTarget, RedactedSecret, ResourceKindRef,
-    ResourceRecord, ResourceUid, TerminalSessionId, TerminalSize, TerminalTarget, UpdateProgress,
+    ClusterId, ClusterSnapshot, ClusterUserSettings, CoreCommand, CoreEvent, InstallOrigin,
+    LogStreamId, LogStreamSpec, LogTarget, McpConfig, ObjectKey, PortForwardId, PortForwardSpec,
+    PortForwardState, PortForwardTarget, RedactedSecret, ResourceKindRef, ResourceRecord,
+    ResourceUid, TerminalSessionId, TerminalSize, TerminalTarget, UpdateProgress,
     UpdateReleaseInfo, UpdateSettings, UpdateStage, UpdateState,
 };
 #[cfg(unix)]
-use clustivo_types::{PluginActionDef, PluginScope};
+use clustivo_types::{ErrorKind, PluginActionDef, PluginScope};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -543,6 +543,8 @@ async fn disconnect_cluster_cancels_terminals_logs_port_forwards_and_deletes_deb
                     max_concurrent_streams: 4,
                     include_init_containers: false,
                     watch_rollout: true,
+                    additional_namespaces: Vec::new(),
+                    additional_cluster_ids: Vec::new(),
                 }),
                 log_tx,
                 CancellationToken::new(),
@@ -954,6 +956,8 @@ async fn restart_log_stream_same_id_keeps_new_cancel_token_and_stop_frees_log_en
         max_concurrent_streams: 4,
         include_init_containers: false,
         watch_rollout: true,
+        additional_namespaces: Vec::new(),
+        additional_cluster_ids: Vec::new(),
     };
 
     // Start stream #1

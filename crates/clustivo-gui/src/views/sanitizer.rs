@@ -7,7 +7,7 @@ use std::sync::{Mutex, OnceLock};
 use clustivo_i18n::tr;
 use clustivo_types::SanitizerSeverity;
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Progress, ScrollBar};
+use rune_kit::{Button, ButtonVariant, CodeView, ControlSize, Progress, ScrollBar};
 
 use crate::host::GuiHost;
 use crate::state::{GuiAction, InspectorTab};
@@ -32,6 +32,42 @@ fn read_filter(store: &Mutex<Option<String>>) -> Option<String> {
 fn write_filter(store: &Mutex<Option<String>>, val: Option<String>) {
     if let Ok(mut g) = store.lock() {
         *g = val;
+    }
+}
+
+/// Maps a Sanitizer finding rule ID or message to one of the 6 deterministic `F-22.2`
+/// auto-fix rule IDs defined in `clustivo_analysis::autofix::SUPPORTED_AUTOFIX_RULES`.
+fn match_autofix_rule_id(rule_id: &str, message: &str) -> Option<&'static str> {
+    match rule_id.trim().to_ascii_lowercase().as_str() {
+        "allow-privilege-escalation" | "clv-305" => return Some("allow-privilege-escalation"),
+        "read-only-root-filesystem" | "readonly-root-fs" | "clv-304" => {
+            return Some("read-only-root-filesystem");
+        }
+        "run-as-non-root" | "non-root" | "clv-302" => return Some("run-as-non-root"),
+        "automount-sa-token" | "disable-automount-sa-token" | "clv-307" => {
+            return Some("automount-sa-token");
+        }
+        "image-pull-policy" | "if-not-present" | "clv-105" => return Some("image-pull-policy"),
+        "resource-requests-limits" | "missing-resources" | "clv-102" => {
+            return Some("resource-requests-limits");
+        }
+        _ => {}
+    }
+    let msg = message.to_ascii_lowercase();
+    if msg.contains("allowprivilegeescalation") || msg.contains("privilege escalation") {
+        Some("allow-privilege-escalation")
+    } else if msg.contains("readonlyrootfilesystem") || msg.contains("read-only root") {
+        Some("read-only-root-filesystem")
+    } else if msg.contains("runasnonroot") || msg.contains("run as root") {
+        Some("run-as-non-root")
+    } else if msg.contains("automountserviceaccounttoken") || msg.contains("automount") {
+        Some("automount-sa-token")
+    } else if msg.contains("imagepullpolicy") || msg.contains("pull policy") {
+        Some("image-pull-policy")
+    } else if msg.contains("resource requests") || msg.contains("cpu/memory requests") {
+        Some("resource-requests-limits")
+    } else {
+        None
     }
 }
 
@@ -187,6 +223,75 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             .child(cat_bars),
     );
     content = content.child(gauge_card);
+
+    // Inline auto-fix unified diff preview card (`F-22.2`)
+    if let Some(proposal) = gui
+        .active_cluster_state()
+        .and_then(|c| c.autofix_proposal.as_ref())
+    {
+        let patch_copy = proposal.patch_yaml.clone();
+        content = content.child(
+            card_shell(theme)
+                .key("sanitizer-autofix-preview-card")
+                .gap(6.0)
+                .border(1.0, k.c.info.border)
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .flex_wrap()
+                        .shrink()
+                        .center_y()
+                        .child(status_pill(&proposal.rule_id, k.c.info, theme))
+                        .child(
+                            text(proposal.title.clone())
+                                .font(k.ty.small_medium)
+                                .color(k.c.text_base)
+                                .truncate()
+                                .grow(1.0)
+                                .min_w(120.0),
+                        )
+                        .child(chip_pill(&proposal.target.display_qualified(), theme))
+                        .child(if proposal.requires_restart {
+                            status_pill("Rollout Restart", theme.k8s.pending, theme)
+                        } else {
+                            chip_pill("No Restart", theme)
+                        })
+                        .child(
+                            Button::new("Copy Patch YAML")
+                                .variant(ButtonVariant::Outline)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(
+                                        s,
+                                        tx,
+                                        GuiAction::CopyText {
+                                            label: "Auto-Fix Patch YAML".to_owned(),
+                                            text: patch_copy.clone(),
+                                            sensitive: false,
+                                        },
+                                    );
+                                })
+                                .build(k),
+                        ),
+                )
+                .child(
+                    text(proposal.rationale.clone())
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                )
+                .child(
+                    CodeView::new(&proposal.unified_diff_preview)
+                        .language("diff")
+                        .line_numbers(true)
+                        .build(k),
+                ),
+        );
+    }
 
     // Severity Filter Pills
     let filters = [
@@ -415,6 +520,63 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 SanitizerSeverity::Info => ("INFO", k.c.info),
             };
             let nav_key = finding.target.clone();
+            let autofix_rule = match_autofix_rule_id(&finding.rule_id, &finding.message);
+            let mut finding_header = row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(status_pill(
+                    &format!("{} · {sev_label}", finding.rule_id),
+                    colors,
+                    theme,
+                ))
+                .child(
+                    text(finding.target.display_qualified())
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(120.0),
+                )
+                .child(chip_pill(&finding.category, theme));
+            if let Some(rule_id) = autofix_rule {
+                let fix_target = finding.target.clone();
+                finding_header = finding_header.child(
+                    Button::new(tr(lang, "compliance.preview_fix"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::GenerateAutoFixPatch {
+                                    target: fix_target.clone(),
+                                    rule_id: rule_id.to_owned(),
+                                },
+                            );
+                        })
+                        .build(k),
+                );
+            }
+            finding_header = finding_header.child(
+                Button::new("Inspect")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::OpenInspector {
+                                key: nav_key.clone(),
+                                tab: InspectorTab::Overview,
+                            },
+                        );
+                    })
+                    .build(k),
+            );
             table_card = table_card.child(
                 col()
                     .w_full()
@@ -424,45 +586,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     .radius(6.0)
                     .fill(k.c.bg_base)
                     .border(1.0, colors.border.alpha(0.6))
-                    .child(
-                        row()
-                            .w_full()
-                            .min_w(0.0)
-                            .gap(8.0)
-                            .flex_wrap()
-                            .shrink()
-                            .center_y()
-                            .child(status_pill(
-                                &format!("{} · {sev_label}", finding.rule_id),
-                                colors,
-                                theme,
-                            ))
-                            .child(
-                                text(finding.target.display_qualified())
-                                    .font(theme.ty_mono_num)
-                                    .color(k.c.text_base)
-                                    .truncate()
-                                    .grow(1.0)
-                                    .min_w(120.0),
-                            )
-                            .child(chip_pill(&finding.category, theme))
-                            .child(
-                                Button::new("Inspect")
-                                    .variant(ButtonVariant::Ghost)
-                                    .control_size(ControlSize::Small)
-                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                        dispatch(
-                                            s,
-                                            tx,
-                                            GuiAction::OpenInspector {
-                                                key: nav_key.clone(),
-                                                tab: InspectorTab::Overview,
-                                            },
-                                        );
-                                    })
-                                    .build(k),
-                            ),
-                    )
+                    .child(finding_header)
                     .child(
                         text(finding.message.clone())
                             .font(k.ty.small_medium)

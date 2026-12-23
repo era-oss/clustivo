@@ -393,6 +393,8 @@ async fn real_backend_e2e_watch_inspect_secret_logs_analysis_helm() {
                 max_concurrent_streams: 4,
                 include_init_containers: false,
                 watch_rollout: true,
+                additional_namespaces: Vec::new(),
+                additional_cluster_ids: Vec::new(),
             }),
             tx,
             CancellationToken::new(),

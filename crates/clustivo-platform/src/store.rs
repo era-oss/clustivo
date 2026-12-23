@@ -8,9 +8,9 @@ use std::sync::{Condvar, Mutex};
 use clustivo_types::{
     AppConfig, AppError, AppErrorLogEntry, AppErrorLogFilter, AppErrorLogOrigin,
     AppErrorSessionFilter, AppErrorSeverity, AppErrorSource, AppProject, AppProjectSelector,
-    ChangeTimelineEntry, ChangeTimelineKind, ClusterId, ConfigSnapshotMeta, ErrorKind, HealthLevel,
-    KeymapEntry, PluginActionDef, PolicyPack, PortForwardId, PortForwardSpec, PortForwardTarget,
-    ResourceUid, SavedPromQlSnippet,
+    ChangeTimelineEntry, ChangeTimelineKind, ClusterId, ConfigSnapshotMeta, CustomGvkViewConfig,
+    CustomThemeSpec, ErrorKind, HealthLevel, KeymapEntry, PluginActionDef, PolicyPack,
+    PortForwardId, PortForwardSpec, PortForwardTarget, ResourceUid, SavedPromQlSnippet,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::de::DeserializeOwned;
@@ -1812,6 +1812,208 @@ pub fn save_policies_atomic(paths: &StandardPaths, file: &PoliciesFile) -> Resul
     write_toml_atomic(&paths.policies_toml_path(), file)
 }
 
+/// Root TOML document persisted to `views.toml` (`F-21.5`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewsFile {
+    #[serde(default)]
+    pub views: Vec<CustomGvkViewConfig>,
+}
+
+/// Loads custom JSONPath table column definitions from `paths.views_toml_path()`, defaulting to empty.
+pub fn load_views_or_default(paths: &StandardPaths) -> Result<ViewsFile, AppError> {
+    read_toml_or_default(&paths.views_toml_path())
+}
+
+/// Atomically saves custom JSONPath table column definitions to `paths.views_toml_path()`.
+pub fn save_views_atomic(paths: &StandardPaths, file: &ViewsFile) -> Result<(), AppError> {
+    write_toml_atomic(&paths.views_toml_path(), file)
+}
+
+/// Maximum number of custom community theme TOML packs loaded from `<config_dir>/themes/`.
+pub const MAX_CUSTOM_THEMES: usize = 64;
+
+/// Maximum byte size allowed for a single custom theme TOML file (`64 KiB`).
+pub const MAX_CUSTOM_THEME_FILE_BYTES: u64 = 64 * 1024;
+
+fn is_valid_theme_id_slug(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+fn is_valid_rrggbb_hex(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Validates a [`CustomThemeSpec`] (`F-21.8`): strict slug ID and `#RRGGBB` hex colors.
+pub fn validate_custom_theme(theme: &CustomThemeSpec) -> Result<(), AppError> {
+    if !is_valid_theme_id_slug(&theme.id) {
+        return Err(AppError::validation(format!(
+            "invalid custom theme id `{}`: must match ^[a-z0-9][a-z0-9_-]{{0,63}}$",
+            theme.id
+        )));
+    }
+    let name = theme.name.trim();
+    if name.is_empty() || name.chars().count() > 128 {
+        return Err(AppError::validation(
+            "custom theme name must be 1..=128 characters",
+        ));
+    }
+    for (field, hex) in [
+        ("bg_canvas", theme.bg_canvas.as_str()),
+        ("bg_surface", theme.bg_surface.as_str()),
+        ("bg_elevated", theme.bg_elevated.as_str()),
+        ("border_base", theme.border_base.as_str()),
+        ("text_primary", theme.text_primary.as_str()),
+        ("text_muted", theme.text_muted.as_str()),
+        ("accent_hex", theme.accent_hex.as_str()),
+    ] {
+        if !is_valid_rrggbb_hex(hex) {
+            return Err(AppError::validation(format!(
+                "custom theme `{}` field `{field}` must be `#RRGGBB` hex, got `{hex}`",
+                theme.id
+            )));
+        }
+    }
+    for (field, opt_hex) in [
+        ("ok_hex", theme.ok_hex.as_deref()),
+        ("warn_hex", theme.warn_hex.as_deref()),
+        ("err_hex", theme.err_hex.as_deref()),
+    ] {
+        if let Some(hex) = opt_hex
+            && !is_valid_rrggbb_hex(hex)
+        {
+            return Err(AppError::validation(format!(
+                "custom theme `{}` field `{field}` must be `#RRGGBB` hex, got `{hex}`",
+                theme.id
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Loads validated community theme packs from `<config_dir>/themes/*.toml` (`F-21.8`).
+///
+/// Refuses symlinks (`symlink_metadata`), enforces [`MAX_CUSTOM_THEMES`] and
+/// [`MAX_CUSTOM_THEME_FILE_BYTES`], and skips malformed/invalid files with a warning log.
+pub fn load_custom_themes(paths: &StandardPaths) -> Result<Vec<CustomThemeSpec>, AppError> {
+    let dir = paths.themes_dir();
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(AppError::validation(format!(
+                "refusing to read custom themes from symlink directory `{}`",
+                dir.display()
+            )));
+        }
+        Ok(meta) if !meta.is_dir() => return Ok(Vec::new()),
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(AppError::config(format!(
+                "failed inspecting themes dir `{}`: {err}",
+                dir.display()
+            )));
+        }
+    }
+
+    let entries = fs::read_dir(&dir).map_err(|err| {
+        AppError::config(format!(
+            "failed reading themes dir `{}`: {err}",
+            dir.display()
+        ))
+    })?;
+
+    let mut themes = Vec::new();
+    for entry_res in entries {
+        if themes.len() >= MAX_CUSTOM_THEMES {
+            tracing::warn!(
+                limit = MAX_CUSTOM_THEMES,
+                "custom theme count cap reached; ignoring remaining files"
+            );
+            break;
+        }
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            tracing::warn!(path = %path.display(), "skipping symlink or non-file in themes dir");
+            continue;
+        }
+        if meta.len() > MAX_CUSTOM_THEME_FILE_BYTES {
+            tracing::warn!(
+                path = %path.display(),
+                size = meta.len(),
+                "skipping oversized custom theme file"
+            );
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let parsed: CustomThemeSpec = match toml::from_str(&raw) {
+            Ok(t) => t,
+            Err(err) => {
+                tracing::warn!(path = %path.display(), error = %err, "skipping invalid theme TOML");
+                continue;
+            }
+        };
+        if let Err(err) = validate_custom_theme(&parsed) {
+            tracing::warn!(path = %path.display(), error = %err, "skipping invalid custom theme");
+            continue;
+        }
+        themes.push(parsed);
+    }
+
+    themes.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(themes)
+}
+
+/// Validates and atomically writes a [`CustomThemeSpec`] to `<config_dir>/themes/<id>.toml`.
+/// Refuses symlinks on both the `themes` directory and the target file.
+pub fn save_custom_theme_atomic(
+    paths: &StandardPaths,
+    theme: &CustomThemeSpec,
+) -> Result<std::path::PathBuf, AppError> {
+    validate_custom_theme(theme)?;
+    let dir = paths.themes_dir();
+    if let Ok(meta) = fs::symlink_metadata(&dir)
+        && meta.file_type().is_symlink()
+    {
+        return Err(AppError::validation(format!(
+            "refusing to write custom theme into symlink directory `{}`",
+            dir.display()
+        )));
+    }
+    ensure_private_dir(&dir)?;
+
+    let target = dir.join(format!("{}.toml", theme.id));
+    if let Ok(meta) = fs::symlink_metadata(&target)
+        && meta.file_type().is_symlink()
+    {
+        return Err(AppError::validation(format!(
+            "refusing to overwrite symlink custom theme `{}`",
+            target.display()
+        )));
+    }
+    write_toml_atomic(&target, theme)?;
+    Ok(target)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2612,5 +2814,76 @@ mod tests {
         assert_eq!(effective.get("po").map(String::as_str), Some("pods"));
         assert_eq!(effective.get("dp").map(String::as_str), Some("rollouts"));
         assert_eq!(effective.get("gw").map(String::as_str), Some("gateways"));
+    }
+
+    #[test]
+    fn views_toml_round_trip() {
+        use clustivo_types::{CustomColumnFormatHint, CustomViewColumnDef};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        assert!(load_views_or_default(&paths).unwrap().views.is_empty());
+
+        let file = ViewsFile {
+            views: vec![CustomGvkViewConfig {
+                gvk_key: "apps/v1/Deployment".to_owned(),
+                columns: vec![CustomViewColumnDef {
+                    header: "Strategy".to_owned(),
+                    jsonpath: ".spec.strategy.type".to_owned(),
+                    format_hint: CustomColumnFormatHint::Text,
+                    wide_only: false,
+                }],
+            }],
+        };
+        save_views_atomic(&paths, &file).unwrap();
+        assert_eq!(load_views_or_default(&paths).unwrap(), file);
+    }
+
+    #[test]
+    fn custom_themes_validate_slug_hex_and_refuse_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        assert!(load_custom_themes(&paths).unwrap().is_empty());
+
+        let valid = CustomThemeSpec {
+            id: "solarized-dark".to_owned(),
+            name: "Solarized Dark".to_owned(),
+            is_dark: true,
+            bg_canvas: "#002b36".to_owned(),
+            bg_surface: "#073642".to_owned(),
+            bg_elevated: "#094150".to_owned(),
+            border_base: "#586e75".to_owned(),
+            text_primary: "#eee8d5".to_owned(),
+            text_muted: "#93a1a1".to_owned(),
+            accent_hex: "#268bd2".to_owned(),
+            ok_hex: Some("#859900".to_owned()),
+            warn_hex: Some("#b58900".to_owned()),
+            err_hex: Some("#dc322f".to_owned()),
+        };
+        save_custom_theme_atomic(&paths, &valid).unwrap();
+        let loaded = load_custom_themes(&paths).unwrap();
+        assert_eq!(loaded, vec![valid.clone()]);
+
+        let mut bad_id = valid.clone();
+        bad_id.id = "../escape".to_owned();
+        assert!(validate_custom_theme(&bad_id).is_err());
+
+        let mut bad_hex = valid;
+        bad_hex.accent_hex = "blue".to_owned();
+        assert!(validate_custom_theme(&bad_hex).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = tempfile::tempdir().unwrap();
+            let outside_file = outside.path().join("evil.toml");
+            fs::write(&outside_file, "id = \"evil\"").unwrap();
+            let link = paths.themes_dir().join("evil.toml");
+            symlink(&outside_file, &link).unwrap();
+            // Symlinked theme is skipped on load.
+            let loaded_after = load_custom_themes(&paths).unwrap();
+            assert_eq!(loaded_after.len(), 1);
+            assert_eq!(loaded_after[0].id, "solarized-dark");
+        }
     }
 }

@@ -95,6 +95,12 @@ pub struct LogStreamSpec {
     /// Automatically follow replacement pods during rolling updates (`F-07.1`).
     #[serde(default = "default_true")]
     pub watch_rollout: bool,
+    /// Optional additional namespaces aggregated into the same log stream (`F-07.1`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_namespaces: Vec<String>,
+    /// Optional additional clusters fanned out by `CoreBackend` into the same stream (`F-07.1`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_cluster_ids: Vec<ClusterId>,
 }
 
 /// Lifecycle state for a log stream.

@@ -96,6 +96,8 @@ pub struct ResolvedKubeContext {
     pub exec_command: Option<String>,
     pub exec_args: Vec<String>,
     pub exec_env: BTreeMap<String, String>,
+    /// Preserved kubeconfig `cluster.tls-server-name` override (`F-21.8`).
+    pub tls_server_name: Option<String>,
 }
 
 impl std::fmt::Debug for ResolvedKubeContext {
@@ -112,6 +114,7 @@ impl std::fmt::Debug for ResolvedKubeContext {
             .field("exec_command", &self.exec_command)
             .field("exec_args", &self.exec_args)
             .field("exec_env", &redacted_env)
+            .field("tls_server_name", &self.tls_server_name)
             .finish()
     }
 }
@@ -520,6 +523,11 @@ pub fn parse_kubeconfig_str(
 
         let (detected_auth, exec_command, exec_args, exec_env) = detect_auth_provider(user);
         let server_url = cluster.and_then(|c| c.server.clone()).unwrap_or_default();
+        let tls_server_name = cluster
+            .and_then(|c| c.tls_server_name.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let insecure_skip_tls_verify = cluster
             .and_then(|c| c.insecure_skip_tls_verify)
             .unwrap_or(false);
@@ -555,6 +563,7 @@ pub fn parse_kubeconfig_str(
             exec_command,
             exec_args,
             exec_env,
+            tls_server_name,
         });
     }
     Ok(out)
@@ -1153,6 +1162,12 @@ pub async fn build_kube_config_with_options(
         })?;
 
     validate_client_key_not_encrypted_with_base_dir(&cfg.auth_info, ctx.kubeconfig_path.parent())?;
+    if cfg.tls_server_name.is_none()
+        && let Some(ref sni) = ctx.tls_server_name
+        && !sni.trim().is_empty()
+    {
+        cfg.tls_server_name = Some(sni.trim().to_owned());
+    }
     if let Some(tls) = tls_override {
         apply_tls_override_to_kube_config(&mut cfg, tls)?;
     }
@@ -1345,6 +1360,7 @@ users:
                 "echo 'Error: SSO token has expired, run aws sso login' >&2; exit 1".to_owned(),
             ],
             exec_env: BTreeMap::new(),
+            tls_server_name: None,
         };
 
         let err = probe_exec_plugin(&ctx, Duration::from_secs(5))
@@ -1410,6 +1426,7 @@ printf '{"apiVersion":"client.authentication.k8s.io/v1beta1","kind":"ExecCredent
             exec_command: Some("sh".to_owned()),
             exec_args: vec!["-c".to_owned(), script.to_owned()],
             exec_env: BTreeMap::new(),
+            tls_server_name: None,
         };
 
         let mut progress_events = Vec::new();
@@ -1462,6 +1479,7 @@ sleep 30
             exec_command: Some("sh".to_owned()),
             exec_args: vec!["-c".to_owned(), script.to_owned()],
             exec_env: BTreeMap::new(),
+            tls_server_name: None,
         };
 
         let cancel = CancellationToken::new();
@@ -1557,6 +1575,7 @@ sleep 30
             exec_command: Some("aws".to_owned()),
             exec_args: vec!["eks".to_owned(), "get-token".to_owned()],
             exec_env: env,
+            tls_server_name: None,
         };
         let ctx_dbg = format!("{ctx:?}");
         assert!(!ctx_dbg.contains("wJalrXUtnFEMI"));
@@ -1605,6 +1624,7 @@ sleep 30
                 r#"printf '{"kind":"ExecCredential","status":{"token":"never-leak-me-999"'; echo 'session expired' >&2; exit 1"#.to_owned(),
             ],
             exec_env: BTreeMap::new(),
+            tls_server_name: None,
         };
         let err = probe_exec_plugin(&ctx, Duration::from_secs(5))
             .await
@@ -1640,6 +1660,7 @@ printf '{"apiVersion":"client.authentication.k8s.io/v1beta1","kind":"ExecCredent
             exec_command: Some("sh".to_owned()),
             exec_args: vec!["-c".to_owned(), script.to_owned()],
             exec_env: BTreeMap::new(),
+            tls_server_name: None,
         };
 
         let mut progress_count = 0usize;
@@ -1690,6 +1711,7 @@ sleep 3
             exec_command: Some("sh".to_owned()),
             exec_args: vec!["-c".to_owned(), script.to_owned()],
             exec_env: BTreeMap::new(),
+            tls_server_name: None,
         };
 
         let cancel = CancellationToken::new();
@@ -1858,5 +1880,34 @@ sleep 3
                 "expected canonical symlink target parent dir in watched list: {watched:?}"
             );
         }
+    }
+
+    #[test]
+    fn preserves_tls_server_name_from_kubeconfig_cluster() {
+        let yaml = r#"
+apiVersion: v1
+kind: Config
+current-context: bastion-prod
+clusters:
+  - name: prod-cluster
+    cluster:
+      server: https://127.0.0.1:6443
+      tls-server-name: kubernetes.internal.example
+contexts:
+  - name: bastion-prod
+    context:
+      cluster: prod-cluster
+      user: admin
+users:
+  - name: admin
+    user:
+      token: dummy
+"#;
+        let contexts = parse_kubeconfig_str(yaml, Path::new("/tmp/kc.yaml")).unwrap();
+        assert_eq!(contexts.len(), 1);
+        assert_eq!(
+            contexts[0].tls_server_name.as_deref(),
+            Some("kubernetes.internal.example")
+        );
     }
 }

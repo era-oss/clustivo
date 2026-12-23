@@ -424,6 +424,8 @@ async fn fakekube_streaming_logs_single_and_workload_with_timestamps_and_previou
         max_concurrent_streams: 20,
         include_init_containers: false,
         watch_rollout: true,
+        additional_namespaces: Vec::new(),
+        additional_cluster_ids: Vec::new(),
     };
     pool.stream_logs(spec, tx, CancellationToken::new())
         .await
@@ -456,6 +458,8 @@ async fn fakekube_streaming_logs_single_and_workload_with_timestamps_and_previou
         max_concurrent_streams: 20,
         include_init_containers: false,
         watch_rollout: true,
+        additional_namespaces: Vec::new(),
+        additional_cluster_ids: Vec::new(),
     };
     pool.stream_logs(prev_spec, prev_tx, CancellationToken::new())
         .await

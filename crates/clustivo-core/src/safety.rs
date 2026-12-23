@@ -59,6 +59,9 @@ pub enum MutationAction {
     UpdatePvcVolumeAttributesClass,
     TrafficInterceptLaunch { steal: bool },
     LocalVClusterAction,
+    VeleroTriggerBackup,
+    FlaggerCanaryAction { high_risk: bool },
+    UploadContainerFile,
 }
 
 impl MutationAction {
@@ -93,6 +96,9 @@ impl MutationAction {
             Self::UpdatePvcVolumeAttributesClass => "update_pvc_volume_attributes_class",
             Self::TrafficInterceptLaunch { .. } => "traffic_intercept_launch",
             Self::LocalVClusterAction => "local_vcluster_action",
+            Self::VeleroTriggerBackup => "velero_trigger_backup",
+            Self::FlaggerCanaryAction { .. } => "flagger_canary_action",
+            Self::UploadContainerFile => "upload_container_file",
         }
     }
 
@@ -178,6 +184,15 @@ impl MutationAction {
             {
                 Some(Self::LocalVClusterAction)
             }
+            CoreCommand::VeleroTriggerBackup { .. } => Some(Self::VeleroTriggerBackup),
+            CoreCommand::FlaggerCanaryAction { action, .. } => Some(Self::FlaggerCanaryAction {
+                high_risk: matches!(
+                    action,
+                    clustivo_types::ProgressiveDeliveryAction::PromoteFull
+                        | clustivo_types::ProgressiveDeliveryAction::Abort
+                ),
+            }),
+            CoreCommand::UploadContainerFile { .. } => Some(Self::UploadContainerFile),
             _ => None,
         }
     }
@@ -201,6 +216,8 @@ impl MutationAction {
             | Self::UpdatePvcVolumeAttributesClass
             | Self::LocalVClusterAction
             | Self::ArgoRolloutHighRisk => is_production,
+            Self::FlaggerCanaryAction { high_risk } => is_production && high_risk,
+            Self::VeleroTriggerBackup | Self::UploadContainerFile => false,
             Self::ApplyYaml {
                 force_conflicts: false,
             }
@@ -705,7 +722,8 @@ impl SafetyGuard {
             CoreCommand::ScaleWorkload { key, .. }
             | CoreCommand::RolloutRestart { key }
             | CoreCommand::ArgoRolloutMutate { key, .. }
-            | CoreCommand::ArgoCdTerminateOperation { key } => (Some(key.name.as_str()), None),
+            | CoreCommand::ArgoCdTerminateOperation { key }
+            | CoreCommand::FlaggerCanaryAction { key, .. } => (Some(key.name.as_str()), None),
             _ => (None, None),
         };
 
