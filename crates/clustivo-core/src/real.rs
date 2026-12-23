@@ -4928,12 +4928,10 @@ impl RealCoreBackend {
                 tokio::task::spawn_blocking(move || save_config_atomic(&paths, &cfg_save))
                     .await
                     .map_err(|e| AppError::internal(format!("save_config task failed: {e}")))??;
+                let state = self
+                    .updater
+                    .state_after_skip_change(&next_cfg.update_settings);
                 self.replace_in_memory_config(next_cfg);
-                let state = clustivo_types::UpdateState::UpToDate {
-                    current_version: env!("CARGO_PKG_VERSION").to_owned(),
-                    checked_at_epoch_ms: Some(current_epoch_ms()),
-                    from_cache: true,
-                };
                 let snapshot = self.updater.status_snapshot(state.clone());
                 drop(
                     events
@@ -4949,20 +4947,30 @@ impl RealCoreBackend {
             }
             CoreCommand::SetUpdateSettings { settings } => {
                 let mut next_cfg = self.config();
+                let prev_settings = next_cfg.update_settings.clone();
                 next_cfg.update_settings = settings;
                 let paths = self.paths.clone();
                 let cfg_save = next_cfg.clone();
                 tokio::task::spawn_blocking(move || save_config_atomic(&paths, &cfg_save))
                     .await
                     .map_err(|e| AppError::internal(format!("save_config task failed: {e}")))??;
-                let state = self.updater.cancel_active_update(&next_cfg.update_settings);
-                let snapshot = self.updater.status_snapshot(state);
+                let changed_state = self
+                    .updater
+                    .apply_settings_update(&prev_settings, &next_cfg.update_settings);
                 self.replace_in_memory_config(next_cfg);
-                drop(
-                    events
-                        .send(CoreEvent::UpdateStatusSnapshot(Box::new(snapshot)))
-                        .await,
-                );
+                if let Some(state) = changed_state {
+                    let snapshot = self.updater.status_snapshot(state.clone());
+                    drop(
+                        events
+                            .send(CoreEvent::UpdateStateChanged(Box::new(state)))
+                            .await,
+                    );
+                    drop(
+                        events
+                            .send(CoreEvent::UpdateStatusSnapshot(Box::new(snapshot)))
+                            .await,
+                    );
+                }
                 Ok(())
             }
 

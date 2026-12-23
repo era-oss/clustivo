@@ -5340,6 +5340,7 @@ fn apply_action_local_inner(
             ));
         }
         GuiAction::SetUpdateChannel(channel) => {
+            let changed = gui.config.update_settings.channel != channel;
             gui.config.update_settings.channel = channel;
             gui.bump_revision();
             cmds.push((
@@ -5349,6 +5350,13 @@ fn apply_action_local_inner(
                     settings: gui.config.update_settings.clone(),
                 },
             ));
+            if changed && gui.config.update_settings.auto_check {
+                cmds.push((
+                    TaskSlot::Updater,
+                    SpawnPolicy::AlwaysRun,
+                    CoreCommand::CheckForUpdates { force: false },
+                ));
+            }
         }
         GuiAction::ToggleAutoCheckUpdates => {
             gui.config.update_settings.auto_check = !gui.config.update_settings.auto_check;
@@ -8218,23 +8226,31 @@ fn apply_action_local_inner(
             // T4-42: Copy ExternallyManaged upgrade command directly with localized toast.
             let lang = gui.config.language;
             let cmd_text = match &gui.update_state {
-                clustivo_types::UpdateState::ExternallyManaged { origin, .. } => origin
-                    .guided_upgrade_command()
-                    .unwrap_or_else(|| "brew upgrade clustivo".to_owned()),
-                _ => "brew upgrade clustivo".to_owned(),
+                clustivo_types::UpdateState::ExternallyManaged { origin, .. } => {
+                    origin.guided_upgrade_command()
+                }
+                _ => gui.update_status.install_origin.guided_upgrade_command(),
             };
-            perform_clipboard_copy(
-                gui,
-                tr(lang, "update.copy_command_btn"),
-                &cmd_text,
-                false,
-                os_io,
-            );
-            gui.push_toast(
-                GuiToastLevel::Success,
-                tr(lang, "update.updater_title"),
-                tr(lang, "update.copy_command_toast"),
-            );
+            if let Some(cmd_text) = cmd_text {
+                perform_clipboard_copy(
+                    gui,
+                    tr(lang, "update.copy_command_btn"),
+                    &cmd_text,
+                    false,
+                    os_io,
+                );
+                gui.push_toast(
+                    GuiToastLevel::Success,
+                    tr(lang, "update.updater_title"),
+                    tr(lang, "update.copy_command_toast"),
+                );
+            } else {
+                gui.push_toast(
+                    GuiToastLevel::Info,
+                    tr(lang, "update.updater_title"),
+                    tr(lang, "update.external_hint"),
+                );
+            }
             gui.bump_revision();
         }
         GuiAction::ToggleNamespaceInMultiScope(ns) => {

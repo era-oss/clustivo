@@ -203,9 +203,12 @@ where
             }
             // 7. Snap
             if snap_active || norm.starts_with("/snap/") {
-                return InstallOrigin::LinuxSnap {
-                    package: "clustivo".to_owned(),
-                };
+                let pkg = std::env::var("SNAP_NAME")
+                    .ok()
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| is_valid_linux_pkg_name(v))
+                    .unwrap_or_else(|| "clustivo".to_owned());
+                return InstallOrigin::LinuxSnap { package: pkg };
             }
             // 8. Nix store
             if norm.starts_with("/nix/store/") {
@@ -217,9 +220,9 @@ where
                     .unwrap_or_else(|| "clustivo".to_owned());
                 return InstallOrigin::LinuxNix { package: pkg };
             }
-            // 9. Linux AppImage (must be absolute path!)
+            // 9. Linux AppImage (must be absolute, clean path with no traversal or control chars!)
             if let Some(raw) = appimage_env.map(str::trim).filter(|v| !v.is_empty())
-                && raw.starts_with('/')
+                && is_safe_absolute_appimage_path(raw)
             {
                 return InstallOrigin::LinuxAppImage {
                     appimage_path: raw.to_owned(),
@@ -305,6 +308,13 @@ fn is_valid_formula_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@' | b'+'))
+}
+
+fn is_safe_absolute_appimage_path(raw: &str) -> bool {
+    raw.starts_with('/')
+        && !raw.chars().any(char::is_control)
+        && !raw.contains('\\')
+        && !raw.split('/').any(|seg| seg == "..")
 }
 
 fn is_valid_linux_pkg_name(name: &str) -> bool {
@@ -426,6 +436,10 @@ pub fn is_windows_program_files_path(exe: &Path) -> bool {
     } else {
         trimmed
     };
+    // Exclude Microsoft Store / MSIX sandboxed WindowsApps directories (read-only Store-managed).
+    if after_drive.starts_with("/program files/windowsapps/") {
+        return false;
+    }
     if after_drive.starts_with("/program files/")
         || after_drive.starts_with("/program files (x86)/")
     {
@@ -526,8 +540,24 @@ pub fn is_windows_per_user_msi_path(exe: &Path) -> bool {
 pub fn detect_cargo_install(exe: &Path) -> Option<String> {
     let norm = exe.to_string_lossy().replace('\\', "/");
     let lower = norm.to_ascii_lowercase();
-    let idx = lower.find("/.cargo/bin/")?;
-    let cargo_home = PathBuf::from(&norm[..idx + "/.cargo".len()]);
+    let cargo_home = if let Some(idx) = lower.find("/.cargo/bin/") {
+        PathBuf::from(&norm[..idx + "/.cargo".len()])
+    } else {
+        let env_home = std::env::var_os("CARGO_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)?;
+        let home_norm = env_home
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        let bin_prefix = format!("{home_norm}/bin/");
+        if !home_norm.is_empty() && lower.starts_with(&bin_prefix) {
+            env_home
+        } else {
+            return None;
+        }
+    };
     let bin_name = exe.file_name().map(|n| {
         n.to_string_lossy()
             .trim_end_matches(".exe")
@@ -970,6 +1000,24 @@ mod tests {
             ),
             InstallOrigin::StandaloneBinary { .. }
         ));
+        // AppImage env with `..` traversal or control chars must be rejected fail-safe
+        assert!(matches!(
+            detect_install_origin_with_probes(
+                Path::new("/home/dev/.local/bin/clustivo"),
+                &linux,
+                Some("/home/dev/../../etc/evil.AppImage"),
+                None,
+                false,
+                |_| None,
+                |_| false,
+                |_| None,
+            ),
+            InstallOrigin::StandaloneBinary { .. }
+        ));
+        // Microsoft Store WindowsApps path must NOT be misclassified as WindowsInstaller MSI
+        assert!(!is_windows_program_files_path(Path::new(
+            r"C:\Program Files\WindowsApps\Clustivo_0.2.0\clustivo.exe"
+        )));
 
         // 10. Windows Scoop
         assert_eq!(

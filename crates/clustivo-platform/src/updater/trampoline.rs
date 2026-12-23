@@ -170,7 +170,9 @@ pub fn stage_and_verify_update(
 
     let now_ms = now_epoch_ms();
     let backup_binary = if req.already_swapped {
-        default_backup_path(&req.target_binary).map(|p| p.to_string_lossy().into_owned())
+        default_backup_path(&req.target_binary)
+            .filter(|p| std::fs::symlink_metadata(p).is_ok())
+            .map(|p| p.to_string_lossy().into_owned())
     } else {
         None
     };
@@ -539,17 +541,39 @@ pub fn run_staged_update_trampoline_with_options(
             // Release the OS child handle before rolling back the executable or `.app` directory
             // (prevents Windows handle-retention conflicts during directory/binary rename).
             drop(child);
+            let mut rollback_err: Option<AppError> = None;
             if let Some(ref bkp_str) = manifest.backup_binary {
                 let bkp = Path::new(bkp_str);
                 if let Some(ref bundle_str) = manifest.macos_app_bundle
                     && std::fs::symlink_metadata(bkp)
                         .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
                 {
-                    rollback_app_bundle_directory(bkp, Path::new(bundle_str))?;
+                    let bundle_path = Path::new(bundle_str);
+                    if let Err(err) = rollback_app_bundle_directory(bkp, bundle_path) {
+                        #[cfg(target_os = "macos")]
+                        let fallback_res = if err.kind == ErrorKind::Forbidden {
+                            rollback_app_bundle_privileged(bkp, bundle_path)
+                        } else {
+                            Err(err)
+                        };
+                        #[cfg(not(target_os = "macos"))]
+                        let fallback_res: Result<(), AppError> = Err(err);
+                        if let Err(final_err) = fallback_res {
+                            rollback_err = Some(final_err);
+                        }
+                    }
                 } else if bkp.exists() {
                     let target = Path::new(&manifest.target_binary);
-                    rollback_binary_from_backup(bkp, target)?;
+                    if let Err(err) = rollback_binary_from_backup(bkp, target) {
+                        rollback_err = Some(err);
+                    }
                 }
+            }
+            if let Some(rb_err) = rollback_err {
+                manifest.updated_at_ms = now_epoch_ms();
+                manifest.failure_reason = Some(format!("{reason}; rollback failed: {rb_err}"));
+                drop(write_handoff_manifest_atomic(manifest_path, &manifest));
+                return Err(rb_err);
             }
             manifest.state = RollbackState::RolledBack;
             manifest.updated_at_ms = now_epoch_ms();
@@ -1001,16 +1025,35 @@ pub fn cleanup_stale_update_artifacts(paths: &StandardPaths, current_exe: Option
         {
             removed += 1;
         }
+        // Also prune leftover `.clustivo.failed-*` displaced binaries from prior crash rollbacks.
+        if let Some(parent) = exe.parent() {
+            let failed_prefix = format!(".{exe_name}.failed-");
+            if let Ok(entries) = std::fs::read_dir(parent) {
+                for entry in entries.flatten() {
+                    let fname = entry.file_name().to_string_lossy().into_owned();
+                    if fname.starts_with(&failed_prefix)
+                        && let Ok(meta) = std::fs::symlink_metadata(entry.path())
+                        && meta.file_type().is_file()
+                        && std::fs::remove_file(entry.path()).is_ok()
+                    {
+                        removed += 1;
+                    }
+                }
+            }
+        }
         if let Some(bundle) = enclosing_app_bundle(exe)
             && let Some(parent) = bundle.parent()
             && let Some(bname) = bundle.file_name().and_then(|n| n.to_str())
         {
             let old_prefix = format!(".{bname}.old-");
             let stage_prefix = format!(".{bname}.update-");
+            let failed_prefix = format!(".{bname}.failed-");
             if let Ok(entries) = std::fs::read_dir(parent) {
                 for entry in entries.flatten() {
                     let fname = entry.file_name().to_string_lossy().into_owned();
-                    if (fname.starts_with(&old_prefix) || fname.starts_with(&stage_prefix))
+                    if (fname.starts_with(&old_prefix)
+                        || fname.starts_with(&stage_prefix)
+                        || fname.starts_with(&failed_prefix))
                         && let Ok(meta) = entry.metadata()
                         && meta.is_dir()
                         && is_older_than(&meta, STALE_BUNDLE_BACKUP_MAX_AGE, now)
@@ -1406,6 +1449,52 @@ fn swap_app_bundle_privileged(new_app: &Path, bundle: &Path) -> Result<Option<Pa
         )));
     }
     Ok(Some(backup))
+}
+
+#[cfg(target_os = "macos")]
+fn rollback_app_bundle_privileged(
+    backup_bundle: &Path,
+    target_bundle: &Path,
+) -> Result<(), AppError> {
+    let parent = target_bundle
+        .parent()
+        .ok_or_else(|| AppError::validation("target bundle has no parent directory"))?;
+    let name = target_bundle
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| AppError::validation("target bundle has no file name"))?;
+    let failed = parent.join(format!(
+        ".{name}.failed-{}-{:x}",
+        std::process::id(),
+        now_epoch_ms()
+    ));
+    let script = [
+        "on run argv",
+        "set bkpApp to quoted form of (item 1 of argv)",
+        "set dstApp to quoted form of (item 2 of argv)",
+        "set failedApp to quoted form of (item 3 of argv)",
+        "do shell script \"if [ -e \" & dstApp & \" ]; then /bin/mv -- \" & dstApp & \" \" & failedApp & \" || exit 1; fi; if /bin/mv -- \" & bkpApp & \" \" & dstApp & \"; then /bin/rm -rf -- \" & failedApp & \"; else if [ -e \" & failedApp & \" ]; then /bin/mv -- \" & failedApp & \" \" & dstApp & \"; fi; exit 1; fi\" with prompt \"Clustivo needs administrator access to roll back a failed update.\" with administrator privileges",
+        "end run",
+    ];
+    let mut cmd = std_command_no_window("/usr/bin/osascript");
+    for line in script {
+        cmd.arg("-e").arg(line);
+    }
+    cmd.arg("--")
+        .arg(backup_bundle)
+        .arg(target_bundle)
+        .arg(&failed);
+    let out = cmd
+        .output()
+        .map_err(|e| AppError::internal(format!("failed launching osascript rollback: {e}")))?;
+    if !out.status.success() {
+        return Err(AppError::forbidden(format!(
+            "administrator authorization for rolling back `{}` failed: {}",
+            target_bundle.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -2242,5 +2331,28 @@ fn main() {{
         )
         .unwrap();
         assert!(matches!(verdict2, WatchdogVerdict::Healthy));
+    }
+
+    #[test]
+    fn cleanup_stale_update_artifacts_prunes_old_and_failed_backups() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let exe = bin_dir.join("clustivo");
+        let old = bin_dir.join("clustivo.old");
+        let failed = bin_dir.join(".clustivo.failed-999-abc");
+        let keep = bin_dir.join("other-tool");
+        std::fs::write(&exe, b"v2").unwrap();
+        std::fs::write(&old, b"v1").unwrap();
+        std::fs::write(&failed, b"bad-v2").unwrap();
+        std::fs::write(&keep, b"untouched").unwrap();
+
+        let removed = cleanup_stale_update_artifacts(&paths, Some(&exe));
+        assert_eq!(removed, 2);
+        assert!(exe.exists());
+        assert!(keep.exists());
+        assert!(!old.exists());
+        assert!(!failed.exists());
     }
 }

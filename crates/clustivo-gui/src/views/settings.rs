@@ -4016,7 +4016,7 @@ fn render_updates<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             status_pill(tr(lang, "update.error_title"), theme.k8s.failed, theme),
             tr(lang, "update.not_checked").to_owned(),
         ),
-        UpdateState::ExternallyManaged { origin, .. } => (
+        UpdateState::ExternallyManaged { origin, release } => (
             status_pill(
                 &tr_fmt(
                     lang,
@@ -4031,7 +4031,10 @@ fn render_updates<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 theme.k8s.pending,
                 theme,
             ),
-            "—".to_owned(),
+            release
+                .as_ref()
+                .map(|r| format!("v{}", r.latest_version))
+                .unwrap_or_else(|| "—".to_owned()),
         ),
         _ => (
             status_pill(tr(lang, "update.not_checked"), theme.k8s.neutral, theme),
@@ -4098,6 +4101,58 @@ fn render_updates<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         })
                         .build(k)
                         .key("settings-update-retry-btn"),
+                ),
+        );
+    }
+
+    if let UpdateState::ExternallyManaged { origin, release } = &gui.update_state
+        && let Some(cmd_text) = origin.guided_upgrade_command()
+    {
+        let release_url = release
+            .as_ref()
+            .map(|r| r.release_url.clone())
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| "https://github.com/era-oss/clustivo/releases".to_owned());
+        card = card.child(
+            row()
+                .key("settings-update-external-cmd-row")
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .padding(8.0)
+                .radius(6.0)
+                .fill(k.c.bg_deep)
+                .border(1.0, k.c.border_weak)
+                .child(
+                    text(cmd_text)
+                        .font(theme.ty_mono_code)
+                        .color(k.c.text_accent)
+                        .selectable(true)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(140.0),
+                )
+                .child(
+                    Button::new(tr(lang, "update.copy_command_btn"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::CopyExternalUpgradeCommand);
+                        })
+                        .build(k)
+                        .key("settings-update-copy-cmd-btn"),
+                )
+                .child(
+                    Button::new(tr(lang, "update.open_release_btn"))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::OpenExternalUrl(release_url.clone()));
+                        })
+                        .build(k),
                 ),
         );
     }
