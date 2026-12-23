@@ -615,8 +615,13 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         )
                         .child(
                             text(format!(
-                                "trace:{short_tid} · {} spans · {}",
+                                "trace:{short_tid} · {} {} · {}",
                                 tr_item.span_count,
+                                if tr_item.span_count == 1 {
+                                    "span"
+                                } else {
+                                    "spans"
+                                },
                                 tr_item.services.join(" → ")
                             ))
                             .font(theme.ty_mono_num)

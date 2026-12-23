@@ -575,6 +575,21 @@ pub fn syntax_hint_for_input(raw: &str, is_k9s_mode: bool) -> Option<&'static st
         "find" => Some("Syntax: :find <cross-cluster search query>"),
         "ns" | "namespace" | "namespaces" => Some("Syntax: :ns [<namespace> | -A | all | -]"),
         "ctx" | "context" => Some("Syntax: :ctx [<cluster-name> | -]"),
+        "crossplane" | "xplane" | "xp" => Some(
+            "Syntax: :crossplane  (Claim -> XR -> Composition -> Pipeline -> Managed Resource DAG)",
+        ),
+        "what-if" | "whatif" | "preflight" => {
+            Some("Syntax: :what-if  (Pre-flight 6-dimension mutation impact simulator)")
+        }
+        "traces" | "otlp" | "trace" => {
+            Some("Syntax: :traces  (Opt-in local loopback OTLP gRPC/HTTP receiver & waterfall)")
+        }
+        "dns-probe" | "dns_probe" | "dnsprobe" | "dns" => {
+            Some("Syntax: :dns-probe  (Read-only CoreDNS, Service/Endpoints/NetPol & ndots audit)")
+        }
+        "auth-health" | "auth_health" | "authhealth" => Some(
+            "Syntax: :auth-health  (Offline kubeconfig X.509 cert expiry, exec PATH & TLS hygiene)",
+        ),
         _ => None,
     }
 }

@@ -1472,6 +1472,100 @@ impl CoreBackend for MockCoreBackend {
         let current_cfg = self.config();
         SafetyGuard::check_command_with_break_glass(&cmd, &current_cfg, &self.break_glass, now_ms)?;
 
+        // Keep `execute` stack frame compact on debug threads by boxing each sub-dispatcher.
+        match cmd {
+            other @ (CoreCommand::InspectAutoScaling { .. }
+            | CoreCommand::PauseKedaScaledObject { .. }
+            | CoreCommand::InspectDeviceResources { .. }
+            | CoreCommand::InspectArgoCd { .. }
+            | CoreCommand::ArgoRolloutMutate { .. }
+            | CoreCommand::ArgoCdHardRefresh { .. }
+            | CoreCommand::ArgoCdTerminateOperation { .. }
+            | CoreCommand::InspectFluxCd { .. }
+            | CoreCommand::FluxForceSync { .. }
+            | CoreCommand::FluxPullSource { .. }
+            | CoreCommand::LoadFavorites
+            | CoreCommand::ToggleFavorite(_)
+            | CoreCommand::InspectExternalSecrets { .. }
+            | CoreCommand::ExternalSecretForceRefresh { .. }) => {
+                self.execute_lens_2026_command(other, events).await
+            }
+            other @ (CoreCommand::BuildImageInventory { .. }
+            | CoreCommand::CheckOutdatedImagesAndCharts { .. }
+            | CoreCommand::RunComplianceScorecard { .. }
+            | CoreCommand::AnalyzeStrandedCapacity { .. }
+            | CoreCommand::VeleroTriggerBackup { .. }
+            | CoreCommand::FlaggerCanaryAction { .. }
+            | CoreCommand::LoadCustomViews
+            | CoreCommand::SaveCustomViews { .. }
+            | CoreCommand::TailContainerFile { .. }
+            | CoreCommand::DownloadContainerTarArchive { .. }
+            | CoreCommand::UploadContainerFile { .. }
+            | CoreCommand::ExportSlicedGitOpsDirectory { .. }
+            | CoreCommand::ListCustomThemes
+            | CoreCommand::SaveCustomTheme(_)
+            | CoreCommand::InspectAiWorkloads { .. }
+            | CoreCommand::GenerateAutoFixPatch { .. }
+            | CoreCommand::InspectVClusterLineage { .. }
+            | CoreCommand::TestDesktopNotification { .. }) => {
+                self.execute_v020_command(other, events).await
+            }
+            other @ (CoreCommand::InspectCrossplane { .. }
+            | CoreCommand::CrossplaneMutateAnnotation { .. }
+            | CoreCommand::RunWhatIfSimulation(_)) => {
+                self.execute_xplane_whatif_command(other, events).await
+            }
+            other @ (CoreCommand::StartOtlpReceiver { .. }
+            | CoreCommand::StopOtlpReceiver
+            | CoreCommand::ClearOtlpTraces
+            | CoreCommand::GetOtlpTracesReport
+            | CoreCommand::ExportOtlpTracesJson { .. }
+            | CoreCommand::RunDnsProbeStatic { .. }
+            | CoreCommand::RunDnsProbeActive(_)
+            | CoreCommand::InspectAuthHealth { .. }) => {
+                self.execute_obs_net_command(other, events).await
+            }
+            CoreCommand::ApproveAiAction {
+                proposal_id,
+                confirmation_name,
+            } => {
+                Box::pin(self.mock_approve_ai_action(
+                    proposal_id,
+                    confirmation_name,
+                    &events,
+                    cancel,
+                ))
+                .await
+            }
+            other => Box::pin(self.execute_mock_part1(other, events, cancel)).await,
+        }
+    }
+
+    fn profile(&self) -> PlatformProfile {
+        self.profile.clone()
+    }
+
+    fn config(&self) -> AppConfig {
+        self.config
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    fn paths(&self) -> StandardPaths {
+        self.paths.clone()
+    }
+}
+
+impl MockCoreBackend {
+    #[inline(never)]
+    async fn execute_mock_part1(
+        &self,
+        cmd: CoreCommand,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), AppError> {
+        let now_ms = current_epoch_ms();
         match cmd {
             CoreCommand::ReloadKubeconfigs => {
                 drop(
@@ -2682,7 +2776,18 @@ impl CoreBackend for MockCoreBackend {
                 );
                 Ok(())
             }
+            other => Box::pin(self.execute_mock_part2(other, events, cancel)).await,
+        }
+    }
 
+    #[inline(never)]
+    async fn execute_mock_part2(
+        &self,
+        cmd: CoreCommand,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), AppError> {
+        match cmd {
             // --- Round 1 Extended Resources, Mutations & Node Operations ---
             CoreCommand::SweepAllResources { filter } => {
                 self.mock_sweep_all_resources(filter, &events).await
@@ -3194,13 +3299,6 @@ impl CoreBackend for MockCoreBackend {
                 )
                 .await
             }
-            CoreCommand::ApproveAiAction {
-                proposal_id,
-                confirmation_name,
-            } => {
-                self.mock_approve_ai_action(proposal_id, confirmation_name, &events, cancel)
-                    .await
-            }
             CoreCommand::DenyAiAction { proposal_id } => {
                 self.mock_deny_ai_action(proposal_id, &events).await
             }
@@ -3210,7 +3308,19 @@ impl CoreBackend for MockCoreBackend {
             CoreCommand::GetEphemeralAuthToken { service } => {
                 self.mock_get_ephemeral_auth_token(service, &events).await
             }
+            other => Box::pin(self.execute_mock_part3(other, events, cancel)).await,
+        }
+    }
 
+    #[inline(never)]
+    async fn execute_mock_part3(
+        &self,
+        cmd: CoreCommand,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), AppError> {
+        let now_ms = current_epoch_ms();
+        match cmd {
             // --- Auto-Updater (F-17 Mock Flow) ---
             CoreCommand::CheckForUpdates { force } => {
                 drop(
@@ -3912,16 +4022,6 @@ impl CoreBackend for MockCoreBackend {
             CoreCommand::StopFalcoWebhookReceiver => {
                 self.mock_stop_falco_webhook_receiver(&events).await
             }
-            other @ (CoreCommand::StartOtlpReceiver { .. }
-            | CoreCommand::StopOtlpReceiver
-            | CoreCommand::ClearOtlpTraces
-            | CoreCommand::GetOtlpTracesReport
-            | CoreCommand::ExportOtlpTracesJson { .. }
-            | CoreCommand::RunDnsProbeStatic { .. }
-            | CoreCommand::RunDnsProbeActive(_)
-            | CoreCommand::InspectAuthHealth { .. }) => {
-                self.execute_obs_net_command(other, events).await
-            }
             CoreCommand::InspectFederation {
                 cluster_id,
                 namespace,
@@ -3949,64 +4049,10 @@ impl CoreBackend for MockCoreBackend {
                 self.mock_dispatch_wasm_extension_readonly(req, &events)
                     .await
             }
-            // --- Lens 2026 Sprints 2-3 (boxed to keep `execute` stack frame compact on debug threads) ---
-            other @ (CoreCommand::InspectAutoScaling { .. }
-            | CoreCommand::PauseKedaScaledObject { .. }
-            | CoreCommand::InspectDeviceResources { .. }
-            | CoreCommand::InspectArgoCd { .. }
-            | CoreCommand::ArgoRolloutMutate { .. }
-            | CoreCommand::ArgoCdHardRefresh { .. }
-            | CoreCommand::ArgoCdTerminateOperation { .. }
-            | CoreCommand::InspectFluxCd { .. }
-            | CoreCommand::FluxForceSync { .. }
-            | CoreCommand::FluxPullSource { .. }
-            | CoreCommand::LoadFavorites
-            | CoreCommand::ToggleFavorite(_)
-            | CoreCommand::InspectExternalSecrets { .. }
-            | CoreCommand::ExternalSecretForceRefresh { .. }) => {
-                self.execute_lens_2026_command(other, events).await
-            }
-            other @ (CoreCommand::BuildImageInventory { .. }
-            | CoreCommand::CheckOutdatedImagesAndCharts { .. }
-            | CoreCommand::RunComplianceScorecard { .. }
-            | CoreCommand::AnalyzeStrandedCapacity { .. }
-            | CoreCommand::VeleroTriggerBackup { .. }
-            | CoreCommand::FlaggerCanaryAction { .. }
-            | CoreCommand::LoadCustomViews
-            | CoreCommand::SaveCustomViews { .. }
-            | CoreCommand::TailContainerFile { .. }
-            | CoreCommand::DownloadContainerTarArchive { .. }
-            | CoreCommand::UploadContainerFile { .. }
-            | CoreCommand::ExportSlicedGitOpsDirectory { .. }
-            | CoreCommand::ListCustomThemes
-            | CoreCommand::SaveCustomTheme(_)
-            | CoreCommand::InspectAiWorkloads { .. }
-            | CoreCommand::GenerateAutoFixPatch { .. }
-            | CoreCommand::InspectVClusterLineage { .. }
-            | CoreCommand::TestDesktopNotification { .. }) => {
-                self.execute_v020_command(other, events).await
-            }
-            other @ (CoreCommand::InspectCrossplane { .. }
-            | CoreCommand::CrossplaneMutateAnnotation { .. }
-            | CoreCommand::RunWhatIfSimulation(_)) => {
-                self.execute_xplane_whatif_command(other, events).await
-            }
+            other => Err(AppError::internal(format!(
+                "unhandled mock command in part3: {other:?}"
+            ))),
         }
-    }
-
-    fn profile(&self) -> PlatformProfile {
-        self.profile.clone()
-    }
-
-    fn config(&self) -> AppConfig {
-        self.config
-            .read()
-            .map(|guard| guard.clone())
-            .unwrap_or_default()
-    }
-
-    fn paths(&self) -> StandardPaths {
-        self.paths.clone()
     }
 }
 

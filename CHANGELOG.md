@@ -5,6 +5,46 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0]
+
+Major feature, architecture, brand, and UX release combining Wave 1 UI/updater/diagnostics hardening with Wave 2 platform capabilities — maintaining 100% local-first, zero-telemetry, `SafetyGuard`-enforced execution and zero new external crates.
+
+### Added
+
+- **Brand Identity & Resource Table Power UX (`clustivo-gui`, `assets/`)**:
+  - **Logo B Cluster Triad** icon across `assets/clustivo.svg`, PNGs, macOS `.icns`, Windows `.ico`, and sidebar/shell branding.
+  - **Pods Lens-Style Columns & Sticky-Top Scroll**: `Containers` visual status dot squares (Running/Failed/Init/Pending), clickable `Controlled By` owner chips, and non-disruptive `Stick Top ●` / `↑ Top` live-update scroll tracking.
+  - **Generic Multi-Select & Bulk Operations**: Header indeterminate/row checkboxes across resource tables with `SafetyGuard`-gated bulk **Delete** and **Rollout Restart** (blocked under Read-Only/RBAC, typed cluster-name confirmation modal on Production, re-validated per command).
+- **3-Phase Lens-Style AI Agent Integration (`clustivo-analysis`, `clustivo-core`, `clustivo-k8s`, `clustivo-terminal`, `clustivo-gui`)**:
+  - **Read-Only Loopback K8s Proxy (`k8s_ro_proxy`)**: Scoped `127.0.0.1` read-only Kubernetes API proxy with Secret redaction and synthetic kubeconfig isolation for external AI agents.
+  - **19-Tool MCP Server + `--mcp-stdio`**: Expanded local MCP server with 19 read-only Kubernetes/GitOps/diagnostics tools and native stdio transport (`clustivo --mcp-stdio`) alongside HTTP loopback Bearer auth.
+  - **ACP/RPC Streaming & Contextual Ask AI**: Streaming Agent Client Protocol (`ai_acp_stream`) plus 1-click **Ask AI** actions in Resource Table, Pod Logs, Error Logs, and embedded Terminal.
+- **Flux Operator Web UI Upgrade (`FL-01`–`FL-08`, `clustivo-analysis`, `clustivo-helm`, `clustivo-core`, `clustivo-gui`)**:
+  - Flux Controllers health strip, `★ Favorites` watchlist (SQLite-persisted & surfaced in Command Palette), `ResourceSets`, `Image Automation`, Sources `Artifact Size`/Digest/Kind filters, `DRIFT` banner + `parse_flux_inventory` live Managed Inventory actions, `Resume` reconcile, and `SafetyGuard`-gated `FluxPullSource`.
+  - Interactive 4-tier **`ZoomPan` Flux Lineage DAG** (`Sources → Reconcilers → Workloads → Pods`) with dashed `dependsOn` edges and failure propagation, plus **`gitops_trace`** powering the **GitOps Provenance Breadcrumb** inside the Resource Inspector.
+- **Crossplane Composition DAG (`:crossplane`) & Pre-Flight What-If Impact Card (`:what-if`)**:
+  - Auto-detected **Crossplane** view visualizing `Claim → XR → Composition → Pipeline Functions → Managed Resource` DAGs (`ZoomPan` canvas, Pipelines & Packages, XRDs & Compositions) and `SafetyGuard`-gated annotation mutations (`MutationAction::CrossplaneMutate`).
+  - **Pre-Flight What-If Simulator** evaluating 6 impact dimensions before any Apply, Scale, or Delete mutation hits the cluster, with affected downstream resources and actionable mitigation tips.
+- **Observability & Networking Suite (`:traces`, `:dns-probe`, `:auth-health`)**:
+  - **Local OTLP Traces & Waterfall (`:traces`)**: Opt-in loopback-only (`127.0.0.1`) OTLP gRPC (`:4317`) + HTTP/JSON (`:4318`) receiver — **OFF by default (zero listening sockets)** — with bounded ring buffer, latency waterfall, error filtering, and JSON export.
+  - **DNS & Connectivity Prober (`:dns-probe`)**: 100% read-only CoreDNS health, `Service → Endpoints → NetworkPolicy → Pod` readiness matrix, and `ndots` audit, plus an opt-in ephemeral debug-pod active probe strictly gated behind `MutationAction::ActiveDnsDebugProbe`.
+  - **Offline Kubeconfig Auth Health (`:auth-health`)**: Strictly offline, read-only X.509 certificate expiry countdowns, exec credential binary `PATH` verification, and TLS hygiene audit (never mutates kubeconfigs or executes binaries).
+- **Node Disk Usage (`used / total`) (`clustivo-types`, `clustivo-k8s`, `clustivo-core`, `clustivo-gui`)**:
+  - Displays Node root-filesystem disk usage (`used / total` + color-coded bar) in the Node table and Node Inspector via kubelet `stats/summary` with graceful `403` / `ephemeral-storage` capacity fallback.
+- **Core Architecture & UX Upgrades (`U-12`, `U-01`, `U-10`)**:
+  - **`U-12` State Hygiene**: Eliminated view-local static globals in favor of typed per-instance `LocalViewStates` on `GuiState`.
+  - **`U-01` Cross-View Correlation Mesh**: Connected 8 previously dead-end views (`Compliance`, `Federation`, `GitOps PR`, `Images`, `PVC Disk`, `RBAC`, `Runtime Security`, `Timeline`, `Upgrade`, etc.) into live resource navigation and inspector correlation.
+  - **`U-10` Parameterized `:command` Parser & Unified Palette**: Added full parameterized k9s commands (`:po [ns|-A|/regex|-l k=v]`, `:logs`, `:exec`, `:pf`, `:scale` via `SafetyGuard`, `:diff`, `:prom`, `:find`, `:ns`, `:ctx`), scope prefixes (`>`, `@`, `#`, `!`), contextual syntax hints, and MRU/command history ring buffers.
+- **Wave 1 UI & Platform Upgrades (integrated from `feat/swarm-ui-and-fixes`)**:
+  - Unified Ecosystem Add-ons sidebar group with official monochrome icons and explicit sidebar-collapse precedence over auto-expand.
+  - Redesigned Pod & generic Resource Detail Inspector UI with Healthy-first condition ordering, UTF-8-safe truncation, and `SafetyGuard` disabled states.
+  - Hardened auto-updater retry, cryptographic verification, rollback, and active-session UX.
+
+### Fixed
+
+- **Cluster Overview & Diagnostics (Wave 1)**: Improved Cluster Overview ring gauges, full-line Limits bars, and event burst histogram; fixed AI opt-in flow, unconnected unwatch spam, error chains, and navigation breadcrumbs.
+- **PR #6 Polish & Pluralization**: Refined shell/updater/pulse polish fixes and singular/plural span formatting in `:traces`.
+
 ## [0.2.0](https://github.com/era-oss/clustivo/releases/tag/v0.2.0) - 2026-12-23
 
 Major desktop expansion delivering `F-21` / `F-22` features, UX Phase 2 upgrades across Cluster Catalog, Cluster Overview, Argo CD / Flux CD Dashboards, Inspector Actions, Logs, and live table workflows, plus Tier-2 KWOK E2E support and live runtime fixes — with zero new external crates.
