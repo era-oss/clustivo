@@ -148,6 +148,7 @@ fn mount_command_palette<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
         let item = &items[idx];
         let is_sel = idx == selected_idx;
         let action = item.action.clone();
+        let item_id = item.id.clone();
         let mut row_el = row()
             .key(format!("palette-item-{}", item.id))
             .role("button")
@@ -169,6 +170,7 @@ fn mount_command_palette<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
                 },
             )
             .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                s.gui_mut().palette_history.record_palette_id(&item_id);
                 dispatch(s, tx, GuiAction::ClosePalette);
                 dispatch(s, tx, action.clone());
             });
@@ -235,14 +237,36 @@ fn mount_command_palette<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
         );
     }
 
+    let syntax_hint = crate::command_parser::syntax_hint_for_input(
+        &ctx.gui.palette_query,
+        mode == PaletteMode::K9sCommand,
+    );
+    let mut input_block = col()
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .py(8.0)
+        .gap(4.0)
+        .child(input);
+    if let Some(hint) = syntax_hint {
+        input_block = input_block.child(
+            text(hint)
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+    }
+
     let card = col()
         .key("command-palette-modal")
         .role("dialog")
         .label(title)
         .w(580.0)
         .max_w(620.0)
-        .h(440.0)
-        .max_h(500.0)
+        .h(460.0)
+        .max_h(520.0)
         .radius(10.0)
         .fill(theme.surface_glass)
         .border(if theme.high_contrast { 1.5 } else { 1.0 }, k.c.border_strong)
@@ -250,6 +274,7 @@ fn mount_command_palette<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
             let gui = s.gui_mut();
             gui.palette_mode = None;
             gui.palette_query.clear();
+            gui.palette_history.reset_cursor();
             gui.maybe_flush_pending_update_modal();
         })
         .modal_click_outside(true)
@@ -273,7 +298,7 @@ fn mount_command_palette<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
                 .child(Keybind::new(&["Esc"]).build(k)),
         )
         .child(h_divider(k.c.border_weak))
-        .child(col().w_full().px(12.0).py(8.0).child(input))
+        .child(input_block)
         .child(h_divider(k.c.border_muted))
         .child(
             col()
@@ -292,14 +317,16 @@ fn mount_command_palette<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
                 .min_w(0.0)
                 .px(12.0)
                 .py(6.0)
-                .gap(12.0)
+                .gap(8.0)
+                .flex_wrap()
+                .shrink()
                 .center_y()
                 .child(
-                    text("Aliases: :po :deploy :svc :no :ev :helm :map :pulse :san :cap :rbac :pf :errors :blame :kor :policies :attackpaths :dfpv :find :pipelines :runtime-sec :federation :gitops-pr :templates-preview :sync :local-clusters :hubble :intercept :wasm :ro")
+                    text("↑/↓ navigate & history · Enter run · Prefixes: > actions  @ clusters  # ns  ! plugins · :po -A /regex · :logs · :pf · :scale")
                         .font(k.ty.small)
                         .color(k.c.text_faint)
-                        .truncate()
-                        .shrink()
+                        .wrap()
+                        .w_full()
                         .min_w(0.0),
                 ),
         );

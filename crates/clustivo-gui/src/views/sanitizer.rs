@@ -2,7 +2,6 @@
 //! category mini-bars, severity filter pills (`All`/`Error`/`Warning`/`Info`), and `CLV-xxx` findings.
 
 use std::collections::BTreeMap;
-use std::sync::{Mutex, OnceLock};
 
 use clustivo_i18n::tr;
 use clustivo_types::SanitizerSeverity;
@@ -14,26 +13,6 @@ use crate::state::{GuiAction, InspectorTab};
 use crate::views::{
     ViewRenderCtx, card_shell, chip_pill, empty_state, score_ring, status_pill, view_header,
 };
-
-fn category_filter_store() -> &'static Mutex<Option<String>> {
-    static STORE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
-    STORE.get_or_init(|| Mutex::new(None))
-}
-
-fn namespace_filter_store() -> &'static Mutex<Option<String>> {
-    static STORE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
-    STORE.get_or_init(|| Mutex::new(None))
-}
-
-fn read_filter(store: &Mutex<Option<String>>) -> Option<String> {
-    store.lock().ok().and_then(|g| g.clone())
-}
-
-fn write_filter(store: &Mutex<Option<String>>, val: Option<String>) {
-    if let Ok(mut g) = store.lock() {
-        *g = val;
-    }
-}
 
 /// Maps a Sanitizer finding rule ID or message to one of the 6 deterministic `F-22.2`
 /// auto-fix rule IDs defined in `clustivo_analysis::autofix::SUPPORTED_AUTOFIX_RULES`.
@@ -335,9 +314,9 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .build(k),
         );
     }
-    // Category & Namespace filter chips (`T4-53`)
-    let active_cat = read_filter(category_filter_store());
-    let active_ns = read_filter(namespace_filter_store());
+    // Category & Namespace filter chips (`T4-53`, per-instance state `U-12`)
+    let active_cat = gui.view_states.sanitizer.category_filter.clone();
+    let active_ns = gui.view_states.sanitizer.namespace_filter.clone();
 
     let mut cat_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut ns_counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -357,8 +336,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    write_filter(category_filter_store(), None);
-                    write_filter(namespace_filter_store(), None);
+                    s.gui_mut().view_states.sanitizer.reset();
                     dispatch(s, tx, GuiAction::SetSanitizerSeverityFilter(None));
                 })
                 .build(k)
@@ -390,7 +368,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     })
                     .control_size(ControlSize::Small)
                     .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
-                        write_filter(category_filter_store(), None);
+                        s.gui_mut().view_states.sanitizer.category_filter = None;
                         s.gui_mut().bump_revision();
                     })
                     .build(k)
@@ -408,7 +386,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     })
                     .control_size(ControlSize::Small)
                     .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
-                        write_filter(category_filter_store(), Some(cat_click.clone()));
+                        s.gui_mut().view_states.sanitizer.category_filter = Some(cat_click.clone());
                         s.gui_mut().bump_revision();
                     })
                     .build(k)
@@ -440,7 +418,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     })
                     .control_size(ControlSize::Small)
                     .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
-                        write_filter(namespace_filter_store(), None);
+                        s.gui_mut().view_states.sanitizer.namespace_filter = None;
                         s.gui_mut().bump_revision();
                     })
                     .build(k)
@@ -458,7 +436,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     })
                     .control_size(ControlSize::Small)
                     .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
-                        write_filter(namespace_filter_store(), Some(ns_click.clone()));
+                        s.gui_mut().view_states.sanitizer.namespace_filter = Some(ns_click.clone());
                         s.gui_mut().bump_revision();
                     })
                     .build(k)

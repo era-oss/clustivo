@@ -5,13 +5,21 @@
 //! - Escalation risk pills (`RBAC-ADMIN`, `RBAC-WILDCARD`, `RBAC-ESCALATE`, `RBAC-EXEC`)
 
 use clustivo_i18n::tr;
-use clustivo_types::{RbacRuleEntry, RbacSubjectKind, RbacSubjectNode};
+use clustivo_types::{
+    NamespaceScope, RbacRuleEntry, RbacSubjectKind, RbacSubjectNode, ResourceKindRef,
+};
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, TextInput};
 
+use crate::correlation::{
+    build_sa_pod_filter, resolve_rbac_binding_key, resolve_rbac_role_key,
+    resolve_service_account_key,
+};
 use crate::host::GuiHost;
-use crate::state::GuiAction;
-use crate::views::{ViewRenderCtx, card_shell, chip_pill, empty_state, status_pill, view_header};
+use crate::state::{ActiveView, GuiAction, InspectorTab};
+use crate::views::{
+    ViewRenderCtx, card_shell, chip_pill, empty_state, resource_jump_chip, status_pill, view_header,
+};
 
 pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> El {
     let gui = ctx.gui;
@@ -184,7 +192,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         ));
     }
 
-    for (subj, risks) in matching {
+    for (subj_idx, (subj, risks)) in matching.into_iter().enumerate() {
         let subj_id = format!("{:?}:{:?}:{}", subj.kind, subj.namespace, subj.name);
         let is_expanded = gui.rbac_selected_subject.as_deref() == Some(subj_id.as_str())
             || gui.rbac_selected_subject.is_none();
@@ -251,14 +259,98 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             ));
         }
 
+        // U-01: Cross-view correlation actions for ServiceAccount subjects
+        if subj.kind == RbacSubjectKind::ServiceAccount {
+            let sa_key = resolve_service_account_key(
+                gui,
+                &tree.cluster_id,
+                subj.namespace.as_deref(),
+                &subj.name,
+            );
+            let sa_filter = build_sa_pod_filter(&subj.name);
+            let sa_ns = subj.namespace.clone();
+            let sa_key_kubeconfig = sa_key.clone();
+            hdr_row = hdr_row
+                .child(resource_jump_chip(
+                    "Inspect SA",
+                    sa_key,
+                    InspectorTab::Overview,
+                    format!("rbac-sa-inspect-{subj_idx}"),
+                    ctx,
+                ))
+                .child(
+                    Button::new("Pods")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            if let Some(ns) = &sa_ns {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::SelectNamespace(NamespaceScope::Named(ns.clone())),
+                                );
+                            }
+                            dispatch(s, tx, GuiAction::SelectResourceKind(ResourceKindRef::pod()));
+                            dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Workloads));
+                            s.gui_mut().widgets.filter_edit =
+                                rune::TextEdit::new(sa_filter.clone());
+                            dispatch(s, tx, GuiAction::SetFilterQuery(sa_filter.clone()));
+                        })
+                        .build(k)
+                        .key(format!("rbac-sa-pods-{subj_idx}")),
+                )
+                .child(
+                    Button::new("Attack Paths")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SetActiveView(ActiveView::AttackPaths));
+                            dispatch(s, tx, GuiAction::AnalyzeAttackPaths);
+                        })
+                        .build(k)
+                        .key(format!("rbac-sa-attack-paths-{subj_idx}")),
+                )
+                .child(
+                    Button::new("Export Kubeconfig")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::OpenInspector {
+                                    key: sa_key_kubeconfig.clone(),
+                                    tab: InspectorTab::Actions,
+                                },
+                            );
+                            dispatch(s, tx, GuiAction::ExportSaKubeconfig);
+                        })
+                        .build(k)
+                        .key(format!("rbac-sa-kubeconfig-{subj_idx}")),
+                );
+        }
+
         let mut card = card_shell(theme).child(hdr_row);
 
         if is_expanded {
-            for binding in &subj.bindings {
+            for (b_idx, binding) in subj.bindings.iter().enumerate() {
                 let scope_note = match &binding.binding_namespace {
                     Some(ns) => format!("ns:{ns}"),
                     None => "cluster-wide".to_owned(),
                 };
+                let binding_key = resolve_rbac_binding_key(
+                    gui,
+                    &tree.cluster_id,
+                    &binding.binding_name,
+                    binding.binding_namespace.as_deref(),
+                );
+                let role_key = resolve_rbac_role_key(
+                    gui,
+                    &tree.cluster_id,
+                    &binding.role_kind,
+                    &binding.role_name,
+                    binding.binding_namespace.as_deref(),
+                );
                 let mut b_col = col()
                     .w_full()
                     .min_w(0.0)
@@ -275,17 +367,22 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             .flex_wrap()
                             .shrink()
                             .center_y()
-                            .child(
-                                text(format!(
-                                    "↳ {} → {} ({})",
-                                    binding.binding_name, binding.role_name, binding.role_kind
-                                ))
-                                .font(k.ty.small_medium)
-                                .color(k.c.text_base)
-                                .truncate()
-                                .shrink()
-                                .min_w(0.0),
-                            )
+                            .child(text("↳").font(k.ty.small_medium).color(k.c.text_muted))
+                            .child(resource_jump_chip(
+                                &binding.binding_name,
+                                binding_key,
+                                InspectorTab::Yaml,
+                                format!("rbac-binding-yaml-{subj_idx}-{b_idx}"),
+                                ctx,
+                            ))
+                            .child(text("→").font(k.ty.small_medium).color(k.c.text_muted))
+                            .child(resource_jump_chip(
+                                &format!("{} ({})", binding.role_name, binding.role_kind),
+                                role_key,
+                                InspectorTab::Yaml,
+                                format!("rbac-role-yaml-{subj_idx}-{b_idx}"),
+                                ctx,
+                            ))
                             .child(chip_pill(&scope_note, theme)),
                     );
                 for rule in &binding.rules {

@@ -9,10 +9,12 @@ use clustivo_types::{ComplianceFramework, ComplianceSeverity};
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, CodeView, ControlSize, ScrollBar};
 
+use crate::correlation::{COMPLIANCE_COLLAPSED_RESOURCE_LIMIT, compliance_visible_resources};
 use crate::host::GuiHost;
 use crate::state::{GuiAction, InspectorTab};
 use crate::views::{
-    ViewRenderCtx, card_shell, chip_pill, empty_state, score_ring, status_pill, view_header,
+    ViewRenderCtx, card_shell, chip_pill, empty_state, resource_jump_chip, score_ring, status_pill,
+    view_header,
 };
 
 fn framework_short_label(fw: ComplianceFramework) -> &'static str {
@@ -381,26 +383,84 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             );
 
         if !ctrl.failed_resources.is_empty() {
-            let names = ctrl
-                .failed_resources
-                .iter()
-                .take(4)
-                .map(|r| r.display_qualified())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let suffix = if ctrl.failed_resources.len() > 4 {
-                format!(" (+{} more)", ctrl.failed_resources.len() - 4)
-            } else {
-                String::new()
-            };
-            item = item.child(
-                text(format!("Affected: {names}{suffix}"))
-                    .font(theme.ty_mono_num)
-                    .color(k.c.text_faint)
-                    .wrap()
-                    .w_full()
-                    .min_w(0.0),
+            let expanded = gui.view_states.compliance.is_expanded(&ctrl.control_id);
+            let (visible_resources, hidden_count) = compliance_visible_resources(
+                &ctrl.failed_resources,
+                expanded,
+                COMPLIANCE_COLLAPSED_RESOURCE_LIMIT,
             );
+            let mut affected_bar = row()
+                .key(format!("compliance-affected-bar-{idx}"))
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    text(format!("Affected ({}):", ctrl.failed_resources.len()))
+                        .font(theme.ty_overline)
+                        .color(k.c.text_faint),
+                );
+            for (r_idx, res_key) in visible_resources.iter().enumerate() {
+                let mut chip_group =
+                    row()
+                        .gap(3.0)
+                        .center_y()
+                        .shrink()
+                        .min_w(0.0)
+                        .child(resource_jump_chip(
+                            &res_key.display_qualified(),
+                            res_key.clone(),
+                            InspectorTab::Overview,
+                            format!("compliance-affected-inspect-{idx}-{r_idx}"),
+                            ctx,
+                        ));
+                if let Some(rule_id) = ctrl.autofix_rule_id.clone() {
+                    let fix_target = res_key.clone();
+                    chip_group = chip_group.child(
+                        Button::new("Fix")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::GenerateAutoFixPatch {
+                                        target: fix_target.clone(),
+                                        rule_id: rule_id.clone(),
+                                    },
+                                );
+                            })
+                            .build(k)
+                            .key(format!("compliance-affected-fix-{idx}-{r_idx}")),
+                    );
+                }
+                affected_bar = affected_bar.child(chip_group);
+            }
+            if hidden_count > 0 || expanded {
+                let toggle_id = ctrl.control_id.clone();
+                let toggle_label = if expanded {
+                    "Show fewer".to_owned()
+                } else {
+                    format!("+{hidden_count} more")
+                };
+                affected_bar = affected_bar.child(
+                    Button::new(toggle_label)
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                            s.gui_mut()
+                                .view_states
+                                .compliance
+                                .toggle_expanded(&toggle_id);
+                            s.gui_mut().bump_revision();
+                        })
+                        .build(k)
+                        .key(format!("compliance-affected-toggle-{idx}")),
+                );
+            }
+            item = item.child(affected_bar);
         }
 
         controls_card = controls_card.child(item);

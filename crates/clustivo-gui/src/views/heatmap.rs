@@ -5,7 +5,6 @@
 //! - Paginated `+N more` expansion instead of silent 120-tile truncation
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use clustivo_i18n::tr;
 use clustivo_types::{HealthLevel, NamespaceScope, ObjectKey, ResourceRecord};
@@ -15,16 +14,8 @@ use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, TextInput};
 use crate::host::GuiHost;
 use crate::state::{GuiAction, HeatmapColorBy, HeatmapGroupBy, InspectorTab};
 use crate::theme::ClustivoTheme;
+use crate::view_state::DEFAULT_HEATMAP_TILE_PAGE_SIZE;
 use crate::views::{ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, view_header};
-
-/// Default per-group visible tile page size before showing `+N more` (`T4-37`).
-const DEFAULT_TILE_PAGE_SIZE: usize = 120;
-
-/// View-local Pods (`false`) vs Nodes (`true`) heatmap mode (`T4-37`).
-static HEATMAP_NODES_MODE: AtomicBool = AtomicBool::new(false);
-
-/// View-local tile display limit per group (`T4-37`).
-static HEATMAP_TILE_LIMIT: AtomicUsize = AtomicUsize::new(DEFAULT_TILE_PAGE_SIZE);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum HeatmapSeverity {
@@ -68,10 +59,8 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .map(Vec::as_slice)
         .unwrap_or(&[]);
 
-    let nodes_mode = HEATMAP_NODES_MODE.load(Ordering::Relaxed);
-    let tile_limit = HEATMAP_TILE_LIMIT
-        .load(Ordering::Relaxed)
-        .max(DEFAULT_TILE_PAGE_SIZE);
+    let nodes_mode = gui.view_states.heatmap.nodes_mode;
+    let tile_limit = gui.view_states.heatmap.effective_tile_limit();
     let custom_label_key = gui.widgets.custom_label_col_edit.text.trim().to_owned();
 
     let groups = if nodes_mode {
@@ -124,7 +113,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 })
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
-                    HEATMAP_NODES_MODE.store(false, Ordering::Relaxed);
+                    s.gui_mut().view_states.heatmap.nodes_mode = false;
                     s.gui_mut().bump_revision();
                 })
                 .build(k)
@@ -139,7 +128,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 })
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
-                    HEATMAP_NODES_MODE.store(true, Ordering::Relaxed);
+                    s.gui_mut().view_states.heatmap.nodes_mode = true;
                     s.gui_mut().bump_revision();
                 })
                 .build(k)
@@ -262,25 +251,26 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 );
             }
             if hidden_count > 0 {
-                let next_limit = tile_limit.saturating_add(DEFAULT_TILE_PAGE_SIZE);
                 tiles = tiles.child(
                     Button::new(format!("+{hidden_count} more"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
-                            HEATMAP_TILE_LIMIT.store(next_limit, Ordering::Relaxed);
+                            s.gui_mut().view_states.heatmap.expand_tile_limit();
                             s.gui_mut().bump_revision();
                         })
                         .build(k)
                         .key(format!("heatmap-more-{}", grp.group_key)),
                 );
-            } else if tile_limit > DEFAULT_TILE_PAGE_SIZE && group_total > DEFAULT_TILE_PAGE_SIZE {
+            } else if tile_limit > DEFAULT_HEATMAP_TILE_PAGE_SIZE
+                && group_total > DEFAULT_HEATMAP_TILE_PAGE_SIZE
+            {
                 tiles = tiles.child(
                     Button::new("Show 120")
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
-                            HEATMAP_TILE_LIMIT.store(DEFAULT_TILE_PAGE_SIZE, Ordering::Relaxed);
+                            s.gui_mut().view_states.heatmap.reset_tile_limit();
                             s.gui_mut().bump_revision();
                         })
                         .build(k),

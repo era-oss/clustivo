@@ -6,10 +6,12 @@ use rune::{El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::diff::{DiffView, FileDiff, LineKind};
 use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, TextInput};
 
+use crate::correlation::resolve_timeline_target_key;
 use crate::host::GuiHost;
-use crate::state::{GuiAction, TimelineSubTab, format_utc_hms};
+use crate::state::{GuiAction, InspectorTab, TimelineSubTab, format_utc_hms};
 use crate::views::{
-    ViewRenderCtx, card_shell, chip_pill, empty_state, format_record_age, status_pill, view_header,
+    ViewRenderCtx, card_shell, chip_pill, empty_state, format_record_age, resource_ego_map_button,
+    resource_jump_chip, status_pill, view_header,
 };
 
 struct CompactedGroup<'a> {
@@ -227,7 +229,7 @@ fn render_live_timeline<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
         }
     }
 
-    for grp in groups {
+    for (grp_idx, grp) in groups.into_iter().enumerate() {
         let entry = grp.latest;
         let colors = theme.status_colors(&entry.summary, entry.health);
         let kind_label = match entry.kind {
@@ -270,20 +272,83 @@ fn render_live_timeline<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
         if let Some(ns) = &entry.namespace {
             header = header.child(chip_pill(ns, theme));
         }
-        header = header
-            .child(chip_pill(
-                &format_record_age(ctx.lang, entry.timestamp_epoch_ms, ctx.now_ms),
-                theme,
-            ))
-            .child(
-                Button::new(tr(lang, "timeline.sync_cursor"))
-                    .variant(ButtonVariant::Ghost)
+        header = header.child(chip_pill(
+            &format_record_age(ctx.lang, entry.timestamp_epoch_ms, ctx.now_ms),
+            theme,
+        ));
+        if entry.kind == ChangeTimelineKind::HelmRevision {
+            let rel_cid = entry.cluster_id.clone();
+            let rel_ns = entry
+                .namespace
+                .clone()
+                .unwrap_or_else(|| "default".to_owned());
+            let rel_name = entry.target_name.clone();
+            header = header.child(
+                Button::new("Open Release")
+                    .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::SetSyncedTimeCursor(Some(pin_ts)));
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::OpenDecodedHelmRelease {
+                                cluster_id: rel_cid.clone(),
+                                namespace: rel_ns.clone(),
+                                name: rel_name.clone(),
+                            },
+                        );
                     })
-                    .build(k),
+                    .build(k)
+                    .key(format!("timeline-open-helm-{grp_idx}")),
             );
+        } else if let Some(target_key) = resolve_timeline_target_key(gui, entry) {
+            let supports_logs = matches!(
+                target_key.kind.kind.as_str(),
+                "Pod" | "Deployment" | "StatefulSet" | "DaemonSet" | "Job" | "ReplicaSet"
+            );
+            header = header
+                .child(resource_jump_chip(
+                    "Inspect",
+                    target_key.clone(),
+                    InspectorTab::Overview,
+                    format!("timeline-inspect-{grp_idx}"),
+                    ctx,
+                ))
+                .child(resource_ego_map_button(
+                    target_key.clone(),
+                    format!("timeline-ego-{grp_idx}"),
+                    ctx,
+                ));
+            if supports_logs {
+                let logs_key = target_key;
+                header = header.child(
+                    Button::new("Logs")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::StartLogsForKey {
+                                    key: logs_key.clone(),
+                                    previous: false,
+                                },
+                            );
+                        })
+                        .build(k)
+                        .key(format!("timeline-logs-{grp_idx}")),
+                );
+            }
+        }
+        header = header.child(
+            Button::new(tr(lang, "timeline.sync_cursor"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetSyncedTimeCursor(Some(pin_ts)));
+                })
+                .build(k),
+        );
 
         let mut card = card_shell(theme).gap(5.0).child(header).child(
             text(entry.summary.clone())

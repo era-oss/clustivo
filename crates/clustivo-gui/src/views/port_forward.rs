@@ -4,8 +4,6 @@
 //! - Built-in `hey`-style HTTP Burst Benchmark (`Ctrl+b`, `RunHttpBenchmark`) displaying RPS,
 //!   status code distribution, and p50/p95/p99 latency results!
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use clustivo_i18n::{format_bytes, tr};
 use clustivo_types::{
     HealthLevel, PortForwardId, PortForwardSpec, PortForwardState, PortForwardTarget,
@@ -16,9 +14,6 @@ use rune_kit::{BarChart, Button, ButtonVariant, ControlSize, ScrollBar, TextInpu
 use crate::host::GuiHost;
 use crate::state::{GuiAction, RbacPerm};
 use crate::views::{ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, status_pill};
-
-/// Quick-create IPv6 loopback bind toggle (`127.0.0.1` vs `[::1]`, `T4-52`).
-static PF_IPV6_BIND: AtomicBool = AtomicBool::new(false);
 
 /// Formats a local port-forward HTTP URL, bracketing IPv6 literal hosts (`[::1]`).
 #[must_use]
@@ -89,7 +84,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .w(68.0);
 
     let pf_gate = gui.action_gate_reason(gui.active_cluster.as_ref(), RbacPerm::PortForward, false);
-    let ipv6_bind = PF_IPV6_BIND.load(Ordering::Relaxed);
+    let ipv6_bind = gui.view_states.port_forward.ipv6_bind;
     let stopped_or_err_count = gui
         .port_forwards
         .values()
@@ -143,8 +138,8 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 })
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
-                    let cur = PF_IPV6_BIND.load(Ordering::Relaxed);
-                    PF_IPV6_BIND.store(!cur, Ordering::Relaxed);
+                    let st = &mut s.gui_mut().view_states.port_forward;
+                    st.ipv6_bind = !st.ipv6_bind;
                     s.gui_mut().bump_revision();
                 })
                 .build(k)
@@ -167,7 +162,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .disabled(pf_gate.is_some())
                 .help(pf_gate.unwrap_or(tr(lang, "action.port_forward")))
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    if PF_IPV6_BIND.load(Ordering::Relaxed) {
+                    if s.gui().view_states.port_forward.ipv6_bind {
                         let raw_target = s.gui().widgets.pf_target_edit.text.trim().to_owned();
                         if !raw_target.is_empty()
                             && let Some(cid) = s.gui().active_cluster.clone()

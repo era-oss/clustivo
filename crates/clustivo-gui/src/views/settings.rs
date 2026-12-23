@@ -1,8 +1,6 @@
 //! Tabbed Settings Workbench (`F-01.9`, `F-01.10`, `F-02.4`, `F-07.4`, `F-10.4`, `F-14.2`,
 //! `F-15.1`, `F-15.3`, `F-15.4`, `F-16.4`, `F-17.6`).
 
-use std::sync::{Mutex, OnceLock};
-
 use clustivo_i18n::{format_age, tr, tr_fmt};
 use clustivo_types::{
     AiProviderKind, CloudProviderKind, ClusterWorkspaceDef, DiagnosticExportFormat, Language,
@@ -18,24 +16,6 @@ use crate::state::{ActiveView, GuiAction, SettingsSubTab};
 use crate::views::{
     ViewRenderCtx, card_shell, chip_pill, h_divider, kv_row, status_pill, view_header,
 };
-
-fn alias_scope_cluster_store() -> &'static Mutex<bool> {
-    static STORE: OnceLock<Mutex<bool>> = OnceLock::new();
-    STORE.get_or_init(|| Mutex::new(false))
-}
-
-fn is_alias_scope_cluster() -> bool {
-    alias_scope_cluster_store()
-        .lock()
-        .map(|g| *g)
-        .unwrap_or(false)
-}
-
-fn set_alias_scope_cluster(per_cluster: bool) {
-    if let Ok(mut guard) = alias_scope_cluster_store().lock() {
-        *guard = per_cluster;
-    }
-}
 
 /// Allocates the next unused local SOCKS5 port (`>= 1080`) across existing SSH bastion
 /// [`NetworkProfile`] entries so simultaneous SSH bastions never collide on port `1080` (`BUG-P1-03`).
@@ -2767,7 +2747,8 @@ fn render_keymaps<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .active_cluster
         .as_ref()
         .map(|c| gui.cluster_display_name(c));
-    let per_cluster_scope = is_alias_scope_cluster() && active_cluster_key.is_some();
+    let per_cluster_scope =
+        gui.view_states.settings.alias_scope_per_cluster && active_cluster_key.is_some();
     let active_cid_for_add = active_cluster_key.clone();
     let mut aliases_card = card_shell(theme)
         .key("settings-aliases-card")
@@ -2855,7 +2836,7 @@ fn render_keymaps<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     })
                     .control_size(ControlSize::Small)
                     .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
-                        set_alias_scope_cluster(false);
+                        s.gui_mut().view_states.settings.alias_scope_per_cluster = false;
                         s.gui_mut().bump_revision();
                     })
                     .build(k)
@@ -2874,7 +2855,7 @@ fn render_keymaps<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     .control_size(ControlSize::Small)
                     .disabled(active_cluster_key.is_none())
                     .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
-                        set_alias_scope_cluster(true);
+                        s.gui_mut().view_states.settings.alias_scope_per_cluster = true;
                         s.gui_mut().bump_revision();
                     })
                     .build(k)

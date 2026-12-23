@@ -1,8 +1,5 @@
 //! Interactive PromQL Metrics Explorer, Active Alerts & Kubelet Node Stats (`F-10.4`, `F-10.5`, `F-10.7`, `F-10.8`).
 
-use std::collections::BTreeMap;
-use std::sync::{Mutex, OnceLock};
-
 use clustivo_i18n::{format_bytes, tr};
 use clustivo_types::{HealthLevel, Language, MetricsSeries, PrometheusAlertState};
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
@@ -10,53 +7,10 @@ use rune_kit::{Button, ButtonVariant, ControlSize, LineChart, Progress, ScrollBa
 
 use crate::host::GuiHost;
 use crate::state::{GuiAction, PromQlSubTab, PromQlWindowMode, format_utc_hms};
+use crate::view_state::PromQlViewState;
 use crate::views::{
     ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, status_pill, view_header,
 };
-
-fn snippet_modes_store() -> &'static Mutex<BTreeMap<String, PromQlWindowMode>> {
-    static STORE: OnceLock<Mutex<BTreeMap<String, PromQlWindowMode>>> = OnceLock::new();
-    STORE.get_or_init(|| Mutex::new(BTreeMap::new()))
-}
-
-fn snippet_id_for_name(name: &str) -> String {
-    format!(
-        "custom-{}",
-        name.trim()
-            .to_ascii_lowercase()
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-            .collect::<String>()
-    )
-}
-
-fn record_snippet_mode(id: &str, mode: PromQlWindowMode) {
-    if let Ok(mut guard) = snippet_modes_store().lock() {
-        guard.insert(id.to_owned(), mode);
-    }
-}
-
-fn remove_snippet_mode(id: &str) {
-    if let Ok(mut guard) = snippet_modes_store().lock() {
-        guard.remove(id);
-    }
-}
-
-fn saved_snippet_mode(id: &str, description: &str) -> Option<PromQlWindowMode> {
-    if let Ok(guard) = snippet_modes_store().lock()
-        && let Some(&mode) = guard.get(id)
-    {
-        return Some(mode);
-    }
-    let lower = description.to_ascii_lowercase();
-    if lower.contains("[instant]") {
-        Some(PromQlWindowMode::Instant)
-    } else if lower.contains("[range]") {
-        Some(PromQlWindowMode::Range)
-    } else {
-        None
-    }
-}
 
 fn alert_state_label(state: PrometheusAlertState, lang: Language) -> &'static str {
     match state {
@@ -304,10 +258,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             let name = s.gui().widgets.promql_snippet_name_edit.text.clone();
                             let query = s.gui().widgets.promql_query_edit.text.clone();
                             if !name.trim().is_empty() && !query.trim().is_empty() {
-                                record_snippet_mode(
-                                    &snippet_id_for_name(&name),
-                                    s.gui().promql_window_mode,
-                                );
+                                let mode = s.gui().promql_window_mode;
+                                let id = PromQlViewState::snippet_id_for_name(&name);
+                                s.gui_mut()
+                                    .view_states
+                                    .promql
+                                    .record_snippet_mode(&id, mode);
                                 dispatch(s, tx, GuiAction::SavePromQlSnippet { name, query });
                             }
                         })
@@ -327,7 +283,11 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         let name = s.gui().widgets.promql_snippet_name_edit.text.clone();
                         let query = s.gui().widgets.promql_query_edit.text.clone();
                         if !name.trim().is_empty() && !query.trim().is_empty() {
-                            record_snippet_mode(&snippet_id_for_name(&name), current_mode);
+                            let id = PromQlViewState::snippet_id_for_name(&name);
+                            s.gui_mut()
+                                .view_states
+                                .promql
+                                .record_snippet_mode(&id, current_mode);
                             dispatch(s, tx, GuiAction::SavePromQlSnippet { name, query });
                         }
                     })
@@ -367,7 +327,10 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 let q = snip.query.clone();
                 let del_id = snip.id.clone();
                 let del_label = format!("Delete snippet {}", snip.name);
-                let preserved_mode = saved_snippet_mode(&snip.id, &snip.description);
+                let preserved_mode = gui
+                    .view_states
+                    .promql
+                    .resolve_snippet_mode(&snip.id, &snip.description);
                 let btn_label = match preserved_mode {
                     Some(PromQlWindowMode::Instant) => {
                         format!("{} [{}]", snip.name, tr(lang, "promql.instant"))
@@ -401,7 +364,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                                 .variant(ButtonVariant::Ghost)
                                 .control_size(ControlSize::Small)
                                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                    remove_snippet_mode(&del_id);
+                                    s.gui_mut().view_states.promql.remove_snippet_mode(&del_id);
                                     dispatch(s, tx, GuiAction::DeletePromQlSnippet(del_id.clone()));
                                 })
                                 .build(k)
