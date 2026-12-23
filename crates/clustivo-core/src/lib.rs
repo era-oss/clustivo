@@ -19,7 +19,9 @@ pub mod mock;
 mod mock_ops;
 pub mod mock_seed;
 mod mock_v020;
+pub mod obs_net_handlers;
 pub mod opencost;
+pub mod otlp_receiver;
 pub mod plugins;
 pub mod presets;
 pub mod real;
@@ -106,6 +108,10 @@ pub use opencost::{
     IN_CLUSTER_OPENCOST_CANDIDATES, build_k8s_service_proxy_opencost_path,
     build_opencost_allocation_url, estimate_local_allocations, fetch_opencost_allocations,
     parse_k8s_proxy_opencost_response, parse_opencost_allocation_json,
+};
+pub use otlp_receiver::{
+    DEFAULT_OTLP_IO_TIMEOUT, MAX_OTLP_BODY_BYTES, MAX_OTLP_CONNECTIONS, OTLP_BIND_ADDR,
+    OtlpLocalReceiver, OtlpTraceRing,
 };
 pub use plugins::{
     DEFAULT_PLUGIN_TIMEOUT, PluginContext, builtin_fallback_plugins, execute_plugin_action,

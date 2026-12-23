@@ -2,11 +2,13 @@
 //! logs/exec/port-forward, RBAC SSAR/SSRR, control-plane probing, metrics/Prometheus/kubelet,
 //! OpenAPI v3 schema cache, HTTP burst benchmark, and the `fakekube` in-process mock K8s server).
 
+pub mod auth_health;
 pub mod benchmark;
 pub mod codec;
 pub mod control_plane;
 pub mod crossplane;
 pub mod discovery;
+pub mod dns_probe_exec;
 pub mod error;
 pub mod exec;
 #[cfg(any(test, feature = "test-support"))]
@@ -27,6 +29,10 @@ pub mod rbac;
 pub mod watch;
 pub mod webhooks;
 
+pub use auth_health::{
+    ParsedKubeCert, inspect_kubeconfig_auth_health, inspect_kubeconfig_files,
+    parse_x509_validity_and_subject,
+};
 pub use benchmark::{
     MAX_BENCHMARK_CONCURRENCY, MAX_BENCHMARK_DURATION, MAX_BENCHMARK_REQUESTS,
     build_latency_histogram, compute_percentile, run_http_benchmark_for_endpoint,
@@ -54,6 +60,11 @@ pub use discovery::{
     fetch_pipeline_resources, fetch_runtime_security_resources, fetch_velero_resources,
     find_runtime_security_pods, has_capi_crds, has_federation_crds, has_tetragon_crds,
     list_ip_addresses, list_service_cidrs, list_volume_attributes_classes, sweep_all_resources,
+};
+pub use dns_probe_exec::{
+    DEFAULT_DNS_PROBE_IMAGE, DNS_PROBE_POD_LABEL_KEY, DNS_PROBE_POD_LABEL_VALUE,
+    failed_active_probe_result, run_ephemeral_dns_probe, validate_dns_probe_host,
+    validate_dns_probe_image,
 };
 pub use error::{
     DeviceCodeHint, SignInRequired, detect_encrypted_client_key, encrypted_client_key_error,

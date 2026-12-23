@@ -606,6 +606,24 @@ pub fn write_export_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), AppErro
     Ok(())
 }
 
+/// Safely decompresses a gzip byte slice up to `max_bytes` (zip-bomb guarded).
+pub fn gunzip_bounded(compressed: &[u8], max_bytes: usize) -> Result<Vec<u8>, AppError> {
+    use std::io::Read as _;
+    let decoder = flate2::read::GzDecoder::new(compressed);
+    let mut limited = decoder.take((max_bytes as u64).saturating_add(1));
+    let mut out = Vec::new();
+    limited
+        .read_to_end(&mut out)
+        .map_err(|e| AppError::new(ErrorKind::Validation, format!("invalid gzip payload: {e}")))?;
+    if out.len() > max_bytes {
+        return Err(AppError::new(
+            ErrorKind::Validation,
+            format!("gzip payload exceeds maximum allowed size of {max_bytes} bytes"),
+        ));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

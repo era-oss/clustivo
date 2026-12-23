@@ -1042,6 +1042,18 @@ fn slot_and_policy_for_k9s_command(cmd: &CoreCommand) -> (TaskSlot, SpawnPolicy)
         CoreCommand::StartFalcoWebhookReceiver { .. } | CoreCommand::StopFalcoWebhookReceiver => {
             (TaskSlot::FalcoWebhook, SpawnPolicy::ReplacePrevious)
         }
+        CoreCommand::StartOtlpReceiver { .. }
+        | CoreCommand::StopOtlpReceiver
+        | CoreCommand::ClearOtlpTraces
+        | CoreCommand::GetOtlpTracesReport
+        | CoreCommand::ExportOtlpTracesJson { .. } => {
+            (TaskSlot::OtlpTraces, SpawnPolicy::ReplacePrevious)
+        }
+        CoreCommand::RunDnsProbeStatic { .. } => (TaskSlot::DnsProbe, SpawnPolicy::ReplacePrevious),
+        CoreCommand::RunDnsProbeActive(_) => (TaskSlot::Mutation, SpawnPolicy::AlwaysRun),
+        CoreCommand::InspectAuthHealth { .. } => {
+            (TaskSlot::AuthHealth, SpawnPolicy::ReplacePrevious)
+        }
         CoreCommand::InspectFederation { .. } => {
             (TaskSlot::FederationInspect, SpawnPolicy::ReplacePrevious)
         }
@@ -7633,6 +7645,199 @@ fn apply_action_local_inner(
                 CoreCommand::StopFalcoWebhookReceiver,
             ));
         }
+        GuiAction::StartOtlpReceiver { config } => {
+            cmds.push((
+                TaskSlot::OtlpTraces,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::StartOtlpReceiver { config },
+            ));
+        }
+        GuiAction::StopOtlpReceiver => {
+            cmds.push((
+                TaskSlot::OtlpTraces,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::StopOtlpReceiver,
+            ));
+        }
+        GuiAction::ClearOtlpTraces => {
+            gui.traces_ui.selected_trace_id = None;
+            gui.traces_ui.selected_span_id = None;
+            cmds.push((
+                TaskSlot::OtlpTraces,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::ClearOtlpTraces,
+            ));
+            gui.bump_revision();
+        }
+        GuiAction::RefreshOtlpTraces => {
+            cmds.push((
+                TaskSlot::OtlpTraces,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::GetOtlpTracesReport,
+            ));
+        }
+        GuiAction::ExportOtlpTracesJson => {
+            let export_path = clustivo_platform::StandardPaths::resolve()
+                .map(|p| p.state_dir.join("otlp-traces-export.json"))
+                .unwrap_or_else(|_| std::env::temp_dir().join("clustivo-otlp-traces.json"));
+            cmds.push((
+                TaskSlot::OtlpTraces,
+                SpawnPolicy::AlwaysRun,
+                CoreCommand::ExportOtlpTracesJson {
+                    output_path: export_path.display().to_string(),
+                },
+            ));
+        }
+        GuiAction::SelectTrace(tid) => {
+            gui.traces_ui.selected_trace_id = tid;
+            gui.traces_ui.selected_span_id = None;
+            gui.bump_revision();
+        }
+        GuiAction::SelectTraceSpan(sid) => {
+            gui.traces_ui.selected_span_id = sid;
+            gui.bump_revision();
+        }
+        GuiAction::SetTracesServiceFilter(svc) => {
+            gui.traces_ui.service_filter = svc;
+            gui.bump_revision();
+        }
+        GuiAction::ToggleTracesErrorsOnly => {
+            gui.traces_ui.errors_only = !gui.traces_ui.errors_only;
+            gui.bump_revision();
+        }
+        GuiAction::SetTracesMinDuration(ms) => {
+            gui.traces_ui.min_duration_ms = ms;
+            gui.bump_revision();
+        }
+        GuiAction::JumpToTraceResource {
+            kind,
+            namespace,
+            name,
+        } => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                let target_kind = if kind.eq_ignore_ascii_case("Service") {
+                    clustivo_types::ResourceKindRef::service()
+                } else {
+                    clustivo_types::ResourceKindRef::pod()
+                };
+                if let Some(ns) = namespace {
+                    gui.namespace_scope = clustivo_types::NamespaceScope::Named(ns);
+                }
+                gui.active_view = ActiveView::Workloads;
+                gui.active_kind = target_kind.clone();
+                gui.filter_query = name.clone();
+                #[cfg(feature = "rune-ui")]
+                {
+                    gui.widgets.filter_edit = rune::TextEdit::new(&name);
+                }
+                gui.sync_active_tab();
+                cmds.push((
+                    TaskSlot::ResourceWatch(cid.clone(), target_kind.canonical_key()),
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::WatchResourceKind {
+                        cluster_ids: vec![cid],
+                        kind: target_kind,
+                        namespace: gui.selected_single_namespace(),
+                    },
+                ));
+                gui.bump_revision();
+            } else {
+                gui.push_toast(
+                    crate::state::GuiToastLevel::Warn,
+                    "No Active Cluster",
+                    format!("Connect a cluster to inspect {kind} `{name}`."),
+                );
+                gui.bump_revision();
+            }
+        }
+        GuiAction::RunDnsProbeStatic => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                cmds.push((
+                    TaskSlot::DnsProbe,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::RunDnsProbeStatic {
+                        cluster_id: cid,
+                        namespace: gui.selected_single_namespace(),
+                    },
+                ));
+            }
+        }
+        GuiAction::SetDnsProbeSubTab(tab) => {
+            gui.dns_probe_ui.sub_tab = tab;
+            gui.bump_revision();
+        }
+        GuiAction::SetDnsProbeSeverityFilter(sev) => {
+            gui.dns_probe_ui.severity_filter = sev;
+            gui.bump_revision();
+        }
+        GuiAction::SelectDnsProbeService(key) => {
+            gui.dns_probe_ui.selected_service_key = key;
+            gui.bump_revision();
+        }
+        GuiAction::ToggleDnsProbeActiveConfirm => {
+            gui.dns_probe_ui.active_confirmed = !gui.dns_probe_ui.active_confirmed;
+            gui.bump_revision();
+        }
+        GuiAction::RunDnsProbeActive => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                #[cfg(feature = "rune-ui")]
+                let (host, port_opt, image, confirm_text) = (
+                    gui.widgets.dns_probe_host_edit.text.trim().to_owned(),
+                    gui.widgets
+                        .dns_probe_port_edit
+                        .text
+                        .trim()
+                        .parse::<u16>()
+                        .ok(),
+                    gui.widgets.dns_probe_image_edit.text.trim().to_owned(),
+                    {
+                        let t = gui.widgets.dns_probe_confirm_edit.text.trim().to_owned();
+                        (!t.is_empty()).then_some(t)
+                    },
+                );
+                #[cfg(not(feature = "rune-ui"))]
+                let (host, port_opt, image, confirm_text) = (
+                    "kubernetes.default.svc.cluster.local".to_owned(),
+                    Some(443_u16),
+                    "busybox:1.36".to_owned(),
+                    None,
+                );
+                let spec = clustivo_types::ActiveDnsProbeSpec {
+                    cluster_id: cid,
+                    namespace: gui
+                        .selected_single_namespace()
+                        .unwrap_or_else(|| "default".to_owned()),
+                    target_host: host,
+                    target_port: port_opt,
+                    debug_image: image,
+                    timeout_secs: 10,
+                    confirmed: gui.dns_probe_ui.active_confirmed,
+                    confirmation_name: confirm_text,
+                };
+                cmds.push((
+                    TaskSlot::Mutation,
+                    SpawnPolicy::AlwaysRun,
+                    CoreCommand::RunDnsProbeActive(spec),
+                ));
+            }
+        }
+        GuiAction::InspectAuthHealth => {
+            cmds.push((
+                TaskSlot::AuthHealth,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::InspectAuthHealth {
+                    kubeconfig_paths: gui.config.kubeconfig_paths.clone(),
+                },
+            ));
+        }
+        GuiAction::SetAuthHealthFilter(f) => {
+            gui.auth_health_ui.filter = f;
+            gui.bump_revision();
+        }
+        GuiAction::SelectAuthHealthContext(ctx_key) => {
+            gui.auth_health_ui.selected_context_key = ctx_key;
+            gui.bump_revision();
+        }
         GuiAction::InspectFederation => {
             if let Some(cid) = gui.active_cluster.clone() {
                 cmds.push((
@@ -10120,6 +10325,32 @@ fn enqueue_view_refresh(gui: &GuiState, cmds: &mut Vec<(TaskSlot, SpawnPolicy, C
                 CoreCommand::InspectRuntimeSecurity {
                     cluster_id: cid,
                     namespace: ns,
+                },
+            ));
+        }
+        ActiveView::Traces => {
+            cmds.push((
+                TaskSlot::OtlpTraces,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::GetOtlpTracesReport,
+            ));
+        }
+        ActiveView::DnsProbe => {
+            cmds.push((
+                TaskSlot::DnsProbe,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::RunDnsProbeStatic {
+                    cluster_id: cid,
+                    namespace: ns,
+                },
+            ));
+        }
+        ActiveView::AuthHealth => {
+            cmds.push((
+                TaskSlot::AuthHealth,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::InspectAuthHealth {
+                    kubeconfig_paths: gui.config.kubeconfig_paths.clone(),
                 },
             ));
         }

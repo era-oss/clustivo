@@ -202,6 +202,24 @@ pub const PREVIEW_SCENES: &[PreviewSceneMeta] = &[
         dark: true,
     },
     PreviewSceneMeta {
+        id: "traces",
+        title: "Local OTLP Receiver & Trace Waterfall UI (Dark)",
+        viewport: (1280.0, 800.0),
+        dark: true,
+    },
+    PreviewSceneMeta {
+        id: "dns_probe",
+        title: "Live DNS & Connectivity Prober Matrix (Dark)",
+        viewport: (1280.0, 800.0),
+        dark: true,
+    },
+    PreviewSceneMeta {
+        id: "auth_health",
+        title: "Multi-Cluster Kubeconfig Auth Health & Expiry Hygiene (Dark)",
+        viewport: (1280.0, 800.0),
+        dark: true,
+    },
+    PreviewSceneMeta {
         id: "settings_full",
         title: "Tabbed Settings Workbench (Dark)",
         viewport: (1280.0, 800.0),
@@ -449,6 +467,14 @@ pub fn hydrate_gui_from_mock(backend: &MockCoreBackend) -> GuiState {
             CoreCommand::RunWhatIfSimulation(clustivo_core::default_what_if_preview_request(
                 prod.clone(),
             )),
+            CoreCommand::GetOtlpTracesReport,
+            CoreCommand::RunDnsProbeStatic {
+                cluster_id: prod.clone(),
+                namespace: None,
+            },
+            CoreCommand::InspectAuthHealth {
+                kubeconfig_paths: Vec::new(),
+            },
             CoreCommand::OpenTerminal {
                 session_id: TerminalSessionId::new(format!("local:{prod}")),
                 target: TerminalTarget::LocalContextShell {
@@ -1076,6 +1102,15 @@ pub fn apply_scene_preset(state: &mut GuiState, scene_id: &str) {
         "what_if" => {
             state.active_view = ActiveView::WhatIf;
             state.what_if_ui.action_mode = crate::state::WhatIfActionMode::Apply;
+        }
+        "traces" => {
+            state.active_view = ActiveView::Traces;
+        }
+        "dns_probe" => {
+            state.active_view = ActiveView::DnsProbe;
+        }
+        "auth_health" => {
+            state.active_view = ActiveView::AuthHealth;
         }
         _ => {
             state.active_view = ActiveView::Workloads;

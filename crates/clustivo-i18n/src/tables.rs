@@ -2864,6 +2864,93 @@ define_i18n_catalog! {
     WhatIfActionDelete => ("what_if.action_delete", "Delete Resource", "Xóa Tài Nguyên"),
     WhatIfMitigationTitle => ("what_if.mitigations", "Actionable Mitigation Tips", "Gợi Ý Giảm Thiểu Rủi Ro"),
     WhatIfAffectedTitle => ("what_if.affected", "Affected Downstream Resources", "Tài Nguyên Hạ Lưu Bị Ảnh Hưởng"),
+
+    // v0.3.0 Observability & Networking (:traces, :dns-probe, :auth-health)
+    NavTraces => ("nav.traces", "OTLP Traces", "OTLP Traces"),
+    NavDnsProbe => ("nav.dns_probe", "DNS & Net Probe", "Kiểm Tra DNS & Mạng"),
+    NavAuthHealth => ("nav.auth_health", "Auth Health", "Sức Khỏe Xác Thực"),
+
+    TracesTitle => (
+        "traces.title",
+        "Local OTLP Traces & Waterfall",
+        "OTLP Traces Cục Bộ & Waterfall"
+    ),
+    TracesSubtitle => (
+        "traces.subtitle",
+        "Opt-in loopback-only OTLP gRPC (:4317) + HTTP/JSON (:4318) receiver — OFF by default (zero listening sockets)",
+        "Trình nhận OTLP gRPC (:4317) + HTTP/JSON (:4318) chỉ loopback — TẮT mặc định (không mở cổng)"
+    ),
+    TracesStartReceiver => ("traces.start_receiver", "Start Receiver", "Bật Trình Nhận"),
+    TracesStopReceiver => ("traces.stop_receiver", "Stop Receiver", "Dừng Trình Nhận"),
+    TracesClear => ("traces.clear", "Clear Traces", "Xoá Traces"),
+    TracesExportJson => ("traces.export_json", "Export JSON", "Xuất JSON"),
+    TracesListening => ("traces.listening", "Listening (127.0.0.1)", "Đang Lắng Nghe (127.0.0.1)"),
+    TracesStopped => ("traces.stopped", "Stopped (Zero Sockets)", "Đã Dừng (0 Cổng Mở)"),
+    TracesErrorsOnly => ("traces.errors_only", "Errors Only", "Chỉ Lỗi"),
+    TracesAllServices => ("traces.all_services", "All Services", "Mọi Dịch Vụ"),
+    TracesEmptyTitle => (
+        "traces.empty_title",
+        "No OTLP traces buffered yet",
+        "Chưa có OTLP trace nào trong bộ đệm"
+    ),
+    TracesEmptyDetail => (
+        "traces.empty_detail",
+        "Click Start Receiver to bind 127.0.0.1:4317 (gRPC) and 127.0.0.1:4318 (HTTP /v1/traces), then point OTEL_EXPORTER_OTLP_ENDPOINT at localhost.",
+        "Nhấn Bật Trình Nhận để mở 127.0.0.1:4317 (gRPC) và 127.0.0.1:4318 (HTTP /v1/traces), sau đó trỏ OTEL_EXPORTER_OTLP_ENDPOINT về localhost."
+    ),
+
+    DnsProbeTitle => (
+        "dns_probe.title",
+        "DNS & Connectivity Prober",
+        "Kiểm Tra DNS & Kết Nối"
+    ),
+    DnsProbeSubtitle => (
+        "dns_probe.subtitle",
+        "100% read-only CoreDNS, Service -> Endpoints -> NetworkPolicy -> Pod readiness matrix & ndots audit (+ opt-in SafetyGuard active probe)",
+        "Phân tích 100% chỉ-đọc CoreDNS, ma trận Service -> Endpoints -> NetworkPolicy -> Pod & ndots (+ probe chủ động qua SafetyGuard)"
+    ),
+    DnsProbeTabMatrix => ("dns_probe.tab_matrix", "Readiness Matrix", "Ma Trận Sẵn Sàng"),
+    DnsProbeTabNdots => ("dns_probe.tab_ndots", "ndots & Search", "ndots & Tìm Kiếm"),
+    DnsProbeTabFindings => ("dns_probe.tab_findings", "Findings", "Phát Hiện"),
+    DnsProbeActiveTitle => (
+        "dns_probe.active_title",
+        "Optional Active In-Cluster Probe (Ephemeral Debug Pod)",
+        "Probe Chủ Động Trong Cụm (Debug Pod Tạm Thời)"
+    ),
+    DnsProbeRunActive => ("dns_probe.run_active", "Run Active Probe", "Chạy Probe Chủ Động"),
+    DnsProbeEmptyTitle => (
+        "dns_probe.empty_title",
+        "DNS & Connectivity Analysis Ready",
+        "Sẵn Sàng Phân Tích DNS & Kết Nối"
+    ),
+    DnsProbeEmptyDetail => (
+        "dns_probe.empty_detail",
+        "Select a connected cluster and click Refresh to inspect CoreDNS, Service selectors, EndpointSlices, NetworkPolicies, and ndots.",
+        "Chọn một cụm đã kết nối và nhấn Làm mới để kiểm tra CoreDNS, selector Service, EndpointSlice, NetworkPolicy và ndots."
+    ),
+
+    AuthHealthTitle => (
+        "auth_health.title",
+        "Multi-Cluster Kubeconfig Auth Health",
+        "Sức Khỏe Xác Thực Kubeconfig Đa Cụm"
+    ),
+    AuthHealthSubtitle => (
+        "auth_health.subtitle",
+        "100% offline read-only X.509 cert expiry, exec binary PATH & TLS hygiene audit — never mutates kubeconfig or runs binaries",
+        "Kiểm toán 100% ngoại tuyến chỉ-đọc hạn chứng chỉ X.509, binary exec trên PATH & TLS — không bao giờ sửa kubeconfig hay chạy binary"
+    ),
+    AuthHealthRescan => ("auth_health.rescan", "Re-Scan Kubeconfigs", "Quét Lại Kubeconfig"),
+    AuthHealthCopyRemediation => ("auth_health.copy_cmd", "Copy Command", "Sao Chép Lệnh"),
+    AuthHealthEmptyTitle => (
+        "auth_health.empty_title",
+        "No kubeconfig contexts scanned",
+        "Chưa quét được context kubeconfig nào"
+    ),
+    AuthHealthEmptyDetail => (
+        "auth_health.empty_detail",
+        "Click Re-Scan Kubeconfigs to audit ~/.kube/ and $KUBECONFIG offline without executing credential plugins.",
+        "Nhấn Quét Lại Kubeconfig để kiểm toán ~/.kube/ và $KUBECONFIG ngoại tuyến mà không chạy plugin xác thực."
+    ),
 }
 
 /// Looks up a static localized string by key.

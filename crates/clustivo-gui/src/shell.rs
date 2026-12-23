@@ -1099,6 +1099,8 @@ fn render_icon_rail<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>)
                 ActiveView::XRay,
                 ActiveView::PromQl,
                 ActiveView::Timeline,
+                ActiveView::Traces,
+                ActiveView::DnsProbe,
             ],
         ),
         (
@@ -1149,6 +1151,7 @@ fn render_icon_rail<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>)
             &[
                 ActiveView::Catalog,
                 ActiveView::Fleet,
+                ActiveView::AuthHealth,
                 ActiveView::Federation,
                 ActiveView::LocalClusters,
                 ActiveView::TeamSync,
@@ -2985,6 +2988,8 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 ActiveView::XRay,
                 ActiveView::PromQl,
                 ActiveView::Timeline,
+                ActiveView::Traces,
+                ActiveView::DnsProbe,
             ],
         ),
         (
@@ -3029,6 +3034,7 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             &[
                 ActiveView::Catalog,
                 ActiveView::Fleet,
+                ActiveView::AuthHealth,
                 ActiveView::Federation,
                 ActiveView::LocalClusters,
                 ActiveView::TeamSync,
@@ -3249,11 +3255,13 @@ fn render_global_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, row_h: f32) -> 
     let fleet_views: &[ActiveView] = &[
         ActiveView::Catalog,
         ActiveView::Fleet,
+        ActiveView::AuthHealth,
         ActiveView::Federation,
         ActiveView::LocalClusters,
         ActiveView::TeamSync,
     ];
     let tool_views: &[ActiveView] = &[
+        ActiveView::Traces,
         ActiveView::TemplatesPreview,
         ActiveView::AiPanel,
         ActiveView::Settings,
@@ -3765,7 +3773,9 @@ fn icon_for_view(view: ActiveView) -> &'static Icon {
         | ActiveView::Heatmap
         | ActiveView::XRay
         | ActiveView::PromQl
-        | ActiveView::Timeline => &sidebar_icons::ICON_OBSERVE,
+        | ActiveView::Timeline
+        | ActiveView::Traces
+        | ActiveView::DnsProbe => &sidebar_icons::ICON_OBSERVE,
         ActiveView::Helm | ActiveView::Pipelines | ActiveView::GitOpsPr => {
             &sidebar_icons::ICON_HELM
         }
@@ -3783,6 +3793,7 @@ fn icon_for_view(view: ActiveView) -> &'static Icon {
             &sidebar_icons::ICON_CAPACITY
         }
         ActiveView::Catalog | ActiveView::Fleet => &sidebar_icons::ICON_FLEET,
+        ActiveView::AuthHealth => &sidebar_icons::ICON_SECURITY,
         ActiveView::Federation => &sidebar_icons::ICON_GLOBE,
         ActiveView::LocalClusters => &sidebar_icons::ICON_NODE,
         ActiveView::TeamSync => &sidebar_icons::ICON_SERVICE,

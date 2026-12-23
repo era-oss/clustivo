@@ -98,18 +98,35 @@ fn cli_exists_in_prefixes(name: &str, prefixes: &[&Path]) -> bool {
 }
 
 fn has_cli_binary(name: &str) -> bool {
+    find_binary_in_path(name).is_some()
+}
+
+/// Resolves an executable binary on `PATH` (or direct filesystem path / macOS Homebrew fallback
+/// directories) without executing it.
+#[must_use]
+pub fn find_binary_in_path(name: &str) -> Option<PathBuf> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let as_path = Path::new(trimmed);
+    if as_path.is_absolute() || trimmed.contains(std::path::MAIN_SEPARATOR) || trimmed.contains('/')
+    {
+        return as_path.is_file().then(|| as_path.to_path_buf());
+    }
+    if let Ok(found) = which::which(trimmed) {
+        return Some(found);
+    }
     #[cfg(target_os = "macos")]
     {
-        if which::which(name).is_ok() {
-            return true;
+        for prefix in MACOS_HOMEBREW_BIN_PREFIXES {
+            let candidate = Path::new(prefix).join(trimmed);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
-        let prefixes: Vec<&Path> = MACOS_HOMEBREW_BIN_PREFIXES.iter().map(Path::new).collect();
-        cli_exists_in_prefixes(name, &prefixes)
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        which::which(name).is_ok()
-    }
+    None
 }
 
 /// Detects basic host OS/architecture/CLI availability for [`PlatformProfile`].

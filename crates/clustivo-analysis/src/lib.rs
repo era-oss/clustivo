@@ -57,6 +57,7 @@ pub mod cloud_iam;
 pub mod compliance;
 pub mod crossplane;
 pub mod device_resources;
+pub mod dns_probe;
 pub mod eso;
 pub mod federation;
 pub mod gitops_trace;
@@ -88,6 +89,7 @@ pub mod templates;
 pub mod timeline;
 pub mod tls;
 pub mod topology;
+pub mod traces;
 pub mod triage;
 pub mod upgrade;
 pub mod vcluster_lineage;
@@ -116,6 +118,9 @@ pub use cloud_iam::{analyze_cloud_iam, summarize_cloud_iam_by_provider};
 pub use compliance::evaluate_compliance_scorecard;
 pub use crossplane::{CrossplaneAnalysisInput, analyze_crossplane_raw};
 pub use device_resources::{analyze_device_resources, analyze_device_resources_raw};
+pub use dns_probe::{
+    analyze_dns_and_connectivity, attach_active_probe_result, parse_active_dns_probe_output,
+};
 pub use eso::{analyze_external_secrets, analyze_external_secrets_raw};
 pub use federation::inspect_federation;
 pub use gitops_trace::trace_gitops_provenance;
@@ -190,6 +195,10 @@ pub use tls::{
 pub use topology::{
     FORCE_LAYOUT_MAX_NODES, MAX_TOPOLOGY_NODES, TopologyOptions, build_topology,
     compute_blast_radius, graph_namespaces,
+};
+pub use traces::{
+    TraceFilterOptions, build_trace_analytics_report, decode_otlp_trace_protobuf,
+    export_traces_to_json, filter_traces, parse_otlp_trace_json, percentile_sorted,
 };
 pub use triage::{
     RestartAnomaly, classify_container_role, classify_pod_state, derive_cronjob_status,
