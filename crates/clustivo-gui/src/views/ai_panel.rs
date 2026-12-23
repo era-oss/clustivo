@@ -107,10 +107,35 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         ))
         .child(status_pill("Secrets Redacted", theme.k8s.running, theme))
         .child(status_pill(
+            tr(lang, "ai.ro_proxy_badge"),
+            theme.k8s.running,
+            theme,
+        ))
+        .child(status_pill(
             tr(lang, "ai.ask_first_badge"),
             theme.k8s.pending,
             theme,
         ))
+        .child(
+            Button::new(tr(lang, "ai.open_terminal_tab"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .disabled(gui.active_cluster.is_none())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    let seed = s.gui().widgets.ai_prompt_edit.text.trim().to_owned();
+                    let initial_prompt = (!seed.is_empty()).then_some(seed);
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::OpenAiTerminal {
+                            agent_id: None,
+                            initial_prompt,
+                        },
+                    );
+                })
+                .build(k)
+                .key("ai-open-terminal-tab-btn"),
+        )
         .child(
             Button::new(tr(lang, "nav.settings"))
                 .variant(ButtonVariant::Outline)

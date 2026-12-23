@@ -336,17 +336,30 @@ pub fn render_with_mode<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, mode: LogsRender
         );
     }
 
-    row1 = row1.child(spacer()).child(
-        Button::new("Stop")
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Small)
-            .disabled(!is_streaming)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::StopLogStream);
-            })
-            .build(k)
-            .key("logs-stop-stream-btn"),
-    );
+    row1 = row1
+        .child(spacer())
+        .child(
+            Button::new(tr(lang, "ai.analyze_logs"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .disabled(logs.lines.is_empty())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::AskAiAboutLogs);
+                })
+                .build(k)
+                .key("logs-ask-ai-btn"),
+        )
+        .child(
+            Button::new("Stop")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .disabled(!is_streaming)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::StopLogStream);
+                })
+                .build(k)
+                .key("logs-stop-stream-btn"),
+        );
 
     match mode {
         LogsRenderMode::Docked => {

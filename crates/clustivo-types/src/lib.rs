@@ -48,9 +48,9 @@ pub use dra::{
     DraClaimTemplateSummary, DraClassSummary, DraDeviceEntry, DraSliceSummary, NodeAcceleratorRow,
 };
 pub use ecosystem::{
-    AiActionProposal, AiAgentInfo, AiEvent, AiSessionId, CloudProviderKind, DiscoveredCloudCluster,
-    McpServerState, PluginActionDef, PluginExecutionResult, PluginScope, SshConfigHost,
-    SshConfigHostSource, WasmExtensionSummary, WorkspacePresetBundle,
+    AiActionProposal, AiAgentInfo, AiDiagnosticBundle, AiEvent, AiSessionId, CloudProviderKind,
+    DiscoveredCloudCluster, McpServerState, PluginActionDef, PluginExecutionResult, PluginScope,
+    SshConfigHost, SshConfigHostSource, WasmExtensionSummary, WorkspacePresetBundle,
 };
 pub use error::{AppError, ErrorKind};
 pub use error_logs::{

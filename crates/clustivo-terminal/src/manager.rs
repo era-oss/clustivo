@@ -115,6 +115,24 @@ impl TerminalManager {
                 };
                 self.open_local_async(session_id, config, None).await
             }
+            TerminalTarget::AiAgentShell {
+                cluster_id,
+                namespace,
+                agent_id,
+                ..
+            } => {
+                let mut env = std::collections::BTreeMap::new();
+                env.insert("CLUSTIVO_AI_READ_ONLY".to_owned(), "1".to_owned());
+                env.insert("CLUSTIVO_AI_AGENT".to_owned(), agent_id);
+                let config = LocalPtyConfig {
+                    size,
+                    context_name: Some(cluster_id.0),
+                    namespace,
+                    env,
+                    ..LocalPtyConfig::default()
+                };
+                self.open_local_async(session_id, config, None).await
+            }
             TerminalTarget::PodExec { .. }
             | TerminalTarget::PodAttach { .. }
             | TerminalTarget::NodeDebugShell { .. } => Err(AppError::unsupported(format!(

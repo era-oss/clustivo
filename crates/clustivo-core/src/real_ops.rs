@@ -77,8 +77,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::CoreBackend;
 use crate::ai_acp::{
-    attach_confirmation_name, create_scoped_agent_kubeconfig, discover_ai_agents,
-    outcome_to_events, run_ai_prompt_with_keychain_arc,
+    EphemeralMcpConfigGuard, attach_confirmation_name, discover_ai_agents, outcome_to_events,
+    run_ai_prompt_with_options,
 };
 use crate::cloud_wizards::{discover_cloud_clusters, import_cloud_cluster_non_destructive};
 use crate::diagnostics::{
@@ -88,6 +88,7 @@ use crate::diagnostics::{
 };
 use crate::gitops_pr::{execute_gitops_pr, orchestrate_optimization_plan};
 use crate::hubble_bridge::HubbleBridgeHandle;
+use crate::k8s_ro_proxy::{ClusterSessionUpstream, K8sReadOnlyProxyConfig, K8sReadOnlyProxyHandle};
 use crate::local_clusters::{
     probe_local_cluster_providers, run_local_cluster_action_with_host_kubeconfig,
 };
@@ -2298,28 +2299,80 @@ impl RealCoreBackend {
             .as_ref()
             .and_then(|cid| self.cached_snapshot(cid));
 
-        // Prepare isolated ephemeral read-only kubeconfig via `spawn_blocking` (`CONC-14`).
-        let scoped_kc_spec = effective_cid.as_ref().and_then(|cid| {
-            let sess = self.pool.session(cid).ok()?;
-            Some((
-                cid.clone(),
-                sess.server_url.clone(),
-                sess.ca_data_base64(),
-                context_key.as_ref().and_then(|k| k.namespace.clone()),
-            ))
-        });
-        let scoped_kc = if let Some((cid, server_url, ca_b64, ns)) = scoped_kc_spec {
-            tokio::task::spawn_blocking(move || {
-                create_scoped_agent_kubeconfig(&cid, &server_url, ca_b64, ns).ok()
-            })
-            .await
-            .ok()
-            .flatten()
+        // 1. Prefer Read-Only Loopback K8s API Proxy (`127.0.0.1:0`) so CLI agents get real
+        //    authenticated K8s access (EKS/GKE/OIDC/client-cert) with zero real credentials on
+        //    disk and physical GET/HEAD/OPTIONS enforcement (`G1`).
+        let mut ro_proxy_guard: Option<K8sReadOnlyProxyHandle> = None;
+        let mut fallback_ephemeral_kc: Option<Arc<clustivo_terminal::EphemeralKubeconfigGuard>> =
+            None;
+        if let Some(ref cid) = effective_cid {
+            let target_ns = context_key.as_ref().and_then(|k| k.namespace.clone());
+            if cfg.ai_config.use_ro_proxy
+                && let Ok(sess) = self.pool.session(cid)
+            {
+                let upstream = Arc::new(ClusterSessionUpstream::new(sess));
+                if let Ok(handle) = K8sReadOnlyProxyHandle::start(
+                    K8sReadOnlyProxyConfig {
+                        cluster_id: cid.clone(),
+                        default_namespace: target_ns.clone(),
+                        allowed_namespaces: cfg.ai_config.allowed_namespaces.clone(),
+                        io_timeout: None,
+                    },
+                    upstream,
+                )
+                .await
+                {
+                    ro_proxy_guard = Some(handle);
+                }
+            }
+            if ro_proxy_guard.is_none() {
+                // Hydrate full cluster auth (`token`, client certs, `exec` plugin) instead of
+                // empty default auth (`G1`).
+                let (ephemeral, _) = self.build_scoped_ephemeral_kubeconfig(cid, target_ns).await;
+                fallback_ephemeral_kc = ephemeral;
+            }
+        }
+        let scoped_kc_ref = ro_proxy_guard
+            .as_ref()
+            .map(|h| h.kubeconfig_guard().as_ref())
+            .or(fallback_ephemeral_kc.as_deref());
+
+        // 2. Auto-wire ephemeral `--mcp-config` (`0o600`) when LocalMcpServer is running (`G3`).
+        let mcp_guard = if cfg.ai_config.auto_mcp_config {
+            let mcp_status = self.mcp_server().status();
+            if mcp_status.running && mcp_status.port > 0 {
+                self.mcp_server().active_auth_token().and_then(|tok| {
+                    EphemeralMcpConfigGuard::for_http_mcp(mcp_status.port, &tok).ok()
+                })
+            } else {
+                None
+            }
         } else {
             None
         };
 
-        match run_ai_prompt_with_keychain_arc(
+        // 3. Collect buffered pod logs & cluster environment label for DiagnosticBundle (`G4`).
+        let recent_logs = match (&effective_cid, &context_key) {
+            (Some(cid), Some(key)) if key.kind.kind.eq_ignore_ascii_case("Pod") => {
+                if let Some(ref ns) = key.namespace {
+                    let ds = RealMcpDataSource {
+                        snapshots: self.snapshots_arc(),
+                        logs: self.logs_arc(),
+                        log_streams: self.log_streams_arc(),
+                    };
+                    crate::mcp::McpDataSource::get_recent_logs(&ds, cid, ns, &key.name)
+                } else {
+                    Vec::new()
+                }
+            }
+            _ => Vec::new(),
+        };
+        let env_label = effective_cid
+            .as_ref()
+            .and_then(|cid| cfg.cluster_overrides.get(cid))
+            .map(|ov| format!("{:?}", ov.environment));
+
+        let res = run_ai_prompt_with_options(
             &session_id,
             &agent_id,
             &prompt,
@@ -2328,10 +2381,18 @@ impl RealCoreBackend {
             context_key.as_ref(),
             &cfg.ai_config,
             Arc::clone(self.keychain()),
-            scoped_kc.as_ref(),
+            scoped_kc_ref,
+            mcp_guard.as_ref(),
+            &recent_logs,
+            env_label.as_deref(),
         )
-        .await
-        {
+        .await;
+
+        if let Some(proxy) = ro_proxy_guard {
+            proxy.stop_async().await;
+        }
+
+        match res {
             Ok(outcome) => {
                 for ev in outcome_to_events(&session_id, outcome, self.ai_approvals()) {
                     drop(events.send(CoreEvent::AiEvent(ev)).await);

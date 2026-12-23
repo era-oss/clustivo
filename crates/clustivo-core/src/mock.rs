@@ -125,6 +125,37 @@ impl MockTerminalState {
                 "kube-system".to_owned(),
                 cluster_id.clone(),
             ),
+            TerminalTarget::AiAgentShell {
+                cluster_id,
+                namespace,
+                agent_id,
+                initial_prompt,
+                ..
+            } => {
+                let ns = namespace.clone().unwrap_or_else(|| "default".to_owned());
+                let mut lines = vec![
+                    format!(
+                        "Clustivo Ask AI Terminal [{agent_id}] (Read-Only K8s Proxy active: GET/HEAD/OPTIONS only, /secrets & /exec blocked)"
+                    ),
+                    format!(
+                        "Cluster: {cluster_id} | Namespace: {ns} | Zero real credentials on disk"
+                    ),
+                ];
+                if let Some(prompt) = initial_prompt
+                    && !prompt.trim().is_empty()
+                {
+                    let short: String = prompt.chars().take(160).collect();
+                    lines.push(format!("Seed context: {short}"));
+                }
+                lines.push("Type a prompt or `exit` to close.".to_owned());
+                (
+                    format!("ai:{agent_id} ({cluster_id})"),
+                    format!("{agent_id}[ro]:{cluster_id}/{ns}> "),
+                    lines,
+                    ns,
+                    cluster_id.clone(),
+                )
+            }
         };
         Self {
             size,

@@ -548,6 +548,20 @@ define_i18n_catalog! {
         "Proposed Diff (Secrets Redacted)",
         "Bản So Sánh Đề Xuất (Đã Che Bí Mật)"
     ),
+    AiAskInTerminal => ("ai.ask_in_terminal", "+ Ask AI", "+ Hỏi AI"),
+    AiOpenTerminalTab => (
+        "ai.open_terminal_tab",
+        "Open in Terminal Tab",
+        "Mở trong Tab Terminal"
+    ),
+    AiReadOnlyProxyBadge => (
+        "ai.ro_proxy_badge",
+        "Read-Only K8s Proxy",
+        "Proxy K8s Chỉ Đọc"
+    ),
+    AiAnalyzeLogs => ("ai.analyze_logs", "Ask AI", "Hỏi AI"),
+    AiExplainError => ("ai.explain_error", "Explain with AI", "Giải Thích Bằng AI"),
+    AiDiagnoseSelected => ("ai.diagnose_selected", "Ask AI", "Hỏi AI"),
 
     McpTitle => ("mcp.title", "Local Read-Only MCP Server", "Máy Chủ MCP Chỉ Đọc Cục Bộ"),
     McpStart => ("mcp.start", "Start MCP Server", "Khởi Động MCP"),

@@ -182,6 +182,90 @@ impl ResourceKindRef {
             category: ResourceCategory::Networking,
         }
     }
+
+    /// Convenience constructor for `apps/v1` ReplicaSets.
+    #[must_use]
+    pub fn replica_set() -> Self {
+        Self {
+            group: "apps".to_owned(),
+            version: "v1".to_owned(),
+            kind: "ReplicaSet".to_owned(),
+            plural: "replicasets".to_owned(),
+            namespaced: true,
+            short_names: vec!["rs".to_owned()],
+            category: ResourceCategory::Workloads,
+        }
+    }
+
+    /// Convenience constructor for `apps/v1` StatefulSets.
+    #[must_use]
+    pub fn stateful_set() -> Self {
+        Self {
+            group: "apps".to_owned(),
+            version: "v1".to_owned(),
+            kind: "StatefulSet".to_owned(),
+            plural: "statefulsets".to_owned(),
+            namespaced: true,
+            short_names: vec!["sts".to_owned()],
+            category: ResourceCategory::Workloads,
+        }
+    }
+
+    /// Convenience constructor for `apps/v1` DaemonSets.
+    #[must_use]
+    pub fn daemon_set() -> Self {
+        Self {
+            group: "apps".to_owned(),
+            version: "v1".to_owned(),
+            kind: "DaemonSet".to_owned(),
+            plural: "daemonsets".to_owned(),
+            namespaced: true,
+            short_names: vec!["ds".to_owned()],
+            category: ResourceCategory::Workloads,
+        }
+    }
+
+    /// Convenience constructor for core `v1` ConfigMaps.
+    #[must_use]
+    pub fn config_map() -> Self {
+        Self {
+            group: String::new(),
+            version: "v1".to_owned(),
+            kind: "ConfigMap".to_owned(),
+            plural: "configmaps".to_owned(),
+            namespaced: true,
+            short_names: vec!["cm".to_owned()],
+            category: ResourceCategory::Config,
+        }
+    }
+
+    /// Convenience constructor for core `v1` Secrets.
+    #[must_use]
+    pub fn secret() -> Self {
+        Self {
+            group: String::new(),
+            version: "v1".to_owned(),
+            kind: "Secret".to_owned(),
+            plural: "secrets".to_owned(),
+            namespaced: true,
+            short_names: Vec::new(),
+            category: ResourceCategory::Config,
+        }
+    }
+
+    /// Convenience constructor for core `v1` Events.
+    #[must_use]
+    pub fn event() -> Self {
+        Self {
+            group: String::new(),
+            version: "v1".to_owned(),
+            kind: "Event".to_owned(),
+            plural: "events".to_owned(),
+            namespaced: true,
+            short_names: vec!["ev".to_owned()],
+            category: ResourceCategory::Cluster,
+        }
+    }
 }
 
 /// Namespace filter scope for resource queries and views.

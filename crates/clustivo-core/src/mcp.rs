@@ -13,14 +13,20 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use clustivo_analysis::{TopologyOptions, build_topology, run_sanitizer};
+use clustivo_analysis::{
+    DiagnosticBundleInput, TopologyOptions, analyze_attack_paths, analyze_cloud_iam,
+    build_correlated_incidents, build_diagnostic_bundle, build_rbac_subject_tree, build_topology,
+    build_xray_tree, compute_blast_radius, compute_capacity_matrix, compute_reachability,
+    detect_rbac_escalation_risks, run_sanitizer, scan_orphaned_resources, scan_upgrade_readiness,
+    triage_pod_with_events,
+};
 use clustivo_platform::updater::crypto::Sha256Hasher;
 use clustivo_types::{
     AppError, ClusterId, ClusterSnapshot, ErrorKind, McpConfig, McpServerState, RedactedSecret,
     ResourceRecord, TopologyLayoutKind,
 };
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
@@ -727,19 +733,35 @@ pub fn dispatch_jsonrpc_message(
     let params = parsed.get("params").cloned().unwrap_or_else(|| json!({}));
 
     match method {
-        "initialize" => json!({
+        "initialize" => {
+            let requested_ver = params
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or("2024-11-05");
+            let negotiated = if requested_ver == "2025-03-26" {
+                "2025-03-26"
+            } else {
+                "2024-11-05"
+            };
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": negotiated,
+                    "serverInfo": {
+                        "name": "clustivo-mcp",
+                        "version": env!("CARGO_PKG_VERSION")
+                    },
+                    "capabilities": {
+                        "tools": { "listChanged": false }
+                    }
+                }
+            })
+        }
+        "ping" => json!({
             "jsonrpc": "2.0",
             "id": id,
-            "result": {
-                "protocolVersion": "2024-11-05",
-                "serverInfo": {
-                    "name": "clustivo-mcp",
-                    "version": env!("CARGO_PKG_VERSION")
-                },
-                "capabilities": {
-                    "tools": { "listChanged": false }
-                }
-            }
+            "result": {}
         }),
         "tools/list" => json!({
             "jsonrpc": "2.0",
@@ -843,6 +865,171 @@ fn mcp_read_only_tools_list() -> Value {
                 "properties": {
                     "cluster_id": { "type": "string" },
                     "namespace": { "type": "string" }
+                },
+                "required": ["cluster_id"]
+            }
+        },
+        {
+            "name": "get_diagnostic_bundle",
+            "description": "Assemble a token-budgeted, secret-redacted diagnostic bundle (Pod status, triage, events, owner chain, related refs, logs, sanitizer) (read-only)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "cluster_id": { "type": "string" },
+                    "kind": { "type": "string" },
+                    "namespace": { "type": "string" },
+                    "name": { "type": "string" },
+                    "max_bytes": { "type": "integer" }
+                },
+                "required": ["cluster_id"]
+            }
+        },
+        {
+            "name": "get_events",
+            "description": "List correlated Kubernetes Events filtered by cluster, namespace, involved object, or type (Warning/Normal) (read-only)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "cluster_id": { "type": "string" },
+                    "namespace": { "type": "string" },
+                    "involved_name": { "type": "string" },
+                    "warnings_only": { "type": "boolean" }
+                },
+                "required": ["cluster_id"]
+            }
+        },
+        {
+            "name": "get_pod_triage",
+            "description": "Run deterministic zero-LLM Pod triage (OOMKilled, CrashLoopBackOff, ImagePullBackOff, Unschedulable, exit codes) (read-only)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "cluster_id": { "type": "string" },
+                    "namespace": { "type": "string" },
+                    "pod": { "type": "string" }
+                },
+                "required": ["cluster_id", "namespace", "pod"]
+            }
+        },
+        {
+            "name": "get_owner_chain",
+            "description": "Build the XRay ownership and selector hierarchy tree for a cluster/namespace/object (read-only)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "cluster_id": { "type": "string" },
+                    "namespace": { "type": "string" },
+                    "kind": { "type": "string" },
+                    "name": { "type": "string" }
+                },
+                "required": ["cluster_id"]
+            }
+        },
+        {
+            "name": "get_blast_radius",
+            "description": "Compute transitive dependency blast radius for a target Kubernetes resource (read-only)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "cluster_id": { "type": "string" },
+                    "kind": { "type": "string" },
+                    "namespace": { "type": "string" },
+                    "name": { "type": "string" }
+                },
+                "required": ["cluster_id", "kind", "name"]
+            }
+        },
+        {
+            "name": "get_reachability",
+            "description": "Evaluate static NetworkPolicy & CiliumNetworkPolicy L3/L4/L7 reachability matrix for a namespace (read-only)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "cluster_id": { "type": "string" },
+                    "namespace": { "type": "string" }
+                },
+                "required": ["cluster_id", "namespace"]
+            }
+        },
+        {
+            "name": "get_rbac_tree",
+            "description": "Build effective RBAC subject tree and privilege escalation risk findings (read-only)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "cluster_id": { "type": "string" }
+                },
+                "required": ["cluster_id"]
+            }
+        },
+        {
+            "name": "get_orphans",
+            "description": "Sweep 25 kinds for orphaned or unused Kubernetes resources (read-only)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "cluster_id": { "type": "string" },
+                    "namespace": { "type": "string" }
+                },
+                "required": ["cluster_id"]
+            }
+        },
+        {
+            "name": "get_capacity",
+            "description": "Compute Cluster -> Node -> Pod CPU/memory capacity and allocation matrix (read-only)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "cluster_id": { "type": "string" }
+                },
+                "required": ["cluster_id"]
+            }
+        },
+        {
+            "name": "get_attack_paths",
+            "description": "Run multi-hop DevSec toxic-combination attack-path analysis (read-only)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "cluster_id": { "type": "string" },
+                    "namespace": { "type": "string" }
+                },
+                "required": ["cluster_id"]
+            }
+        },
+        {
+            "name": "get_incidents",
+            "description": "Correlate warning events and failing workloads into grouped cluster incidents (read-only)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "cluster_id": { "type": "string" },
+                    "namespace": { "type": "string" }
+                },
+                "required": ["cluster_id"]
+            }
+        },
+        {
+            "name": "get_upgrade_readiness",
+            "description": "Scan cached manifests against the offline Kubernetes API deprecation matrix for a target version (read-only)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "cluster_id": { "type": "string" },
+                    "target_version": { "type": "string" }
+                },
+                "required": ["cluster_id"]
+            }
+        },
+        {
+            "name": "get_gitops_provenance",
+            "description": "Inspect Argo CD, Flux CD, and Helm chart provenance labels/annotations for workloads (read-only)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "cluster_id": { "type": "string" },
+                    "namespace": { "type": "string" },
+                    "name": { "type": "string" }
                 },
                 "required": ["cluster_id"]
             }
@@ -1039,11 +1226,638 @@ fn handle_tool_call(
                 })).collect::<Vec<_>>(),
             }))
         }
+        "get_diagnostic_bundle" => {
+            let cid = require_allowed_cluster(args, config)?;
+            let ns = args.get("namespace").and_then(Value::as_str);
+            if let Some(ns_val) = ns
+                && !namespace_allowed(ns_val, config)
+            {
+                return Err((
+                    -32602,
+                    format!("namespace `{ns_val}` is not in MCP allowed_namespaces"),
+                ));
+            }
+            let kind = args.get("kind").and_then(Value::as_str);
+            let name = args.get("name").and_then(Value::as_str);
+            let raw_snap = data_source
+                .get_snapshot(&cid)
+                .ok_or_else(|| (-32602, format!("cluster `{cid}` snapshot not available")))?;
+            let scoped_snap = scope_snapshot_to_allowed_namespaces(raw_snap, config);
+            let target_key = match (kind, name) {
+                (Some(k), Some(n)) => scoped_snap
+                    .resources_by_kind
+                    .values()
+                    .flatten()
+                    .find(|r| {
+                        r.key.kind.kind.eq_ignore_ascii_case(k)
+                            && r.key.name == n
+                            && (ns.is_none() || r.key.namespace.as_deref() == ns)
+                    })
+                    .map(|r| r.key.clone()),
+                _ => None,
+            };
+            let pod_logs = match (&target_key, ns) {
+                (Some(tk), _) if tk.kind.kind.eq_ignore_ascii_case("Pod") => {
+                    if let Some(ref pns) = tk.namespace {
+                        data_source.get_recent_logs(&cid, pns, &tk.name)
+                    } else {
+                        Vec::new()
+                    }
+                }
+                _ => Vec::new(),
+            };
+            let max_bytes = args
+                .get("max_bytes")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(clustivo_analysis::DEFAULT_DIAGNOSTIC_BUNDLE_MAX_BYTES)
+                .clamp(1024, 65_536);
+            let mut input =
+                DiagnosticBundleInput::new(&scoped_snap, crate::real_helpers::current_epoch_ms());
+            input.target = target_key.as_ref();
+            input.current_logs = &pod_logs;
+            input.allowed_namespaces = &config.allowed_namespaces;
+            input.max_bytes = max_bytes;
+            let bundle = build_diagnostic_bundle(&input);
+            serde_json::to_value(bundle).map_err(|e| (-32603, e.to_string()))
+        }
+        "get_events" => {
+            let cid = require_allowed_cluster(args, config)?;
+            let ns = args.get("namespace").and_then(Value::as_str);
+            if let Some(ns_val) = ns
+                && !namespace_allowed(ns_val, config)
+            {
+                return Err((
+                    -32602,
+                    format!("namespace `{ns_val}` is not in MCP allowed_namespaces"),
+                ));
+            }
+            let involved = args.get("involved_name").and_then(Value::as_str);
+            let warnings_only = args
+                .get("warnings_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let raw_snap = data_source
+                .get_snapshot(&cid)
+                .ok_or_else(|| (-32602, format!("cluster `{cid}` snapshot not available")))?;
+            let scoped_snap = scope_snapshot_to_allowed_namespaces(raw_snap, config);
+            let mut events = Vec::new();
+            for rec in scoped_snap
+                .resources_by_kind
+                .values()
+                .flatten()
+                .filter(|r| r.key.kind.kind.eq_ignore_ascii_case("Event"))
+            {
+                if let Some(ns_f) = ns
+                    && rec.key.namespace.as_deref() != Some(ns_f)
+                {
+                    continue;
+                }
+                let json_body = rec.summary_json.as_ref();
+                let ev_type = json_body
+                    .and_then(|j| j.get("type"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("Normal");
+                if warnings_only && !ev_type.eq_ignore_ascii_case("Warning") {
+                    continue;
+                }
+                let inv_name = json_body
+                    .and_then(|j| j.pointer("/involvedObject/name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if let Some(target_inv) = involved
+                    && !inv_name.eq_ignore_ascii_case(target_inv)
+                {
+                    continue;
+                }
+                events.push(json!({
+                    "namespace": rec.key.namespace,
+                    "name": rec.key.name,
+                    "type": ev_type,
+                    "reason": json_body.and_then(|j| j.get("reason")).and_then(Value::as_str).unwrap_or(""),
+                    "involved_object": inv_name,
+                    "message": json_body.and_then(|j| j.get("message")).and_then(Value::as_str).unwrap_or(""),
+                    "count": json_body.and_then(|j| j.get("count")).and_then(Value::as_u64).unwrap_or(1),
+                }));
+            }
+            Ok(json!({ "cluster_id": cid.0, "count": events.len(), "events": events }))
+        }
+        "get_pod_triage" => {
+            let cid = require_allowed_cluster(args, config)?;
+            let ns = args
+                .get("namespace")
+                .and_then(Value::as_str)
+                .ok_or_else(|| (-32602, "missing required argument `namespace`".to_owned()))?;
+            let pod_name = args
+                .get("pod")
+                .and_then(Value::as_str)
+                .ok_or_else(|| (-32602, "missing required argument `pod`".to_owned()))?;
+            if !namespace_allowed(ns, config) {
+                return Err((
+                    -32602,
+                    format!("namespace `{ns}` is not in MCP allowed_namespaces"),
+                ));
+            }
+            let raw_snap = data_source
+                .get_snapshot(&cid)
+                .ok_or_else(|| (-32602, format!("cluster `{cid}` snapshot not available")))?;
+            let scoped_snap = scope_snapshot_to_allowed_namespaces(raw_snap, config);
+            let pod = scoped_snap
+                .resources_by_kind
+                .values()
+                .flatten()
+                .find(|r| {
+                    r.key.kind.kind.eq_ignore_ascii_case("Pod")
+                        && r.key.namespace.as_deref() == Some(ns)
+                        && r.key.name == pod_name
+                })
+                .ok_or_else(|| (-32602, format!("Pod `{ns}/{pod_name}` not found")))?;
+            let ev_recs: Vec<&ResourceRecord> = scoped_snap
+                .resources_by_kind
+                .values()
+                .flatten()
+                .filter(|r| {
+                    r.key.kind.kind.eq_ignore_ascii_case("Event")
+                        && r.key.namespace.as_deref() == Some(ns)
+                })
+                .collect();
+            let card = triage_pod_with_events(pod, &ev_recs).unwrap_or_else(|| {
+                clustivo_types::PodTriageCard {
+                    cause: clustivo_types::PodTriageCause::Healthy,
+                    headline: format!("Pod `{ns}/{pod_name}` appears healthy"),
+                    explanation: "No active waiting or crash conditions detected.".to_owned(),
+                    exit_code: None,
+                    container_name: None,
+                    suggested_actions: Vec::new(),
+                }
+            });
+            serde_json::to_value(card).map_err(|e| (-32603, e.to_string()))
+        }
+        "get_owner_chain" => {
+            let cid = require_allowed_cluster(args, config)?;
+            let ns = args.get("namespace").and_then(Value::as_str);
+            if let Some(ns_val) = ns
+                && !namespace_allowed(ns_val, config)
+            {
+                return Err((
+                    -32602,
+                    format!("namespace `{ns_val}` is not in MCP allowed_namespaces"),
+                ));
+            }
+            let kind = args.get("kind").and_then(Value::as_str);
+            let name = args.get("name").and_then(Value::as_str);
+            let raw_snap = data_source
+                .get_snapshot(&cid)
+                .ok_or_else(|| (-32602, format!("cluster `{cid}` snapshot not available")))?;
+            let scoped_snap = scope_snapshot_to_allowed_namespaces(raw_snap, config);
+            let root_key = match (kind, name) {
+                (Some(k), Some(n)) => scoped_snap
+                    .resources_by_kind
+                    .values()
+                    .flatten()
+                    .find(|r| {
+                        r.key.kind.kind.eq_ignore_ascii_case(k)
+                            && r.key.name == n
+                            && (ns.is_none() || r.key.namespace.as_deref() == ns)
+                    })
+                    .map(|r| r.key.clone()),
+                _ => None,
+            };
+            let tree = build_xray_tree(&scoped_snap, ns, root_key.as_ref());
+            serde_json::to_value(tree).map_err(|e| (-32603, e.to_string()))
+        }
+        "get_blast_radius" => {
+            let cid = require_allowed_cluster(args, config)?;
+            let kind = args
+                .get("kind")
+                .and_then(Value::as_str)
+                .ok_or_else(|| (-32602, "missing required argument `kind`".to_owned()))?;
+            let name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| (-32602, "missing required argument `name`".to_owned()))?;
+            let ns = args.get("namespace").and_then(Value::as_str);
+            if let Some(ns_val) = ns
+                && !namespace_allowed(ns_val, config)
+            {
+                return Err((
+                    -32602,
+                    format!("namespace `{ns_val}` is not in MCP allowed_namespaces"),
+                ));
+            }
+            let raw_snap = data_source
+                .get_snapshot(&cid)
+                .ok_or_else(|| (-32602, format!("cluster `{cid}` snapshot not available")))?;
+            let scoped_snap = scope_snapshot_to_allowed_namespaces(raw_snap, config);
+            let found = scoped_snap
+                .resources_by_kind
+                .values()
+                .flatten()
+                .find(|r| {
+                    r.key.kind.kind.eq_ignore_ascii_case(kind)
+                        && r.key.name == name
+                        && (ns.is_none() || r.key.namespace.as_deref() == ns)
+                })
+                .ok_or_else(|| (-32602, format!("resource `{kind}/{name}` not found")))?;
+            let mut impacted: Vec<String> = compute_blast_radius(&scoped_snap, &found.key)
+                .into_iter()
+                .collect();
+            impacted.sort();
+            Ok(json!({
+                "cluster_id": cid.0,
+                "target": found.key.display_qualified(),
+                "impacted_count": impacted.len(),
+                "impacted_nodes": impacted,
+            }))
+        }
+        "get_reachability" => {
+            let cid = require_allowed_cluster(args, config)?;
+            let ns = args
+                .get("namespace")
+                .and_then(Value::as_str)
+                .ok_or_else(|| (-32602, "missing required argument `namespace`".to_owned()))?;
+            if !namespace_allowed(ns, config) {
+                return Err((
+                    -32602,
+                    format!("namespace `{ns}` is not in MCP allowed_namespaces"),
+                ));
+            }
+            let raw_snap = data_source
+                .get_snapshot(&cid)
+                .ok_or_else(|| (-32602, format!("cluster `{cid}` snapshot not available")))?;
+            let scoped_snap = scope_snapshot_to_allowed_namespaces(raw_snap, config);
+            let matrix = compute_reachability(&scoped_snap, ns);
+            serde_json::to_value(matrix).map_err(|e| (-32603, e.to_string()))
+        }
+        "get_rbac_tree" => {
+            let cid = require_allowed_cluster(args, config)?;
+            let raw_snap = data_source
+                .get_snapshot(&cid)
+                .ok_or_else(|| (-32602, format!("cluster `{cid}` snapshot not available")))?;
+            let scoped_snap = scope_snapshot_to_allowed_namespaces(raw_snap, config);
+            let tree = build_rbac_subject_tree(&scoped_snap);
+            let risks: Vec<Value> = detect_rbac_escalation_risks(&tree)
+                .into_iter()
+                .map(|r| {
+                    json!({
+                        "subject_kind": r.subject_kind,
+                        "subject_name": r.subject_name,
+                        "subject_namespace": r.subject_namespace,
+                        "risk_code": r.risk_code,
+                        "summary": r.summary,
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "cluster_id": cid.0,
+                "subject_count": tree.subjects.len(),
+                "subjects": tree.subjects,
+                "escalation_risks": risks,
+            }))
+        }
+        "get_orphans" => {
+            let cid = require_allowed_cluster(args, config)?;
+            let ns = args.get("namespace").and_then(Value::as_str);
+            if let Some(ns_val) = ns
+                && !namespace_allowed(ns_val, config)
+            {
+                return Err((
+                    -32602,
+                    format!("namespace `{ns_val}` is not in MCP allowed_namespaces"),
+                ));
+            }
+            let raw_snap = data_source
+                .get_snapshot(&cid)
+                .ok_or_else(|| (-32602, format!("cluster `{cid}` snapshot not available")))?;
+            let scoped_snap = scope_snapshot_to_allowed_namespaces(raw_snap, config);
+            let report = scan_orphaned_resources(
+                &scoped_snap,
+                ns,
+                &[],
+                crate::real_helpers::current_epoch_ms(),
+            );
+            serde_json::to_value(report).map_err(|e| (-32603, e.to_string()))
+        }
+        "get_capacity" => {
+            let cid = require_allowed_cluster(args, config)?;
+            let raw_snap = data_source
+                .get_snapshot(&cid)
+                .ok_or_else(|| (-32602, format!("cluster `{cid}` snapshot not available")))?;
+            let scoped_snap = scope_snapshot_to_allowed_namespaces(raw_snap, config);
+            let rows = compute_capacity_matrix(&[&scoped_snap]);
+            Ok(json!({
+                "cluster_id": cid.0,
+                "row_count": rows.len(),
+                "rows": rows,
+            }))
+        }
+        "get_attack_paths" => {
+            let cid = require_allowed_cluster(args, config)?;
+            let ns = args.get("namespace").and_then(Value::as_str);
+            if let Some(ns_val) = ns
+                && !namespace_allowed(ns_val, config)
+            {
+                return Err((
+                    -32602,
+                    format!("namespace `{ns_val}` is not in MCP allowed_namespaces"),
+                ));
+            }
+            let raw_snap = data_source
+                .get_snapshot(&cid)
+                .ok_or_else(|| (-32602, format!("cluster `{cid}` snapshot not available")))?;
+            let scoped_snap = scope_snapshot_to_allowed_namespaces(raw_snap, config);
+            let now_ms = crate::real_helpers::current_epoch_ms();
+            let topo = build_topology(
+                &scoped_snap,
+                &TopologyOptions {
+                    namespace: ns.map(str::to_owned),
+                    layout: TopologyLayoutKind::Architecture,
+                    ..TopologyOptions::default()
+                },
+            );
+            let reach_ns = ns
+                .or_else(|| scoped_snap.namespaces.first().map(String::as_str))
+                .unwrap_or("default");
+            let reach = compute_reachability(&scoped_snap, reach_ns);
+            let rbac = build_rbac_subject_tree(&scoped_snap);
+            let iam = analyze_cloud_iam(&scoped_snap, now_ms);
+            let report =
+                analyze_attack_paths(&scoped_snap, &topo, &reach, &rbac, &iam, &[], now_ms);
+            serde_json::to_value(report).map_err(|e| (-32603, e.to_string()))
+        }
+        "get_incidents" => {
+            let cid = require_allowed_cluster(args, config)?;
+            let ns = args.get("namespace").and_then(Value::as_str);
+            if let Some(ns_val) = ns
+                && !namespace_allowed(ns_val, config)
+            {
+                return Err((
+                    -32602,
+                    format!("namespace `{ns_val}` is not in MCP allowed_namespaces"),
+                ));
+            }
+            let raw_snap = data_source
+                .get_snapshot(&cid)
+                .ok_or_else(|| (-32602, format!("cluster `{cid}` snapshot not available")))?;
+            let scoped_snap = scope_snapshot_to_allowed_namespaces(raw_snap, config);
+            let topo = build_topology(
+                &scoped_snap,
+                &TopologyOptions {
+                    namespace: ns.map(str::to_owned),
+                    layout: TopologyLayoutKind::Architecture,
+                    ..TopologyOptions::default()
+                },
+            );
+            let event_vals: Vec<Value> = scoped_snap
+                .resources_by_kind
+                .values()
+                .flatten()
+                .filter(|r| r.key.kind.kind.eq_ignore_ascii_case("Event"))
+                .filter_map(|r| r.summary_json.clone())
+                .collect();
+            let incidents = build_correlated_incidents(
+                &scoped_snap,
+                &topo,
+                &[],
+                &event_vals,
+                crate::real_helpers::current_epoch_ms(),
+            );
+            Ok(json!({
+                "cluster_id": cid.0,
+                "incident_count": incidents.len(),
+                "incidents": incidents,
+            }))
+        }
+        "get_upgrade_readiness" => {
+            let cid = require_allowed_cluster(args, config)?;
+            let target_ver = args
+                .get("target_version")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("1.35");
+            let raw_snap = data_source
+                .get_snapshot(&cid)
+                .ok_or_else(|| (-32602, format!("cluster `{cid}` snapshot not available")))?;
+            let scoped_snap = scope_snapshot_to_allowed_namespaces(raw_snap, config);
+            let report = scan_upgrade_readiness(
+                &scoped_snap,
+                target_ver,
+                crate::real_helpers::current_epoch_ms(),
+            );
+            serde_json::to_value(report).map_err(|e| (-32603, e.to_string()))
+        }
+        "get_gitops_provenance" => {
+            let cid = require_allowed_cluster(args, config)?;
+            let ns = args.get("namespace").and_then(Value::as_str);
+            if let Some(ns_val) = ns
+                && !namespace_allowed(ns_val, config)
+            {
+                return Err((
+                    -32602,
+                    format!("namespace `{ns_val}` is not in MCP allowed_namespaces"),
+                ));
+            }
+            let name_filter = args.get("name").and_then(Value::as_str);
+            let raw_snap = data_source
+                .get_snapshot(&cid)
+                .ok_or_else(|| (-32602, format!("cluster `{cid}` snapshot not available")))?;
+            let scoped_snap = scope_snapshot_to_allowed_namespaces(raw_snap, config);
+            let mut entries = Vec::new();
+            for rec in scoped_snap.resources_by_kind.values().flatten() {
+                if let Some(ns_f) = ns
+                    && rec.key.namespace.as_deref() != Some(ns_f)
+                {
+                    continue;
+                }
+                if let Some(nf) = name_filter
+                    && rec.key.name != nf
+                {
+                    continue;
+                }
+                let argo_app = rec
+                    .labels
+                    .get("argocd.argoproj.io/instance")
+                    .or_else(|| rec.annotations.get("argocd.argoproj.io/tracking-id"))
+                    .cloned();
+                let flux_ks = rec
+                    .labels
+                    .get("kustomize.toolkit.fluxcd.io/name")
+                    .or_else(|| rec.labels.get("helm.toolkit.fluxcd.io/name"))
+                    .cloned();
+                let helm_release = rec
+                    .annotations
+                    .get("meta.helm.sh/release-name")
+                    .or_else(|| rec.labels.get("app.kubernetes.io/instance"))
+                    .cloned();
+                let helm_chart = rec.labels.get("helm.sh/chart").cloned();
+                let managed_by = rec.labels.get("app.kubernetes.io/managed-by").cloned();
+                if argo_app.is_some()
+                    || flux_ks.is_some()
+                    || helm_release.is_some()
+                    || helm_chart.is_some()
+                {
+                    entries.push(json!({
+                        "kind": rec.key.kind.kind,
+                        "namespace": rec.key.namespace,
+                        "name": rec.key.name,
+                        "managed_by": managed_by,
+                        "argocd_app": argo_app,
+                        "flux_owner": flux_ks,
+                        "helm_release": helm_release,
+                        "helm_chart": helm_chart,
+                    }));
+                }
+            }
+            Ok(json!({
+                "cluster_id": cid.0,
+                "count": entries.len(),
+                "provenance": entries,
+            }))
+        }
         other => Err((
             -32601,
             format!("read-only MCP server does not expose tool `{other}`"),
         )),
     }
+}
+
+/// Runs the Read-Only MCP JSON-RPC 2.0 server over `stdio` (newline-delimited JSON-RPC) for
+/// `clustivo --mcp-stdio` integration with Claude Desktop, Codex, Pi, OpenCode, and Zed.
+///
+/// Strictly read-only, ignores JSON-RPC notifications (messages without an `id`), and exits
+/// cleanly on EOF.
+pub async fn serve_mcp_stdio<R, W>(
+    mut reader: R,
+    mut writer: W,
+    data_source: Arc<dyn McpDataSource>,
+    config: McpConfig,
+) -> Result<(), AppError>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    if !config.read_only {
+        return Err(AppError::validation(
+            "MCP stdio server only supports strict read_only=true mode",
+        ));
+    }
+
+    let cfg_arc = Arc::new(config);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .await
+            .map_err(|e| AppError::internal(format!("MCP stdio read failed: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.len() > MAX_MCP_REQUEST_BYTES {
+            let err_resp = jsonrpc_error(Value::Null, -32600, "MCP stdio message exceeds 512 KiB");
+            let mut out = err_resp.to_string();
+            out.push('\n');
+            writer
+                .write_all(out.as_bytes())
+                .await
+                .map_err(|e| AppError::internal(format!("MCP stdio write failed: {e}")))?;
+            writer
+                .flush()
+                .await
+                .map_err(|e| AppError::internal(format!("MCP stdio flush failed: {e}")))?;
+            continue;
+        }
+
+        // JSON-RPC notifications (e.g. `notifications/initialized`) have no `id` and expect no reply.
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+            && val.get("id").is_none()
+            && val
+                .get("method")
+                .and_then(Value::as_str)
+                .is_some_and(|m| m.starts_with("notifications/"))
+        {
+            continue;
+        }
+
+        let body_owned = trimmed.to_owned();
+        let ds_bg = Arc::clone(&data_source);
+        let cfg_bg = Arc::clone(&cfg_arc);
+        let resp = tokio::task::spawn_blocking(move || {
+            dispatch_jsonrpc_message(&body_owned, ds_bg.as_ref(), &cfg_bg)
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("MCP stdio dispatch worker failed: {e}")))?;
+
+        let mut out = resp.to_string();
+        out.push('\n');
+        writer
+            .write_all(out.as_bytes())
+            .await
+            .map_err(|e| AppError::internal(format!("MCP stdio write failed: {e}")))?;
+        writer
+            .flush()
+            .await
+            .map_err(|e| AppError::internal(format!("MCP stdio flush failed: {e}")))?;
+    }
+    Ok(())
+}
+
+/// Blocking `std::io` counterpart of [`serve_mcp_stdio`] for CLI `--mcp-stdio` entrypoints
+/// without requiring Tokio's `io-std` feature.
+pub fn serve_mcp_stdio_sync<R, W>(
+    mut reader: R,
+    mut writer: W,
+    data_source: &dyn McpDataSource,
+    config: &McpConfig,
+) -> Result<(), AppError>
+where
+    R: std::io::BufRead,
+    W: std::io::Write,
+{
+    if !config.read_only {
+        return Err(AppError::validation(
+            "MCP stdio server only supports strict read_only=true mode",
+        ));
+    }
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| AppError::internal(format!("MCP stdio read failed: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.len() > MAX_MCP_REQUEST_BYTES {
+            let err_resp = jsonrpc_error(Value::Null, -32600, "MCP stdio message exceeds 512 KiB");
+            writeln!(writer, "{err_resp}")
+                .and_then(|()| writer.flush())
+                .map_err(|e| AppError::internal(format!("MCP stdio write failed: {e}")))?;
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+            && val.get("id").is_none()
+            && val
+                .get("method")
+                .and_then(Value::as_str)
+                .is_some_and(|m| m.starts_with("notifications/"))
+        {
+            continue;
+        }
+        let resp = dispatch_jsonrpc_message(trimmed, data_source, config);
+        writeln!(writer, "{resp}")
+            .and_then(|()| writer.flush())
+            .map_err(|e| AppError::internal(format!("MCP stdio write failed: {e}")))?;
+    }
+    Ok(())
 }
 
 fn require_allowed_cluster(args: &Value, config: &McpConfig) -> Result<ClusterId, (i32, String)> {
@@ -1295,5 +2109,226 @@ mod tests {
             .as_str()
             .unwrap();
         assert!(text_allowed.contains("worker-node-01"));
+    }
+
+    #[tokio::test]
+    async fn mcp_exposes_19_readonly_tools_and_supports_stdio_roundtrip() {
+        use std::collections::BTreeMap;
+
+        use clustivo_types::HealthLevel;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let cid = ClusterId::from("mcp-full");
+        let mut snap = ClusterSnapshot {
+            cluster_id: cid.clone(),
+            server_version: Some("v1.34.0".to_owned()),
+            namespaces: vec!["payments".to_owned()],
+            ..ClusterSnapshot::default()
+        };
+        let mut labels = BTreeMap::new();
+        labels.insert("app".to_owned(), "api".to_owned());
+        labels.insert(
+            "argocd.argoproj.io/instance".to_owned(),
+            "payments-argo".to_owned(),
+        );
+        snap.resources_by_kind.insert(
+            ResourceKindRef::pod().canonical_key(),
+            vec![ResourceRecord {
+                key: ObjectKey {
+                    cluster_id: cid.clone(),
+                    kind: ResourceKindRef::pod(),
+                    namespace: Some("payments".to_owned()),
+                    name: "api-0".to_owned(),
+                    uid: ResourceUid::from("pod-1"),
+                },
+                status_phase: "CrashLoopBackOff".to_owned(),
+                health: HealthLevel::Error,
+                labels,
+                summary_json: Some(json!({
+                    "kind": "Pod",
+                    "metadata": { "name": "api-0", "namespace": "payments" },
+                    "spec": { "containers": [{ "name": "app", "image": "nginx:latest" }] },
+                    "status": {
+                        "containerStatuses": [{
+                            "name": "app",
+                            "restartCount": 4,
+                            "state": { "waiting": { "reason": "CrashLoopBackOff" } },
+                            "lastState": { "terminated": { "reason": "OOMKilled", "exitCode": 137 } }
+                        }]
+                    }
+                })),
+                ..ResourceRecord::default()
+            }],
+        );
+        snap.resources_by_kind.insert(
+            ResourceKindRef::event().canonical_key(),
+            vec![ResourceRecord {
+                key: ObjectKey {
+                    cluster_id: cid.clone(),
+                    kind: ResourceKindRef::event(),
+                    namespace: Some("payments".to_owned()),
+                    name: "ev-1".to_owned(),
+                    uid: ResourceUid::from("ev-1"),
+                },
+                summary_json: Some(json!({
+                    "type": "Warning",
+                    "reason": "BackOff",
+                    "count": 3,
+                    "involvedObject": { "name": "api-0", "kind": "Pod" },
+                    "message": "Back-off restarting failed container"
+                })),
+                ..ResourceRecord::default()
+            }],
+        );
+
+        let mut ds = StaticMcpDataSource::default();
+        ds.snapshots.insert(cid.clone(), snap);
+        ds.logs.insert(
+            (cid.clone(), "payments".to_owned(), "api-0".to_owned()),
+            vec!["FATAL OOM with Bearer sk-secret-123456".to_owned()],
+        );
+        let ds = Arc::new(ds);
+        let cfg = McpConfig {
+            enabled: true,
+            read_only: true,
+            ..McpConfig::default()
+        };
+
+        // 1. Verify tools/list exposes 19 strictly read-only tools
+        let list_res = dispatch_jsonrpc_message(
+            &json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}).to_string(),
+            ds.as_ref(),
+            &cfg,
+        );
+        let tools = list_res["result"]["tools"].as_array().unwrap();
+        assert!(
+            tools.len() >= 19,
+            "expected >=19 read-only tools, got {}",
+            tools.len()
+        );
+        for t in tools {
+            let name = t["name"].as_str().unwrap();
+            assert!(!name.contains("delete") && !name.contains("apply") && !name.contains("scale"));
+        }
+
+        // 2. Exercise all new analysis tools
+        for (tool, args) in [
+            (
+                "get_diagnostic_bundle",
+                json!({"cluster_id":"mcp-full","kind":"Pod","namespace":"payments","name":"api-0"}),
+            ),
+            (
+                "get_events",
+                json!({"cluster_id":"mcp-full","namespace":"payments","warnings_only":true}),
+            ),
+            (
+                "get_pod_triage",
+                json!({"cluster_id":"mcp-full","namespace":"payments","pod":"api-0"}),
+            ),
+            (
+                "get_owner_chain",
+                json!({"cluster_id":"mcp-full","namespace":"payments"}),
+            ),
+            (
+                "get_blast_radius",
+                json!({"cluster_id":"mcp-full","kind":"Pod","namespace":"payments","name":"api-0"}),
+            ),
+            (
+                "get_reachability",
+                json!({"cluster_id":"mcp-full","namespace":"payments"}),
+            ),
+            ("get_rbac_tree", json!({"cluster_id":"mcp-full"})),
+            (
+                "get_orphans",
+                json!({"cluster_id":"mcp-full","namespace":"payments"}),
+            ),
+            ("get_capacity", json!({"cluster_id":"mcp-full"})),
+            (
+                "get_attack_paths",
+                json!({"cluster_id":"mcp-full","namespace":"payments"}),
+            ),
+            (
+                "get_incidents",
+                json!({"cluster_id":"mcp-full","namespace":"payments"}),
+            ),
+            (
+                "get_upgrade_readiness",
+                json!({"cluster_id":"mcp-full","target_version":"1.35"}),
+            ),
+            (
+                "get_gitops_provenance",
+                json!({"cluster_id":"mcp-full","namespace":"payments"}),
+            ),
+        ] {
+            let resp = dispatch_jsonrpc_message(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 99,
+                    "method": "tools/call",
+                    "params": { "name": tool, "arguments": args }
+                })
+                .to_string(),
+                ds.as_ref(),
+                &cfg,
+            );
+            assert!(
+                resp.get("error").is_none(),
+                "tool `{tool}` failed unexpectedly: {resp}"
+            );
+            let txt = resp["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(
+                !txt.contains("sk-secret-123456"),
+                "tool `{tool}` leaked secret"
+            );
+            if tool == "get_gitops_provenance" {
+                assert!(txt.contains("payments-argo"));
+            }
+        }
+
+        // 3. Full serve_mcp_stdio roundtrip over duplex pipes
+        let (client_in, server_in) = tokio::io::duplex(16 * 1024);
+        let (server_out, client_out) = tokio::io::duplex(16 * 1024);
+        let ds_srv = Arc::clone(&ds);
+        let cfg_srv = cfg.clone();
+        let srv_task = tokio::spawn(async move {
+            super::serve_mcp_stdio(BufReader::new(server_in), server_out, ds_srv, cfg_srv).await
+        });
+
+        let mut writer = client_in;
+        let mut reader = BufReader::new(client_out);
+        writer
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}\n")
+            .await
+            .unwrap();
+        writer
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{}}\n",
+            )
+            .await
+            .unwrap();
+        writer
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"get_pod_triage\",\"arguments\":{\"cluster_id\":\"mcp-full\",\"namespace\":\"payments\",\"pod\":\"api-0\"}}}\n")
+            .await
+            .unwrap();
+        drop(writer);
+
+        let mut line1 = String::new();
+        reader.read_line(&mut line1).await.unwrap();
+        let v1: serde_json::Value = serde_json::from_str(line1.trim()).unwrap();
+        assert_eq!(v1["id"], 1);
+        assert_eq!(v1["result"]["protocolVersion"], "2025-03-26");
+
+        let mut line2 = String::new();
+        reader.read_line(&mut line2).await.unwrap();
+        let v2: serde_json::Value = serde_json::from_str(line2.trim()).unwrap();
+        assert_eq!(v2["id"], 2);
+        assert!(
+            v2["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("oom_killed")
+        );
+
+        srv_task.await.unwrap().unwrap();
     }
 }

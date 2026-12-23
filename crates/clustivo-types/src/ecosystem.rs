@@ -11,6 +11,7 @@ use crate::identity::ClusterId;
 use crate::intelligence::PolicyPack;
 use crate::metrics::SavedPromQlSnippet;
 use crate::ops::AppProject;
+use crate::sanitizer::{PodTriageCard, SanitizerFinding};
 
 /// Managed cloud Kubernetes provider supported by local CLI import wizards (`F-01.10`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -279,4 +280,41 @@ pub struct WasmExtensionSummary {
     pub signature_verified: bool,
     #[serde(default)]
     pub has_abi_v1_descriptor: bool,
+}
+
+/// Token-budgeted, secret-redacted diagnostic bundle assembled purely in-memory by
+/// `clustivo-analysis::ai_bundle` for AI Agent troubleshooting and MCP `get_diagnostic_bundle`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiDiagnosticBundle {
+    pub cluster_id: ClusterId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k8s_version: Option<String>,
+    #[serde(default)]
+    pub environment: String,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triage: Option<PodTriageCard>,
+    #[serde(default)]
+    pub owner_chain: Vec<String>,
+    #[serde(default)]
+    pub related_refs: Vec<String>,
+    #[serde(default)]
+    pub warning_events: Vec<String>,
+    #[serde(default)]
+    pub current_logs: Vec<String>,
+    #[serde(default)]
+    pub previous_logs: Vec<String>,
+    #[serde(default)]
+    pub sanitizer_findings: Vec<SanitizerFinding>,
+    #[serde(default)]
+    pub rendered_markdown: String,
+    #[serde(default)]
+    pub byte_len: usize,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default = "default_true")]
+    pub secrets_redacted: bool,
 }
