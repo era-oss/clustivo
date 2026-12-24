@@ -1,5 +1,9 @@
 //! Collision-compacted Change & Event Timeline + SQLite Config Snapshot Time-Machine (`F-11.8`, `F-11.9`).
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+
 use clustivo_i18n::tr;
 use clustivo_types::{ChangeTimelineEntry, ChangeTimelineKind, SnapshotChangeKind};
 use rune::{El, ScrollSpec, Tx, col, el, row, spacer, text};
@@ -13,6 +17,92 @@ use crate::views::{
     ViewRenderCtx, card_shell, chip_pill, empty_state, format_record_age, resource_ego_map_button,
     resource_jump_chip, status_pill, view_header,
 };
+
+const MAX_TIMELINE_INLINE_HUNK_LINES: usize = 40;
+const MAX_SNAPSHOT_DIFF_CACHE_ENTRIES: usize = 256;
+
+struct CachedDiffEntry {
+    file_diff: FileDiff,
+    additions: usize,
+    deletions: usize,
+    patch: Option<String>,
+}
+
+thread_local! {
+    static SNAPSHOT_DIFF_CACHE: RefCell<HashMap<u64, CachedDiffEntry>> =
+        RefCell::new(HashMap::new());
+}
+
+fn snapshot_diff_cache_key(object_ref: &str, left: &str, right: &str) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    object_ref.hash(&mut h);
+    left.len().hash(&mut h);
+    left.hash(&mut h);
+    right.len().hash(&mut h);
+    right.hash(&mut h);
+    h.finish()
+}
+
+fn get_or_build_cached_diff(
+    object_ref: &str,
+    left_src: &str,
+    right_src: &str,
+) -> (usize, usize, FileDiff) {
+    let key = snapshot_diff_cache_key(object_ref, left_src, right_src);
+    SNAPSHOT_DIFF_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if let Some(entry) = map.get(&key) {
+            return (entry.additions, entry.deletions, entry.file_diff.clone());
+        }
+        if map.len() >= MAX_SNAPSHOT_DIFF_CACHE_ENTRIES {
+            map.clear();
+        }
+        let file_diff = FileDiff::from_texts(object_ref, left_src, right_src);
+        let additions = file_diff.additions();
+        let deletions = file_diff.deletions();
+        let cloned = file_diff.clone();
+        map.insert(
+            key,
+            CachedDiffEntry {
+                file_diff,
+                additions,
+                deletions,
+                patch: None,
+            },
+        );
+        (additions, deletions, cloned)
+    })
+}
+
+fn get_or_build_cached_patch(object_ref: &str, left_src: &str, right_src: &str) -> String {
+    let key = snapshot_diff_cache_key(object_ref, left_src, right_src);
+    SNAPSHOT_DIFF_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if let Some(entry) = map.get_mut(&key) {
+            return entry
+                .patch
+                .get_or_insert_with(|| entry.file_diff.patch())
+                .clone();
+        }
+        if map.len() >= MAX_SNAPSHOT_DIFF_CACHE_ENTRIES {
+            map.clear();
+        }
+        let file_diff = FileDiff::from_texts(object_ref, left_src, right_src);
+        let additions = file_diff.additions();
+        let deletions = file_diff.deletions();
+        let patch = file_diff.patch();
+        map.insert(
+            key,
+            CachedDiffEntry {
+                file_diff,
+                additions,
+                deletions,
+                patch: Some(patch.clone()),
+            },
+        );
+        patch
+    })
+}
 
 struct CompactedGroup<'a> {
     latest: &'a ChangeTimelineEntry,
@@ -570,7 +660,8 @@ fn render_snapshots_tab<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
             );
         }
 
-        // Render ALL diff entries (no `.take(12)` cap), showing full `left_yaml` vs `right_yaml` (`T4-38`).
+        // Render ALL diff entries (cached FileDiff, lazy patch, capped inline hunks; full view via DiffView button).
+        let collapse_inline_hunks = diff.entries.len() > 6;
         for (idx, entry) in diff.entries.iter().enumerate() {
             let badge = match entry.change {
                 SnapshotChangeKind::Added => {
@@ -585,15 +676,51 @@ fn render_snapshots_tab<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
             };
             let left_src = entry.left_yaml.as_deref().unwrap_or("");
             let right_src = entry.right_yaml.as_deref().unwrap_or("");
-            let file_diff = FileDiff::from_texts(&entry.object_ref, left_src, right_src);
-            let patch_text = file_diff.patch();
-            let adds = file_diff.additions();
-            let dels = file_diff.deletions();
+            let is_active_entry = active_diff_idx == Some(idx);
+            let show_inline_hunks = !collapse_inline_hunks || is_active_entry;
+
+            let (adds, dels, file_diff_opt) = if show_inline_hunks {
+                let (a, d, fd) = get_or_build_cached_diff(&entry.object_ref, left_src, right_src);
+                (a, d, Some(fd))
+            } else {
+                let key = snapshot_diff_cache_key(&entry.object_ref, left_src, right_src);
+                let counts = SNAPSHOT_DIFF_CACHE.with(|cache| {
+                    let mut map = cache.borrow_mut();
+                    if let Some(cached) = map.get(&key) {
+                        (cached.additions, cached.deletions)
+                    } else {
+                        if map.len() >= MAX_SNAPSHOT_DIFF_CACHE_ENTRIES {
+                            map.clear();
+                        }
+                        let fd = FileDiff::from_texts(&entry.object_ref, left_src, right_src);
+                        let a = fd.additions();
+                        let d = fd.deletions();
+                        map.insert(
+                            key,
+                            CachedDiffEntry {
+                                file_diff: fd,
+                                additions: a,
+                                deletions: d,
+                                patch: None,
+                            },
+                        );
+                        (a, d)
+                    }
+                });
+                (counts.0, counts.1, None)
+            };
 
             let open_ref = entry.object_ref.clone();
-            let open_left = left_src.to_owned();
-            let open_right = right_src.to_owned();
-            let copy_patch = patch_text.clone();
+            let open_left = if !collapse_inline_hunks || is_active_entry {
+                Some(left_src.to_owned())
+            } else {
+                None
+            };
+            let open_right = if !collapse_inline_hunks || is_active_entry {
+                Some(right_src.to_owned())
+            } else {
+                None
+            };
 
             let mut card = card_shell(theme).gap(6.0).child(
                 row()
@@ -617,15 +744,31 @@ fn render_snapshots_tab<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
                     .child(status_pill(&format!("-{dels}"), theme.k8s.failed, theme))
                     .child(
                         Button::new("DiffView")
-                            .variant(if active_diff_idx == Some(idx) {
+                            .variant(if is_active_entry {
                                 ButtonVariant::Submit
                             } else {
                                 ButtonVariant::Outline
                             })
                             .control_size(ControlSize::Small)
                             .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
-                                let fd = FileDiff::from_texts(&open_ref, &open_left, &open_right);
+                                let fd = if let (Some(l), Some(r)) =
+                                    (open_left.as_deref(), open_right.as_deref())
+                                {
+                                    get_or_build_cached_diff(&open_ref, l, r).2
+                                } else if let Some(ent) = s
+                                    .gui()
+                                    .active_cluster_state()
+                                    .and_then(|c| c.config_snapshot_diff.as_ref())
+                                    .and_then(|d| d.entries.get(idx))
+                                {
+                                    let l = ent.left_yaml.as_deref().unwrap_or("");
+                                    let r = ent.right_yaml.as_deref().unwrap_or("");
+                                    get_or_build_cached_diff(&ent.object_ref, l, r).2
+                                } else {
+                                    return;
+                                };
                                 s.gui_mut().widgets.yaml_diff.set_files(vec![fd]);
+                                s.gui_mut().invalidate_yaml_diff_cache();
                                 s.gui_mut().snapshot_active_diff_idx = Some(idx);
                                 s.gui_mut().bump_revision();
                             })
@@ -637,12 +780,26 @@ fn render_snapshots_tab<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
                             .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                let Some(ent) = s
+                                    .gui()
+                                    .active_cluster_state()
+                                    .and_then(|c| c.config_snapshot_diff.as_ref())
+                                    .and_then(|d| d.entries.get(idx))
+                                else {
+                                    return;
+                                };
+                                let l = ent.left_yaml.as_deref().unwrap_or("");
+                                let r = ent.right_yaml.as_deref().unwrap_or("");
+                                let patch = get_or_build_cached_patch(&ent.object_ref, l, r);
+                                if patch.is_empty() {
+                                    return;
+                                }
                                 dispatch(
                                     s,
                                     tx,
                                     GuiAction::CopyText {
                                         label: "Snapshot Diff".to_owned(),
-                                        text: copy_patch.clone(),
+                                        text: patch,
                                         sensitive: false,
                                     },
                                 );
@@ -651,8 +808,10 @@ fn render_snapshots_tab<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
                     ),
             );
 
-            // Inline unified diff hunks (renders full `left_yaml` for Removed, `right_yaml` for Added, and hunks for Modified)
-            if !file_diff.hunks.is_empty() {
+            // Inline unified diff hunks (capped for performance; full diff available via DiffView button)
+            if let Some(file_diff) = file_diff_opt
+                && !file_diff.hunks.is_empty()
+            {
                 let mut diff_lines_col = col()
                     .w_full()
                     .min_w(0.0)
@@ -661,16 +820,25 @@ fn render_snapshots_tab<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
                     .radius(6.0)
                     .fill(k.c.bg_deep)
                     .border(1.0, k.c.border_muted);
+                let mut emitted_lines = 0usize;
+                let mut total_lines = 0usize;
                 for hunk in &file_diff.hunks {
-                    diff_lines_col = diff_lines_col.child(
-                        text(hunk.header())
-                            .font(theme.ty_mono_code)
-                            .color(k.c.info.fg)
-                            .wrap()
-                            .w_full()
-                            .min_w(0.0),
-                    );
+                    total_lines += hunk.lines.len();
+                    if emitted_lines < MAX_TIMELINE_INLINE_HUNK_LINES {
+                        diff_lines_col = diff_lines_col.child(
+                            text(hunk.header())
+                                .font(theme.ty_mono_code)
+                                .color(k.c.info.fg)
+                                .wrap()
+                                .w_full()
+                                .min_w(0.0),
+                        );
+                    }
                     for line in &hunk.lines {
+                        if emitted_lines >= MAX_TIMELINE_INLINE_HUNK_LINES {
+                            break;
+                        }
+                        emitted_lines += 1;
                         let (prefix, bg, fg) = match line.kind {
                             LineKind::Added => {
                                 ("+", Some(theme.k8s.running.bg), theme.k8s.running.fg)
@@ -694,6 +862,19 @@ fn render_snapshots_tab<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
                         }
                         diff_lines_col = diff_lines_col.child(line_el);
                     }
+                }
+                if total_lines > emitted_lines {
+                    diff_lines_col = diff_lines_col.child(
+                        text(format!(
+                            "… {} more diff lines (click DiffView to inspect full diff)",
+                            total_lines - emitted_lines
+                        ))
+                        .font(theme.ty_overline)
+                        .color(k.c.text_faint)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                    );
                 }
                 card = card.child(diff_lines_col);
             }

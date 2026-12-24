@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
 PackageIdentifier: Clustivo.Clustivo
-PackageVersion: 0.3.0
+PackageVersion: 0.3.1
 Platform:
   - Windows.Desktop
 MinimumOSVersion: 10.0.19041.0
@@ -11,22 +11,22 @@ Commands:
   - clustivo
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/era-oss/clustivo/releases/download/v0.3.0/clustivo-gui-x86_64-pc-windows-msvc.msi
+    InstallerUrl: https://github.com/era-oss/clustivo/releases/download/v0.3.1/clustivo-gui-x86_64-pc-windows-msvc.msi
     InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
     # ProductCode is generated per MSI build and populated post-build in release.yml; UpgradeCode stays stable.
     AppsAndFeaturesEntries:
       - DisplayName: Clustivo
         Publisher: Clustivo Contributors
-        DisplayVersion: 0.3.0
+        DisplayVersion: 0.3.1
         UpgradeCode: "{C1A571F0-2026-4E00-A001-000000000001}"
         InstallerType: wix
   - Architecture: arm64
-    InstallerUrl: https://github.com/era-oss/clustivo/releases/download/v0.3.0/clustivo-gui-aarch64-pc-windows-msvc.msi
+    InstallerUrl: https://github.com/era-oss/clustivo/releases/download/v0.3.1/clustivo-gui-aarch64-pc-windows-msvc.msi
     InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
     AppsAndFeaturesEntries:
       - DisplayName: Clustivo
         Publisher: Clustivo Contributors
-        DisplayVersion: 0.3.0
+        DisplayVersion: 0.3.1
         UpgradeCode: "{C1A571F0-2026-4E00-A001-000000000001}"
         InstallerType: wix
 ManifestType: installer

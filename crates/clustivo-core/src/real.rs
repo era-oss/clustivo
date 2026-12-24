@@ -56,9 +56,9 @@ use crate::real_helpers::{
     LogStreamIndex, ShardedClusterSnapshot, SnapshotShardMap,
     apply_watch_batch_to_indexed_snapshot, build_local_pty_env_and_path, cached_events_for_pod,
     catalog_for_config, compute_used_by_refs, current_epoch_ms,
-    decoded_secret_entries_to_event_fields, extract_ephemeral_kubeconfig_auth,
+    decoded_secret_entries_to_event_fields, extract_ephemeral_kubeconfig_details_from_paths,
     format_resource_export, format_rfc3339_utc, hydrate_metrics_onto_snapshot, link_cancellation,
-    load_helm_releases_for_cluster, load_sanitizer_suppressions, merge_metrics_series,
+    load_helm_releases_for_cluster, load_sanitizer_suppressions, merge_metrics_series_in_place,
     redact_helm_release_detail, refresh_service_ready_ratios, strip_leading_rfc3339_timestamp,
     strip_volatile_yaml_fields,
 };
@@ -116,7 +116,9 @@ pub struct RealCoreBackend {
     web_server_backend: RwLock<Option<Weak<dyn CoreBackend>>>,
     runtime_alerts: Arc<RuntimeAlertRing>,
     falco_webhook: Arc<FalcoWebhookReceiver>,
+    falco_forwarder: RwLock<Option<(CancellationToken, tokio::task::JoinHandle<()>)>>,
     otlp_receiver: Arc<OtlpLocalReceiver>,
+    otlp_forwarder: RwLock<Option<(CancellationToken, tokio::task::JoinHandle<()>)>>,
     runtime_stream_gen_seq: AtomicU64,
     runtime_stream_cancels: RwLock<BTreeMap<ClusterId, (u64, CancellationToken)>>,
     hubble_gen_seq: AtomicU64,
@@ -309,7 +311,10 @@ impl Drop for RealCoreBackend {
             }
         }
         let _ = self.mcp_server.stop();
+        self.stop_falco_forwarder();
         let _ = self.falco_webhook.stop();
+        self.stop_otlp_forwarder();
+        self.otlp_receiver.stop_sync();
         let _ = self.web_server.stop();
     }
 }
@@ -425,7 +430,9 @@ impl RealCoreBackend {
             web_server_backend: RwLock::new(None),
             runtime_alerts,
             falco_webhook,
+            falco_forwarder: RwLock::new(None),
             otlp_receiver,
+            otlp_forwarder: RwLock::new(None),
             runtime_stream_gen_seq: AtomicU64::new(0),
             runtime_stream_cancels: RwLock::new(BTreeMap::new()),
             hubble_gen_seq: AtomicU64::new(0),
@@ -786,6 +793,50 @@ impl RealCoreBackend {
         &self.otlp_receiver
     }
 
+    pub(crate) fn set_otlp_forwarder(
+        &self,
+        cancel: CancellationToken,
+        handle: tokio::task::JoinHandle<()>,
+    ) {
+        if let Ok(mut guard) = self.otlp_forwarder.write()
+            && let Some((prev_tok, prev_handle)) = guard.replace((cancel, handle))
+        {
+            prev_tok.cancel();
+            prev_handle.abort();
+        }
+    }
+
+    pub(crate) fn stop_otlp_forwarder(&self) {
+        if let Ok(mut guard) = self.otlp_forwarder.write()
+            && let Some((tok, handle)) = guard.take()
+        {
+            tok.cancel();
+            handle.abort();
+        }
+    }
+
+    pub(crate) fn set_falco_forwarder(
+        &self,
+        cancel: CancellationToken,
+        handle: tokio::task::JoinHandle<()>,
+    ) {
+        if let Ok(mut guard) = self.falco_forwarder.write()
+            && let Some((prev_tok, prev_handle)) = guard.replace((cancel, handle))
+        {
+            prev_tok.cancel();
+            prev_handle.abort();
+        }
+    }
+
+    pub(crate) fn stop_falco_forwarder(&self) {
+        if let Ok(mut guard) = self.falco_forwarder.write()
+            && let Some((tok, handle)) = guard.take()
+        {
+            tok.cancel();
+            handle.abort();
+        }
+    }
+
     pub(crate) fn runtime_stream_cancels(
         &self,
     ) -> &RwLock<BTreeMap<ClusterId, (u64, CancellationToken)>> {
@@ -853,10 +904,9 @@ impl RealCoreBackend {
         incoming: Vec<MetricsSeries>,
     ) -> Vec<MetricsSeries> {
         if let Ok(mut guard) = self.metrics_cache.write() {
-            let merged =
-                merge_metrics_series(guard.get(cluster_id).map_or(&[], Vec::as_slice), incoming);
-            guard.insert(cluster_id.clone(), merged.clone());
-            merged
+            let entry = guard.entry(cluster_id.clone()).or_default();
+            merge_metrics_series_in_place(entry, incoming);
+            entry.clone()
         } else {
             incoming
         }
@@ -1431,6 +1481,34 @@ impl RealCoreBackend {
         Ok(flux_suspend_patch(suspend))
     }
 
+    /// Borrows `cluster_id`'s cached snapshot under the shard read lock without cloning the
+    /// entire [`ClusterSnapshot`]. Falls back to a lightweight empty snapshot header when absent.
+    pub(crate) fn with_snapshot<R>(
+        &self,
+        cluster_id: &ClusterId,
+        f: impl FnOnce(&ClusterSnapshot) -> R,
+    ) -> R {
+        let shard = self
+            .snapshots
+            .read()
+            .ok()
+            .and_then(|g| g.get(cluster_id).cloned());
+        if let Some(shard) = shard
+            && let Ok(entry) = shard.read()
+        {
+            return f(&entry.snapshot);
+        }
+        let empty = ClusterSnapshot {
+            cluster_id: cluster_id.clone(),
+            cluster_name: cluster_id.0.clone(),
+            connection_state: self.pool.connection_state(cluster_id),
+            read_only: SafetyGuard::is_effective_read_only(cluster_id, &self.config()),
+            captured_at_epoch_ms: current_epoch_ms(),
+            ..ClusterSnapshot::default()
+        };
+        f(&empty)
+    }
+
     pub(crate) fn snapshot_or_empty(&self, cluster_id: &ClusterId) -> ClusterSnapshot {
         self.cached_snapshot(cluster_id)
             .unwrap_or_else(|| ClusterSnapshot {
@@ -1512,7 +1590,7 @@ impl RealCoreBackend {
 
         // Group Pod references by namespace (zero Pod clones).
         let mut pods_by_ns: HashMap<Option<&str>, Vec<&ResourceRecord>> = HashMap::new();
-        for pod in &pods {
+        for pod in pods.iter() {
             let ns = pod.key.namespace.as_deref();
             if affected_namespaces
                 .as_ref()
@@ -1543,7 +1621,7 @@ impl RealCoreBackend {
             .filter(|k| k.ends_with("/Job"))
             .cloned()
             .collect();
-        let mut extracted_jobs: Vec<(String, Vec<ResourceRecord>)> = Vec::new();
+        let mut extracted_jobs: Vec<(String, Arc<Vec<ResourceRecord>>)> = Vec::new();
         for jk in job_kind_keys {
             if let Some(rows) = snapshot.resources_by_kind.remove(&jk) {
                 extracted_jobs.push((jk, rows));
@@ -1562,7 +1640,7 @@ impl RealCoreBackend {
             if affected_workload_uids.is_some() && *kind_key != batch_kind_key {
                 continue;
             }
-            for wl in records.iter_mut() {
+            for wl in Arc::make_mut(records).iter_mut() {
                 let wl_ns = wl.key.namespace.as_deref();
                 if let Some(ref ns_set) = affected_namespaces
                     && !ns_set.contains(&wl_ns)
@@ -1593,7 +1671,7 @@ impl RealCoreBackend {
                 if affected_workload_uids.is_some() && *kind_key != batch_kind_key {
                     continue;
                 }
-                for wl in records.iter_mut() {
+                for wl in Arc::make_mut(records).iter_mut() {
                     if let Some(ref uid_set) = affected_workload_uids
                         && !uid_set.contains(wl.key.uid.as_str())
                     {
@@ -1621,7 +1699,7 @@ impl RealCoreBackend {
                 if affected_workload_uids.is_some() && !is_cronjob_batch {
                     continue;
                 }
-                for cj in records.iter_mut() {
+                for cj in Arc::make_mut(records).iter_mut() {
                     if let Some(ref uid_set) = affected_workload_uids
                         && !uid_set.contains(cj.key.uid.as_str())
                     {
@@ -1896,7 +1974,7 @@ impl RealCoreBackend {
                     .resources_by_kind
                     .values()
                     .filter(|recs| !recs.is_empty())
-                    .map(|recs| (recs[0].key.kind.clone(), recs.clone()))
+                    .map(|recs| (recs[0].key.kind.clone(), (**recs).clone()))
                     .collect();
                 (
                     snap.server_version.clone(),
@@ -2009,7 +2087,11 @@ impl RealCoreBackend {
             })
             .unwrap_or_default();
         for status in active_pfs {
-            drop(events.send(CoreEvent::PortForwardUpdated(status)).await);
+            drop(
+                events
+                    .send(CoreEvent::PortForwardUpdated(Box::new(status)))
+                    .await,
+            );
         }
     }
 
@@ -2183,20 +2265,25 @@ impl RealCoreBackend {
             // immediately while the live reflector LIST+WATCH attaches in the background.
             if self.is_daemon_mode() {
                 let warm_upserts: Vec<ResourceRecord> = {
+                    let ns_filter = namespace.as_deref().filter(|ns| !ns.is_empty());
                     let shard = self.snapshot_shard(&cid);
                     shard
                         .read()
                         .ok()
-                        .and_then(|entry| entry.snapshot.resources_by_kind.get(&kind_key).cloned())
-                        .map(
-                            |records| match namespace.as_deref().filter(|ns| !ns.is_empty()) {
-                                Some(ns) => records
-                                    .into_iter()
-                                    .filter(|r| r.key.namespace.as_deref() == Some(ns))
-                                    .collect(),
-                                None => records,
-                            },
-                        )
+                        .and_then(|entry| {
+                            entry
+                                .snapshot
+                                .resources_by_kind
+                                .get(&kind_key)
+                                .map(|records| match ns_filter {
+                                    Some(ns) => records
+                                        .iter()
+                                        .filter(|r| r.key.namespace.as_deref() == Some(ns))
+                                        .cloned()
+                                        .collect(),
+                                    None => (**records).clone(),
+                                })
+                        })
                         .unwrap_or_default()
                 };
                 if !warm_upserts.is_empty() {
@@ -2297,6 +2384,13 @@ impl RealCoreBackend {
                                 if !sent {
                                     break;
                                 }
+                            } else if Self::is_transient_watch_transport_error(&err) {
+                                tracing::debug!(
+                                    cluster = %cid,
+                                    kind = %kind_key,
+                                    message = %err.message,
+                                    "suppressing transient watch transport error (watcher will reconnect)"
+                                );
                             } else {
                                 self.emit_and_record_error(
                                     events,
@@ -2383,14 +2477,22 @@ impl RealCoreBackend {
             } => {
                 let login_path = resolve_login_shell_path().await;
                 let cfg = self.config();
-                let mut ephemeral_kubeconfig: Option<Arc<EphemeralKubeconfigGuard>> = None;
 
-                // Prefer Read-Only Loopback K8s Proxy (`127.0.0.1:0`) with zero real creds on disk!
-                if cfg.ai_config.use_ro_proxy
-                    && let Ok(sess) = self.pool.session(&cluster_id)
-                {
-                    let upstream = Arc::new(crate::k8s_ro_proxy::ClusterSessionUpstream::new(sess));
-                    if let Ok(handle) = crate::k8s_ro_proxy::K8sReadOnlyProxyHandle::start(
+                // Fail closed when Read-Only Loopback K8s Proxy is enabled (never fall back to
+                // ambient host `$KUBECONFIG`!).
+                let ephemeral_kubeconfig: Option<Arc<EphemeralKubeconfigGuard>> =
+                    if cfg.ai_config.use_ro_proxy {
+                        let sess = self.pool.session(&cluster_id).map_err(|err| {
+                        AppError::new(
+                            err.kind,
+                            format!(
+                                "refusing to launch AI agent shell without read-only proxy: {err}"
+                            ),
+                        )
+                    })?;
+                        let upstream =
+                            Arc::new(crate::k8s_ro_proxy::ClusterSessionUpstream::new(sess));
+                        let handle = crate::k8s_ro_proxy::K8sReadOnlyProxyHandle::start(
                         crate::k8s_ro_proxy::K8sReadOnlyProxyConfig {
                             cluster_id: cluster_id.clone(),
                             default_namespace: namespace.clone(),
@@ -2400,11 +2502,23 @@ impl RealCoreBackend {
                         upstream,
                     )
                     .await
-                    {
-                        ephemeral_kubeconfig = Some(Arc::clone(handle.kubeconfig_guard()));
+                    .map_err(|err| {
+                        AppError::new(
+                            err.kind,
+                            format!(
+                                "refusing to launch AI agent shell without read-only proxy: {err}"
+                            ),
+                        )
+                    })?;
+                        let kc = Arc::clone(handle.kubeconfig_guard());
                         _ai_ro_proxy_guard = Some(handle);
-                    }
-                }
+                        Some(kc)
+                    } else {
+                        Some(
+                            self.build_scoped_ephemeral_kubeconfig(&cluster_id, namespace.clone())
+                                .await?,
+                        )
+                    };
 
                 // Auto-attach ephemeral `--mcp-config` (`0o600`) when LocalMcpServer is running.
                 if cfg.ai_config.auto_mcp_config {
@@ -2474,20 +2588,28 @@ impl RealCoreBackend {
                 let cfg = self.config();
                 let (net_profile, proxy_secret) =
                     self.resolve_network_profile_and_secret(&cluster_id).await;
-                let (pty_env, pty_secret_env, effective_login_path) = build_local_pty_env_and_path(
-                    net_profile.as_ref(),
-                    proxy_secret.as_deref(),
-                    cfg.kube_binary_overrides.get(&cluster_id),
-                    login_path,
-                );
-                let (ephemeral_kubeconfig, kubeconfig_path) = self
+                let (mut pty_env, pty_secret_env, effective_login_path) =
+                    build_local_pty_env_and_path(
+                        net_profile.as_ref(),
+                        proxy_secret.as_deref(),
+                        cfg.kube_binary_overrides.get(&cluster_id),
+                        login_path,
+                    );
+                if self.is_effective_read_only_now(&cluster_id, &cfg) {
+                    pty_env.insert("CLUSTIVO_READ_ONLY".to_owned(), "1".to_owned());
+                    tracing::warn!(
+                        cluster = %cluster_id,
+                        "opening LocalContextShell on read-only/protected cluster with CLUSTIVO_READ_ONLY=1"
+                    );
+                }
+                let ephemeral_kubeconfig = self
                     .build_scoped_ephemeral_kubeconfig(&cluster_id, namespace.clone())
-                    .await;
+                    .await?;
                 let pty_cfg = LocalPtyConfig {
                     shell,
                     size,
-                    kubeconfig_path,
-                    ephemeral_kubeconfig,
+                    kubeconfig_path: None,
+                    ephemeral_kubeconfig: Some(ephemeral_kubeconfig),
                     login_path: effective_login_path,
                     context_name: Some(cluster_id.0),
                     namespace,
@@ -2830,20 +2952,29 @@ impl RealCoreBackend {
     }
 
     /// Hydrates full kubeconfig auth credentials (`token`, client certs/keys, `exec` plugin,
-    /// TLS flags) into an isolated temporary single-context kubeconfig (`T3-05`, `F-08.3`).
+    /// impersonation, `auth-provider`, TLS flags, `proxy-url`) into an isolated temporary
+    /// single-context kubeconfig (`T3-05`, `F-08.3`, `#62` #2/#4/#10).
+    ///
+    /// Fails closed (returns `Err`) instead of falling back to an unscoped host kubeconfig.
     pub(crate) async fn build_scoped_ephemeral_kubeconfig(
         &self,
         cluster_id: &ClusterId,
         namespace: Option<String>,
-    ) -> (Option<Arc<EphemeralKubeconfigGuard>>, Option<PathBuf>) {
+    ) -> Result<Arc<EphemeralKubeconfigGuard>, AppError> {
         let catalog_entries = self.cached_catalog_entries();
         let entry_opt = catalog_entries
             .into_iter()
             .find(|e| &e.cluster_id == cluster_id);
         let sess_opt = self.pool.session(cluster_id).ok();
-        let fallback_kc_path = entry_opt
+
+        let kc_paths: Vec<PathBuf> = entry_opt
             .as_ref()
-            .map(|e| PathBuf::from(&e.kubeconfig_path));
+            .map(|e| {
+                std::env::split_paths(&e.kubeconfig_path)
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
 
         let ctx_name = entry_opt
             .as_ref()
@@ -2856,41 +2987,35 @@ impl RealCoreBackend {
         let sess_ca = sess_opt.as_ref().and_then(|s| s.ca_data_base64());
 
         let Some(server) = server_url.filter(|s| !s.trim().is_empty()) else {
-            return (None, fallback_kc_path);
+            return Err(AppError::validation(format!(
+                "cannot build scoped kubeconfig for `{cluster_id}`: missing API server URL"
+            )));
         };
         let cid_str = cluster_id.0.clone();
-        let kc_path_for_parse = fallback_kc_path.clone();
 
-        let ephemeral = tokio::task::spawn_blocking(move || {
-            let (kc_ca, insecure_skip_tls_verify, auth) = kc_path_for_parse
-                .as_deref()
-                .map(|p| extract_ephemeral_kubeconfig_auth(p, &ctx_name))
-                .unwrap_or_default();
+        tokio::task::spawn_blocking(move || {
+            let extracted = if kc_paths.is_empty() {
+                crate::real_helpers::ExtractedKubeconfigAuth::default()
+            } else {
+                extract_ephemeral_kubeconfig_details_from_paths(&kc_paths, &ctx_name)
+            };
             let spec = EphemeralKubeconfigSpec {
                 context_name: ctx_name,
                 cluster_name: Some(cid_str),
                 server,
                 namespace,
-                ca_data_b64: sess_ca.or(kc_ca),
-                insecure_skip_tls_verify,
-                client_cert_data_b64: auth.client_certificate_data.clone(),
-                client_key_data_b64: auth.client_key_data.clone(),
-                token: auth.token.clone(),
+                ca_data_b64: sess_ca.or(extracted.ca_data_b64),
+                insecure_skip_tls_verify: extracted.insecure_skip_tls_verify,
+                client_cert_data_b64: extracted.auth.client_certificate_data.clone(),
+                client_key_data_b64: extracted.auth.client_key_data.clone(),
+                token: extracted.auth.token.clone(),
+                tls_server_name: extracted.tls_server_name,
+                proxy_url: extracted.proxy_url,
             };
-            EphemeralKubeconfigGuard::for_context_with_auth(&spec, &auth)
-                .ok()
-                .map(Arc::new)
+            EphemeralKubeconfigGuard::for_context_with_auth(&spec, &extracted.auth).map(Arc::new)
         })
         .await
-        .ok()
-        .flatten();
-
-        let fallback = if ephemeral.is_none() {
-            fallback_kc_path
-        } else {
-            None
-        };
-        (ephemeral, fallback)
+        .map_err(|e| AppError::internal(format!("ephemeral kubeconfig task failed: {e}")))?
     }
 
     /// Runs a local PTY session inside `self.terminals` (shared by `OpenTerminal` and
@@ -3232,7 +3357,7 @@ impl RealCoreBackend {
                         collected_at_epoch_ms: crate::real_helpers::current_epoch_ms(),
                         ..clustivo_types::KubeletNodeStats::default()
                     };
-                    drop(events.try_send(CoreEvent::KubeletNodeStatsReady(fallback)));
+                    drop(events.try_send(CoreEvent::KubeletNodeStatsReady(Box::new(fallback))));
                     continue;
                 }
                 match self
@@ -3241,7 +3366,7 @@ impl RealCoreBackend {
                     .await
                 {
                     Ok(stats) => {
-                        drop(events.try_send(CoreEvent::KubeletNodeStatsReady(stats)));
+                        drop(events.try_send(CoreEvent::KubeletNodeStatsReady(Box::new(stats))));
                     }
                     Err(err) if err.kind == clustivo_types::ErrorKind::Forbidden => {
                         rbac_denied = true;
@@ -3259,7 +3384,7 @@ impl RealCoreBackend {
                             collected_at_epoch_ms: crate::real_helpers::current_epoch_ms(),
                             ..clustivo_types::KubeletNodeStats::default()
                         };
-                        drop(events.try_send(CoreEvent::KubeletNodeStatsReady(fallback)));
+                        drop(events.try_send(CoreEvent::KubeletNodeStatsReady(Box::new(fallback))));
                     }
                     Err(err) => {
                         tracing::debug!(
@@ -3524,6 +3649,24 @@ impl RealCoreBackend {
         // with a live debug pod (`CONC-06`).
         self.await_debug_pod_deletes(cluster_id, Duration::from_secs(15))
             .await;
+
+        // Evict per-cluster snapshots and feature caches so disconnecting large clusters
+        // actually reclaims memory instead of leaking for process lifetime.
+        if let Ok(mut guard) = self.snapshots.write() {
+            guard.remove(cluster_id);
+        }
+        if let Ok(mut guard) = self.helm_cache.write() {
+            guard.remove(cluster_id);
+        }
+        if let Ok(mut guard) = self.security_cache.write() {
+            guard.remove(cluster_id);
+        }
+        if let Ok(mut guard) = self.metrics_cache.write() {
+            guard.remove(cluster_id);
+        }
+        if let Ok(mut guard) = self.optimization_plans.write() {
+            guard.remove(cluster_id);
+        }
     }
 
     async fn execute_inner(
@@ -3645,34 +3788,36 @@ impl RealCoreBackend {
                     yaml = json_to_yaml(&raw_json)
                         .unwrap_or_else(|_| SafetyGuard::redact_yaml_secrets(&yaml));
                 }
-                let snap = self.snapshot_or_empty(&key.cluster_id);
-                let used_by = compute_used_by_refs(&snap, &key);
-                let triage = if key.kind.kind == "Pod" {
-                    let events_for_pod =
-                        cached_events_for_pod(&snap, key.namespace.as_deref(), &key.name);
-                    let temp_record = ResourceRecord {
-                        key: key.clone(),
-                        status_phase: raw_json
-                            .pointer("/status/phase")
-                            .and_then(Value::as_str)
-                            .unwrap_or("Unknown")
-                            .to_owned(),
-                        summary_json: Some(raw_json.clone()),
-                        ..ResourceRecord::default()
+                let (used_by, triage, provenance) = self.with_snapshot(&key.cluster_id, |snap| {
+                    let used_by = compute_used_by_refs(snap, &key);
+                    let triage = if key.kind.kind == "Pod" {
+                        let events_for_pod =
+                            cached_events_for_pod(snap, key.namespace.as_deref(), &key.name);
+                        let temp_record = ResourceRecord {
+                            key: key.clone(),
+                            status_phase: raw_json
+                                .pointer("/status/phase")
+                                .and_then(Value::as_str)
+                                .unwrap_or("Unknown")
+                                .to_owned(),
+                            summary_json: Some(Arc::new(raw_json.clone())),
+                            ..ResourceRecord::default()
+                        };
+                        triage_pod_with_events(&temp_record, &events_for_pod)
+                    } else {
+                        None
                     };
-                    triage_pod_with_events(&temp_record, &events_for_pod)
-                } else {
-                    None
-                };
-                let provenance =
-                    clustivo_analysis::trace_gitops_provenance(&snap, &key, Some(&raw_json));
+                    let provenance =
+                        clustivo_analysis::trace_gitops_provenance(snap, &key, Some(&raw_json));
+                    (used_by, triage, provenance)
+                });
                 let prov_key = key.clone();
                 drop(
                     events
                         .send(CoreEvent::ResourceFullLoaded {
-                            key,
+                            key: Box::new(key),
                             yaml,
-                            triage,
+                            triage: triage.map(Box::new),
                             used_by,
                             raw_json,
                         })
@@ -3681,8 +3826,8 @@ impl RealCoreBackend {
                 drop(
                     events
                         .send(CoreEvent::GitOpsProvenanceReady {
-                            key: prov_key,
-                            chain: provenance,
+                            key: Box::new(prov_key),
+                            chain: Box::new(provenance),
                         })
                         .await,
                 );
@@ -3693,6 +3838,8 @@ impl RealCoreBackend {
                 right,
                 strip_volatile,
             } => {
+                let left = *left;
+                let right = *right;
                 let (mut left_yaml, left_json) =
                     self.pool.fetch_resource_yaml(&left, strip_volatile).await?;
                 let (mut right_yaml, right_json) = self
@@ -3898,7 +4045,7 @@ impl RealCoreBackend {
                 drop(
                     events
                         .send(CoreEvent::SecretRevealed {
-                            key,
+                            key: Box::new(key),
                             decoded_keys,
                             raw_base64,
                             binary_keys,
@@ -3908,6 +4055,7 @@ impl RealCoreBackend {
                 Ok(())
             }
             CoreCommand::StartLogStream(spec) => {
+                let spec = *spec;
                 // Validate connected session BEFORE spawning `fwd` or mutating `log_cancels` (`CONC-13`).
                 let session = self.pool.session(&spec.cluster_id)?;
                 let stream_id = spec.stream_id.clone();
@@ -3930,6 +4078,7 @@ impl RealCoreBackend {
                 let log_cluster_id = spec.cluster_id.clone();
                 let log_namespace = spec.namespace.clone();
                 let mut fwd = tokio::spawn(async move {
+                    let mut registered_pods: HashSet<String> = HashSet::new();
                     while let Some(mut chunk) = tokio::select! {
                         biased;
                         () = cancel_fwd.cancelled() => None,
@@ -3938,31 +4087,43 @@ impl RealCoreBackend {
                         for line in &mut chunk.lines {
                             // Enrich every live log line with stripped plain text, ANSI SGR spans,
                             // and deterministic `(pod, container)` color index (`T3-07`, `F-07.2`).
-                            let source_raw = if !line.raw_text.is_empty() {
-                                line.raw_text.as_str()
-                            } else {
-                                line.plain_text.as_str()
-                            };
+                            let source_raw = line.raw_or_plain();
                             let body_raw = strip_leading_rfc3339_timestamp(
                                 source_raw,
                                 line.timestamp_rfc3339.as_deref(),
                             );
-                            let (plain, spans) = strip_and_parse_ansi(body_raw);
-                            line.raw_text = body_raw.to_owned();
-                            line.plain_text = plain;
-                            line.spans = spans;
+                            if line.spans.is_empty() && !body_raw.as_bytes().contains(&0x1b) {
+                                if body_raw.len() != line.plain_text.len()
+                                    || line.plain_text != body_raw
+                                {
+                                    line.plain_text = body_raw.to_owned();
+                                }
+                                line.raw_text = None;
+                            } else {
+                                let (plain, spans) = strip_and_parse_ansi(body_raw);
+                                line.raw_text = if body_raw == plain {
+                                    None
+                                } else {
+                                    Some(body_raw.into())
+                                };
+                                line.plain_text = plain;
+                                line.spans = spans;
+                            }
                             line.pod_color_index =
                                 color_index_for_pod(&line.pod_name, &line.container_name);
 
-                            if let Ok(mut map) = log_streams_fwd.write() {
-                                map.insert(
-                                    (
-                                        log_cluster_id.clone(),
-                                        log_namespace.clone(),
-                                        line.pod_name.clone(),
-                                    ),
-                                    stream_id_fwd.clone(),
-                                );
+                            if !registered_pods.contains(line.pod_name.as_ref()) {
+                                registered_pods.insert(line.pod_name.to_string());
+                                if let Ok(mut map) = log_streams_fwd.write() {
+                                    map.insert(
+                                        (
+                                            log_cluster_id.clone(),
+                                            log_namespace.clone(),
+                                            line.pod_name.to_string(),
+                                        ),
+                                        stream_id_fwd.clone(),
+                                    );
+                                }
                             }
                             logs_fwd.push_line(&stream_id_fwd, line.clone());
                         }
@@ -4048,18 +4209,7 @@ impl RealCoreBackend {
                     .await
             }
             CoreCommand::TerminalInput { session_id, data } => {
-                self.terminals.write_input(&session_id, &data).await?;
-                if let Some(snapshot) = self.terminals.snapshot(&session_id) {
-                    drop(
-                        events
-                            .send(CoreEvent::TerminalFrameUpdated {
-                                session_id,
-                                snapshot,
-                            })
-                            .await,
-                    );
-                }
-                Ok(())
+                self.terminals.write_input(&session_id, &data).await
             }
             CoreCommand::TerminalResize { session_id, size } => {
                 self.terminals.resize(&session_id, size).await?;
@@ -4140,7 +4290,7 @@ impl RealCoreBackend {
                     }
                     drop(
                         events
-                            .send(CoreEvent::PortForwardUpdated(initial_status))
+                            .send(CoreEvent::PortForwardUpdated(Box::new(initial_status)))
                             .await,
                     );
                 }
@@ -4163,7 +4313,7 @@ impl RealCoreBackend {
                                 if let Ok(mut g) = pf_statuses_bg.write() {
                                     g.insert(pf_id_bg.clone(), status.clone());
                                 }
-                                let ev = CoreEvent::PortForwardUpdated(status);
+                                let ev = CoreEvent::PortForwardUpdated(Box::new(status));
                                 if let Some(ref tx) = ev_tx {
                                     let sent = tokio::select! {
                                         biased;
@@ -4227,7 +4377,11 @@ impl RealCoreBackend {
                 if let Some(mut status) = stopped_status {
                     status.state = PortForwardState::Stopped;
                     status.active_connections = 0;
-                    drop(events.send(CoreEvent::PortForwardUpdated(status)).await);
+                    drop(
+                        events
+                            .send(CoreEvent::PortForwardUpdated(Box::new(status)))
+                            .await,
+                    );
                 }
                 Ok(())
             }
@@ -4330,7 +4484,11 @@ impl RealCoreBackend {
                         )));
                     };
                 let diff = diff_helm_revisions(&from, &to);
-                drop(events.send(CoreEvent::HelmRevisionDiffReady(diff)).await);
+                drop(
+                    events
+                        .send(CoreEvent::HelmRevisionDiffReady(Box::new(diff)))
+                        .await,
+                );
                 Ok(())
             }
             CoreCommand::RunSanitizer { cluster_id } => {
@@ -4478,7 +4636,7 @@ impl RealCoreBackend {
                 );
                 Ok(())
             }
-            CoreCommand::SaveConfig(next_cfg) => self.handle_save_config(next_cfg, &events).await,
+            CoreCommand::SaveConfig(next_cfg) => self.handle_save_config(*next_cfg, &events).await,
 
             // --- Round 1 Extended Resources, Mutations & Node Operations ---
             CoreCommand::SweepAllResources { filter } => {
@@ -4782,8 +4940,13 @@ impl RealCoreBackend {
                 config,
                 secret_token,
             } => {
-                self.handle_configure_external_prometheus(cluster_id, config, secret_token, &events)
-                    .await
+                self.handle_configure_external_prometheus(
+                    cluster_id,
+                    *config,
+                    secret_token,
+                    &events,
+                )
+                .await
             }
             CoreCommand::RunUpgradeReadinessScan {
                 cluster_id,
@@ -5214,7 +5377,7 @@ impl RealCoreBackend {
                 self.handle_list_app_error_logs(filter, &events).await
             }
             CoreCommand::RecordAppErrorLog { entry } => {
-                self.handle_record_app_error_log(entry, &events).await
+                self.handle_record_app_error_log(*entry, &events).await
             }
             CoreCommand::ClearAppErrorLogs {
                 cleared_before_epoch_ms,
@@ -5457,7 +5620,7 @@ impl RealCoreBackend {
                 passphrase,
                 backend_secret,
             } => Box::pin(async move {
-                self.handle_configure_team_sync(config, passphrase, backend_secret, &events)
+                self.handle_configure_team_sync(*config, passphrase, backend_secret, &events)
                     .await
             }),
             CoreCommand::ListTeamSyncSpaces => {
@@ -5485,7 +5648,7 @@ impl RealCoreBackend {
                     .await
             }),
             CoreCommand::StartWebServer(web_cfg) => {
-                Box::pin(async move { self.handle_start_web_server(web_cfg, &events).await })
+                Box::pin(async move { self.handle_start_web_server(*web_cfg, &events).await })
             }
             CoreCommand::StopWebServer => {
                 Box::pin(async move { self.handle_stop_web_server(&events).await })
@@ -5512,7 +5675,7 @@ impl RealCoreBackend {
                     .await
             }),
             CoreCommand::CreateGitOpsPr(req) => {
-                Box::pin(async move { self.handle_create_gitops_pr(req, &events).await })
+                Box::pin(async move { self.handle_create_gitops_pr(*req, &events).await })
             }
             CoreCommand::ProbeLocalClusterProviders => {
                 Box::pin(async move { self.handle_probe_local_cluster_providers(&events).await })
@@ -5536,7 +5699,7 @@ impl RealCoreBackend {
                 Box::pin(async move { self.handle_probe_traffic_intercept_tools(&events).await })
             }
             CoreCommand::PreviewTrafficIntercept(spec) => {
-                Box::pin(async move { self.handle_preview_traffic_intercept(spec, &events).await })
+                Box::pin(async move { self.handle_preview_traffic_intercept(*spec, &events).await })
             }
             cmd_ref @ CoreCommand::LaunchTrafficIntercept { .. } => Box::pin(async move {
                 if let CoreCommand::LaunchTrafficIntercept {
@@ -5548,7 +5711,7 @@ impl RealCoreBackend {
                     self.handle_launch_traffic_intercept(
                         &cmd_ref,
                         session_id.clone(),
-                        spec.clone(),
+                        (**spec).clone(),
                         size,
                         &events,
                         &cancel,
@@ -5713,7 +5876,7 @@ impl RealCoreBackend {
                 Box::pin(async move { self.handle_load_favorites(&events).await })
             }
             CoreCommand::ToggleFavorite(fav) => {
-                Box::pin(async move { self.handle_toggle_favorite(fav, &events).await })
+                Box::pin(async move { self.handle_toggle_favorite(*fav, &events).await })
             }
             CoreCommand::InspectExternalSecrets {
                 cluster_id,
@@ -5810,11 +5973,22 @@ impl CoreBackend for RealCoreBackend {
         if cancel.is_cancelled() {
             return Err(AppError::cancelled());
         }
+        let is_explicit_connect = matches!(
+            &cmd,
+            CoreCommand::ConnectCluster { .. } | CoreCommand::ReauthCluster { .. }
+        );
         let (err_source, err_target, err_cluster) = Self::classify_command_for_error_log(&cmd);
         let result = self.execute_inner(cmd, events.clone(), cancel).await;
         if let Err(ref err) = result {
-            self.record_app_error(&events, err_source, err_target, err_cluster, err)
-                .await;
+            self.record_app_error_with_policy(
+                &events,
+                err_source,
+                err_target,
+                err_cluster,
+                err,
+                !is_explicit_connect,
+            )
+            .await;
         }
         result
     }
@@ -5887,7 +6061,10 @@ impl CoreBackend for RealCoreBackend {
                 .cancel_active_update(&self.config().update_settings),
         );
         let _ = self.mcp_server.stop_async().await;
+        self.stop_falco_forwarder();
         let _ = self.falco_webhook.stop_async().await;
+        self.stop_otlp_forwarder();
+        drop(self.otlp_receiver.stop().await);
         let _ = self.web_server.stop_async().await;
 
         // 2. Close all local/remote terminals (reaping PTYs and deleting ephemeral kubeconfigs).
@@ -6020,6 +6197,33 @@ struct SharedRealWebBackend {
 }
 
 impl SharedRealWebBackend {
+    fn with_snapshot<R>(&self, cluster_id: &ClusterId, f: impl FnOnce(&ClusterSnapshot) -> R) -> R {
+        let shard = self
+            .snapshots
+            .read()
+            .ok()
+            .and_then(|g| g.get(cluster_id).cloned());
+        if let Some(shard) = shard
+            && let Ok(entry) = shard.read()
+        {
+            return f(&entry.snapshot);
+        }
+        let empty = ClusterSnapshot {
+            cluster_id: cluster_id.clone(),
+            cluster_name: cluster_id.0.clone(),
+            connection_state: self.pool.connection_state(cluster_id),
+            read_only: SafetyGuard::is_effective_read_only_with_break_glass(
+                cluster_id,
+                &self.config(),
+                &self.break_glass,
+                current_epoch_ms(),
+            ),
+            captured_at_epoch_ms: current_epoch_ms(),
+            ..ClusterSnapshot::default()
+        };
+        f(&empty)
+    }
+
     fn snapshot_or_empty(&self, cluster_id: &ClusterId) -> ClusterSnapshot {
         self.snapshots
             .read()
@@ -6130,12 +6334,12 @@ impl CoreBackend for SharedRealWebBackend {
                     yaml = json_to_yaml(&raw_json)
                         .unwrap_or_else(|_| SafetyGuard::redact_yaml_secrets(&yaml));
                 }
-                let snap = self.snapshot_or_empty(&key.cluster_id);
-                let used_by = compute_used_by_refs(&snap, &key);
+                let used_by =
+                    self.with_snapshot(&key.cluster_id, |snap| compute_used_by_refs(snap, &key));
                 drop(
                     events
                         .send(CoreEvent::ResourceFullLoaded {
-                            key,
+                            key: Box::new(key),
                             yaml,
                             triage: None,
                             used_by,
@@ -6299,6 +6503,7 @@ impl CoreBackend for SharedRealWebBackend {
                 Ok(())
             }
             CoreCommand::StartLogStream(spec) => {
+                let spec = *spec;
                 let stream_id = spec.stream_id.clone();
                 let (log_tx, mut log_rx) = mpsc::channel::<LogChunk>(64);
                 let logs_fwd = Arc::clone(&self.logs);
@@ -6308,32 +6513,45 @@ impl CoreBackend for SharedRealWebBackend {
                 let fwd_events = events.clone();
                 let fwd_cancel = cancel.clone();
                 let mut fwd = tokio::spawn(async move {
+                    let mut registered_pods: HashSet<String> = HashSet::new();
                     while let Some(mut chunk) = tokio::select! {
                         biased;
                         () = fwd_cancel.cancelled() => None,
                         item = log_rx.recv() => item,
                     } {
                         for line in &mut chunk.lines {
-                            let raw = if !line.raw_text.is_empty() {
-                                line.raw_text.as_str()
-                            } else {
-                                line.plain_text.as_str()
-                            };
+                            let raw = line.raw_or_plain();
                             let body_raw = strip_leading_rfc3339_timestamp(
                                 raw,
                                 line.timestamp_rfc3339.as_deref(),
                             );
-                            let (plain, spans) = strip_and_parse_ansi(body_raw);
-                            line.raw_text = body_raw.to_owned();
-                            line.plain_text = plain;
-                            line.spans = spans;
+                            if line.spans.is_empty() && !body_raw.as_bytes().contains(&0x1b) {
+                                if body_raw.len() != line.plain_text.len()
+                                    || line.plain_text != body_raw
+                                {
+                                    line.plain_text = body_raw.to_owned();
+                                }
+                                line.raw_text = None;
+                            } else {
+                                let (plain, spans) = strip_and_parse_ansi(body_raw);
+                                line.raw_text = if body_raw == plain {
+                                    None
+                                } else {
+                                    Some(body_raw.into())
+                                };
+                                line.plain_text = plain;
+                                line.spans = spans;
+                            }
                             line.pod_color_index =
                                 color_index_for_pod(&line.pod_name, &line.container_name);
-                            if let Ok(mut map) = log_streams_fwd.write() {
-                                map.insert(
-                                    (cid.clone(), ns.clone(), line.pod_name.clone()),
-                                    stream_id.clone(),
-                                );
+                            if !registered_pods.contains(line.pod_name.as_ref()) {
+                                registered_pods.insert(line.pod_name.to_string());
+                                if let Ok(mut map) = log_streams_fwd.write() {
+                                    map.insert(
+                                        (cid.clone(), ns.clone(), line.pod_name.to_string()),
+                                        stream_id.clone(),
+                                    );
+                                }
                             }
                             logs_fwd.push_line(&stream_id, line.clone());
                         }
@@ -6357,6 +6575,9 @@ impl CoreBackend for SharedRealWebBackend {
             }
             CoreCommand::StopLogStream { stream_id } => {
                 self.logs.remove_stream(&stream_id);
+                if let Ok(mut map) = self.log_streams.write() {
+                    map.retain(|_, sid| sid != &stream_id);
+                }
                 Ok(())
             }
             other => Err(AppError::unsupported(format!(
@@ -6438,7 +6659,11 @@ mod r3_polish_tests {
         );
         let (tx, _rx) = mpsc::channel(8);
         backend
-            .execute(CoreCommand::SaveConfig(cfg), tx, CancellationToken::new())
+            .execute(
+                CoreCommand::SaveConfig(Box::new(cfg)),
+                tx,
+                CancellationToken::new(),
+            )
             .await
             .unwrap();
 
@@ -6468,7 +6693,11 @@ mod r3_polish_tests {
         );
         let (tx, _rx) = mpsc::channel(8);
         backend
-            .execute(CoreCommand::SaveConfig(cfg), tx, CancellationToken::new())
+            .execute(
+                CoreCommand::SaveConfig(Box::new(cfg)),
+                tx,
+                CancellationToken::new(),
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -6484,7 +6713,7 @@ mod r3_polish_tests {
         let (tx, _rx) = mpsc::channel(8);
         backend
             .execute(
-                CoreCommand::SaveConfig(cleared),
+                CoreCommand::SaveConfig(Box::new(cleared)),
                 tx,
                 CancellationToken::new(),
             )

@@ -179,8 +179,8 @@ pub enum CoreCommand {
         strip_managed_fields: bool,
     },
     DiffResources {
-        left: ObjectKey,
-        right: ObjectKey,
+        left: Box<ObjectKey>,
+        right: Box<ObjectKey>,
         strip_volatile: bool,
     },
     SweepAllResources {
@@ -279,7 +279,7 @@ pub enum CoreCommand {
     },
 
     // Logs, Terminal, Debug, File Browser & Port-Forward
-    StartLogStream(LogStreamSpec),
+    StartLogStream(Box<LogStreamSpec>),
     StopLogStream {
         stream_id: LogStreamId,
     },
@@ -478,7 +478,7 @@ pub enum CoreCommand {
     },
     ConfigureExternalPrometheus {
         cluster_id: ClusterId,
-        config: ExternalPrometheusConfig,
+        config: Box<ExternalPrometheusConfig>,
         /// Optional bearer token / basic password saved strictly into OS Keychain (never TOML).
         secret_token: Option<RedactedSecret>,
     },
@@ -639,7 +639,7 @@ pub enum CoreCommand {
         filter: AppErrorLogFilter,
     },
     RecordAppErrorLog {
-        entry: AppErrorLogEntry,
+        entry: Box<AppErrorLogEntry>,
     },
     ClearAppErrorLogs {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -732,7 +732,7 @@ pub enum CoreCommand {
 
     // F-23 Pillar 3.21 Opt-In Expansion (F-23.1 through F-23.10)
     ConfigureTeamSync {
-        config: TeamSyncConfig,
+        config: Box<TeamSyncConfig>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         passphrase: Option<RedactedSecret>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -756,7 +756,7 @@ pub enum CoreCommand {
         space_id: String,
         resolution: SyncConflictResolution,
     },
-    StartWebServer(WebServerConfig),
+    StartWebServer(Box<WebServerConfig>),
     StopWebServer,
     GetWebServerStatus,
     FetchHubbleL7Flows(HubbleStreamFilter),
@@ -768,7 +768,7 @@ pub enum CoreCommand {
         cluster_id: ClusterId,
         namespace: Option<String>,
     },
-    CreateGitOpsPr(GitOpsPrRequest),
+    CreateGitOpsPr(Box<GitOpsPrRequest>),
     ProbeLocalClusterProviders,
     RunLocalClusterAction(LocalClusterActionSpec),
     InspectClusterApi {
@@ -776,10 +776,10 @@ pub enum CoreCommand {
         namespace: Option<String>,
     },
     ProbeTrafficInterceptTools,
-    PreviewTrafficIntercept(TrafficInterceptSpec),
+    PreviewTrafficIntercept(Box<TrafficInterceptSpec>),
     LaunchTrafficIntercept {
         session_id: TerminalSessionId,
-        spec: TrafficInterceptSpec,
+        spec: Box<TrafficInterceptSpec>,
         size: TerminalSize,
     },
     InspectPipelines {
@@ -858,7 +858,7 @@ pub enum CoreCommand {
         key: ObjectKey,
     },
     LoadFavorites,
-    ToggleFavorite(FavoriteResourceRef),
+    ToggleFavorite(Box<FavoriteResourceRef>),
     InspectExternalSecrets {
         cluster_id: ClusterId,
         namespace: Option<String>,
@@ -922,7 +922,7 @@ pub enum CoreCommand {
         output_dir: String,
     },
     ListCustomThemes,
-    SaveCustomTheme(CustomThemeSpec),
+    SaveCustomTheme(Box<CustomThemeSpec>),
     InspectAiWorkloads {
         cluster_id: ClusterId,
         namespace: Option<String>,
@@ -950,7 +950,7 @@ pub enum CoreCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         confirmation_name: Option<String>,
     },
-    RunWhatIfSimulation(WhatIfSimulationRequest),
+    RunWhatIfSimulation(Box<WhatIfSimulationRequest>),
 
     // v0.3.0 Observability & Networking (:traces, :dns-probe, :auth-health)
     StartOtlpReceiver {
@@ -977,7 +977,7 @@ pub enum CoreCommand {
         secret_ref: String,
         secret: RedactedSecret,
     },
-    SaveConfig(AppConfig),
+    SaveConfig(Box<AppConfig>),
 }
 
 impl CoreCommand {
@@ -1523,16 +1523,16 @@ pub enum CoreEvent {
         deletes: Vec<ResourceUid>,
     },
     ResourceFullLoaded {
-        key: ObjectKey,
+        key: Box<ObjectKey>,
         yaml: String,
-        triage: Option<PodTriageCard>,
+        triage: Option<Box<PodTriageCard>>,
         used_by: Vec<ObjectKey>,
         raw_json: serde_json::Value,
     },
     SweepAllResourcesReady(SweepAllResult),
     JsonPathQueryReady(JsonPathQueryResult),
     SecretRevealed {
-        key: ObjectKey,
+        key: Box<ObjectKey>,
         decoded_keys: BTreeMap<String, String>,
         #[serde(default)]
         raw_base64: BTreeMap<String, String>,
@@ -1571,17 +1571,17 @@ pub enum CoreEvent {
         exit_reason: String,
     },
     ContainerFilesListed {
-        key: ObjectKey,
+        key: Box<ObjectKey>,
         container: String,
         path: String,
         entries: Vec<ContainerFileEntry>,
     },
     ContainerFileLoaded {
-        key: ObjectKey,
+        key: Box<ObjectKey>,
         container: String,
         content: ContainerFileContent,
     },
-    PortForwardUpdated(PortForwardStatus),
+    PortForwardUpdated(Box<PortForwardStatus>),
     SavedPortForwardsLoaded(Vec<PortForwardSpec>),
     HttpBenchmarkCompleted(HttpBenchmarkResult),
 
@@ -1599,7 +1599,7 @@ pub enum CoreEvent {
         cluster_id: ClusterId,
         snapshots: Vec<ConfigSnapshotMeta>,
     },
-    ConfigSnapshotDiffReady(ConfigSnapshotDiff),
+    ConfigSnapshotDiffReady(Box<ConfigSnapshotDiff>),
     AppProjectsUpdated(Vec<AppProject>),
 
     // Helm & GitOps
@@ -1608,7 +1608,7 @@ pub enum CoreEvent {
         releases: Vec<HelmReleaseSummary>,
     },
     HelmReleaseDetailLoaded(Box<HelmReleaseDetail>),
-    HelmRevisionDiffReady(HelmRevisionDiff),
+    HelmRevisionDiffReady(Box<HelmRevisionDiff>),
     HelmReposListed(Vec<HelmRepoEntry>),
     HelmChartsSearched {
         query: String,
@@ -1640,7 +1640,7 @@ pub enum CoreEvent {
         cluster_id: ClusterId,
         alerts: Vec<PrometheusAlert>,
     },
-    KubeletNodeStatsReady(KubeletNodeStats),
+    KubeletNodeStatsReady(Box<KubeletNodeStats>),
     UpgradeReadinessReady(UpgradeReadinessReport),
     TlsCertsReady {
         cluster_id: ClusterId,
@@ -1690,7 +1690,7 @@ pub enum CoreEvent {
         summary: String,
     },
     AiAgentsListed(Vec<AiAgentInfo>),
-    AiEvent(AiEvent),
+    AiEvent(Box<AiEvent>),
     McpServerStatus(McpServerState),
     /// Returns the requested live ephemeral session Bearer token (`"mcp"`, `"web"`, `"falco"`).
     /// Always redacted in `Debug` output and never persisted to `config.toml`.
@@ -1751,7 +1751,7 @@ pub enum CoreEvent {
         total_stored: usize,
         log_file_path: String,
     },
-    AppErrorLogRecorded(AppErrorLogEntry),
+    AppErrorLogRecorded(Box<AppErrorLogEntry>),
     AppErrorLogsCleared {
         deleted_rows: usize,
         cleared_at_epoch_ms: i64,
@@ -1762,14 +1762,14 @@ pub enum CoreEvent {
     DaemonStatusUpdated(DaemonStatusInfo),
 
     // F-20 Global P0 Feature Events (F-20.1 through F-20.8)
-    YamlBlameReady(YamlBlameReport),
+    YamlBlameReady(Box<YamlBlameReport>),
     OrphanedResourcesReady(OrphanSweepReport),
     OrphanedResourcesDeleted(OrphanDeleteResult),
     PolicyReportsReady(PolicyReportSummary),
     AttackPathsReady(AttackPathReport),
-    PodResizePreviewReady(PodResizePreview),
-    PodResizeApplied(PodResizeStatus),
-    PodStartupWaterfallReady(PodStartupWaterfall),
+    PodResizePreviewReady(Box<PodResizePreview>),
+    PodResizeApplied(Box<PodResizeStatus>),
+    PodStartupWaterfallReady(Box<PodStartupWaterfall>),
     IncidentsReady(Vec<CorrelatedIncident>),
     PvcDiskUsageReady(Vec<PvcDiskUsageRow>),
     ClusterWorkspacesUpdated(Vec<ClusterWorkspaceDef>),
@@ -1789,7 +1789,7 @@ pub enum CoreEvent {
     TrafficInterceptToolsReady(Vec<TrafficInterceptToolStatus>),
     TrafficInterceptPreviewReady(TrafficInterceptLaunchPreview),
     PipelinesReady(PipelineHubReport),
-    RuntimeSecurityReady(RuntimeSecurityReport),
+    RuntimeSecurityReady(Box<RuntimeSecurityReport>),
     RuntimeSecurityAlertsBatch {
         cluster_id: ClusterId,
         alerts: Vec<RuntimeSecurityAlert>,
@@ -1810,27 +1810,27 @@ pub enum CoreEvent {
         cluster_id: ClusterId,
         modules: DetectedEcosystemModules,
     },
-    AutoScalingReportReady(AutoScalingReport),
-    DeviceResourcesReportReady(DeviceResourcesReport),
-    ArgoCdDashboardReady(ArgoCdDashboardReport),
-    FluxCdDashboardReady(FluxDashboardReport),
+    AutoScalingReportReady(Box<AutoScalingReport>),
+    DeviceResourcesReportReady(Box<DeviceResourcesReport>),
+    ArgoCdDashboardReady(Box<ArgoCdDashboardReport>),
+    FluxCdDashboardReady(Box<FluxDashboardReport>),
     FavoritesUpdated(Vec<FavoriteResourceRef>),
     GitOpsProvenanceReady {
-        key: ObjectKey,
-        chain: GitOpsProvenanceChain,
+        key: Box<ObjectKey>,
+        chain: Box<GitOpsProvenanceChain>,
     },
-    ExternalSecretsDashboardReady(EsoDashboardReport),
+    ExternalSecretsDashboardReady(Box<EsoDashboardReport>),
 
     // v0.2.0 Expansion Events (F-21.1–F-21.8, F-22.1–F-22.4)
-    ImageInventoryReady(ImageInventoryReport),
+    ImageInventoryReady(Box<ImageInventoryReport>),
     ComplianceScorecardReady(ComplianceScorecard),
     StrandedCapacityReady(StrandedCapacityReport),
     CustomViewsLoaded {
         views: Vec<CustomGvkViewConfig>,
     },
-    ContainerTailChunkReceived(ContainerTailChunk),
+    ContainerTailChunkReceived(Box<ContainerTailChunk>),
     ContainerTarExported {
-        key: ObjectKey,
+        key: Box<ObjectKey>,
         output_path: String,
         bytes_written: u64,
     },
@@ -1839,22 +1839,22 @@ pub enum CoreEvent {
         themes: Vec<CustomThemeSpec>,
     },
     AiWorkloadsReportReady(AiWorkloadsReport),
-    AutoFixPatchReady(AutoFixPatchProposal),
+    AutoFixPatchReady(Box<AutoFixPatchProposal>),
     VClusterLineageReady(VClusterLineageReport),
-    DesktopAlertTriggered(DesktopAlertPayload),
+    DesktopAlertTriggered(Box<DesktopAlertPayload>),
 
     // v0.3.0 Crossplane DAG & Pre-Flight What-If Events
-    CrossplaneReportReady(CrossplaneReport),
-    WhatIfReportReady(WhatIfImpactReport),
+    CrossplaneReportReady(Box<CrossplaneReport>),
+    WhatIfReportReady(Box<WhatIfImpactReport>),
 
     // v0.3.0 Observability & Networking (:traces, :dns-probe, :auth-health)
-    OtlpTracesUpdated(TraceAnalyticsReport),
+    OtlpTracesUpdated(Box<TraceAnalyticsReport>),
     OtlpTracesExported {
         output_path: String,
         trace_count: usize,
         span_count: usize,
     },
-    DnsProbeReportReady(DnsProbeReport),
+    DnsProbeReportReady(Box<DnsProbeReport>),
     AuthHealthReportReady(KubeconfigAuthHealthReport),
 
     WarningToast(String),

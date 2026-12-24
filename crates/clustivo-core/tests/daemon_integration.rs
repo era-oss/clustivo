@@ -27,13 +27,13 @@ use clustivo_core::daemon::{
     DaemonServer, DaemonServerConfig, DaemonTopic, DaemonTopicSet, DaemonUpdatePrepOutcome,
     GuiDaemonQuitAction, MAX_DAEMON_FRAME_BYTES, ServerFrame, build_id,
     connect_cli_or_fallback_with_paths, connect_existing, connect_gui_or_fallback_with_paths,
-    evaluate_gui_daemon_teardown_policy, extract_safe_ndjson_envelope,
-    is_idempotent_retryable_command, is_no_daemon_env_set, prepare_daemon_for_self_update_endpoint,
-    read_bounded_line, read_frame, sanitize_serde_json_error, shutdown_daemon_if_idle_on_gui_quit,
-    write_frame,
+    connect_or_spawn, evaluate_gui_daemon_teardown_policy, extract_safe_ndjson_envelope,
+    is_daemon_build_mismatch_error, is_idempotent_retryable_command, is_no_daemon_env_set,
+    prepare_daemon_for_self_update_endpoint, read_bounded_line, read_frame,
+    sanitize_serde_json_error, shutdown_daemon_if_idle_on_gui_quit, write_frame,
 };
 use clustivo_core::{BackendMode, CoreBackend, MockCoreBackend, RealCoreBackend};
-use clustivo_platform::daemon_transport::connect_stream;
+use clustivo_platform::daemon_transport::{DaemonListener, connect_stream};
 use clustivo_platform::{
     LATEST_SCHEMA_VERSION, MockKeychainBackend, StandardPaths, save_config_atomic,
 };
@@ -877,7 +877,7 @@ async fn daemon_port_forward_and_warm_cluster_survive_client_disconnect_and_reco
     let (s_tx, _s_rx) = mpsc::channel(8);
     client1
         .execute(
-            CoreCommand::SaveConfig(writable_cfg),
+            CoreCommand::SaveConfig(Box::new(writable_cfg)),
             s_tx,
             CancellationToken::new(),
         )
@@ -1110,4 +1110,178 @@ fn daemon_client_config_defaults_to_keep_alive() {
         cfg.idle_timeout_secs.is_none(),
         "Always Keep-Alive default must not set an idle auto-exit timeout"
     );
+}
+
+#[tokio::test]
+async fn handshake_handles_stale_mismatched_daemons_safely_on_upgrade() {
+    use clustivo_types::PlatformProfile;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    async fn spawn_fake_mismatched_daemon(
+        endpoint: DaemonEndpoint,
+        paths: StandardPaths,
+        daemon_version: &'static str,
+        active_commands: usize,
+    ) -> (Arc<AtomicBool>, tokio::task::JoinHandle<()>) {
+        let mut listener = DaemonListener::bind(&endpoint)
+            .await
+            .expect("bind fake daemon");
+        let shutdown_seen = Arc::new(AtomicBool::new(false));
+        let shutdown_flag = Arc::clone(&shutdown_seen);
+        let ep_str = endpoint.to_string();
+
+        let task = tokio::spawn(async move {
+            while let Ok(stream) = listener.accept().await {
+                let (read_half, mut write_half) = tokio::io::split(stream);
+                let mut reader = BufReader::new(read_half);
+                let Ok(Some(ClientFrame::Hello {
+                    allow_build_mismatch,
+                    ..
+                })) = read_frame::<_, ClientFrame>(&mut reader).await
+                else {
+                    continue;
+                };
+                if !allow_build_mismatch {
+                    let reject = ServerFrame::HelloReject {
+                        reason: format!("fake mismatch v{daemon_version}"),
+                        build_mismatch: true,
+                        daemon_version: daemon_version.to_owned(),
+                        daemon_build_id: format!("core:{daemon_version}-old"),
+                        daemon_schema_version: LATEST_SCHEMA_VERSION,
+                        pid: 0,
+                        active_commands,
+                        active_port_forwards: 0,
+                    };
+                    drop(write_frame(&mut write_half, &reject).await);
+                    continue;
+                }
+                let status = DaemonStatusInfo {
+                    running: true,
+                    pid: Some(0),
+                    protocol_version: DAEMON_PROTOCOL_VERSION,
+                    app_version: daemon_version.to_owned(),
+                    build_id: format!("core:{daemon_version}-old"),
+                    endpoint: ep_str.clone(),
+                    active_commands,
+                    ..DaemonStatusInfo::default()
+                };
+                let ack = ServerFrame::HelloAck {
+                    protocol_version: DAEMON_PROTOCOL_VERSION,
+                    app_version: daemon_version.to_owned(),
+                    build_id: format!("core:{daemon_version}-old"),
+                    schema_version: LATEST_SCHEMA_VERSION,
+                    pid: 0,
+                    endpoint: ep_str.clone(),
+                    status: status.clone(),
+                    profile: Box::new(PlatformProfile::default()),
+                    config: Box::new(AppConfig::default()),
+                    paths: Box::new(paths.clone()),
+                };
+                if write_frame(&mut write_half, &ack).await.is_err() {
+                    continue;
+                }
+                while let Ok(Some(frame)) = read_frame::<_, ClientFrame>(&mut reader).await {
+                    match frame {
+                        ClientFrame::GetStatus { req_id } => {
+                            drop(
+                                write_frame(
+                                    &mut write_half,
+                                    &ServerFrame::Status {
+                                        req_id,
+                                        status: status.clone(),
+                                    },
+                                )
+                                .await,
+                            );
+                        }
+                        ClientFrame::DaemonShutdown { req_id, .. } => {
+                            shutdown_flag.store(true, Ordering::SeqCst);
+                            drop(
+                                write_frame(
+                                    &mut write_half,
+                                    &ServerFrame::ShutdownAck {
+                                        req_id,
+                                        pid: 0,
+                                        accepted: true,
+                                        reason: "stopping for upgrade".to_owned(),
+                                    },
+                                )
+                                .await,
+                            );
+                            drop(write_half);
+                            listener.cleanup();
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+        (shutdown_seen, task)
+    }
+
+    // Case A: Older v0.2.0 daemon with active_commands > 0 MUST NOT be killed.
+    {
+        let (_tmp, paths, endpoint) = create_test_endpoint("upgbusy");
+        let (shutdown_seen, task) =
+            spawn_fake_mismatched_daemon(endpoint.clone(), paths.clone(), "0.2.0", 2).await;
+        let mut cfg = DaemonClientConfig::for_paths(&paths, endpoint, DaemonClientKind::Gui);
+        cfg.spawn_exe = Some(paths.state_dir.join("missing-test-daemon-bin"));
+        let err = match connect_or_spawn(cfg).await {
+            Ok(_) => panic!("busy mismatched daemon must not be silently accepted"),
+            Err(e) => e,
+        };
+        assert!(
+            is_daemon_build_mismatch_error(&err),
+            "expected DAEMON_BUILD_MISMATCH, got: {err:?}"
+        );
+        assert!(
+            !shutdown_seen.load(Ordering::SeqCst),
+            "busy older daemon must NOT receive DaemonShutdown"
+        );
+        task.abort();
+    }
+
+    // Case B: Newer v99.0.0 daemon (even idle) MUST NOT be downgraded or killed.
+    {
+        let (_tmp, paths, endpoint) = create_test_endpoint("upgnew");
+        let (shutdown_seen, task) =
+            spawn_fake_mismatched_daemon(endpoint.clone(), paths.clone(), "99.0.0", 0).await;
+        let mut cfg = DaemonClientConfig::for_paths(&paths, endpoint, DaemonClientKind::Gui);
+        cfg.spawn_exe = Some(paths.state_dir.join("missing-test-daemon-bin"));
+        let err = match connect_or_spawn(cfg).await {
+            Ok(_) => panic!("newer mismatched daemon must not be silently accepted"),
+            Err(e) => e,
+        };
+        assert!(
+            is_daemon_build_mismatch_error(&err),
+            "expected DAEMON_BUILD_MISMATCH, got: {err:?}"
+        );
+        assert!(
+            !shutdown_seen.load(Ordering::SeqCst),
+            "newer daemon must NOT receive DaemonShutdown"
+        );
+        task.abort();
+    }
+
+    // Case C: Idle older v0.2.0 daemon IS gracefully recycled via allow_build_mismatch teardown.
+    {
+        let (_tmp, paths, endpoint) = create_test_endpoint("upgidle");
+        let (shutdown_seen, task) =
+            spawn_fake_mismatched_daemon(endpoint.clone(), paths.clone(), "0.2.0", 0).await;
+        let mut cfg = DaemonClientConfig::for_paths(&paths, endpoint, DaemonClientKind::Gui);
+        cfg.connect_timeout = Duration::from_secs(2);
+        // Point spawn_exe at a missing file so the test stops cleanly right after recycling
+        // the old daemon without spawning a stray background process.
+        cfg.spawn_exe = Some(paths.state_dir.join("missing-test-daemon-bin"));
+        let _err = match connect_or_spawn(cfg).await {
+            Ok(_) => panic!("missing spawn_exe cannot launch replacement daemon"),
+            Err(e) => e,
+        };
+        assert!(
+            shutdown_seen.load(Ordering::SeqCst),
+            "idle older v0.2.0 daemon MUST be gracefully recycled via DaemonShutdown"
+        );
+        task.await.expect("fake idle daemon task clean exit");
+    }
 }

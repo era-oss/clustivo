@@ -5,6 +5,34 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-24
+
+Major performance, stability, security, and UI polish release fixing the `v0.3.0` cluster-connect regression, hardening the embedded `alacritty_terminal` / ephemeral `0600` kubeconfig flow, and refreshing core workspace views.
+
+### Fixed
+
+- **Cluster Connection Regression (`v0.3.0`)**: Fixed `enqueue_cluster_hydration_cmds()` inserting `LoadFavorites` (`WorkspaceState`) inside the `ClusterConnect` sequence, which split `dispatch_live()` into two `ReplacePrevious` spawns and cancelled `ConnectCluster` before it ran (`Connected Clusters: 0`). Added `batch_commands_by_slot()` to merge non-adjacent matching non-`AlwaysRun` slots and regression tests covering Catalog selection, reconnect-after-disconnect, and `OpenClusterView`.
+- **Transient Transport & Error Log Noise**: Retried transient watch stream drops (`SendRequest`, resets, EOFs) silently with backoff before reporting while keeping initial-load timeouts visible; added a single transient retry for aggregated discovery; suppressed benign `cluster ... is not connected` navigation races and K8s `404 NotFound` persistence while always recording explicit `ConnectCluster`/`ReauthCluster` failures; mapped 13 cluster-scoped commands to `clustivo_k8s`; downgraded expected daemon IPC client disconnects (`BrokenPipe`/`ECONNRESET`) to `debug!`.
+- **Embedded Terminal & Ephemeral `0600` Kubeconfig Security**:
+  - `AiAgentShell` and `SendAiPrompt` fail closed when `use_ro_proxy` is enabled and proxy startup fails (never leaking host `$KUBECONFIG`); `LocalContextShell` injects `CLUSTIVO_READ_ONLY=1` with warning logs on read-only/protected clusters.
+  - Removed silent fallback to unscoped `~/.kube/config` in `build_scoped_ephemeral_kubeconfig()`.
+  - Moved ephemeral kubeconfigs into a private `0700` dir with 128-bit CSPRNG filenames and added `sweep_stale_ephemeral_kubeconfigs()`; escaped C0/Unicode line separators in `yaml_quote`; added `PROXY` redaction and percent-encoded proxy credentials.
+  - Preserved `tls-server-name`, `proxy-url`, `impersonate*`, `auth-provider`, `exec.dropEnv`, and `exec.installHint`, plus merged `KUBECONFIG` path resolution.
+  - Fixed Windows case-insensitive env deduplication, explicit `KUBECONFIG` removal when unscoped, serialized `close()` cleanup, iterative nested bracketed-paste stripping, raw IME/Vietnamese text commits, `F1`–`F12`/`Insert`/modified arrow keys, `mod+shift+t`/`mod+shift+f`/`mod+p` raw-TTY exemptions, `\r` command / `\x0c` clear, per-tab `cluster_id`/`namespace`/`closed_reason`, wide/spacer/italic rendering, and cursor alignment.
+- **Cross-Review Reliability & Caching**: Fixed `BoundedEventQueue::pop()` lost-wakeup deadlock and preserved critical/reset events under burst; added critical-event buffering and drop warnings in the standalone observer; replaced chunked keep-alive framing with an incremental RFC 9112 parser, idempotent-only socket retry, and 60s idle TTL in `http_local.rs`; kept HPACK `dyn_table` in sync on `REFUSED_STREAM`; evicted stalest metrics series; replaced `failed_reqs.clear()` with FIFO eviction; reported `sweep_all_resources` truncation and `collect_body_bounded` overflow errors; kept cross-namespace routing/ownership in `compute_blast_radius`; restored `O(1)` `has_critical_cve`; skipped caching truncated `xray` health; keyed GUI `LOG_MATCH_CACHE`, `OWNER_INDEX_CACHE`, and `YAML_RENDER_CACHE` on monotonic revisions and `raw_json` hashes; routed `yaml_diff` updates through `invalidate_yaml_diff_cache()`.
+
+### Changed
+
+- **Performance & Memory Across All 9 Crates**:
+  - Compacted `CoreCommand` (`1,256 B → 328 B`), `CoreEvent` (`680 B → 208 B`), `VtCell` (`20 B → 16 B` with `WIDE_CHAR`/`WIDE_CHAR_SPACER` bits), and `LogSpan` (`32 B → 16 B`); flattened `VtGridSnapshot`; deduplicated `LogLine.raw_text` with `Arc<str>` pod/container; moved `ClusterSnapshot.resources_by_kind`, `ResourceRecord.summary_json`, and `RbacBindingEntry.rules` to `Arc` CoW.
+  - Enabled `lto = "thin"` and `codegen-units = 1` in `[profile.release]`, restricted `image` features to `["png"]`, enabled `serde/rc`, capped Tokio workers (`2..=6`), and replaced `https://` `curl` subprocesses with pooled `ureq::Agent` requests.
+  - Upgraded `clustivo-i18n` lookup to `O(1)` (`OnceLock<HashMap>`), eliminated redundant JSON/ANSI parsing and per-line locks across the log pipeline, gated unused `reflector::Store<DynamicObject>` to test builds, added Prometheus discovery TTL cache, SQLite composite index + pushed `WHERE` predicates, `Semaphore(128)` + 64 KiB port-forward buffers, macOS login-shell `PATH` cache, and `wasmi::Module` cache.
+  - Added dirty-checked tray updates, debounced per-session `TerminalResize`, revision-cached `filtered_resources()` / `palette_items()` / `owner_index` / `LOG_MATCH_CACHE` / `SNAPSHOT_DIFF_CACHE` / `DRIFT_DIFF_CACHE` / `FLUX_DAG_LAYOUT_CACHE`, collapsed default RBAC/timeline diffs, and render caps across heavy views.
+- **UI & UX Refinements**:
+  - Moved the `Status` column immediately before `Age` across Pods, Deployments, and all other resource tables.
+  - Added one-click built-in `alacritty_terminal` launch (`>_ Terminal` in Top bar, hotbar menu, `Ctrl/Cmd+Shift+T`).
+  - Redesigned the Top bar, 2-tier Resource Filter bar, Bottom bar, Bottom Dock shell & **Audit** tab, **Logs** dock, **Port Forward** dock, **Auto Scaling Dashboard**, and **Error Logs** view (clickable KPI strip, 2-tier filter toolbar, source counts, smart empty states, lazy redacted copy, and upgraded detail modal).
+
 ## [0.3.0]
 
 Major feature, architecture, brand, and UX release combining Wave 1 UI/updater/diagnostics hardening with Wave 2 platform capabilities — maintaining 100% local-first, zero-telemetry, `SafetyGuard`-enforced execution and zero new external crates.

@@ -140,7 +140,7 @@ pub fn inspect_tls_certs(
             } else {
                 None
             };
-            let (ready, msg) = extract_ready_condition(iss.summary_json.as_ref());
+            let (ready, msg) = extract_ready_condition(iss.summary_json.as_deref());
             issuer_ready.insert((ns, kind.to_owned(), iss.key.name.clone()), (ready, msg));
         }
     }
@@ -224,7 +224,7 @@ pub fn inspect_tls_certs(
                     let status = parsed.status(now_epoch_ms, effective_warn_days);
                     let mut error = None;
                     if let Some(cm) = cm_cert {
-                        let (ready, msg) = extract_ready_condition(cm.summary_json.as_ref());
+                        let (ready, msg) = extract_ready_condition(cm.summary_json.as_deref());
                         if !ready {
                             error = Some(msg.unwrap_or_else(|| {
                                 format!("cert-manager Certificate '{}' is not Ready", cm.key.name)
@@ -374,7 +374,7 @@ fn build_info_from_cert_manager_crd(
         .and_then(parse_rfc3339_epoch_ms);
     let days_remaining = not_after.map(|na| na.saturating_sub(now_epoch_ms) / MS_PER_DAY);
 
-    let (ready, ready_msg) = extract_ready_condition(j);
+    let (ready, ready_msg) = extract_ready_condition(j.map(std::sync::Arc::as_ref));
     let issuer_err = check_cert_manager_issuer_issue(cert, issuer_ready);
 
     let status = match not_after {

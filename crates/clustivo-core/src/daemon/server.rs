@@ -1,6 +1,6 @@
 //! Concurrent, panic-isolated multi-client IPC [`DaemonServer`] wrapping `Arc<RealCoreBackend>`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -21,7 +21,7 @@ use crate::CoreBackend;
 use crate::daemon::build_id;
 use crate::daemon::protocol::{
     ClientFrame, DAEMON_PROTOCOL_VERSION, DaemonPushPayload, FrameWriteError, ServerFrame,
-    read_frame, write_frame, write_frame_typed,
+    read_frame, write_frame, write_frame_typed_with_buf,
 };
 use crate::daemon::pubsub::{ConnectionSubscription, DaemonEventBus};
 use crate::real::RealCoreBackend;
@@ -713,7 +713,8 @@ async fn handle_client_connection(
     let writer_shutdown = conn_shutdown.clone();
     let writer_in_flight = Arc::clone(&in_flight);
     let writer_handle = tokio::spawn(async move {
-        let mut failed_reqs: HashSet<u64> = HashSet::new();
+        let mut failed_reqs = FailedReqTracker::new();
+        let mut scratch: Vec<u8> = Vec::with_capacity(4096);
         let mut out_closed = false;
         let mut push_closed = false;
         loop {
@@ -743,6 +744,7 @@ async fn handle_client_connection(
                             &frame,
                             &mut failed_reqs,
                             &writer_in_flight,
+                            &mut scratch,
                         )
                         .await
                         .is_err()
@@ -758,6 +760,7 @@ async fn handle_client_connection(
                 &frame,
                 &mut failed_reqs,
                 &writer_in_flight,
+                &mut scratch,
             )
             .await
             .is_err()
@@ -876,7 +879,7 @@ async fn handle_client_connection(
                         .send(ServerFrame::PushEvent {
                             seq,
                             dropped: 0,
-                            payload: Box::new((*payload).clone()),
+                            payload: Arc::clone(&payload),
                         })
                         .await
                         .is_err()
@@ -1294,11 +1297,67 @@ fn is_terminal_server_frame(frame: &ServerFrame) -> bool {
 
 /// Writes one `ServerFrame`, isolating pre-write framing rejections (`RejectedBeforeWrite`) strictly
 /// to the originating `req_id` without tearing down sibling watches or requests on the same socket.
+fn is_expected_client_disconnect(io_err: &std::io::Error) -> bool {
+    matches!(
+        io_err.kind(),
+        std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::UnexpectedEof
+    ) || matches!(io_err.raw_os_error(), Some(32 | 54 | 104))
+}
+
+const MAX_FAILED_REQS: usize = 256;
+
+/// FIFO-bounded set tracking request IDs whose `CommandDone { ok: false }` was already sent
+/// after a pre-write frame rejection, preventing stale trailing events without wiping active IDs.
+pub(crate) struct FailedReqTracker {
+    set: HashSet<u64>,
+    order: VecDeque<u64>,
+}
+
+impl FailedReqTracker {
+    pub(crate) fn new() -> Self {
+        Self {
+            set: HashSet::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn contains(&self, req_id: &u64) -> bool {
+        self.set.contains(req_id)
+    }
+
+    pub(crate) fn insert(&mut self, req_id: u64) {
+        if self.set.contains(&req_id) {
+            return;
+        }
+        while self.set.len() >= MAX_FAILED_REQS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.set.insert(req_id);
+        self.order.push_back(req_id);
+    }
+
+    pub(crate) fn remove(&mut self, req_id: &u64) {
+        if self.set.remove(req_id)
+            && let Some(pos) = self.order.iter().position(|id| id == req_id)
+        {
+            self.order.remove(pos);
+        }
+    }
+}
+
 pub(crate) async fn write_server_frame_isolated<W>(
     write_half: &mut W,
     frame: &ServerFrame,
-    failed_reqs: &mut HashSet<u64>,
+    failed_reqs: &mut FailedReqTracker,
     in_flight: &Mutex<HashMap<u64, CancellationToken>>,
+    scratch: &mut Vec<u8>,
 ) -> Result<(), ()>
 where
     W: tokio::io::AsyncWrite + Unpin,
@@ -1313,16 +1372,10 @@ where
         return Ok(());
     }
 
-    match write_frame_typed(write_half, frame).await {
+    match write_frame_typed_with_buf(write_half, frame, scratch).await {
         Ok(()) => Ok(()),
         Err(FrameWriteError::Transport(io_err)) => {
-            if matches!(
-                io_err.kind(),
-                std::io::ErrorKind::BrokenPipe
-                    | std::io::ErrorKind::ConnectionReset
-                    | std::io::ErrorKind::ConnectionAborted
-                    | std::io::ErrorKind::UnexpectedEof
-            ) {
+            if is_expected_client_disconnect(&io_err) {
                 tracing::debug!(
                     req_id = ?req_id_opt,
                     %io_err,
@@ -1370,16 +1423,10 @@ where
                     error: Some(err),
                 },
             };
-            match write_frame_typed(write_half, &fallback).await {
+            match write_frame_typed_with_buf(write_half, &fallback, scratch).await {
                 Ok(()) => Ok(()),
                 Err(FrameWriteError::Transport(io_err)) => {
-                    if matches!(
-                        io_err.kind(),
-                        std::io::ErrorKind::BrokenPipe
-                            | std::io::ErrorKind::ConnectionReset
-                            | std::io::ErrorKind::ConnectionAborted
-                            | std::io::ErrorKind::UnexpectedEof
-                    ) {
+                    if is_expected_client_disconnect(&io_err) {
                         tracing::debug!(
                             req_id,
                             %io_err,
@@ -1418,7 +1465,7 @@ mod tests {
     #[tokio::test]
     async fn write_server_frame_isolated_fails_only_oversized_request_keeping_siblings_alive() {
         let (mut writer, reader) = tokio::io::duplex(64 * 1024);
-        let mut failed_reqs = HashSet::new();
+        let mut failed_reqs = FailedReqTracker::new();
         let in_flight: Mutex<HashMap<u64, CancellationToken>> = Mutex::new(HashMap::new());
         let req1_cancel = CancellationToken::new();
         let req2_cancel = CancellationToken::new();
@@ -1428,15 +1475,22 @@ mod tests {
             guard.insert(2, req2_cancel.clone());
         }
 
+        let mut scratch = Vec::new();
         // Oversized event for req_id=1 must be rejected BEFORE any byte hits the stream.
         let huge_payload = "A".repeat(MAX_DAEMON_FRAME_BYTES + 128);
         let oversized = ServerFrame::CommandEvent {
             req_id: 1,
             event: Box::new(CoreEvent::WarningToast(huge_payload)),
         };
-        write_server_frame_isolated(&mut writer, &oversized, &mut failed_reqs, &in_flight)
-            .await
-            .expect("oversized frame should be isolated, not break transport");
+        write_server_frame_isolated(
+            &mut writer,
+            &oversized,
+            &mut failed_reqs,
+            &in_flight,
+            &mut scratch,
+        )
+        .await
+        .expect("oversized frame should be isolated, not break transport");
         assert!(req1_cancel.is_cancelled(), "originating req_id=1 cancelled");
         assert!(
             !req2_cancel.is_cancelled(),
@@ -1449,9 +1503,15 @@ mod tests {
             ok: true,
             error: None,
         };
-        write_server_frame_isolated(&mut writer, &stale_done, &mut failed_reqs, &in_flight)
-            .await
-            .expect("suppressed stale done succeeds");
+        write_server_frame_isolated(
+            &mut writer,
+            &stale_done,
+            &mut failed_reqs,
+            &in_flight,
+            &mut scratch,
+        )
+        .await
+        .expect("suppressed stale done succeeds");
 
         // Sibling req_id=2 writes cleanly on the exact same healthy stream!
         let sibling_done = ServerFrame::CommandDone {
@@ -1459,9 +1519,15 @@ mod tests {
             ok: true,
             error: None,
         };
-        write_server_frame_isolated(&mut writer, &sibling_done, &mut failed_reqs, &in_flight)
-            .await
-            .expect("sibling req_id=2 writes cleanly");
+        write_server_frame_isolated(
+            &mut writer,
+            &sibling_done,
+            &mut failed_reqs,
+            &in_flight,
+            &mut scratch,
+        )
+        .await
+        .expect("sibling req_id=2 writes cleanly");
         drop(writer);
 
         let mut buf_reader = BufReader::new(reader);
@@ -1528,15 +1594,71 @@ mod tests {
         }
 
         let mut writer = BrokenPipeWriter;
-        let mut failed_reqs = HashSet::new();
+        let mut failed_reqs = FailedReqTracker::new();
         let in_flight: Mutex<HashMap<u64, CancellationToken>> = Mutex::new(HashMap::new());
         let frame = ServerFrame::CommandDone {
             req_id: 42,
             ok: true,
             error: None,
         };
-        let res =
-            write_server_frame_isolated(&mut writer, &frame, &mut failed_reqs, &in_flight).await;
+        let mut scratch = Vec::new();
+        let res = write_server_frame_isolated(
+            &mut writer,
+            &frame,
+            &mut failed_reqs,
+            &in_flight,
+            &mut scratch,
+        )
+        .await;
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn is_expected_client_disconnect_matches_kinds_and_raw_errnos() {
+        for kind in [
+            std::io::ErrorKind::BrokenPipe,
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::ConnectionAborted,
+            std::io::ErrorKind::UnexpectedEof,
+        ] {
+            let err = std::io::Error::new(kind, "client gone");
+            assert!(
+                is_expected_client_disconnect(&err),
+                "expected disconnect for {kind:?}"
+            );
+        }
+        for errno in [32, 54, 104] {
+            let err = std::io::Error::from_raw_os_error(errno);
+            assert!(
+                is_expected_client_disconnect(&err),
+                "expected disconnect for raw errno {errno}"
+            );
+        }
+        for unexpected in [
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "corrupt"),
+        ] {
+            assert!(
+                !is_expected_client_disconnect(&unexpected),
+                "must NOT treat {unexpected:?} as expected disconnect"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_req_tracker_evicts_fifo_instead_of_clearing_active_ids() {
+        let mut tracker = FailedReqTracker::new();
+        for id in 1..=(MAX_FAILED_REQS as u64) {
+            tracker.insert(id);
+        }
+        assert!(tracker.contains(&1));
+        assert!(tracker.contains(&(MAX_FAILED_REQS as u64)));
+        tracker.insert(MAX_FAILED_REQS as u64 + 1);
+        assert!(
+            !tracker.contains(&1),
+            "oldest req_id must be evicted FIFO when full"
+        );
+        assert!(tracker.contains(&2));
+        assert!(tracker.contains(&(MAX_FAILED_REQS as u64 + 1)));
     }
 }

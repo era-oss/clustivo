@@ -14,8 +14,7 @@ use serde_json::Value;
 use crate::helpers::{json_at, json_bool, json_str, resources_of_kind};
 use crate::node_topology::{detect_node_pool, extract_node_allocatable, extract_pod_gpu_request};
 use crate::rightsizing::{
-    assess_workload_reliability, generate_rightsizing_patch_yaml, index_vpas,
-    primary_container_name,
+    ReliabilityIndex, generate_rightsizing_patch_yaml, index_vpas, primary_container_name,
 };
 
 /// Aggregates unified `kube-capacity` rows across one or more cluster snapshots.
@@ -99,6 +98,7 @@ pub fn compute_rightsizing_recommendations(
     let mut recs = Vec::new();
     for snap in snapshots {
         let vpas = index_vpas(snap);
+        let reliability_idx = ReliabilityIndex::build(snap);
 
         for pod in resources_of_kind(snap, "Pod") {
             let phase = pod
@@ -122,7 +122,7 @@ pub fn compute_rightsizing_recommendations(
             let cpu_use = pod.cpu_usage_m;
             let mem_use = pod.mem_usage_bytes;
 
-            let guardrail = assess_workload_reliability(snap, pod);
+            let (guardrail, _) = reliability_idx.assess_pod(pod);
             let container_name = primary_container_name(pod);
             let vpa = vpas.get(&(
                 ns.clone(),

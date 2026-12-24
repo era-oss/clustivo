@@ -1,5 +1,7 @@
 //! Layer 2.5 zero-UI-dependency localization catalog (`EN` / `VI`) and locale formatters.
 
+use std::borrow::Cow;
+
 pub mod format;
 pub mod tables;
 
@@ -26,7 +28,13 @@ pub const fn tr_key(lang: Language, key: MsgKey) -> &'static str {
 /// Looks up a localized template via [`tr_key`] and substitutes `{name}` named placeholders.
 #[must_use]
 pub fn tr_key_fmt(lang: Language, key: MsgKey, args: &[(&str, &str)]) -> String {
-    format_template(tr_key(lang, key), args)
+    format_template_cow(tr_key(lang, key), args).into_owned()
+}
+
+/// Zero-allocation-when-static variant of [`tr_key_fmt`].
+#[must_use]
+pub fn tr_key_fmt_cow(lang: Language, key: MsgKey, args: &[(&str, &str)]) -> Cow<'static, str> {
+    format_template_cow(tr_key(lang, key), args)
 }
 
 /// Looks up a localized string for `(lang, key)`, falling back to English if empty.
@@ -49,15 +57,26 @@ pub fn has_key(key: &str) -> bool {
 /// Looks up a localized template via [`tr`] and substitutes `{name}` named placeholders.
 #[must_use]
 pub fn tr_fmt(lang: Language, key: &str, args: &[(&str, &str)]) -> String {
-    format_template(tr(lang, key), args)
+    format_template_cow(tr(lang, key), args).into_owned()
 }
 
-fn format_template(tmpl: &str, args: &[(&str, &str)]) -> String {
-    if args.is_empty() || !tmpl.contains('{') {
-        return tmpl.to_owned();
+/// Zero-allocation-when-static variant of [`tr_fmt`].
+#[must_use]
+pub fn tr_fmt_cow(lang: Language, key: &str, args: &[(&str, &str)]) -> Cow<'static, str> {
+    format_template_cow(tr(lang, key), args)
+}
+
+fn format_template_cow(tmpl: &'static str, args: &[(&str, &str)]) -> Cow<'static, str> {
+    if args.is_empty() {
+        return Cow::Borrowed(tmpl);
     }
-    let mut out = String::with_capacity(tmpl.len() + 16);
-    let mut rest = tmpl;
+    let Some(first_open) = tmpl.find('{') else {
+        return Cow::Borrowed(tmpl);
+    };
+    let mut out =
+        String::with_capacity(tmpl.len() + args.iter().map(|(_, v)| v.len()).sum::<usize>());
+    out.push_str(&tmpl[..first_open]);
+    let mut rest = &tmpl[first_open..];
     while let Some(start) = rest.find('{') {
         out.push_str(&rest[..start]);
         let after_open = &rest[start + 1..];
@@ -73,7 +92,7 @@ fn format_template(tmpl: &str, args: &[(&str, &str)]) -> String {
         rest = after_open;
     }
     out.push_str(rest);
-    out
+    Cow::Owned(out)
 }
 
 /// Simple pluralization helper choosing singular (`count == 1`) vs plural templates.

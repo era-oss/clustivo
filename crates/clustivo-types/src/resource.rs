@@ -1,6 +1,7 @@
 //! Core Kubernetes resource records, derived workload status, and cluster snapshot DTOs.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -117,9 +118,10 @@ pub struct ResourceRecord {
     /// Dynamic CRD `additionalPrinterColumns` and kind-specific projected columns.
     #[serde(default)]
     pub extra_columns: BTreeMap<String, String>,
-    /// Compact projected JSON (`managedFields` and Secret payloads stripped for list views).
+    /// Compact projected JSON (`managedFields` and Secret payloads stripped for list views),
+    /// reference-counted so clones share the DOM without deep-copying.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub summary_json: Option<serde_json::Value>,
+    pub summary_json: Option<Arc<serde_json::Value>>,
 }
 
 /// Connection lifecycle state for a cluster in the catalog / hotbar.
@@ -179,10 +181,26 @@ pub struct ClusterSnapshot {
     pub namespaces: Vec<String>,
     #[serde(default)]
     pub discovered_kinds: Vec<ResourceKindRef>,
-    /// Resources keyed by canonical `"group/version/kind"`.
+    /// Resources keyed by canonical `"group/version/kind"`, wrapped in `Arc` for CoW snapshot reads.
     #[serde(default)]
-    pub resources_by_kind: BTreeMap<String, Vec<ResourceRecord>>,
+    pub resources_by_kind: BTreeMap<String, Arc<Vec<ResourceRecord>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_plane: Option<ControlPlaneHealth>,
     pub captured_at_epoch_ms: i64,
+}
+
+impl ClusterSnapshot {
+    /// Borrows the slice of cached records for a canonical `"group/version/kind"` key.
+    #[must_use]
+    pub fn kind_records(&self, canonical_key: &str) -> &[ResourceRecord] {
+        self.resources_by_kind
+            .get(canonical_key)
+            .map_or(&[], |v| v.as_slice())
+    }
+
+    /// Returns a mutable reference to the records vector for `canonical_key`, cloning on write
+    /// only when shared across multiple snapshot handles.
+    pub fn kind_records_mut(&mut self, canonical_key: String) -> &mut Vec<ResourceRecord> {
+        Arc::make_mut(self.resources_by_kind.entry(canonical_key).or_default())
+    }
 }

@@ -1567,7 +1567,7 @@ async fn collect_mcp_stdio_data_source(
                     ..
                 } => {
                     let key = kind.canonical_key();
-                    let entry = snap.resources_by_kind.entry(key.clone()).or_default();
+                    let entry = snap.kind_records_mut(key.clone());
                     if is_reset {
                         entry.clear();
                     }

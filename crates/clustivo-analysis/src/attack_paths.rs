@@ -200,7 +200,7 @@ pub fn analyze_attack_paths_with_scope(
             sa_secret_read.insert(pair.clone());
         }
         for binding in &subj.bindings {
-            for rule in &binding.rules {
+            for rule in binding.rules.iter() {
                 if rule.is_wildcard {
                     sa_privileged.insert(pair.clone());
                     sa_escalation.insert(pair.clone());
@@ -391,13 +391,14 @@ pub fn analyze_attack_paths_with_scope(
     augment_snapshot_adjacency(snapshot, &gw_by_ns_name, &svc_by_ns_name, &by_uid, &mut adj);
 
     // BFS from all public entrypoints to propagate PublicEntrypoint reachability and shortest hop path.
+    // Use a parent pointer map instead of cloning full `Vec<ObjectKey>` on every BFS edge.
     let mut queue: VecDeque<String> = VecDeque::new();
+    let mut visited_hops: HashMap<String, usize> = HashMap::new();
+    let mut parent_hop: HashMap<String, Option<String>> = HashMap::new();
     for entry_ck in &public_entry_keys {
         queue.push_back(entry_ck.clone());
-    }
-    let mut visited_hops: HashMap<String, usize> = HashMap::new();
-    for entry_ck in &public_entry_keys {
         visited_hops.insert(entry_ck.clone(), 0);
+        parent_hop.insert(entry_ck.clone(), None);
     }
 
     while let Some(curr) = queue.pop_front() {
@@ -405,7 +406,6 @@ pub fn analyze_attack_paths_with_scope(
         if curr_depth >= 8 {
             continue;
         }
-        let curr_path = upstream_hops.get(&curr).cloned().unwrap_or_default();
         if let Some(neighbors) = adj.get(&curr) {
             for next in neighbors {
                 let next_depth = curr_depth + 1;
@@ -414,19 +414,37 @@ pub fn analyze_attack_paths_with_scope(
                     continue;
                 }
                 visited_hops.insert(next.clone(), next_depth);
-                let mut new_path = curr_path.clone();
-                if let Some(rec) = by_canon.get(next) {
-                    if !new_path
-                        .iter()
-                        .any(|k| canonical_attack_object_key(k) == *next)
-                    {
-                        new_path.push(rec.key.clone());
-                    }
+                parent_hop.insert(next.clone(), Some(curr.clone()));
+                if by_canon.contains_key(next) {
                     add_tag(&mut tags_map, next, AttackPathRiskTag::PublicEntrypoint);
                 }
-                upstream_hops.insert(next.clone(), new_path);
                 queue.push_back(next.clone());
             }
+        }
+    }
+
+    // Reconstruct shortest hop path only for reached resources.
+    let mut reached_keys: Vec<String> = visited_hops.keys().cloned().collect();
+    for target_ck in reached_keys.drain(..) {
+        if upstream_hops.contains_key(&target_ck) {
+            continue;
+        }
+        let mut rev: Vec<ObjectKey> = Vec::new();
+        let mut cursor = Some(target_ck.as_str());
+        let mut guard = 0usize;
+        while let Some(ck) = cursor {
+            guard += 1;
+            if guard > 16 {
+                break;
+            }
+            if let Some(rec) = by_canon.get(ck) {
+                rev.push(rec.key.clone());
+            }
+            cursor = parent_hop.get(ck).and_then(Option::as_deref);
+        }
+        rev.reverse();
+        if !rev.is_empty() {
+            upstream_hops.insert(target_ck, rev);
         }
     }
 
@@ -456,20 +474,103 @@ pub fn analyze_attack_paths_with_scope(
     for rs in &replica_sets {
         rs_by_ns_name.insert((rec_ns(rs), rs.key.name.clone()), rs);
     }
+    let mut ctrl_by_uid: HashMap<&str, (&ResourceRecord, String)> = HashMap::new();
+    let mut ctrl_by_ns_kind_name: HashMap<(String, String, String), (&ResourceRecord, String)> =
+        HashMap::new();
+    for ctrl in &controller_records {
+        let ctrl_ck = canonical_attack_object_key(&ctrl.key);
+        if !ctrl.key.uid.as_str().is_empty() {
+            ctrl_by_uid.insert(ctrl.key.uid.as_str(), (*ctrl, ctrl_ck.clone()));
+        }
+        ctrl_by_ns_kind_name.insert(
+            (
+                rec_ns(ctrl),
+                ctrl.key.kind.kind.to_ascii_lowercase(),
+                ctrl.key.name.clone(),
+            ),
+            (*ctrl, ctrl_ck),
+        );
+    }
     let all_pods = resources_of_kind(snapshot, "Pod");
 
-    // Map controller canonical key -> owned child pods (to inherit Pod-level CVEs/PublicEntrypoint/RuntimeAlerts)
+    // Map controller canonical key -> owned child pods in `O(Pods)` via UID / (ns, kind, name) indexes.
     let mut controller_child_pods: HashMap<String, Vec<&ResourceRecord>> = HashMap::new();
     for pod in &all_pods {
         let pod_ns = rec_ns(pod);
-        for ctrl in &controller_records {
-            if rec_ns(ctrl) != pod_ns {
+        let mut matched_ctrl_cks: HashSet<String> = HashSet::new();
+
+        let record_owner_rs = |rs: &ResourceRecord, matched: &mut HashSet<String>| {
+            for uid in &rs.owner_uids {
+                if let Some((ctrl, ctrl_ck)) = ctrl_by_uid.get(uid.as_str())
+                    && rec_ns(ctrl) == pod_ns
+                {
+                    matched.insert(ctrl_ck.clone());
+                }
+            }
+            for (uid, kind, name) in owner_ref_tuples(rs) {
+                if !uid.is_empty()
+                    && let Some((ctrl, ctrl_ck)) = ctrl_by_uid.get(uid.as_str())
+                    && rec_ns(ctrl) == pod_ns
+                {
+                    matched.insert(ctrl_ck.clone());
+                } else if let Some((_, ctrl_ck)) =
+                    ctrl_by_ns_kind_name.get(&(pod_ns.clone(), kind.to_ascii_lowercase(), name))
+                {
+                    matched.insert(ctrl_ck.clone());
+                }
+            }
+        };
+
+        for uid in &pod.owner_uids {
+            if let Some((ctrl, ctrl_ck)) = ctrl_by_uid.get(uid.as_str())
+                && rec_ns(ctrl) == pod_ns
+            {
+                matched_ctrl_cks.insert(ctrl_ck.clone());
+            } else if let Some(parent) = by_uid.get(uid.as_str())
+                && parent.key.kind.kind.eq_ignore_ascii_case("ReplicaSet")
+            {
+                record_owner_rs(parent, &mut matched_ctrl_cks);
+            }
+        }
+        for (uid, kind, name) in owner_ref_tuples(pod) {
+            if !uid.is_empty()
+                && let Some((ctrl, ctrl_ck)) = ctrl_by_uid.get(uid.as_str())
+                && rec_ns(ctrl) == pod_ns
+            {
+                matched_ctrl_cks.insert(ctrl_ck.clone());
                 continue;
             }
-            if pod_owned_by_controller(pod, ctrl, &by_uid, &rs_by_ns_name) {
-                let ctrl_ck = canonical_attack_object_key(&ctrl.key);
-                controller_child_pods.entry(ctrl_ck).or_default().push(pod);
-                pods_covered_by_controller.insert(canonical_attack_object_key(&pod.key));
+            let kind_lower = kind.to_ascii_lowercase();
+            if let Some((_, ctrl_ck)) =
+                ctrl_by_ns_kind_name.get(&(pod_ns.clone(), kind_lower.clone(), name.clone()))
+            {
+                matched_ctrl_cks.insert(ctrl_ck.clone());
+                continue;
+            }
+            if kind_lower == "replicaset" {
+                let rs_rec = (!uid.is_empty())
+                    .then(|| by_uid.get(uid.as_str()).copied())
+                    .flatten()
+                    .or_else(|| rs_by_ns_name.get(&(pod_ns.clone(), name.clone())).copied());
+                if let Some(rs) = rs_rec {
+                    record_owner_rs(rs, &mut matched_ctrl_cks);
+                }
+                if let Some((prefix, _)) = name.rsplit_once('-')
+                    && let Some((_, ctrl_ck)) = ctrl_by_ns_kind_name.get(&(
+                        pod_ns.clone(),
+                        "deployment".to_owned(),
+                        prefix.to_owned(),
+                    ))
+                {
+                    matched_ctrl_cks.insert(ctrl_ck.clone());
+                }
+            }
+        }
+
+        if !matched_ctrl_cks.is_empty() {
+            pods_covered_by_controller.insert(canonical_attack_object_key(&pod.key));
+            for ctrl_ck in matched_ctrl_cks {
+                controller_child_pods.entry(ctrl_ck).or_default().push(*pod);
             }
         }
     }
@@ -485,7 +586,7 @@ pub fn analyze_attack_paths_with_scope(
         &controller_child_pods,
     );
 
-    let mut chains: Vec<AttackPathChain> = Vec::new();
+    let mut chains: Vec<(AttackPathChain, Vec<AttackPathRiskTag>, String)> = Vec::new();
     let mut seen_chain_ids: HashSet<String> = HashSet::new();
 
     for kind in candidate_kinds {
@@ -690,23 +791,35 @@ pub fn analyze_attack_paths_with_scope(
             let ordered_tags = order_risk_tags(&tags);
             let summary =
                 build_chain_summary(&hops, rec, &ordered_tags, sa_cloud_iam.get(&sa_pair));
-            let remediation = build_chain_remediation(&ordered_tags, &sa_name);
+            let remediation = String::new();
 
-            chains.push(AttackPathChain {
-                id: chain_id,
-                severity,
-                score,
-                hops,
-                risk_tags: ordered_tags,
-                summary,
-                remediation,
-            });
+            chains.push((
+                AttackPathChain {
+                    id: chain_id,
+                    severity,
+                    score,
+                    hops,
+                    risk_tags: ordered_tags.clone(),
+                    summary,
+                    remediation,
+                },
+                ordered_tags,
+                sa_name,
+            ));
         }
     }
 
-    // Sort deterministically by (score DESC, id ASC) and cap at MAX_ATTACK_PATH_CHAINS.
-    chains.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+    // Sort deterministically by (score DESC, id ASC) and cap at MAX_ATTACK_PATH_CHAINS
+    // before generating remediation strings.
+    chains.sort_by(|a, b| b.0.score.cmp(&a.0.score).then_with(|| a.0.id.cmp(&b.0.id)));
     chains.truncate(MAX_ATTACK_PATH_CHAINS);
+    let chains: Vec<AttackPathChain> = chains
+        .into_iter()
+        .map(|(mut chain, ordered_tags, sa_name)| {
+            chain.remediation = build_chain_remediation(&ordered_tags, &sa_name);
+            chain
+        })
+        .collect();
 
     if let Some(req_ns) = scoped_ns {
         let chain_hop_keys: HashSet<String> = chains
@@ -982,12 +1095,22 @@ fn augment_snapshot_adjacency(
         }
     }
 
-    // Service -> Pods & Workloads (matching pod labels or workload template labels)
-    let pods = resources_of_kind(snapshot, "Pod");
-    let controllers: Vec<&ResourceRecord> = ["Deployment", "StatefulSet", "DaemonSet"]
-        .iter()
-        .flat_map(|k| resources_of_kind(snapshot, k))
-        .collect();
+    // Service -> Pods & Workloads (indexed by namespace, precomputing controller template labels once)
+    type CtrlWithTemplate<'a> = (&'a ResourceRecord, BTreeMap<String, String>);
+    let mut pods_by_ns: HashMap<String, Vec<&ResourceRecord>> = HashMap::new();
+    for pod in resources_of_kind(snapshot, "Pod") {
+        pods_by_ns.entry(rec_ns(pod)).or_default().push(pod);
+    }
+    let mut ctrls_by_ns: HashMap<String, Vec<CtrlWithTemplate<'_>>> = HashMap::new();
+    for k in ["Deployment", "StatefulSet", "DaemonSet"] {
+        for ctrl in resources_of_kind(snapshot, k) {
+            let tpl = extract_template_labels(ctrl);
+            ctrls_by_ns
+                .entry(rec_ns(ctrl))
+                .or_default()
+                .push((ctrl, tpl));
+        }
+    }
 
     for svc in svc_by_ns_name.values() {
         let Some(sel) = extract_workload_selector(svc) else {
@@ -998,22 +1121,22 @@ fn augment_snapshot_adjacency(
         }
         let ns = rec_ns(svc);
         let svc_ck = canonical_attack_object_key(&svc.key);
-        for ctrl in &controllers {
-            if rec_ns(ctrl) != ns {
-                continue;
-            }
-            let template_labels = extract_template_labels(ctrl);
-            if sel.matches(&template_labels) || sel.matches(&ctrl.labels) {
-                adj.entry(svc_ck.clone())
-                    .or_default()
-                    .push(canonical_attack_object_key(&ctrl.key));
+        if let Some(ns_ctrls) = ctrls_by_ns.get(&ns) {
+            for (ctrl, template_labels) in ns_ctrls {
+                if sel.matches(template_labels) || sel.matches(&ctrl.labels) {
+                    adj.entry(svc_ck.clone())
+                        .or_default()
+                        .push(canonical_attack_object_key(&ctrl.key));
+                }
             }
         }
-        for pod in &pods {
-            if rec_ns(pod) == ns && sel.matches(&pod.labels) {
-                adj.entry(svc_ck.clone())
-                    .or_default()
-                    .push(canonical_attack_object_key(&pod.key));
+        if let Some(ns_pods) = pods_by_ns.get(&ns) {
+            for pod in ns_pods {
+                if sel.matches(&pod.labels) {
+                    adj.entry(svc_ck.clone())
+                        .or_default()
+                        .push(canonical_attack_object_key(&pod.key));
+                }
             }
         }
     }
@@ -1145,76 +1268,42 @@ fn extract_service_account_name(rec: &ResourceRecord) -> String {
         .to_owned()
 }
 
-fn pod_owned_by_controller(
-    pod: &ResourceRecord,
-    ctrl: &ResourceRecord,
-    by_uid: &HashMap<&str, &ResourceRecord>,
-    rs_by_ns_name: &HashMap<(String, String), &ResourceRecord>,
-) -> bool {
-    let ctrl_uid = ctrl.key.uid.as_str();
-    let ctrl_kind = ctrl.key.kind.kind.as_str();
-    let ctrl_name = ctrl.key.name.as_str();
-    let pod_ns = rec_ns(pod);
-
-    let matches_ctrl = |uid: &str, kind: &str, name: &str| -> bool {
-        (!ctrl_uid.is_empty() && uid == ctrl_uid)
-            || (kind.eq_ignore_ascii_case(ctrl_kind) && name == ctrl_name)
-    };
-
-    // 1. Direct owner_uids match on controller or owning ReplicaSet
-    for uid in &pod.owner_uids {
-        if !ctrl_uid.is_empty() && uid.as_str() == ctrl_uid {
-            return true;
-        }
-        if let Some(parent) = by_uid.get(uid.as_str())
-            && parent.key.kind.kind.eq_ignore_ascii_case("ReplicaSet")
-            && rs_owned_by_controller(parent, ctrl)
-        {
-            return true;
-        }
-    }
-
-    // 2. metadata.ownerReferences match (direct or transitive via ReplicaSet)
-    for (uid, kind, name) in owner_ref_tuples(pod) {
-        if matches_ctrl(&uid, &kind, &name) {
-            return true;
-        }
-        if kind.eq_ignore_ascii_case("ReplicaSet") {
-            let rs_rec = (!uid.is_empty())
-                .then(|| by_uid.get(uid.as_str()).copied())
-                .flatten()
-                .or_else(|| rs_by_ns_name.get(&(pod_ns.clone(), name.clone())).copied());
-            if let Some(rs) = rs_rec
-                && rs_owned_by_controller(rs, ctrl)
-            {
-                return true;
-            }
-            // Fallback when ReplicaSet object itself isn't cached: ReplicaSet name `<deploy>-<hash>`
-            if ctrl_kind.eq_ignore_ascii_case("Deployment")
-                && let Some((prefix, _)) = name.rsplit_once('-')
-                && prefix == ctrl_name
-            {
-                return true;
-            }
-        }
-    }
-
-    false
-}
-
-fn rs_owned_by_controller(rs: &ResourceRecord, ctrl: &ResourceRecord) -> bool {
-    let ctrl_uid = ctrl.key.uid.as_str();
-    if !ctrl_uid.is_empty() && rs.owner_uids.iter().any(|u| u.as_str() == ctrl_uid) {
-        return true;
-    }
-    owner_ref_tuples(rs).iter().any(|(uid, kind, name)| {
-        (!ctrl_uid.is_empty() && uid == ctrl_uid)
-            || (kind.eq_ignore_ascii_case(&ctrl.key.kind.kind) && name.as_str() == ctrl.key.name)
-    })
-}
-
 fn compute_egress_restricted_set(snapshot: &ClusterSnapshot) -> HashSet<String> {
     let mut restricted: HashSet<String> = HashSet::new();
+
+    // Pre-index candidate workload/pod records and their template labels once by namespace.
+    struct IndexedEgressCandidate<'a> {
+        canon_key: String,
+        labels: &'a BTreeMap<String, String>,
+        template_labels: BTreeMap<String, String>,
+    }
+    let mut all_indexed: Vec<IndexedEgressCandidate<'_>> = Vec::new();
+    let mut by_ns: HashMap<String, Vec<usize>> = HashMap::new();
+    for kind in [
+        "Deployment",
+        "StatefulSet",
+        "DaemonSet",
+        "Job",
+        "CronJob",
+        "Pod",
+    ] {
+        for rec in resources_of_kind(snapshot, kind) {
+            let idx = all_indexed.len();
+            let ns = rec_ns(rec);
+            let canon_key = canonical_attack_object_key(&rec.key);
+            let template_labels = if kind == "Pod" {
+                BTreeMap::new()
+            } else {
+                extract_template_labels(rec)
+            };
+            by_ns.entry(ns).or_default().push(idx);
+            all_indexed.push(IndexedEgressCandidate {
+                canon_key,
+                labels: &rec.labels,
+                template_labels,
+            });
+        }
+    }
 
     // 1. Standard Kubernetes NetworkPolicy objects with Egress policyTypes or spec.egress.
     for np in resources_of_kind(snapshot, "NetworkPolicy") {
@@ -1235,16 +1324,15 @@ fn compute_egress_restricted_set(snapshot: &ClusterSnapshot) -> HashSet<String> 
             continue;
         };
         let np_ns = rec_ns(np);
-        for rec in all_resources(snapshot) {
-            if rec_ns(rec) != np_ns {
-                continue;
-            }
-            let template_labels = extract_template_labels(rec);
-            if sel.is_empty()
-                || sel.matches(&rec.labels)
-                || (!template_labels.is_empty() && sel.matches(&template_labels))
-            {
-                restricted.insert(canonical_attack_object_key(&rec.key));
+        if let Some(indices) = by_ns.get(&np_ns) {
+            for &idx in indices {
+                let cand = &all_indexed[idx];
+                if sel.is_empty()
+                    || sel.matches(cand.labels)
+                    || (!cand.template_labels.is_empty() && sel.matches(&cand.template_labels))
+                {
+                    restricted.insert(cand.canon_key.clone());
+                }
             }
         }
     }
@@ -1279,16 +1367,26 @@ fn compute_egress_restricted_set(snapshot: &ClusterSnapshot) -> HashSet<String> 
                     .get("endpointSelector")
                     .and_then(LabelSelectorSpec::from_k8s_selector_json)
                     .unwrap_or_default();
-                for rec in all_resources(snapshot) {
-                    if !clusterwide && rec_ns(rec) != cnp_ns {
-                        continue;
+                if clusterwide {
+                    for cand in &all_indexed {
+                        if sel.is_empty()
+                            || sel.matches(cand.labels)
+                            || (!cand.template_labels.is_empty()
+                                && sel.matches(&cand.template_labels))
+                        {
+                            restricted.insert(cand.canon_key.clone());
+                        }
                     }
-                    let template_labels = extract_template_labels(rec);
-                    if sel.is_empty()
-                        || sel.matches(&rec.labels)
-                        || (!template_labels.is_empty() && sel.matches(&template_labels))
-                    {
-                        restricted.insert(canonical_attack_object_key(&rec.key));
+                } else if let Some(indices) = by_ns.get(&cnp_ns) {
+                    for &idx in indices {
+                        let cand = &all_indexed[idx];
+                        if sel.is_empty()
+                            || sel.matches(cand.labels)
+                            || (!cand.template_labels.is_empty()
+                                && sel.matches(&cand.template_labels))
+                        {
+                            restricted.insert(cand.canon_key.clone());
+                        }
                     }
                 }
             }
@@ -1442,4 +1540,46 @@ fn build_chain_remediation(tags: &[AttackPathRiskTag], sa_name: &str) -> String 
     }
     steps.dedup();
     steps.join("; ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    use clustivo_types::{ClusterId, ObjectKey, ResourceCategory, ResourceKindRef, ResourceUid};
+    use serde_json::json;
+
+    #[test]
+    fn has_critical_cve_matches_image_case_insensitively() {
+        let rec = ResourceRecord {
+            key: ObjectKey {
+                cluster_id: ClusterId::new("c1"),
+                kind: ResourceKindRef {
+                    group: String::new(),
+                    version: "v1".to_owned(),
+                    kind: "Pod".to_owned(),
+                    plural: "pods".to_owned(),
+                    namespaced: true,
+                    category: ResourceCategory::Custom,
+                    short_names: Vec::new(),
+                },
+                namespace: Some("prod".to_owned()),
+                name: "web".to_owned(),
+                uid: ResourceUid::new("pod-web"),
+            },
+            summary_json: Some(Arc::new(json!({
+                "spec": {
+                    "containers": [{ "name": "app", "image": "REGISTRY.EXAMPLE/App:V1.2.3" }]
+                }
+            }))),
+            ..ResourceRecord::default()
+        };
+        let by_ns_name = HashSet::new();
+        let by_image = HashSet::from(["registry.example/app:v1.2.3".to_owned()]);
+        assert!(has_critical_cve(&rec, "prod", &by_ns_name, &by_image));
+
+        let other_image = HashSet::from(["registry.example/other:v1.0.0".to_owned()]);
+        assert!(!has_critical_cve(&rec, "prod", &by_ns_name, &other_image));
+    }
 }

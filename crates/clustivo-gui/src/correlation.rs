@@ -207,8 +207,17 @@ pub fn resolve_timeline_target_key(
     }
     let cs = gui.clusters.get(&entry.cluster_id)?;
 
-    // 1. Exact UID lookup across all cached resource kinds.
+    // 1. Exact UID lookup via O(1) `resource_uid_index` first, falling back to full scan.
     if let Some(uid) = &entry.target_uid {
+        for (canonical, uid_map) in &cs.resource_uid_index {
+            if let Some(&pos) = uid_map.get(uid)
+                && let Some(records) = cs.resources_by_kind.get(canonical)
+                && let Some(found) = records.get(pos)
+                && &found.key.uid == uid
+            {
+                return Some(found.key.clone());
+            }
+        }
         for records in cs.resources_by_kind.values() {
             if let Some(found) = records.iter().find(|r| &r.key.uid == uid) {
                 return Some(found.key.clone());
@@ -350,7 +359,7 @@ mod tests {
             node_name: Some("node-a".to_owned()),
             pod_ip: Some("10.0.0.5".to_owned()),
             created_at_epoch_ms: 1_000,
-            summary_json,
+            summary_json: summary_json.map(std::sync::Arc::new),
             ..ResourceRecord::default()
         }
     }

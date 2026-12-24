@@ -297,8 +297,15 @@ impl LocalMcpServer {
                         let conn_cancel = loop_token.child_token();
                         let auth = Arc::clone(&auth_secret);
                         tokio::spawn(async move {
+                            struct ClientCountGuard(Arc<AtomicU32>);
+                            impl Drop for ClientCountGuard {
+                                fn drop(&mut self) {
+                                    self.0.fetch_sub(1, Ordering::SeqCst);
+                                }
+                            }
                             let _permit = permit;
                             clients.fetch_add(1, Ordering::SeqCst);
+                            let _count_guard = ClientCountGuard(clients);
                             drop(
                                 handle_connection(
                                     stream,
@@ -312,7 +319,6 @@ impl LocalMcpServer {
                                 )
                                 .await,
                             );
-                            clients.fetch_sub(1, Ordering::SeqCst);
                         });
                     }
                 }
@@ -1070,7 +1076,7 @@ fn handle_tool_call(
                 .ok_or_else(|| (-32602, format!("cluster `{cid}` snapshot not available")))?;
             let mut rows = Vec::new();
             for records in snap.resources_by_kind.values() {
-                for rec in records {
+                for rec in records.iter() {
                     if !record_allowed(rec, config) {
                         continue;
                     }
@@ -1123,7 +1129,7 @@ fn handle_tool_call(
             let found = snap
                 .resources_by_kind
                 .values()
-                .flatten()
+                .flat_map(|v| v.iter())
                 .filter(|r| record_allowed(r, config))
                 .find(|r| {
                     r.key.kind.kind.eq_ignore_ascii_case(kind)
@@ -1131,7 +1137,7 @@ fn handle_tool_call(
                         && (ns.is_none() || r.key.namespace.as_deref() == ns)
                 })
                 .ok_or_else(|| (-32602, format!("resource `{kind}/{name}` not found")))?;
-            let raw = found.summary_json.clone().unwrap_or_else(|| {
+            let raw = found.summary_json.as_deref().cloned().unwrap_or_else(|| {
                 json!({
                     "kind": found.key.kind.kind,
                     "metadata": {
@@ -1247,7 +1253,7 @@ fn handle_tool_call(
                 (Some(k), Some(n)) => scoped_snap
                     .resources_by_kind
                     .values()
-                    .flatten()
+                    .flat_map(|v| v.iter())
                     .find(|r| {
                         r.key.kind.kind.eq_ignore_ascii_case(k)
                             && r.key.name == n
@@ -1305,7 +1311,7 @@ fn handle_tool_call(
             for rec in scoped_snap
                 .resources_by_kind
                 .values()
-                .flatten()
+                .flat_map(|v| v.iter())
                 .filter(|r| r.key.kind.kind.eq_ignore_ascii_case("Event"))
             {
                 if let Some(ns_f) = ns
@@ -1313,7 +1319,7 @@ fn handle_tool_call(
                 {
                     continue;
                 }
-                let json_body = rec.summary_json.as_ref();
+                let json_body = rec.summary_json.as_deref();
                 let ev_type = json_body
                     .and_then(|j| j.get("type"))
                     .and_then(Value::as_str)
@@ -1365,7 +1371,7 @@ fn handle_tool_call(
             let pod = scoped_snap
                 .resources_by_kind
                 .values()
-                .flatten()
+                .flat_map(|v| v.iter())
                 .find(|r| {
                     r.key.kind.kind.eq_ignore_ascii_case("Pod")
                         && r.key.namespace.as_deref() == Some(ns)
@@ -1375,7 +1381,7 @@ fn handle_tool_call(
             let ev_recs: Vec<&ResourceRecord> = scoped_snap
                 .resources_by_kind
                 .values()
-                .flatten()
+                .flat_map(|v| v.iter())
                 .filter(|r| {
                     r.key.kind.kind.eq_ignore_ascii_case("Event")
                         && r.key.namespace.as_deref() == Some(ns)
@@ -1414,7 +1420,7 @@ fn handle_tool_call(
                 (Some(k), Some(n)) => scoped_snap
                     .resources_by_kind
                     .values()
-                    .flatten()
+                    .flat_map(|v| v.iter())
                     .find(|r| {
                         r.key.kind.kind.eq_ignore_ascii_case(k)
                             && r.key.name == n
@@ -1452,7 +1458,7 @@ fn handle_tool_call(
             let found = scoped_snap
                 .resources_by_kind
                 .values()
-                .flatten()
+                .flat_map(|v| v.iter())
                 .find(|r| {
                     r.key.kind.kind.eq_ignore_ascii_case(kind)
                         && r.key.name == name
@@ -1611,9 +1617,9 @@ fn handle_tool_call(
             let event_vals: Vec<Value> = scoped_snap
                 .resources_by_kind
                 .values()
-                .flatten()
+                .flat_map(|v| v.iter())
                 .filter(|r| r.key.kind.kind.eq_ignore_ascii_case("Event"))
-                .filter_map(|r| r.summary_json.clone())
+                .filter_map(|r| r.summary_json.as_deref().cloned())
                 .collect();
             let incidents = build_correlated_incidents(
                 &scoped_snap,
@@ -1663,7 +1669,11 @@ fn handle_tool_call(
                 .ok_or_else(|| (-32602, format!("cluster `{cid}` snapshot not available")))?;
             let scoped_snap = scope_snapshot_to_allowed_namespaces(raw_snap, config);
             let mut entries = Vec::new();
-            for rec in scoped_snap.resources_by_kind.values().flatten() {
+            for rec in scoped_snap
+                .resources_by_kind
+                .values()
+                .flat_map(|v| v.iter())
+            {
                 if let Some(ns_f) = ns
                     && rec.key.namespace.as_deref() != Some(ns_f)
                 {
@@ -1920,7 +1930,7 @@ fn scope_snapshot_to_allowed_namespaces(
         snap.namespaces.retain(|ns| namespace_allowed(ns, config));
     }
     for records in snap.resources_by_kind.values_mut() {
-        records.retain(|rec| record_allowed(rec, config));
+        std::sync::Arc::make_mut(records).retain(|rec| record_allowed(rec, config));
     }
     snap
 }
@@ -2033,7 +2043,7 @@ mod tests {
         };
         snap.resources_by_kind.insert(
             ResourceKindRef::node().canonical_key(),
-            vec![ResourceRecord {
+            std::sync::Arc::new(vec![ResourceRecord {
                 key: ObjectKey {
                     cluster_id: cid.clone(),
                     kind: ResourceKindRef::node(),
@@ -2042,11 +2052,11 @@ mod tests {
                     uid: ResourceUid::from("node-uid-1"),
                 },
                 ..ResourceRecord::default()
-            }],
+            }]),
         );
         snap.resources_by_kind.insert(
             ResourceKindRef::pod().canonical_key(),
-            vec![ResourceRecord {
+            std::sync::Arc::new(vec![ResourceRecord {
                 key: ObjectKey {
                     cluster_id: cid.clone(),
                     kind: ResourceKindRef::pod(),
@@ -2055,7 +2065,7 @@ mod tests {
                     uid: ResourceUid::from("pod-uid-1"),
                 },
                 ..ResourceRecord::default()
-            }],
+            }]),
         );
         let mut ds = StaticMcpDataSource::default();
         ds.snapshots.insert(cid, snap);
@@ -2133,7 +2143,7 @@ mod tests {
         );
         snap.resources_by_kind.insert(
             ResourceKindRef::pod().canonical_key(),
-            vec![ResourceRecord {
+            std::sync::Arc::new(vec![ResourceRecord {
                 key: ObjectKey {
                     cluster_id: cid.clone(),
                     kind: ResourceKindRef::pod(),
@@ -2144,7 +2154,7 @@ mod tests {
                 status_phase: "CrashLoopBackOff".to_owned(),
                 health: HealthLevel::Error,
                 labels,
-                summary_json: Some(json!({
+                summary_json: Some(std::sync::Arc::new(json!({
                     "kind": "Pod",
                     "metadata": { "name": "api-0", "namespace": "payments" },
                     "spec": { "containers": [{ "name": "app", "image": "nginx:latest" }] },
@@ -2156,13 +2166,13 @@ mod tests {
                             "lastState": { "terminated": { "reason": "OOMKilled", "exitCode": 137 } }
                         }]
                     }
-                })),
+                }))),
                 ..ResourceRecord::default()
-            }],
+            }]),
         );
         snap.resources_by_kind.insert(
             ResourceKindRef::event().canonical_key(),
-            vec![ResourceRecord {
+            std::sync::Arc::new(vec![ResourceRecord {
                 key: ObjectKey {
                     cluster_id: cid.clone(),
                     kind: ResourceKindRef::event(),
@@ -2170,15 +2180,15 @@ mod tests {
                     name: "ev-1".to_owned(),
                     uid: ResourceUid::from("ev-1"),
                 },
-                summary_json: Some(json!({
+                summary_json: Some(std::sync::Arc::new(json!({
                     "type": "Warning",
                     "reason": "BackOff",
                     "count": 3,
                     "involvedObject": { "name": "api-0", "kind": "Pod" },
                     "message": "Back-off restarting failed container"
-                })),
+                }))),
                 ..ResourceRecord::default()
-            }],
+            }]),
         );
 
         let mut ds = StaticMcpDataSource::default();

@@ -233,19 +233,25 @@ fn decode_single_b64_gzip_json_with_schema(
 }
 
 fn decode_base64_trimmed(input: &[u8], label: &str) -> Result<Vec<u8>, AppError> {
-    let cleaned: Vec<u8> = input
-        .iter()
-        .copied()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
-    if cleaned.is_empty() {
+    let cleaned_buf: Vec<u8>;
+    let slice: &[u8] = if input.iter().any(u8::is_ascii_whitespace) {
+        cleaned_buf = input
+            .iter()
+            .copied()
+            .filter(|b| !b.is_ascii_whitespace())
+            .collect();
+        &cleaned_buf
+    } else {
+        input
+    };
+    if slice.is_empty() {
         return Err(AppError::new(
             ErrorKind::Helm,
             format!("empty Helm {label} payload"),
         ));
     }
     BASE64_STANDARD
-        .decode(&cleaned)
+        .decode(slice)
         .map_err(|err| AppError::new(ErrorKind::Helm, format!("invalid Helm {label}: {err}")))
 }
 

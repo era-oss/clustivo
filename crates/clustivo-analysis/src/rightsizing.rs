@@ -12,8 +12,8 @@ use serde_json::Value;
 pub use crate::triage::classify_container_role;
 
 use crate::helpers::{
-    extract_workload_selector, is_platform_namespace, json_at, json_i64, json_str,
-    owner_ref_tuples, resources_of_kind,
+    LabelSelectorSpec, extract_workload_selector, is_platform_namespace, json_at, json_i64,
+    json_str, owner_ref_tuples, resources_of_kind,
 };
 
 /// Parsed container bounds from `VerticalPodAutoscaler.status.recommendation.containerRecommendations`.
@@ -280,129 +280,283 @@ pub fn resolve_pod_owner_workload<'a>(
     ("Pod".to_owned(), pod.key.name.clone(), Some(1), None)
 }
 
+struct IndexedPdb<'a> {
+    name: &'a str,
+    selector: LabelSelectorSpec,
+    disruptions_allowed: Option<i64>,
+    max_unavail_zero: bool,
+    min_avail_pct_100: bool,
+    min_avail_num: Option<i64>,
+}
+
+/// Pre-indexed workload/PDB/node tables eliminating `O(Pods * (RS + Deploy + PDB))` rescans.
+pub(crate) struct ReliabilityIndex<'a> {
+    by_kind_ns_name: HashMap<(&'static str, Option<&'a str>, &'a str), &'a ResourceRecord>,
+    pdbs_by_ns: HashMap<&'a str, Vec<IndexedPdb<'a>>>,
+    total_nodes: usize,
+    schedulable_nodes: usize,
+}
+
+impl<'a> ReliabilityIndex<'a> {
+    pub(crate) fn build(snapshot: &'a ClusterSnapshot) -> Self {
+        let mut by_kind_ns_name = HashMap::new();
+        for kind in [
+            "ReplicaSet",
+            "Deployment",
+            "StatefulSet",
+            "DaemonSet",
+            "Job",
+            "CronJob",
+        ] {
+            for r in resources_of_kind(snapshot, kind) {
+                by_kind_ns_name.insert((kind, r.key.namespace.as_deref(), r.key.name.as_str()), r);
+            }
+        }
+
+        let mut pdbs_by_ns: HashMap<&'a str, Vec<IndexedPdb<'a>>> = HashMap::new();
+        for pdb in resources_of_kind(snapshot, "PodDisruptionBudget") {
+            let Some(ns) = pdb.key.namespace.as_deref() else {
+                continue;
+            };
+            let Some(selector) = extract_workload_selector(pdb) else {
+                continue;
+            };
+            let (disruptions_allowed, max_unavail_zero, min_avail_pct_100, min_avail_num) =
+                if let Some(j) = pdb.summary_json.as_ref() {
+                    let d = json_i64(j, &["status", "disruptionsAllowed"]);
+                    let max_z = match json_at(j, &["spec", "maxUnavailable"]) {
+                        Some(Value::Number(n)) => n.as_i64() == Some(0),
+                        Some(Value::String(s)) => s.trim() == "0" || s.trim() == "0%",
+                        _ => false,
+                    };
+                    let (min_100, min_n) = match json_at(j, &["spec", "minAvailable"]) {
+                        Some(Value::String(s)) => (s.trim() == "100%", None),
+                        Some(Value::Number(n)) => (false, n.as_i64()),
+                        _ => (false, None),
+                    };
+                    (d, max_z, min_100, min_n)
+                } else {
+                    (None, false, false, None)
+                };
+            pdbs_by_ns.entry(ns).or_default().push(IndexedPdb {
+                name: pdb.key.name.as_str(),
+                selector,
+                disruptions_allowed,
+                max_unavail_zero,
+                min_avail_pct_100,
+                min_avail_num,
+            });
+        }
+
+        let nodes = resources_of_kind(snapshot, "Node");
+        let total_nodes = nodes.len();
+        let schedulable_nodes = nodes
+            .iter()
+            .filter(|n| {
+                let unschedulable = n
+                    .summary_json
+                    .as_ref()
+                    .and_then(|j| json_at(j, &["spec", "unschedulable"]).and_then(Value::as_bool))
+                    .unwrap_or(false)
+                    || n.status_phase.contains("SchedulingDisabled");
+                !unschedulable
+            })
+            .count();
+
+        Self {
+            by_kind_ns_name,
+            pdbs_by_ns,
+            total_nodes,
+            schedulable_nodes,
+        }
+    }
+
+    pub(crate) fn resolve_pod_owner(
+        &self,
+        pod: &ResourceRecord,
+    ) -> (String, String, Option<i64>, Option<&'a ResourceRecord>) {
+        let ns = pod.key.namespace.as_deref();
+        let owners = owner_ref_tuples(pod);
+
+        for (_, kind, name) in &owners {
+            if kind == "ReplicaSet" {
+                if let Some(&rs) = self.by_kind_ns_name.get(&("ReplicaSet", ns, name.as_str())) {
+                    for (_, rs_owner_kind, rs_owner_name) in owner_ref_tuples(rs) {
+                        if rs_owner_kind == "Deployment" {
+                            let deploy = self
+                                .by_kind_ns_name
+                                .get(&("Deployment", ns, rs_owner_name.as_str()))
+                                .copied();
+                            let replicas = deploy.and_then(extract_desired_replicas);
+                            return (rs_owner_kind, rs_owner_name, replicas, deploy);
+                        }
+                    }
+                    let replicas = extract_desired_replicas(rs);
+                    return (kind.clone(), name.clone(), replicas, Some(rs));
+                }
+                if let Some((deploy_name, _)) = name.rsplit_once('-')
+                    && let Some(&deploy) =
+                        self.by_kind_ns_name.get(&("Deployment", ns, deploy_name))
+                {
+                    let replicas = extract_desired_replicas(deploy);
+                    return (
+                        "Deployment".to_owned(),
+                        deploy_name.to_owned(),
+                        replicas,
+                        Some(deploy),
+                    );
+                }
+            } else if kind == "Job" {
+                if let Some(&job) = self.by_kind_ns_name.get(&("Job", ns, name.as_str())) {
+                    for (_, job_owner_kind, job_owner_name) in owner_ref_tuples(job) {
+                        if job_owner_kind == "CronJob" {
+                            let cj = self
+                                .by_kind_ns_name
+                                .get(&("CronJob", ns, job_owner_name.as_str()))
+                                .copied();
+                            let replicas = cj.and_then(extract_desired_replicas);
+                            return (job_owner_kind, job_owner_name, replicas, cj);
+                        }
+                    }
+                    let replicas = extract_desired_replicas(job);
+                    return (kind.clone(), name.clone(), replicas, Some(job));
+                }
+                return (kind.clone(), name.clone(), None, None);
+            } else if let Some(static_kind) = match kind.as_str() {
+                "Deployment" => Some("Deployment"),
+                "StatefulSet" => Some("StatefulSet"),
+                "DaemonSet" => Some("DaemonSet"),
+                _ => None,
+            } {
+                let rec = self
+                    .by_kind_ns_name
+                    .get(&(static_kind, ns, name.as_str()))
+                    .copied();
+                let replicas = rec.and_then(extract_desired_replicas);
+                return (kind.clone(), name.clone(), replicas, rec);
+            }
+        }
+
+        ("Pod".to_owned(), pod.key.name.clone(), Some(1), None)
+    }
+
+    pub(crate) fn assess_pod(&self, pod: &ResourceRecord) -> (WorkloadReliabilityGuardrail, bool) {
+        let ns = pod.key.namespace.as_deref().unwrap_or("default");
+        let (owner_kind, owner_name, replicas, owner_rec) = self.resolve_pod_owner(pod);
+
+        let is_daemonset = owner_kind == "DaemonSet";
+        let single_replica_risk = !is_daemonset && replicas.is_some_and(|r| r <= 1);
+
+        let mut pdb_protected = false;
+        let mut pdb_name = None;
+        let mut pdb_blocks_disruption = false;
+
+        if let Some(pdbs) = self.pdbs_by_ns.get(ns) {
+            for pdb in pdbs {
+                if !pdb.selector.matches(&pod.labels) {
+                    continue;
+                }
+                pdb_protected = true;
+                if pdb_name.is_none() {
+                    pdb_name = Some(pdb.name.to_owned());
+                }
+                let min_avail_full = pdb.min_avail_pct_100
+                    || pdb
+                        .min_avail_num
+                        .is_some_and(|m| replicas.is_some_and(|r| r > 0 && m >= r));
+                if pdb.disruptions_allowed == Some(0) || pdb.max_unavail_zero || min_avail_full {
+                    pdb_blocks_disruption = true;
+                    pdb_name = Some(pdb.name.to_owned());
+                }
+            }
+        }
+
+        let anti_affinity_val = pod
+            .summary_json
+            .as_ref()
+            .and_then(|j| json_at(j, &["spec", "affinity", "podAntiAffinity"]))
+            .or_else(|| {
+                owner_rec
+                    .and_then(|r| r.summary_json.as_ref())
+                    .and_then(|j| {
+                        json_at(
+                            j,
+                            &["spec", "template", "spec", "affinity", "podAntiAffinity"],
+                        )
+                    })
+            });
+        let has_pod_anti_affinity = anti_affinity_val.is_some();
+        let has_required_anti_affinity = anti_affinity_val
+            .and_then(|aa| aa.get("requiredDuringSchedulingIgnoredDuringExecution"))
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty());
+
+        let mut warnings = Vec::new();
+        if single_replica_risk {
+            warnings.push(format!(
+                "Single-replica {owner_kind} '{owner_name}' risks downtime during rolling restart or node drain."
+            ));
+        }
+        if !pdb_protected && !is_daemonset && !is_platform_namespace(ns) {
+            warnings.push(format!(
+                "No PodDisruptionBudget matches pods of {owner_kind} '{owner_name}'."
+            ));
+        }
+        if pdb_blocks_disruption && let Some(ref p) = pdb_name {
+            warnings.push(format!(
+                "PodDisruptionBudget '{p}' currently allows 0 disruptions and will block eviction."
+            ));
+        }
+        if has_required_anti_affinity && !is_daemonset {
+            if self.schedulable_nodes > 0
+                && replicas.is_some_and(|r| r > 0 && self.schedulable_nodes <= r as usize)
+            {
+                warnings.push(format!(
+                    "Hard podAntiAffinity (requiredDuringSchedulingIgnoredDuringExecution) on {owner_kind} '{owner_name}' leaves no spare schedulable node ({} schedulable node(s) for {} replica(s)); drain or rolling update may stall.",
+                    self.schedulable_nodes,
+                    replicas.unwrap_or(1)
+                ));
+            } else {
+                warnings.push(format!(
+                    "Hard podAntiAffinity (requiredDuringSchedulingIgnoredDuringExecution) on {owner_kind} '{owner_name}' constrains rescheduling during node drain."
+                ));
+            }
+        }
+
+        (
+            WorkloadReliabilityGuardrail {
+                owner_kind,
+                owner_name,
+                replicas,
+                single_replica_risk,
+                pdb_protected,
+                pdb_name,
+                pdb_blocks_disruption,
+                has_pod_anti_affinity,
+                warnings,
+            },
+            has_required_anti_affinity,
+        )
+    }
+}
+
 /// Evaluates PDB protection, single-replica risk, and anti-affinity guardrails for a Pod (`F-14.3`).
 #[must_use]
 pub fn assess_workload_reliability(
     snapshot: &ClusterSnapshot,
     pod: &ResourceRecord,
 ) -> WorkloadReliabilityGuardrail {
-    let ns = pod.key.namespace.as_deref().unwrap_or("default");
-    let (owner_kind, owner_name, replicas, owner_rec) = resolve_pod_owner_workload(snapshot, pod);
-
-    let is_daemonset = owner_kind == "DaemonSet";
-    let single_replica_risk = !is_daemonset && replicas.is_some_and(|r| r <= 1);
-
-    let mut pdb_protected = false;
-    let mut pdb_name = None;
-    let mut pdb_blocks_disruption = false;
-
-    for pdb in resources_of_kind(snapshot, "PodDisruptionBudget") {
-        if pdb.key.namespace.as_deref() != Some(ns) {
-            continue;
-        }
-        let Some(sel) = extract_workload_selector(pdb) else {
-            continue;
-        };
-        if !sel.matches(&pod.labels) {
-            continue;
-        }
-        pdb_protected = true;
-        if pdb_name.is_none() {
-            pdb_name = Some(pdb.key.name.clone());
-        }
-        if let Some(j) = pdb.summary_json.as_ref() {
-            let disruptions = json_i64(j, &["status", "disruptionsAllowed"]);
-            let max_unavail_zero = match json_at(j, &["spec", "maxUnavailable"]) {
-                Some(Value::Number(n)) => n.as_i64() == Some(0),
-                Some(Value::String(s)) => s.trim() == "0" || s.trim() == "0%",
-                _ => false,
-            };
-            let min_avail_full = match json_at(j, &["spec", "minAvailable"]) {
-                Some(Value::String(s)) => s.trim() == "100%",
-                Some(Value::Number(n)) => n
-                    .as_i64()
-                    .is_some_and(|m| replicas.is_some_and(|r| r > 0 && m >= r)),
-                _ => false,
-            };
-            if disruptions == Some(0) || max_unavail_zero || min_avail_full {
-                pdb_blocks_disruption = true;
-                pdb_name = Some(pdb.key.name.clone());
-            }
-        }
-    }
-
-    let anti_affinity_val = pod
-        .summary_json
-        .as_ref()
-        .and_then(|j| json_at(j, &["spec", "affinity", "podAntiAffinity"]))
-        .or_else(|| {
-            owner_rec
-                .and_then(|r| r.summary_json.as_ref())
-                .and_then(|j| {
-                    json_at(
-                        j,
-                        &["spec", "template", "spec", "affinity", "podAntiAffinity"],
-                    )
-                })
-        });
-    let has_pod_anti_affinity = anti_affinity_val.is_some();
-    let has_required_anti_affinity = anti_affinity_val
-        .and_then(|aa| aa.get("requiredDuringSchedulingIgnoredDuringExecution"))
-        .and_then(Value::as_array)
-        .is_some_and(|arr| !arr.is_empty());
-
-    let mut warnings = Vec::new();
-    if single_replica_risk {
-        warnings.push(format!(
-            "Single-replica {owner_kind} '{owner_name}' risks downtime during rolling restart or node drain."
-        ));
-    }
-    if !pdb_protected && !is_daemonset && !is_platform_namespace(ns) {
-        warnings.push(format!(
-            "No PodDisruptionBudget matches pods of {owner_kind} '{owner_name}'."
-        ));
-    }
-    if pdb_blocks_disruption && let Some(ref p) = pdb_name {
-        warnings.push(format!(
-            "PodDisruptionBudget '{p}' currently allows 0 disruptions and will block eviction."
-        ));
-    }
-    if has_required_anti_affinity && !is_daemonset {
-        let schedulable_nodes = count_schedulable_nodes(snapshot, None);
-        if schedulable_nodes > 0
-            && replicas.is_some_and(|r| r > 0 && schedulable_nodes <= r as usize)
-        {
-            warnings.push(format!(
-                "Hard podAntiAffinity (requiredDuringSchedulingIgnoredDuringExecution) on {owner_kind} '{owner_name}' leaves no spare schedulable node ({schedulable_nodes} schedulable node(s) for {} replica(s)); drain or rolling update may stall.",
-                replicas.unwrap_or(1)
-            ));
-        } else {
-            warnings.push(format!(
-                "Hard podAntiAffinity (requiredDuringSchedulingIgnoredDuringExecution) on {owner_kind} '{owner_name}' constrains rescheduling during node drain."
-            ));
-        }
-    }
-
-    WorkloadReliabilityGuardrail {
-        owner_kind,
-        owner_name,
-        replicas,
-        single_replica_risk,
-        pdb_protected,
-        pdb_name,
-        pdb_blocks_disruption,
-        has_pod_anti_affinity,
-        warnings,
-    }
+    let idx = ReliabilityIndex::build(snapshot);
+    idx.assess_pod(pod).0
 }
 
-/// Computes PDB & single-replica drain preview risks for every Pod scheduled on `node_name` (`F-14.3`).
 /// Computes PDB, single-replica, and hard `podAntiAffinity` drain preview risks for every Pod
 /// scheduled on `node_name` (`F-14.3`).
 #[must_use]
 pub fn assess_drain_pdb_risks(snapshot: &ClusterSnapshot, node_name: &str) -> Vec<DrainPdbRisk> {
+    let idx = ReliabilityIndex::build(snapshot);
     let mut risks = Vec::new();
-    let total_nodes = resources_of_kind(snapshot, "Node").len();
+    let total_nodes = idx.total_nodes;
     let remaining_schedulable_nodes = count_schedulable_nodes(snapshot, Some(node_name));
 
     for pod in resources_of_kind(snapshot, "Pod") {
@@ -414,14 +568,13 @@ pub fn assess_drain_pdb_risks(snapshot: &ClusterSnapshot, node_name: &str) -> Ve
             .namespace
             .clone()
             .unwrap_or_else(|| "default".to_owned());
-        let guardrail = assess_workload_reliability(snapshot, pod);
+        let (guardrail, has_hard_anti_affinity) = idx.assess_pod(pod);
 
         // Skip DaemonSet pods (normally ignored by drain)
         if guardrail.owner_kind == "DaemonSet" {
             continue;
         }
 
-        let has_hard_anti_affinity = has_required_pod_anti_affinity(snapshot, pod);
         let anti_affinity_blocked = has_hard_anti_affinity
             && (total_nodes == 0
                 || guardrail
@@ -522,12 +675,13 @@ pub(crate) fn primary_container_name(pod: &ResourceRecord) -> String {
 pub fn summarize_reliability_guardrails(
     snapshot: &ClusterSnapshot,
 ) -> BTreeMap<&'static str, usize> {
+    let idx = ReliabilityIndex::build(snapshot);
     let mut single_replica = 0usize;
     let mut missing_pdb = 0usize;
     let mut blocking_pdb = 0usize;
 
     for pod in resources_of_kind(snapshot, "Pod") {
-        let g = assess_workload_reliability(snapshot, pod);
+        let (g, _) = idx.assess_pod(pod);
         if g.single_replica_risk {
             single_replica += 1;
         }
@@ -712,25 +866,4 @@ fn count_schedulable_nodes(snapshot: &ClusterSnapshot, exclude_node: Option<&str
             !unschedulable
         })
         .count()
-}
-
-fn has_required_pod_anti_affinity(snapshot: &ClusterSnapshot, pod: &ResourceRecord) -> bool {
-    let (_, _, _, owner_rec) = resolve_pod_owner_workload(snapshot, pod);
-    let aa = pod
-        .summary_json
-        .as_ref()
-        .and_then(|j| json_at(j, &["spec", "affinity", "podAntiAffinity"]))
-        .or_else(|| {
-            owner_rec
-                .and_then(|r| r.summary_json.as_ref())
-                .and_then(|j| {
-                    json_at(
-                        j,
-                        &["spec", "template", "spec", "affinity", "podAntiAffinity"],
-                    )
-                })
-        });
-    aa.and_then(|v| v.get("requiredDuringSchedulingIgnoredDuringExecution"))
-        .and_then(Value::as_array)
-        .is_some_and(|arr| !arr.is_empty())
 }

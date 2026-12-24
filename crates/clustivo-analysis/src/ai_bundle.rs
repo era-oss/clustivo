@@ -390,11 +390,14 @@ fn find_record_in_snapshot<'a>(
     {
         return Some(found);
     }
-    snap.resources_by_kind.values().flatten().find(|r| {
-        r.key.kind.kind.eq_ignore_ascii_case(&key.kind.kind)
-            && r.key.name == key.name
-            && (key.namespace.is_none() || r.key.namespace == key.namespace)
-    })
+    snap.resources_by_kind
+        .values()
+        .flat_map(|v| v.iter())
+        .find(|r| {
+            r.key.kind.kind.eq_ignore_ascii_case(&key.kind.kind)
+                && r.key.name == key.name
+                && (key.namespace.is_none() || r.key.namespace == key.namespace)
+        })
 }
 
 fn format_target_summary(rec: &ResourceRecord) -> String {
@@ -612,7 +615,7 @@ fn resolve_owner_chain<'a>(
             if let Some(found) = snap
                 .resources_by_kind
                 .values()
-                .flatten()
+                .flat_map(|v| v.iter())
                 .find(|r| r.key.uid == *owner_uid)
                 && namespace_allowed_for_bundle(found.key.namespace.as_deref(), allowed_namespaces)
             {
@@ -627,14 +630,20 @@ fn resolve_owner_chain<'a>(
                 if !ouid.is_empty() && visited.contains(&ouid) {
                     continue;
                 }
-                if let Some(found) = snap.resources_by_kind.values().flatten().find(|r| {
-                    r.key.kind.kind.eq_ignore_ascii_case(&okind)
-                        && r.key.name == oname
-                        && r.key.namespace == current.key.namespace
-                }) && namespace_allowed_for_bundle(
-                    found.key.namespace.as_deref(),
-                    allowed_namespaces,
-                ) {
+                if let Some(found) =
+                    snap.resources_by_kind
+                        .values()
+                        .flat_map(|v| v.iter())
+                        .find(|r| {
+                            r.key.kind.kind.eq_ignore_ascii_case(&okind)
+                                && r.key.name == oname
+                                && r.key.namespace == current.key.namespace
+                        })
+                    && namespace_allowed_for_bundle(
+                        found.key.namespace.as_deref(),
+                        allowed_namespaces,
+                    )
+                {
                     next = Some(found);
                     break;
                 }
@@ -813,25 +822,38 @@ fn collect_related_refs(
             }
 
             if let Some(vols) = ps.get("volumes").and_then(Value::as_array) {
+                let cm_names: HashSet<&str> = resources_of_kind(snap, "ConfigMap")
+                    .into_iter()
+                    .filter(|r| r.key.namespace.as_deref() == ns)
+                    .map(|r| r.key.name.as_str())
+                    .collect();
+                let secrets_by_name: std::collections::HashMap<&str, &ResourceRecord> =
+                    resources_of_kind(snap, "Secret")
+                        .into_iter()
+                        .filter(|r| r.key.namespace.as_deref() == ns)
+                        .map(|r| (r.key.name.as_str(), r))
+                        .collect();
+                let pvcs_by_name: std::collections::HashMap<&str, &ResourceRecord> =
+                    resources_of_kind(snap, "PersistentVolumeClaim")
+                        .into_iter()
+                        .filter(|r| r.key.namespace.as_deref() == ns)
+                        .map(|r| (r.key.name.as_str(), r))
+                        .collect();
+
                 for vol in vols {
                     if let Some(cm_name) = json_str(vol, &["configMap", "name"]) {
-                        let exists = resources_of_kind(snap, "ConfigMap")
-                            .iter()
-                            .any(|r| r.key.namespace.as_deref() == ns && r.key.name == cm_name);
+                        let exists = cm_names.contains(cm_name);
                         out.push(format!(
                             "ConfigMap/{cm_name} ({})",
                             if exists { "present" } else { "MISSING" }
                         ));
                     }
                     if let Some(sec_name) = json_str(vol, &["secret", "secretName"]) {
-                        let sec_rec = resources_of_kind(snap, "Secret")
-                            .into_iter()
-                            .find(|r| r.key.namespace.as_deref() == ns && r.key.name == sec_name);
-                        match sec_rec {
+                        match secrets_by_name.get(sec_name).copied() {
                             Some(sr) => {
                                 let keys = sr
                                     .summary_json
-                                    .as_ref()
+                                    .as_deref()
                                     .map(extract_secret_key_names)
                                     .unwrap_or_default();
                                 out.push(format!(
@@ -843,9 +865,8 @@ fn collect_related_refs(
                         }
                     }
                     if let Some(pvc_name) = json_str(vol, &["persistentVolumeClaim", "claimName"]) {
-                        let pvc_state = resources_of_kind(snap, "PersistentVolumeClaim")
-                            .into_iter()
-                            .find(|r| r.key.namespace.as_deref() == ns && r.key.name == pvc_name)
+                        let pvc_state = pvcs_by_name
+                            .get(pvc_name)
                             .map(|r| r.status_phase.as_str())
                             .unwrap_or("MISSING");
                         out.push(format!("PVC/{pvc_name} ({pvc_state})"));
@@ -1081,7 +1102,7 @@ mod tests {
             labels: labels.clone(),
             annotations,
             owner_uids: vec![rs_uid.clone()],
-            summary_json: Some(json!({
+            summary_json: Some(std::sync::Arc::new(json!({
                 "metadata": {
                     "name": "checkout-7f9b-xyz",
                     "namespace": "payments",
@@ -1112,7 +1133,7 @@ mod tests {
                         "lastState": { "terminated": { "reason": "OOMKilled", "exitCode": 137 } }
                     }]
                 }
-            })),
+            }))),
             ..ResourceRecord::default()
         };
 
@@ -1138,7 +1159,9 @@ mod tests {
                 uid: ResourceUid::from("uid-svc-1"),
             },
             ready_ratio: Some((0, 1)),
-            summary_json: Some(json!({ "spec": { "selector": { "app": "checkout" } } })),
+            summary_json: Some(std::sync::Arc::new(
+                json!({ "spec": { "selector": { "app": "checkout" } } }),
+            )),
             ..ResourceRecord::default()
         };
         let sec_rec = ResourceRecord {
@@ -1149,10 +1172,10 @@ mod tests {
                 name: "stripe-secret".to_owned(),
                 uid: ResourceUid::from("uid-sec-1"),
             },
-            summary_json: Some(json!({
+            summary_json: Some(std::sync::Arc::new(json!({
                 "kind": "Secret",
                 "data": { "api_key": "c2stbGl2ZS1zdXBlcnNlY3JldA==" }
-            })),
+            }))),
             ..ResourceRecord::default()
         };
         let ev_rec = ResourceRecord {
@@ -1163,13 +1186,13 @@ mod tests {
                 name: "checkout-oom-ev".to_owned(),
                 uid: ResourceUid::from("uid-ev-1"),
             },
-            summary_json: Some(json!({
+            summary_json: Some(std::sync::Arc::new(json!({
                 "type": "Warning",
                 "reason": "BackOff",
                 "count": 5,
                 "involvedObject": { "kind": "Pod", "name": "checkout-7f9b-xyz" },
                 "message": "Back-off restarting failed container api"
-            })),
+            }))),
             ..ResourceRecord::default()
         };
 
@@ -1180,20 +1203,30 @@ mod tests {
             namespaces: vec!["payments".to_owned()],
             ..ClusterSnapshot::default()
         };
-        snap.resources_by_kind
-            .insert(ResourceKindRef::pod().canonical_key(), vec![pod_rec]);
-        snap.resources_by_kind
-            .insert(ResourceKindRef::replica_set().canonical_key(), vec![rs_rec]);
+        snap.resources_by_kind.insert(
+            ResourceKindRef::pod().canonical_key(),
+            std::sync::Arc::new(vec![pod_rec]),
+        );
+        snap.resources_by_kind.insert(
+            ResourceKindRef::replica_set().canonical_key(),
+            std::sync::Arc::new(vec![rs_rec]),
+        );
         snap.resources_by_kind.insert(
             ResourceKindRef::deployment().canonical_key(),
-            vec![deploy_rec],
+            std::sync::Arc::new(vec![deploy_rec]),
         );
-        snap.resources_by_kind
-            .insert(ResourceKindRef::service().canonical_key(), vec![svc_rec]);
-        snap.resources_by_kind
-            .insert(ResourceKindRef::secret().canonical_key(), vec![sec_rec]);
-        snap.resources_by_kind
-            .insert(ResourceKindRef::event().canonical_key(), vec![ev_rec]);
+        snap.resources_by_kind.insert(
+            ResourceKindRef::service().canonical_key(),
+            std::sync::Arc::new(vec![svc_rec]),
+        );
+        snap.resources_by_kind.insert(
+            ResourceKindRef::secret().canonical_key(),
+            std::sync::Arc::new(vec![sec_rec]),
+        );
+        snap.resources_by_kind.insert(
+            ResourceKindRef::event().canonical_key(),
+            std::sync::Arc::new(vec![ev_rec]),
+        );
         (snap, pod_key)
     }
 

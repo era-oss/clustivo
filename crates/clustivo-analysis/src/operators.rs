@@ -45,7 +45,7 @@ pub fn detect_cluster_ecosystem_modules(snapshot: &ClusterSnapshot) -> DetectedE
     }
 
     for records in snapshot.resources_by_kind.values() {
-        for rec in records {
+        for rec in records.iter() {
             apply_ecosystem_group_kind(&mut flags, &rec.key.kind.group, &rec.key.kind.kind);
 
             let kind = rec.key.kind.kind.as_str();
@@ -161,7 +161,7 @@ fn record_is_cluster_autoscaler_pod(rec: &ResourceRecord) -> bool {
         }
     }
     rec.summary_json
-        .as_ref()
+        .as_deref()
         .is_some_and(is_cluster_autoscaler_pod)
 }
 
@@ -359,7 +359,7 @@ fn collect_detected_crds(operator: OperatorKind, snapshot: &ClusterSnapshot) -> 
     }
 
     for records in snapshot.resources_by_kind.values() {
-        for rec in records {
+        for rec in records.iter() {
             if operator_matches_group_and_kind(operator, &rec.key.kind.group, &rec.key.kind.kind) {
                 let plural = if rec.key.kind.plural.is_empty() {
                     format!("{}s", rec.key.kind.kind.to_ascii_lowercase())
@@ -377,7 +377,7 @@ fn collect_detected_crds(operator: OperatorKind, snapshot: &ClusterSnapshot) -> 
 fn matching_resources(operator: OperatorKind, snapshot: &ClusterSnapshot) -> Vec<&ResourceRecord> {
     let mut out = Vec::new();
     for records in snapshot.resources_by_kind.values() {
-        for rec in records {
+        for rec in records.iter() {
             if operator_matches_group_and_kind(operator, &rec.key.kind.group, &rec.key.kind.kind) {
                 out.push(rec);
             }

@@ -207,8 +207,8 @@ fn mock_backend_what_if_apply_scale_delete_across_all_6_dimensions() {
         // 1. Apply risky YAML (privileged + hostNetwork + :latest + public Ingress)
         backend
             .execute(
-                CoreCommand::RunWhatIfSimulation(clustivo_core::default_what_if_preview_request(
-                    prod.clone(),
+                CoreCommand::RunWhatIfSimulation(Box::new(
+                    clustivo_core::default_what_if_preview_request(prod.clone()),
                 )),
                 tx.clone(),
                 cancel.clone(),
@@ -248,13 +248,13 @@ fn mock_backend_what_if_apply_scale_delete_across_all_6_dimensions() {
         };
         backend
             .execute(
-                CoreCommand::RunWhatIfSimulation(WhatIfSimulationRequest {
+                CoreCommand::RunWhatIfSimulation(Box::new(WhatIfSimulationRequest {
                     cluster_id: prod,
                     action: WhatIfAction::Scale { replicas: 0 },
                     yaml: None,
                     target_key: Some(deploy_key),
                     namespace: Some("payments".to_owned()),
-                }),
+                })),
                 tx,
                 cancel,
             )

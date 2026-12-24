@@ -57,9 +57,10 @@ pub use discovery::{
     detect_pipeline_crds, fetch_ai_workload_resources, fetch_argocd_resources,
     fetch_autoscaling_resources, fetch_capi_resources, fetch_dra_resources, fetch_eso_resources,
     fetch_federation_resources, fetch_flagger_resources, fetch_flux_resources,
-    fetch_pipeline_resources, fetch_runtime_security_resources, fetch_velero_resources,
-    find_runtime_security_pods, has_capi_crds, has_federation_crds, has_tetragon_crds,
-    list_ip_addresses, list_service_cidrs, list_volume_attributes_classes, sweep_all_resources,
+    fetch_flux_resources_with_discovery, fetch_pipeline_resources,
+    fetch_runtime_security_resources, fetch_velero_resources, find_runtime_security_pods,
+    has_capi_crds, has_federation_crds, has_tetragon_crds, list_ip_addresses, list_service_cidrs,
+    list_volume_attributes_classes, sweep_all_resources,
 };
 pub use dns_probe_exec::{
     DEFAULT_DNS_PROBE_IMAGE, DNS_PROBE_POD_LABEL_KEY, DNS_PROBE_POD_LABEL_VALUE,

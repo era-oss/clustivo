@@ -194,10 +194,14 @@ fn icon_rail_toggle_and_raw_tty_key_encoding_and_prev_namespace_rewatch() {
             clustivo_gui::host::encode_key_event_to_tty(&ctrl_c),
             Some(vec![0x03])
         );
-        let paste = rune::KeyEvent::from(rune::Key::Text("kubectl get po".to_owned()));
+        let ime_commit = rune::KeyEvent::from(rune::Key::Text("kubectl get po".to_owned()));
         assert_eq!(
-            clustivo_gui::host::encode_key_event_to_tty(&paste),
-            Some(b"\x1b[200~kubectl get po\x1b[201~".to_vec())
+            clustivo_gui::host::encode_key_event_to_tty(&ime_commit),
+            Some(b"kubectl get po".to_vec())
+        );
+        assert_eq!(
+            clustivo_gui::host::encode_bracketed_paste_tty("kubectl get po", true),
+            b"\x1b[200~kubectl get po\x1b[201~".to_vec()
         );
     });
 }
@@ -258,6 +262,9 @@ fn r2_d1_webhooks_operators_terminal_close_logs_sync_and_inspector_form_render_c
                 title: "node-debug".to_owned(),
                 kind_badge: "node".to_owned(),
                 context_label: "staging".to_owned(),
+                cluster_id: Some(clustivo_types::ClusterId::from("staging")),
+                namespace: None,
+                closed_reason: None,
             });
 
         // Switch Inspector to Form tab (Bidirectional Form <-> YAML)

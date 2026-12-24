@@ -58,6 +58,11 @@ impl TerminalGridSnapshot {
     /// Converts into the compact wire-serializable [`VtGridSnapshot`] DTO.
     #[must_use]
     pub fn into_vt_snapshot(self) -> VtGridSnapshot {
+        let total = usize::from(self.size.cols).saturating_mul(usize::from(self.size.rows));
+        let mut cells = Vec::with_capacity(total);
+        for row in self.rows {
+            cells.extend(row);
+        }
         VtGridSnapshot {
             size: self.size,
             cursor: VtCursor {
@@ -69,7 +74,7 @@ impl TerminalGridSnapshot {
             alt_screen: self.alt_screen,
             bracketed_paste: self.bracketed_paste,
             app_cursor: self.app_cursor,
-            rows: self.rows,
+            cells,
         }
     }
 
@@ -186,6 +191,14 @@ pub fn encode_key(key: TerminalKey, mods: KeyModifiers, app_cursor: bool) -> Vec
 pub fn encode_bracketed_paste(text: &str, bracketed_paste_mode: bool) -> Vec<u8> {
     if !bracketed_paste_mode {
         return text.as_bytes().to_vec();
+    }
+    let has_marker = text.contains("\x1b[201~") || text.contains("\x1b[200~");
+    if !has_marker {
+        let mut out = Vec::with_capacity(text.len() + 12);
+        out.extend_from_slice(b"\x1b[200~");
+        out.extend_from_slice(text.as_bytes());
+        out.extend_from_slice(b"\x1b[201~");
+        return out;
     }
     let mut sanitized = text.to_owned();
     while sanitized.contains("\x1b[201~") || sanitized.contains("\x1b[200~") {
@@ -345,12 +358,23 @@ pub struct TerminalSession {
 
 impl std::fmt::Debug for TerminalSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let snap = self.snapshot();
-        f.debug_struct("TerminalSession")
-            .field("size", &snap.size)
-            .field("title", &snap.title)
-            .field("alt_screen", &snap.alt_screen)
-            .finish()
+        if let Ok(inner) = self.inner.lock() {
+            let title = inner
+                .events
+                .lock()
+                .map(|ev| ev.title.clone())
+                .unwrap_or_default();
+            let alt_screen = inner.term.mode().contains(TermMode::ALT_SCREEN);
+            f.debug_struct("TerminalSession")
+                .field("size", &inner.size)
+                .field("title", &title)
+                .field("alt_screen", &alt_screen)
+                .finish()
+        } else {
+            f.debug_struct("TerminalSession")
+                .field("poisoned", &true)
+                .finish()
+        }
     }
 }
 
@@ -526,10 +550,10 @@ impl TerminalSession {
             let line_idx = Line(
                 i32::try_from(row_idx).unwrap_or(0) - i32::try_from(display_offset).unwrap_or(0),
             );
+            let grid_row = &grid[line_idx];
             let mut row = Vec::with_capacity(cols);
             for col_idx in 0..cols {
-                let point = Point::new(line_idx, Column(col_idx));
-                let cell = &grid[point];
+                let cell = &grid_row[Column(col_idx)];
                 row.push(VtCell {
                     ch: cell.c,
                     fg: map_color(cell.fg, true),
@@ -540,8 +564,9 @@ impl TerminalSession {
             rows.push(row);
         }
 
-        let cursor_point = inner.term.renderable_content().cursor.point;
-        let cursor_shape = map_cursor_shape(inner.term.renderable_content().cursor.shape);
+        let render_cursor = inner.term.renderable_content().cursor;
+        let cursor_point = render_cursor.point;
+        let cursor_shape = map_cursor_shape(render_cursor.shape);
         let cursor_col = u16::try_from(cursor_point.column.0).unwrap_or(0);
         let cursor_row = u16::try_from(
             (cursor_point.line.0 + i32::try_from(display_offset).unwrap_or(0)).max(0),
@@ -587,10 +612,73 @@ impl TerminalSession {
         }
     }
 
-    /// Exports the compact [`VtGridSnapshot`] DTO suitable for `CoreEvent::TerminalFrameUpdated`.
+    /// Exports the compact [`VtGridSnapshot`] DTO suitable for `CoreEvent::TerminalFrameUpdated`,
+    /// skipping fields discarded by [`VtGridSnapshot`] (selection range, scrollback metrics,
+    /// and cursor shape mapping).
     #[must_use]
     pub fn vt_snapshot(&self) -> VtGridSnapshot {
-        self.snapshot().into_vt_snapshot()
+        let Ok(inner) = self.inner.lock() else {
+            return VtGridSnapshot::default();
+        };
+        let grid = inner.term.grid();
+        let cols = usize::from(inner.size.cols);
+        let rows_count = usize::from(inner.size.rows);
+        let display_offset = grid.display_offset();
+        let mode = inner.term.mode();
+
+        let mut cells = if cols == 0 || rows_count == 0 {
+            Vec::new()
+        } else {
+            Vec::with_capacity(rows_count.saturating_mul(cols))
+        };
+        if cols > 0 && rows_count > 0 {
+            for row_idx in 0..rows_count {
+                let line_idx = Line(
+                    i32::try_from(row_idx).unwrap_or(0)
+                        - i32::try_from(display_offset).unwrap_or(0),
+                );
+                let grid_row = &grid[line_idx];
+                for col_idx in 0..cols {
+                    let cell = &grid_row[Column(col_idx)];
+                    cells.push(VtCell {
+                        ch: cell.c,
+                        fg: map_color(cell.fg, true),
+                        bg: map_color(cell.bg, false),
+                        flags: map_flags(cell.flags),
+                    });
+                }
+            }
+        }
+
+        let render_cursor = inner.term.renderable_content().cursor;
+        let cursor_point = render_cursor.point;
+        let cursor_col = u16::try_from(cursor_point.column.0).unwrap_or(0);
+        let cursor_row = u16::try_from(
+            (cursor_point.line.0 + i32::try_from(display_offset).unwrap_or(0)).max(0),
+        )
+        .unwrap_or(0);
+        let cursor_visible =
+            mode.contains(TermMode::SHOW_CURSOR) && render_cursor.shape != CursorShape::Hidden;
+
+        let title = inner
+            .events
+            .lock()
+            .map(|ev| ev.title.clone())
+            .unwrap_or_default();
+
+        VtGridSnapshot {
+            size: inner.size,
+            cursor: VtCursor {
+                col: cursor_col,
+                row: cursor_row,
+                visible: cursor_visible,
+            },
+            title,
+            alt_screen: mode.contains(TermMode::ALT_SCREEN),
+            bracketed_paste: mode.contains(TermMode::BRACKETED_PASTE),
+            app_cursor: mode.contains(TermMode::APP_CURSOR),
+            cells,
+        }
     }
 }
 
@@ -612,19 +700,23 @@ fn map_color(color: AlacColor, is_fg: bool) -> VtColor {
 }
 
 fn map_flags(flags: CellFlags) -> VtCellFlags {
-    VtCellFlags {
-        bold: flags.contains(CellFlags::BOLD),
-        dim: flags.contains(CellFlags::DIM),
-        italic: flags.contains(CellFlags::ITALIC),
-        underline: flags.intersects(
+    VtCellFlags::from_bools(
+        flags.contains(CellFlags::BOLD),
+        flags.contains(CellFlags::DIM),
+        flags.contains(CellFlags::ITALIC),
+        flags.intersects(
             CellFlags::UNDERLINE
                 | CellFlags::DOUBLE_UNDERLINE
                 | CellFlags::UNDERCURL
                 | CellFlags::DOTTED_UNDERLINE
                 | CellFlags::DASHED_UNDERLINE,
         ),
-        inverse: flags.contains(CellFlags::INVERSE),
-    }
+        flags.contains(CellFlags::INVERSE),
+    )
+    .with_wide(
+        flags.contains(CellFlags::WIDE_CHAR),
+        flags.contains(CellFlags::WIDE_CHAR_SPACER),
+    )
 }
 
 fn map_cursor_shape(shape: CursorShape) -> TerminalCursorShape {

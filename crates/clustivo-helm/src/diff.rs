@@ -43,6 +43,29 @@ pub fn diff_helm_revisions(from: &HelmReleaseDetail, to: &HelmReleaseDetail) -> 
 #[must_use]
 pub fn diff_text(from: &str, to: &str) -> (Vec<HelmDiffLine>, usize, usize) {
     let diff = TextDiff::from_lines(from, to);
+    collect_diff_lines(&diff)
+}
+
+/// Computes both structured [`HelmDiffLine`] entries and a unified diff string in a single
+/// `TextDiff` pass.
+pub(crate) fn diff_text_and_unified(
+    from_label: &str,
+    to_label: &str,
+    from: &str,
+    to: &str,
+    context_lines: usize,
+) -> (Vec<HelmDiffLine>, usize, usize, String) {
+    let diff = TextDiff::from_lines(from, to);
+    let (lines, added, removed) = collect_diff_lines(&diff);
+    let unified = diff
+        .unified_diff()
+        .context_radius(context_lines)
+        .header(from_label, to_label)
+        .to_string();
+    (lines, added, removed, unified)
+}
+
+fn collect_diff_lines<'a>(diff: &TextDiff<'a, 'a, str>) -> (Vec<HelmDiffLine>, usize, usize) {
     let mut lines = Vec::new();
     let mut added = 0usize;
     let mut removed = 0usize;

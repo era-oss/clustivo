@@ -46,7 +46,7 @@ pub fn analyze_webhooks(snapshot: &ClusterSnapshot, now_epoch_ms: i64) -> Webhoo
     ] {
         for rec in resources_of_kind(snapshot, kind) {
             if let Some(json) = &rec.summary_json {
-                let mut obj = json.clone();
+                let mut obj = (**json).clone();
                 ensure_kind_and_name(&mut obj, &rec.key.kind.kind, &rec.key.name, None);
                 webhook_objs.push(obj);
             }
@@ -57,7 +57,8 @@ pub fn analyze_webhooks(snapshot: &ClusterSnapshot, now_epoch_ms: i64) -> Webhoo
     for rec in resources_of_kind(snapshot, "Service") {
         let mut obj = rec
             .summary_json
-            .clone()
+            .as_deref()
+            .cloned()
             .unwrap_or_else(|| Value::Object(Default::default()));
         ensure_kind_and_name(
             &mut obj,
@@ -71,7 +72,7 @@ pub fn analyze_webhooks(snapshot: &ClusterSnapshot, now_epoch_ms: i64) -> Webhoo
     let mut endpoint_slices = Vec::new();
     for rec in resources_of_kind(snapshot, "EndpointSlice") {
         if let Some(json) = &rec.summary_json {
-            let mut obj = json.clone();
+            let mut obj = (**json).clone();
             ensure_kind_and_name(
                 &mut obj,
                 "EndpointSlice",
@@ -85,7 +86,7 @@ pub fn analyze_webhooks(snapshot: &ClusterSnapshot, now_epoch_ms: i64) -> Webhoo
     let mut endpoints = Vec::new();
     for rec in resources_of_kind(snapshot, "Endpoints") {
         if let Some(json) = &rec.summary_json {
-            let mut obj = json.clone();
+            let mut obj = (**json).clone();
             ensure_kind_and_name(
                 &mut obj,
                 "Endpoints",

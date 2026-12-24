@@ -1,5 +1,7 @@
 //! Multi-pod Stern-style streaming log DTOs.
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 use crate::identity::ClusterId;
@@ -43,32 +45,164 @@ pub enum LogSeverity {
     Fatal,
 }
 
-/// Styled ANSI SGR span within a single log line.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Styled ANSI SGR span within a single log line, bit-packed into exactly `16` bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LogSpan {
-    pub start: usize,
-    pub end: usize,
-    pub fg_rgb: Option<[u8; 3]>,
-    pub bg_rgb: Option<[u8; 3]>,
-    pub bold: bool,
-    pub dim: bool,
+    pub start: u32,
+    pub end: u32,
+    /// Bits `0..24` = RGB, bit `24` = `fg_rgb.is_some()`, bit `25` = `bold`, bit `26` = `dim`.
+    fg_packed: u32,
+    /// Bits `0..24` = RGB, bit `24` = `bg_rgb.is_some()`.
+    bg_packed: u32,
+}
+
+impl LogSpan {
+    const PRESENT_BIT: u32 = 1 << 24;
+    const BOLD_BIT: u32 = 1 << 25;
+    const DIM_BIT: u32 = 1 << 26;
+
+    #[must_use]
+    pub const fn new(
+        start: u32,
+        end: u32,
+        fg_rgb: Option<[u8; 3]>,
+        bg_rgb: Option<[u8; 3]>,
+        bold: bool,
+        dim: bool,
+    ) -> Self {
+        let mut fg_packed = 0u32;
+        if let Some([r, g, b]) = fg_rgb {
+            fg_packed |= Self::PRESENT_BIT | (r as u32) | ((g as u32) << 8) | ((b as u32) << 16);
+        }
+        if bold {
+            fg_packed |= Self::BOLD_BIT;
+        }
+        if dim {
+            fg_packed |= Self::DIM_BIT;
+        }
+        let bg_packed = match bg_rgb {
+            Some([r, g, b]) => {
+                Self::PRESENT_BIT | (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+            }
+            None => 0,
+        };
+        Self {
+            start,
+            end,
+            fg_packed,
+            bg_packed,
+        }
+    }
+
+    #[must_use]
+    pub const fn start_usize(self) -> usize {
+        self.start as usize
+    }
+
+    #[must_use]
+    pub const fn end_usize(self) -> usize {
+        self.end as usize
+    }
+
+    #[must_use]
+    pub const fn fg_rgb(self) -> Option<[u8; 3]> {
+        if (self.fg_packed & Self::PRESENT_BIT) != 0 {
+            Some([
+                (self.fg_packed & 0xff) as u8,
+                ((self.fg_packed >> 8) & 0xff) as u8,
+                ((self.fg_packed >> 16) & 0xff) as u8,
+            ])
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub const fn bg_rgb(self) -> Option<[u8; 3]> {
+        if (self.bg_packed & Self::PRESENT_BIT) != 0 {
+            Some([
+                (self.bg_packed & 0xff) as u8,
+                ((self.bg_packed >> 8) & 0xff) as u8,
+                ((self.bg_packed >> 16) & 0xff) as u8,
+            ])
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub const fn bold(self) -> bool {
+        (self.fg_packed & Self::BOLD_BIT) != 0
+    }
+
+    #[must_use]
+    pub const fn dim(self) -> bool {
+        (self.fg_packed & Self::DIM_BIT) != 0
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct LogSpanWire {
+    start: u32,
+    end: u32,
+    #[serde(default)]
+    fg_rgb: Option<[u8; 3]>,
+    #[serde(default)]
+    bg_rgb: Option<[u8; 3]>,
+    #[serde(default)]
+    bold: bool,
+    #[serde(default)]
+    dim: bool,
+}
+
+impl Serialize for LogSpan {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        LogSpanWire {
+            start: self.start,
+            end: self.end,
+            fg_rgb: self.fg_rgb(),
+            bg_rgb: self.bg_rgb(),
+            bold: self.bold(),
+            dim: self.dim(),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for LogSpan {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let w = LogSpanWire::deserialize(deserializer)?;
+        Ok(Self::new(w.start, w.end, w.fg_rgb, w.bg_rgb, w.bold, w.dim))
+    }
 }
 
 /// Single parsed log line stored inside the bounded log ring buffer.
+///
+/// Shares `pod_name`/`container_name` via `Arc<str>` and stores `raw_text` only when it
+/// differs from `plain_text` (`None` on plain lines without ANSI escapes).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogLine {
     pub seq: u64,
     pub timestamp_rfc3339: Option<String>,
-    pub pod_name: String,
-    pub container_name: String,
+    pub pod_name: Arc<str>,
+    pub container_name: Arc<str>,
     pub pod_color_index: u8,
-    pub raw_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_text: Option<Box<str>>,
     pub plain_text: String,
     pub severity: LogSeverity,
     pub is_json: bool,
     pub pod_terminated: bool,
     #[serde(default)]
     pub spans: Vec<LogSpan>,
+}
+
+impl LogLine {
+    /// Returns the original raw log text when ANSI escapes were present, otherwise `plain_text`.
+    #[must_use]
+    pub fn raw_or_plain(&self) -> &str {
+        self.raw_text.as_deref().unwrap_or(&self.plain_text)
+    }
 }
 
 const fn default_true() -> bool {

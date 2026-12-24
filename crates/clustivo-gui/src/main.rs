@@ -489,7 +489,13 @@ fn main() {
         .map(|paths| process_post_update_startup(&paths, current_exe.as_deref()))
         .unwrap_or_default();
 
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4)
+        .clamp(2, 6);
     let rt = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .thread_name("clustivo-rt")
         .enable_all()
         .build()
     {

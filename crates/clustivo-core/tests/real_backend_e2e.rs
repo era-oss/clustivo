@@ -169,7 +169,7 @@ async fn setup_backend_with_fakekube(
     let (tx_cfg, _rx_cfg) = mpsc::channel(8);
     backend
         .execute(
-            CoreCommand::SaveConfig(cfg),
+            CoreCommand::SaveConfig(Box::new(cfg)),
             tx_cfg,
             CancellationToken::new(),
         )
@@ -377,7 +377,7 @@ async fn real_backend_e2e_watch_inspect_secret_logs_analysis_helm() {
     let (tx, mut rx) = mpsc::channel(16);
     backend
         .execute(
-            CoreCommand::StartLogStream(LogStreamSpec {
+            CoreCommand::StartLogStream(Box::new(LogStreamSpec {
                 stream_id: stream_id.clone(),
                 cluster_id: cid.clone(),
                 namespace: "default".to_owned(),
@@ -395,7 +395,7 @@ async fn real_backend_e2e_watch_inspect_secret_logs_analysis_helm() {
                 watch_rollout: true,
                 additional_namespaces: Vec::new(),
                 additional_cluster_ids: Vec::new(),
-            }),
+            })),
             tx,
             CancellationToken::new(),
         )
@@ -700,7 +700,11 @@ async fn real_backend_safety_guard_blocks_ro_and_requires_prod_confirmation() {
     cfg.cluster_overrides.get_mut(&cid).unwrap().read_only = false;
     let (tx, _rx) = mpsc::channel(8);
     backend
-        .execute(CoreCommand::SaveConfig(cfg), tx, CancellationToken::new())
+        .execute(
+            CoreCommand::SaveConfig(Box::new(cfg)),
+            tx,
+            CancellationToken::new(),
+        )
         .await
         .unwrap();
 
@@ -1164,7 +1168,11 @@ async fn real_backend_e2e_round1_auto_prod_watcher_mutations_sqlite_v2_and_mcp()
     cfg.mcp_config.port = 0;
     let (tx, _rx) = mpsc::channel(8);
     backend
-        .execute(CoreCommand::SaveConfig(cfg), tx, CancellationToken::new())
+        .execute(
+            CoreCommand::SaveConfig(Box::new(cfg)),
+            tx,
+            CancellationToken::new(),
+        )
         .await
         .unwrap();
 
@@ -1265,7 +1273,7 @@ async fn round2_real_backend_safety_auto_prod_kubelet_cfs_gpu_and_all_ten_comman
     let (tx, _rx) = mpsc::channel(8);
     prod_backend
         .execute(
-            CoreCommand::SaveConfig(no_ov_cfg),
+            CoreCommand::SaveConfig(Box::new(no_ov_cfg)),
             tx,
             CancellationToken::new(),
         )
@@ -2204,7 +2212,7 @@ async fn dom12_live_projected_tls_secret_inspect_and_sanitizer_e2e() {
     let expired_rec = snap
         .resources_by_kind
         .values()
-        .flatten()
+        .flat_map(|v| v.iter())
         .find(|r| r.key.name == "live-expired-tls")
         .expect("live-expired-tls must be in snapshot");
     let summary_str = expired_rec.summary_json.as_ref().unwrap().to_string();
@@ -2369,8 +2377,8 @@ async fn real_backend_e2e_diff_resources_strips_volatile_across_namespaces() {
     backend
         .execute(
             CoreCommand::DiffResources {
-                left,
-                right,
+                left: Box::new(left),
+                right: Box::new(right),
                 strip_volatile: true,
             },
             tx,

@@ -495,15 +495,15 @@ fn build_pod_heatmap_groups(
     ns_scope: &NamespaceScope,
     custom_label_key: &str,
 ) -> Vec<HeatmapGroup> {
-    let mut node_zones: HashMap<&str, String> = HashMap::new();
-    let mut node_caps: HashMap<&str, (u64, u64)> = HashMap::new();
+    let mut node_zones: HashMap<&str, &str> = HashMap::with_capacity(nodes.len());
+    let mut node_caps: HashMap<&str, (u64, u64)> = HashMap::with_capacity(nodes.len());
     for node in nodes {
         let zone = node
             .labels
             .get("topology.kubernetes.io/zone")
             .or_else(|| node.labels.get("failure-domain.beta.kubernetes.io/zone"))
-            .cloned()
-            .unwrap_or_else(|| "unknown-zone".to_owned());
+            .map(String::as_str)
+            .unwrap_or("unknown-zone");
         node_zones.insert(node.key.name.as_str(), zone);
         node_caps.insert(node.key.name.as_str(), extract_node_allocatable(node));
     }
@@ -527,8 +527,9 @@ fn build_pod_heatmap_groups(
             HeatmapGroupBy::Zone => pod
                 .node_name
                 .as_deref()
-                .and_then(|nn| node_zones.get(nn).cloned())
-                .unwrap_or_else(|| "unscheduled".to_owned()),
+                .and_then(|nn| node_zones.get(nn).copied())
+                .unwrap_or("unscheduled")
+                .to_owned(),
             HeatmapGroupBy::Label => {
                 if !custom_label_key.is_empty() {
                     pod.labels

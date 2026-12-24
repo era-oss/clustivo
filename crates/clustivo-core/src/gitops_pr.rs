@@ -193,7 +193,12 @@ pub async fn execute_gitops_pr(
         return preview_gitops_pr(req, plan);
     }
 
-    let prepared = prepare_gitops_pr(req, plan)?;
+    let req_clone = req.clone();
+    let plan_clone = plan.clone();
+    let mut prepared =
+        tokio::task::spawn_blocking(move || prepare_gitops_pr(&req_clone, &plan_clone))
+            .await
+            .map_err(|e| AppError::internal(format!("gitops prepare task failed: {e}")))??;
 
     // Switch to or create the validated feature branch before touching the working tree.
     let checkout_args = vec![
@@ -204,11 +209,18 @@ pub async fn execute_gitops_pr(
     let _ = run_git_checked(&prepared.canonical_repo, &checkout_args).await?;
 
     // Write each selected manifest atomically, creating relative parent directories safely inside
-    // the canonical repository root while verifying zero symlinks.
-    for item in &prepared.writes {
-        ensure_safe_parent_dirs_inside_repo(&prepared.canonical_repo, &item.rel_path)?;
-        write_export_file_atomic(&item.target_abs, item.after_yaml.as_bytes())?;
-    }
+    // the canonical repository root while verifying zero symlinks (offloaded from async worker).
+    let canonical_repo_for_writes = prepared.canonical_repo.clone();
+    let writes_for_bg = std::mem::take(&mut prepared.writes);
+    tokio::task::spawn_blocking(move || -> Result<(), AppError> {
+        for item in &writes_for_bg {
+            ensure_safe_parent_dirs_inside_repo(&canonical_repo_for_writes, &item.rel_path)?;
+            write_export_file_atomic(&item.target_abs, item.after_yaml.as_bytes())?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("gitops manifest write task failed: {e}")))??;
 
     // Stage only the validated relative paths behind `--`.
     let mut add_args = Vec::with_capacity(prepared.touched_files.len() + 2);

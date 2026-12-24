@@ -176,7 +176,7 @@ pub fn inspect_federation(snapshot: &ClusterSnapshot, now_ms: i64) -> Federation
 }
 
 fn parse_karmada_member(rec: &ResourceRecord) -> FederatedMemberCluster {
-    let j = rec.summary_json.as_ref();
+    let j = rec.summary_json.as_deref();
     let ready =
         condition_status_true(j, "Ready").unwrap_or_else(|| rec.health == HealthLevel::Healthy);
     let sync_mode = j
@@ -263,7 +263,7 @@ fn parse_karmada_binding(
                 c
             }
         })
-    } else if condition_status_true(j, "Scheduled") == Some(true) {
+    } else if condition_status_true(j.map(std::sync::Arc::as_ref), "Scheduled") == Some(true) {
         desired_clusters
     } else {
         0
@@ -325,7 +325,7 @@ fn parse_karmada_binding(
 }
 
 fn parse_ocm_member(rec: &ResourceRecord) -> FederatedMemberCluster {
-    let j = rec.summary_json.as_ref();
+    let j = rec.summary_json.as_deref();
     let ready = condition_status_true(j, "ManagedClusterConditionAvailable")
         .or_else(|| condition_status_true(j, "Ready"))
         .unwrap_or(rec.health == HealthLevel::Healthy);
@@ -392,9 +392,9 @@ fn parse_ocm_binding(rec: &ResourceRecord) -> FederationBindingRow {
         .and_then(|n| u32::try_from(n).ok())
         .unwrap_or_else(|| u32::try_from(placed_clusters.len()).unwrap_or(u32::MAX));
 
-    let applied_ok = condition_status_true(j, "Applied")
-        .or_else(|| condition_status_true(j, "Available"))
-        .or_else(|| condition_status_true(j, "PlacementSatisfied"))
+    let applied_ok = condition_status_true(j.map(std::sync::Arc::as_ref), "Applied")
+        .or_else(|| condition_status_true(j.map(std::sync::Arc::as_ref), "Available"))
+        .or_else(|| condition_status_true(j.map(std::sync::Arc::as_ref), "PlacementSatisfied"))
         .unwrap_or(rec.health == HealthLevel::Healthy);
     let ready_clusters = if applied_ok { desired_clusters } else { 0 };
 
@@ -431,7 +431,7 @@ fn parse_ocm_binding(rec: &ResourceRecord) -> FederationBindingRow {
 }
 
 fn parse_fleet_member(rec: &ResourceRecord) -> FederatedMemberCluster {
-    let j = rec.summary_json.as_ref();
+    let j = rec.summary_json.as_deref();
     let ready =
         condition_status_true(j, "Ready").unwrap_or_else(|| rec.health == HealthLevel::Healthy);
     let k8s_version = j

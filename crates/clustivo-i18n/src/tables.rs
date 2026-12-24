@@ -2953,14 +2953,21 @@ define_i18n_catalog! {
     ),
 }
 
-/// Looks up a static localized string by key.
+/// Looks up a static localized string by key in O(1) via a lazily built hash index.
 #[must_use]
 pub fn lookup(lang: Language, key: &str) -> Option<&'static str> {
-    ENTRIES
-        .iter()
-        .find(|(k, _, _)| *k == key)
-        .map(|(_, en, vi)| match lang {
-            Language::En => *en,
-            Language::Vi => *vi,
-        })
+    static INDEX: std::sync::OnceLock<
+        std::collections::HashMap<&'static str, (&'static str, &'static str)>,
+    > = std::sync::OnceLock::new();
+    let map = INDEX.get_or_init(|| {
+        let mut m = std::collections::HashMap::with_capacity(ENTRIES.len());
+        for &(k, en, vi) in ENTRIES {
+            m.insert(k, (en, vi));
+        }
+        m
+    });
+    map.get(key).map(|&(en, vi)| match lang {
+        Language::En => en,
+        Language::Vi => vi,
+    })
 }

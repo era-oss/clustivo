@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::num::NonZeroUsize;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use clustivo_types::{AppError, ClusterId, OpenApiFieldDoc, OpenApiSchemaDoc};
 use http::Request;
@@ -22,9 +22,9 @@ const MAX_SCHEMA_RECURSION_DEPTH: usize = 6;
 /// Per-cluster in-memory `/openapi/v3` + `/openapi/v2` schema fetcher and bounded LRU cache.
 pub struct OpenApiSchemaCache {
     schemas: Mutex<LruCache<(String, String), OpenApiSchemaDoc>>,
-    v3_index: Mutex<Option<BTreeMap<String, String>>>,
-    v3_docs: Mutex<LruCache<String, Value>>,
-    v2_doc: Mutex<Option<Value>>,
+    v3_index: Mutex<Option<Arc<BTreeMap<String, String>>>>,
+    v3_docs: Mutex<LruCache<String, Arc<Value>>>,
+    v2_doc: Mutex<Option<Arc<Value>>>,
 }
 
 impl std::fmt::Debug for OpenApiSchemaCache {
@@ -130,17 +130,17 @@ impl OpenApiSchemaCache {
             return Ok(None);
         };
 
-        let group_doc = if let Ok(mut guard) = self.v3_docs.lock()
+        let group_doc: Arc<Value> = if let Ok(mut guard) = self.v3_docs.lock()
             && let Some(cached) = guard.get(&gv_path)
         {
-            cached.clone()
+            Arc::clone(cached)
         } else {
             let body = match http_get_json(client, &server_relative_url).await {
-                Ok(v) => v,
+                Ok(v) => Arc::new(v),
                 Err(_) => return Ok(None),
             };
             if let Ok(mut guard) = self.v3_docs.lock() {
-                guard.put(gv_path, body.clone());
+                guard.put(gv_path, Arc::clone(&body));
             }
             body
         };
@@ -156,11 +156,11 @@ impl OpenApiSchemaCache {
     async fn load_or_fetch_v3_index(
         &self,
         client: &Client,
-    ) -> Result<BTreeMap<String, String>, AppError> {
+    ) -> Result<Arc<BTreeMap<String, String>>, AppError> {
         if let Ok(guard) = self.v3_index.lock()
             && let Some(existing) = guard.as_ref()
         {
-            return Ok(existing.clone());
+            return Ok(Arc::clone(existing));
         }
 
         let root = http_get_json(client, "/openapi/v3").await?;
@@ -177,10 +177,11 @@ impl OpenApiSchemaCache {
                 "/openapi/v3 index contained no group-version paths",
             ));
         }
+        let arc_map = Arc::new(map);
         if let Ok(mut guard) = self.v3_index.lock() {
-            *guard = Some(map.clone());
+            *guard = Some(Arc::clone(&arc_map));
         }
-        Ok(map)
+        Ok(arc_map)
     }
 
     async fn fetch_v2_schema(
@@ -190,14 +191,14 @@ impl OpenApiSchemaCache {
         api_version: &str,
         kind: &str,
     ) -> Result<OpenApiSchemaDoc, AppError> {
-        let doc = if let Ok(guard) = self.v2_doc.lock()
+        let doc: Arc<Value> = if let Ok(guard) = self.v2_doc.lock()
             && let Some(existing) = guard.as_ref()
         {
-            existing.clone()
+            Arc::clone(existing)
         } else {
-            let fetched = http_get_json(client, "/openapi/v2").await?;
+            let fetched = Arc::new(http_get_json(client, "/openapi/v2").await?);
             if let Ok(mut guard) = self.v2_doc.lock() {
-                *guard = Some(fetched.clone());
+                *guard = Some(Arc::clone(&fetched));
             }
             fetched
         };

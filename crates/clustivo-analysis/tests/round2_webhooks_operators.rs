@@ -57,14 +57,14 @@ fn make_record(
         owner_uids: Vec::new(),
         status_phase: status_phase.to_owned(),
         health,
-        summary_json: Some(summary_json),
+        summary_json: Some(std::sync::Arc::new(summary_json)),
         ..ResourceRecord::default()
     }
 }
 
 fn push_record(snap: &mut ClusterSnapshot, rec: ResourceRecord) {
     let key = rec.key.kind.canonical_key();
-    snap.resources_by_kind.entry(key).or_default().push(rec);
+    snap.kind_records_mut(key).push(rec);
 }
 
 #[test]

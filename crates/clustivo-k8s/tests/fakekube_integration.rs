@@ -1043,7 +1043,7 @@ async fn rollout_watching_multi_pod_logs_auto_attaches_and_detaches_pods() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while tokio::time::Instant::now() < deadline {
         if let Ok(Some(chunk)) = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
-            && chunk.lines.iter().any(|l| l.pod_name == "web-0")
+            && chunk.lines.iter().any(|l| l.pod_name.as_ref() == "web-0")
         {
             saw_initial_pod = true;
             break;
@@ -1081,11 +1081,9 @@ async fn rollout_watching_multi_pod_logs_auto_attaches_and_detaches_pods() {
             {
                 saw_new_pod_attach = true;
             }
-            if chunk
-                .lines
-                .iter()
-                .any(|l| l.pod_name == "web-rollout-1" && l.plain_text.contains("rollout pod"))
-            {
+            if chunk.lines.iter().any(|l| {
+                l.pod_name.as_ref() == "web-rollout-1" && l.plain_text.contains("rollout pod")
+            }) {
                 saw_new_pod_line = true;
             }
         }

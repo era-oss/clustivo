@@ -370,11 +370,21 @@ pub async fn stream_logs_watching_rollout(
 
     let mut matching_targets: BTreeSet<(String, String)> = BTreeSet::new();
     let mut completed_streams: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut retry_state: HashMap<(String, String), (tokio::time::Instant, u64)> = HashMap::new();
+    let mut reset_retry_on_finish: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut announced_attached: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut last_pod_phase: HashMap<String, String> = HashMap::new();
     let mut streams_guard = ActiveStreamsGuard::new();
 
     for pod in initial_list.items {
         if is_pod_terminated(&pod) {
             continue;
+        }
+        if let (Some(name), Some(phase)) = (
+            pod.metadata.name.as_deref(),
+            pod.status.as_ref().and_then(|s| s.phase.as_deref()),
+        ) {
+            last_pod_phase.insert(name.to_owned(), phase.to_owned());
         }
         for target in attachable_targets_for_pod(&pod, spec.include_init_containers) {
             matching_targets.insert((target.pod_name, target.container_name));
@@ -389,6 +399,9 @@ pub async fn stream_logs_watching_rollout(
         &matching_targets,
         &mut streams_guard.streams,
         &mut completed_streams,
+        &mut retry_state,
+        &mut reset_retry_on_finish,
+        &mut announced_attached,
         &active_count,
         &total_count,
         &seq_counter,
@@ -493,6 +506,9 @@ pub async fn stream_logs_watching_rollout(
                         &matching_targets,
                         &mut streams_guard.streams,
                         &mut completed_streams,
+                        &mut retry_state,
+                        &mut reset_retry_on_finish,
+                        &mut announced_attached,
                         &active_count,
                         &total_count,
                         &seq_counter,
@@ -532,6 +548,7 @@ pub async fn stream_logs_watching_rollout(
                     let mut notices = Vec::new();
                     let mut terminated_pods = Vec::new();
                     if is_pod_terminated(&pod) {
+                        last_pod_phase.remove(&pod_name);
                         let detached = detach_pod_streams(
                             &pod_name,
                             &mut matching_targets,
@@ -545,9 +562,22 @@ pub async fn stream_logs_watching_rollout(
                             }
                         }
                     } else {
+                        let new_phase = pod.status.as_ref().and_then(|s| s.phase.as_deref());
+                        let became_running = new_phase == Some("Running")
+                            && last_pod_phase.get(&pod_name).map(String::as_str) != Some("Running");
+                        if let Some(phase) = new_phase {
+                            last_pod_phase.insert(pod_name.clone(), phase.to_owned());
+                        }
                         for target in attachable_targets_for_pod(&pod, spec.include_init_containers)
                         {
-                            matching_targets.insert((target.pod_name, target.container_name));
+                            let key = (target.pod_name, target.container_name);
+                            if became_running {
+                                retry_state.remove(&key);
+                                if streams_guard.streams.contains_key(&key) {
+                                    reset_retry_on_finish.insert(key.clone());
+                                }
+                            }
+                            matching_targets.insert(key);
                         }
                     }
                     reconcile_rollout_streams(
@@ -557,6 +587,9 @@ pub async fn stream_logs_watching_rollout(
                         &matching_targets,
                         &mut streams_guard.streams,
                         &mut completed_streams,
+                        &mut retry_state,
+                        &mut reset_retry_on_finish,
+                        &mut announced_attached,
                         &active_count,
                         &total_count,
                         &seq_counter,
@@ -588,6 +621,7 @@ pub async fn stream_logs_watching_rollout(
                         resource_version = rv.clone();
                     }
                     let pod_name = pod.metadata.name.clone().unwrap_or_default();
+                    last_pod_phase.remove(&pod_name);
                     let mut notices = Vec::new();
                     let mut terminated_pods = Vec::new();
                     let detached = detach_pod_streams(
@@ -609,6 +643,9 @@ pub async fn stream_logs_watching_rollout(
                         &matching_targets,
                         &mut streams_guard.streams,
                         &mut completed_streams,
+                        &mut retry_state,
+                        &mut reset_retry_on_finish,
+                        &mut announced_attached,
                         &active_count,
                         &total_count,
                         &seq_counter,
@@ -701,6 +738,11 @@ pub async fn stream_logs_watching_rollout(
                                     .push(format!("Pod `{pod_name}` deleted; detached log stream"));
                             }
                             matching_targets = new_targets;
+                            last_pod_phase
+                                .retain(|name, _| matching_targets.iter().any(|(p, _)| p == name));
+                            retry_state.retain(|k, _| matching_targets.contains(k));
+                            reset_retry_on_finish.retain(|k| matching_targets.contains(k));
+                            announced_attached.retain(|k| matching_targets.contains(k));
                             reconcile_rollout_streams(
                                 &client,
                                 &spec,
@@ -708,6 +750,9 @@ pub async fn stream_logs_watching_rollout(
                                 &matching_targets,
                                 &mut streams_guard.streams,
                                 &mut completed_streams,
+                                &mut retry_state,
+                                &mut reset_retry_on_finish,
+                                &mut announced_attached,
                                 &active_count,
                                 &total_count,
                                 &seq_counter,
@@ -869,17 +914,40 @@ fn detach_pod_streams(
 fn prune_finished_streams(
     active_streams: &mut ActiveStreamMap,
     completed_streams: &mut BTreeSet<(String, String)>,
+    retry_state: &mut HashMap<(String, String), (tokio::time::Instant, u64)>,
+    reset_retry_on_finish: &mut BTreeSet<(String, String)>,
 ) {
+    const INITIAL_RETRY_BACKOFF_SECS: u64 = 2;
+    const MAX_RETRY_BACKOFF_SECS: u64 = 30;
+
     let finished_keys: Vec<(String, String)> = active_streams
         .iter()
         .filter(|(_, (_, handle))| handle.is_finished())
         .map(|(k, _)| k.clone())
         .collect();
+    let now = tokio::time::Instant::now();
     for key in finished_keys {
         if let Some((child_cancel, handle)) = active_streams.remove(&key) {
             child_cancel.cancel();
             if matches!(handle.now_or_never(), Some(Ok(StreamExitReason::Completed))) {
+                retry_state.remove(&key);
+                reset_retry_on_finish.remove(&key);
                 completed_streams.insert(key);
+            } else if reset_retry_on_finish.remove(&key) {
+                retry_state.remove(&key);
+            } else {
+                let next_backoff = retry_state
+                    .get(&key)
+                    .map_or(INITIAL_RETRY_BACKOFF_SECS, |(_, b)| {
+                        b.saturating_mul(2).min(MAX_RETRY_BACKOFF_SECS)
+                    });
+                retry_state.insert(
+                    key,
+                    (
+                        now + std::time::Duration::from_secs(next_backoff),
+                        next_backoff,
+                    ),
+                );
             }
         }
     }
@@ -893,6 +961,9 @@ fn reconcile_rollout_streams(
     matching_targets: &BTreeSet<(String, String)>,
     active_streams: &mut ActiveStreamMap,
     completed_streams: &mut BTreeSet<(String, String)>,
+    retry_state: &mut HashMap<(String, String), (tokio::time::Instant, u64)>,
+    reset_retry_on_finish: &mut BTreeSet<(String, String)>,
+    announced_attached: &mut BTreeSet<(String, String)>,
     active_count: &Arc<AtomicUsize>,
     total_count: &Arc<AtomicUsize>,
     seq_counter: &Arc<AtomicU64>,
@@ -900,8 +971,17 @@ fn reconcile_rollout_streams(
     parent_cancel: &CancellationToken,
     notices: &mut Vec<String>,
 ) {
-    prune_finished_streams(active_streams, completed_streams);
+    prune_finished_streams(
+        active_streams,
+        completed_streams,
+        retry_state,
+        reset_retry_on_finish,
+    );
+    retry_state.retain(|k, _| matching_targets.contains(k));
+    reset_retry_on_finish.retain(|k| matching_targets.contains(k));
+    announced_attached.retain(|k| matching_targets.contains(k));
     total_count.store(matching_targets.len(), Ordering::Relaxed);
+    let now = tokio::time::Instant::now();
 
     for (pod_name, container_name) in matching_targets {
         if active_streams.len() >= max_streams {
@@ -909,6 +989,11 @@ fn reconcile_rollout_streams(
         }
         let key = (pod_name.clone(), container_name.clone());
         if active_streams.contains_key(&key) || completed_streams.contains(&key) {
+            continue;
+        }
+        if let Some((next_retry_at, _)) = retry_state.get(&key)
+            && now < *next_retry_at
+        {
             continue;
         }
         let child_cancel = parent_cancel.child_token();
@@ -926,11 +1011,13 @@ fn reconcile_rollout_streams(
             tx.clone(),
             child_cancel.clone(),
         ));
-        active_streams.insert(key, (child_cancel, handle));
-        if container_name.is_empty() {
-            notices.push(format!("Attached pod `{pod_name}`"));
-        } else {
-            notices.push(format!("Attached pod `{pod_name}/{container_name}`"));
+        active_streams.insert(key.clone(), (child_cancel, handle));
+        if announced_attached.insert(key) {
+            if container_name.is_empty() {
+                notices.push(format!("Attached pod `{pod_name}`"));
+            } else {
+                notices.push(format!("Attached pod `{pod_name}/{container_name}`"));
+            }
         }
     }
 
@@ -1537,20 +1624,33 @@ pub fn parse_log_line(
         (None, raw)
     };
 
-    let plain_text = strip_ansi_escapes(body);
+    let plain_text = if body.contains('\x1b') {
+        strip_ansi_escapes(body)
+    } else {
+        body.to_owned()
+    };
+    let raw_text = if body == plain_text {
+        None
+    } else {
+        Some(body.into())
+    };
     let trimmed = plain_text.trim();
-    let is_json = trimmed.starts_with('{')
-        && trimmed.ends_with('}')
-        && serde_json::from_str::<serde_json::Value>(trimmed).is_ok();
-    let severity = infer_severity(trimmed, is_json);
+    let parsed_json: Option<serde_json::Value> =
+        if trimmed.starts_with('{') && trimmed.ends_with('}') {
+            serde_json::from_str::<serde_json::Value>(trimmed).ok()
+        } else {
+            None
+        };
+    let is_json = parsed_json.is_some();
+    let severity = infer_severity(trimmed, parsed_json.as_ref());
 
     LogLine {
         seq,
         timestamp_rfc3339,
-        pod_name: pod_name.to_owned(),
-        container_name: container_name.to_owned(),
+        pod_name: Arc::<str>::from(pod_name),
+        container_name: Arc::<str>::from(container_name),
         pod_color_index,
-        raw_text: body.to_owned(),
+        raw_text,
         plain_text,
         severity,
         is_json,
@@ -1571,35 +1671,58 @@ fn split_leading_timestamp(line: &str) -> (Option<String>, &str) {
     (None, line)
 }
 
-fn infer_severity(body: &str, is_json: bool) -> LogSeverity {
-    if is_json
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(body)
+fn contains_ascii_icase(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+        return false;
+    }
+    haystack
+        .windows(needle_lower.len())
+        .any(|w| w.eq_ignore_ascii_case(needle_lower))
+}
+
+fn infer_severity(body: &str, parsed_json: Option<&serde_json::Value>) -> LogSeverity {
+    if let Some(val) = parsed_json
         && let Some(lvl) = val
             .get("level")
             .or_else(|| val.get("severity"))
             .or_else(|| val.get("lvl"))
             .and_then(serde_json::Value::as_str)
     {
-        return match lvl.to_ascii_lowercase().as_str() {
-            "fatal" | "panic" | "dpanic" | "critical" => LogSeverity::Fatal,
-            "error" | "err" => LogSeverity::Error,
-            "warn" | "warning" => LogSeverity::Warn,
-            "debug" | "dbg" => LogSeverity::Debug,
-            "trace" => LogSeverity::Trace,
-            _ => LogSeverity::Info,
-        };
+        if lvl.eq_ignore_ascii_case("fatal")
+            || lvl.eq_ignore_ascii_case("panic")
+            || lvl.eq_ignore_ascii_case("dpanic")
+            || lvl.eq_ignore_ascii_case("critical")
+        {
+            return LogSeverity::Fatal;
+        }
+        if lvl.eq_ignore_ascii_case("error") || lvl.eq_ignore_ascii_case("err") {
+            return LogSeverity::Error;
+        }
+        if lvl.eq_ignore_ascii_case("warn") || lvl.eq_ignore_ascii_case("warning") {
+            return LogSeverity::Warn;
+        }
+        if lvl.eq_ignore_ascii_case("debug") || lvl.eq_ignore_ascii_case("dbg") {
+            return LogSeverity::Debug;
+        }
+        if lvl.eq_ignore_ascii_case("trace") {
+            return LogSeverity::Trace;
+        }
+        return LogSeverity::Info;
     }
 
-    let upper = body.to_ascii_uppercase();
-    if upper.contains("FATAL") || upper.contains("PANIC") {
+    let bytes = body.as_bytes();
+    if contains_ascii_icase(bytes, b"fatal") || contains_ascii_icase(bytes, b"panic") {
         LogSeverity::Fatal
-    } else if upper.contains("ERROR") || upper.contains("ERR]") || upper.contains("LEVEL=ERROR") {
+    } else if contains_ascii_icase(bytes, b"error")
+        || contains_ascii_icase(bytes, b"err]")
+        || contains_ascii_icase(bytes, b"level=error")
+    {
         LogSeverity::Error
-    } else if upper.contains("WARN") || upper.contains("LEVEL=WARN") {
+    } else if contains_ascii_icase(bytes, b"warn") || contains_ascii_icase(bytes, b"level=warn") {
         LogSeverity::Warn
-    } else if upper.contains("DEBUG") || upper.contains("LEVEL=DEBUG") {
+    } else if contains_ascii_icase(bytes, b"debug") || contains_ascii_icase(bytes, b"level=debug") {
         LogSeverity::Debug
-    } else if upper.contains("TRACE") {
+    } else if contains_ascii_icase(bytes, b"trace") {
         LogSeverity::Trace
     } else {
         LogSeverity::Info
@@ -1647,15 +1770,16 @@ mod tests {
         // `BUG-P2-01`: `raw_text` must contain only the timestamp-stripped body (retaining ANSI
         // escapes) so downstream ANSI re-parsing never re-injects timestamps into `plain_text`.
         assert_eq!(
-            line.raw_text,
+            line.raw_or_plain(),
             "\x1b[31m{\"level\":\"error\",\"msg\":\"db timeout\"}\x1b[0m"
         );
-        assert!(!line.raw_text.contains("2025-05-01T12:00:00.123456Z"));
+        assert!(!line.raw_or_plain().contains("2025-05-01T12:00:00.123456Z"));
 
         let warn = parse_log_line(2, "api-0", "app", 0, "WARN cache miss on key=foo", false);
         assert!(!warn.is_json);
         assert_eq!(warn.severity, LogSeverity::Warn);
-        assert_eq!(warn.raw_text, "WARN cache miss on key=foo");
+        assert!(warn.raw_text.is_none());
+        assert_eq!(warn.raw_or_plain(), "WARN cache miss on key=foo");
     }
 
     #[tokio::test]

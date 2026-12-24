@@ -186,8 +186,16 @@ pub async fn resolve_ai_cli_binary(agent_id: &str) -> Option<PathBuf> {
     } else {
         std::env::var("PATH").unwrap_or_default()
     };
-    let extra_dirs = expanded_ai_cli_search_dirs(resolve_os_home_dir().as_deref());
-    find_executable_in_path_and_dirs(agent_id, &search_path, &extra_dirs)
+    let home = resolve_os_home_dir();
+    let agent_owned = agent_id.to_owned();
+    let search_owned = search_path;
+    tokio::task::spawn_blocking(move || {
+        let extra_dirs = expanded_ai_cli_search_dirs(home.as_deref());
+        find_executable_in_path_and_dirs(&agent_owned, &search_owned, &extra_dirs)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Pending AI-proposed action awaiting human review (`ApproveAiAction` / `DenyAiAction`).
@@ -397,7 +405,11 @@ pub async fn discover_ai_agents(config: &AiConfig) -> Vec<AiAgentInfo> {
     } else {
         std::env::var("PATH").unwrap_or_default()
     };
-    let extra_dirs = expanded_ai_cli_search_dirs(resolve_os_home_dir().as_deref());
+    let home = resolve_os_home_dir();
+    let extra_dirs =
+        tokio::task::spawn_blocking(move || expanded_ai_cli_search_dirs(home.as_deref()))
+            .await
+            .unwrap_or_default();
 
     let mut agents = Vec::new();
     for (bin, display_name, provider) in KNOWN_ACP_CLI_BINARIES {
@@ -523,6 +535,7 @@ pub fn create_scoped_agent_kubeconfig_with_auth(
         client_cert_data_b64: auth.client_certificate_data.clone(),
         client_key_data_b64: auth.client_key_data.clone(),
         token: auth.token.clone(),
+        ..EphemeralKubeconfigSpec::default()
     };
     EphemeralKubeconfigGuard::for_context_with_auth(&spec, auth)
 }
@@ -1440,9 +1453,17 @@ async fn call_local_acp_cli(
         .clone()
         .or_else(|| std::env::var("PATH").ok())
         .unwrap_or_default();
-    let extra_dirs = expanded_ai_cli_search_dirs(resolve_os_home_dir().as_deref());
-    let resolved_bin = find_executable_in_path_and_dirs(agent_id, &search_path, &extra_dirs)
-        .unwrap_or_else(|| PathBuf::from(agent_id));
+    let home = resolve_os_home_dir();
+    let agent_owned = agent_id.to_owned();
+    let search_owned = search_path;
+    let resolved_bin = tokio::task::spawn_blocking(move || {
+        let extra_dirs = expanded_ai_cli_search_dirs(home.as_deref());
+        find_executable_in_path_and_dirs(&agent_owned, &search_owned, &extra_dirs)
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_else(|| PathBuf::from(agent_id));
 
     // Pass prompt/context via stdin (never process `argv`) and point `KUBECONFIG` to a
     // guaranteed-nonexistent private path when no scoped ephemeral kubeconfig is attached so

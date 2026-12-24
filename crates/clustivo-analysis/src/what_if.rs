@@ -11,7 +11,7 @@
 //!
 //! 100% pure-Rust, zero `tokio`, zero I/O per `AGENTS.md`.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use clustivo_types::{
     ClusterSnapshot, ComplianceFramework, HealthLevel, ObjectKey, Quantity, ReachabilityVerdict,
@@ -28,9 +28,9 @@ use crate::compliance::evaluate_compliance_scorecard;
 use crate::helpers::{extract_workload_selector, json_at, json_i64, json_str, resources_of_kind};
 use crate::rbac::{build_rbac_subject_tree, detect_rbac_escalation_risks};
 use crate::reachability::compute_reachability;
-use crate::rightsizing::assess_workload_reliability;
+use crate::rightsizing::ReliabilityIndex;
 use crate::sanitizer::{SanitizerOptions, run_sanitizer_with_options};
-use crate::topology::{TopologyOptions, build_topology, compute_blast_radius};
+use crate::topology::{TopologyOptions, build_topology, compute_blast_radius_in_graph};
 
 /// Simulates an `Apply`, `Scale`, or `Delete` mutation purely in memory against `before_snapshot`
 /// and computes a 6-dimension [`WhatIfImpactReport`].
@@ -114,10 +114,26 @@ pub fn simulate_what_if(
     let mut affected_downstream: Vec<WhatIfAffectedResource> = Vec::new();
     let mut mitigation_tips: Vec<String> = Vec::new();
 
-    // --- Dimension 1: Blast Radius ---
+    // --- Dimension 1: Blast Radius (build topology once per snapshot and reuse in Dimension 4) ---
+    let before_graph = build_topology(
+        before_snapshot,
+        &TopologyOptions {
+            layout: TopologyLayoutKind::Architecture,
+            ..Default::default()
+        },
+    );
+    let after_graph = build_topology(
+        &after_snapshot,
+        &TopologyOptions {
+            layout: TopologyLayoutKind::Architecture,
+            ..Default::default()
+        },
+    );
     let dim_blast = eval_blast_radius(
         before_snapshot,
         &after_snapshot,
+        &before_graph,
+        &after_graph,
         action,
         &touched_keys,
         &mut affected_downstream,
@@ -134,13 +150,25 @@ pub fn simulate_what_if(
         &mut mitigation_tips,
     );
 
-    // --- Dimension 3: NetworkPolicy Reachability ---
+    // --- Dimension 3: NetworkPolicy Reachability (cache matrices for reuse in Dimension 4) ---
+    let scope_ns = (touched_namespaces.len() == 1)
+        .then(|| touched_namespaces.iter().next().map(String::as_str))
+        .flatten();
+    let reach_ns = scope_ns.unwrap_or("default");
+    let mut reach_cache: HashMap<
+        String,
+        (
+            clustivo_types::ReachabilityMatrix,
+            clustivo_types::ReachabilityMatrix,
+        ),
+    > = HashMap::with_capacity(touched_namespaces.len());
     let dim_network = eval_network_reachability(
         before_snapshot,
         &after_snapshot,
         action,
         &touched_keys,
         &touched_namespaces,
+        &mut reach_cache,
         &mut affected_downstream,
         &mut mitigation_tips,
     );
@@ -149,7 +177,11 @@ pub fn simulate_what_if(
     let (dim_security, comp_before, comp_after) = eval_rbac_psa_compliance(
         before_snapshot,
         &after_snapshot,
+        &before_graph,
+        &after_graph,
         &touched_namespaces,
+        reach_ns,
+        &reach_cache,
         now_epoch_ms,
         &mut affected_downstream,
         &mut mitigation_tips,
@@ -233,36 +265,24 @@ pub fn simulate_what_if(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_blast_radius(
     before: &ClusterSnapshot,
     after: &ClusterSnapshot,
+    before_graph: &clustivo_types::TopologyGraph,
+    after_graph: &clustivo_types::TopologyGraph,
     action: WhatIfAction,
     touched: &[ObjectKey],
     affected: &mut Vec<WhatIfAffectedResource>,
     tips: &mut Vec<String>,
 ) -> WhatIfDimensionDelta {
-    let before_graph = build_topology(
-        before,
-        &TopologyOptions {
-            layout: TopologyLayoutKind::Architecture,
-            ..Default::default()
-        },
-    );
-    let after_graph = build_topology(
-        after,
-        &TopologyOptions {
-            layout: TopologyLayoutKind::Architecture,
-            ..Default::default()
-        },
-    );
-
     let mut impacted_node_ids: HashSet<String> = HashSet::new();
     let mut findings = Vec::new();
     let mut affected_keys = Vec::new();
     let mut risk: i32 = 0;
 
     for key in touched {
-        let br = compute_blast_radius(before, key);
+        let br = compute_blast_radius_in_graph(before_graph, key);
         for id in br {
             impacted_node_ids.insert(id);
         }
@@ -291,6 +311,22 @@ fn eval_blast_radius(
         }
     }
 
+    // Index pods by namespace once instead of rescanning all pods per Service.
+    let mut before_pods_by_ns: HashMap<Option<&str>, Vec<&ResourceRecord>> = HashMap::new();
+    for p in resources_of_kind(before, "Pod") {
+        before_pods_by_ns
+            .entry(p.key.namespace.as_deref())
+            .or_default()
+            .push(p);
+    }
+    let mut after_pods_by_ns: HashMap<Option<&str>, Vec<&ResourceRecord>> = HashMap::new();
+    for p in resources_of_kind(after, "Pod") {
+        after_pods_by_ns
+            .entry(p.key.namespace.as_deref())
+            .or_default()
+            .push(p);
+    }
+
     // Check if any Service loses all matching Pods after the simulated change.
     for svc in resources_of_kind(after, "Service") {
         let Some(sel) = extract_workload_selector(svc) else {
@@ -300,14 +336,12 @@ fn eval_blast_radius(
             continue;
         }
         let ns = svc.key.namespace.as_deref();
-        let before_pods = resources_of_kind(before, "Pod")
-            .into_iter()
-            .filter(|p| p.key.namespace.as_deref() == ns && sel.matches(&p.labels))
-            .count();
-        let after_pods = resources_of_kind(after, "Pod")
-            .into_iter()
-            .filter(|p| p.key.namespace.as_deref() == ns && sel.matches(&p.labels))
-            .count();
+        let before_pods = before_pods_by_ns.get(&ns).map_or(0, |list| {
+            list.iter().filter(|p| sel.matches(&p.labels)).count()
+        });
+        let after_pods = after_pods_by_ns.get(&ns).map_or(0, |list| {
+            list.iter().filter(|p| sel.matches(&p.labels)).count()
+        });
         if before_pods > 0 && after_pods == 0 {
             risk += 35;
             findings.push(format!(
@@ -411,19 +445,21 @@ fn eval_availability_pdb(
         }
     }
 
-    // Evaluate PDB & single-replica guardrails via existing `rightsizing::assess_workload_reliability`.
+    // Evaluate PDB & single-replica guardrails using pre-indexed `ReliabilityIndex`.
+    let before_rel_idx = ReliabilityIndex::build(before);
+    let after_rel_idx = ReliabilityIndex::build(after);
     let mut before_spof = 0usize;
     let mut after_spof = 0usize;
     let mut pdb_blocked = 0usize;
 
     for pod in resources_of_kind(before, "Pod") {
-        let g = assess_workload_reliability(before, pod);
+        let (g, _) = before_rel_idx.assess_pod(pod);
         if g.single_replica_risk {
             before_spof += 1;
         }
     }
     for pod in resources_of_kind(after, "Pod") {
-        let g = assess_workload_reliability(after, pod);
+        let (g, _) = after_rel_idx.assess_pod(pod);
         if g.single_replica_risk {
             after_spof += 1;
         }
@@ -503,12 +539,20 @@ fn eval_availability_pdb(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_network_reachability(
     before: &ClusterSnapshot,
     after: &ClusterSnapshot,
     action: WhatIfAction,
     touched: &[ObjectKey],
     namespaces: &BTreeSet<String>,
+    reach_cache: &mut HashMap<
+        String,
+        (
+            clustivo_types::ReachabilityMatrix,
+            clustivo_types::ReachabilityMatrix,
+        ),
+    >,
     affected: &mut Vec<WhatIfAffectedResource>,
     tips: &mut Vec<String>,
 ) -> WhatIfDimensionDelta {
@@ -521,7 +565,7 @@ fn eval_network_reachability(
     for ns in namespaces {
         let m_before = compute_reachability(before, ns);
         let m_after = compute_reachability(after, ns);
-        let before_map: BTreeMap<(&str, &str), ReachabilityVerdict> = m_before
+        let before_map: HashMap<(&str, &str), ReachabilityVerdict> = m_before
             .cells
             .iter()
             .filter_map(|c| {
@@ -558,6 +602,7 @@ fn eval_network_reachability(
                 }
             }
         }
+        reach_cache.insert(ns.clone(), (m_before, m_after));
     }
 
     if newly_allowed > 0 {
@@ -649,10 +694,21 @@ fn eval_network_reachability(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_rbac_psa_compliance(
     before: &ClusterSnapshot,
     after: &ClusterSnapshot,
+    before_graph: &clustivo_types::TopologyGraph,
+    after_graph: &clustivo_types::TopologyGraph,
     namespaces: &BTreeSet<String>,
+    reach_ns: &str,
+    reach_cache: &HashMap<
+        String,
+        (
+            clustivo_types::ReachabilityMatrix,
+            clustivo_types::ReachabilityMatrix,
+        ),
+    >,
     now_epoch_ms: i64,
     affected: &mut Vec<WhatIfAffectedResource>,
     tips: &mut Vec<String>,
@@ -668,17 +724,22 @@ fn eval_rbac_psa_compliance(
     let rbac_before = detect_rbac_escalation_risks(&rbac_tree_before);
     let rbac_after = detect_rbac_escalation_risks(&rbac_tree_after);
 
-    let reach_ns = scope_ns.unwrap_or("default");
-    let topo_b = build_topology(before, &TopologyOptions::default());
-    let topo_a = build_topology(after, &TopologyOptions::default());
-    let reach_b = compute_reachability(before, reach_ns);
-    let reach_a = compute_reachability(after, reach_ns);
+    let owned_reach;
+    let (reach_b, reach_a) = if let Some((rb, ra)) = reach_cache.get(reach_ns) {
+        (rb, ra)
+    } else {
+        owned_reach = (
+            compute_reachability(before, reach_ns),
+            compute_reachability(after, reach_ns),
+        );
+        (&owned_reach.0, &owned_reach.1)
+    };
     let iam_b = analyze_cloud_iam(before, now_epoch_ms);
     let iam_a = analyze_cloud_iam(after, now_epoch_ms);
     let attack_before = analyze_attack_paths(
         before,
-        &topo_b,
-        &reach_b,
+        before_graph,
+        reach_b,
         &rbac_tree_before,
         &iam_b,
         &[],
@@ -686,8 +747,8 @@ fn eval_rbac_psa_compliance(
     );
     let attack_after = analyze_attack_paths(
         after,
-        &topo_a,
-        &reach_a,
+        after_graph,
+        reach_a,
         &rbac_tree_after,
         &iam_a,
         &[],
@@ -698,16 +759,16 @@ fn eval_rbac_psa_compliance(
     let mut affected_keys = Vec::new();
     let mut risk: i32 = 0;
 
-    let before_failed_ids: HashSet<(&str, usize)> = comp_before
+    let before_failed_ids: HashMap<&str, usize> = comp_before
         .controls
         .iter()
         .map(|c| (c.control_id.as_str(), c.failed_count))
         .collect();
     for ctrl in &comp_after.controls {
         let prev_count = before_failed_ids
-            .iter()
-            .find(|(id, _)| *id == ctrl.control_id.as_str())
-            .map_or(0, |(_, n)| *n);
+            .get(ctrl.control_id.as_str())
+            .copied()
+            .unwrap_or(0);
         if ctrl.failed_count > prev_count {
             let delta = ctrl.failed_count - prev_count;
             risk += 16;
@@ -840,7 +901,17 @@ fn eval_capacity_quota(
         }
     }
 
-    // Check namespace ResourceQuota hard ceilings against simulated pod requests.
+    // Check namespace ResourceQuota hard ceilings against simulated pod requests (indexed once by ns).
+    let mut ns_req_totals: HashMap<&str, (u64, u64)> = HashMap::new();
+    for p in resources_of_kind(after, "Pod") {
+        if let Some(ns) = p.key.namespace.as_deref()
+            && namespaces.contains(ns)
+        {
+            let entry = ns_req_totals.entry(ns).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(p.cpu_request_m.unwrap_or(0));
+            entry.1 = entry.1.saturating_add(p.mem_request_bytes.unwrap_or(0));
+        }
+    }
     for rq in resources_of_kind(after, "ResourceQuota") {
         let Some(ns) = rq.key.namespace.as_deref() else {
             continue;
@@ -857,12 +928,7 @@ fn eval_capacity_quota(
             continue;
         };
 
-        let ns_pods: Vec<&ResourceRecord> = resources_of_kind(after, "Pod")
-            .into_iter()
-            .filter(|p| p.key.namespace.as_deref() == Some(ns))
-            .collect();
-        let ns_cpu_m: u64 = ns_pods.iter().filter_map(|p| p.cpu_request_m).sum();
-        let ns_mem_b: u64 = ns_pods.iter().filter_map(|p| p.mem_request_bytes).sum();
+        let (ns_cpu_m, ns_mem_b) = ns_req_totals.get(ns).copied().unwrap_or((0, 0));
 
         if let Some(cpu_hard) = hard
             .get("requests.cpu")
@@ -1127,7 +1193,7 @@ fn json_manifest_to_record(
         mem_request_bytes: (mem_req > 0).then_some(mem_req),
         mem_limit_bytes: (mem_lim > 0).then_some(mem_lim),
         extra_columns: BTreeMap::new(),
-        summary_json: Some(doc.clone()),
+        summary_json: Some(std::sync::Arc::new(doc.clone())),
     })
 }
 
@@ -1141,7 +1207,7 @@ fn upsert_record_and_synth_pods(
         rec.key.kind.kind.as_str(),
         "Deployment" | "StatefulSet" | "ReplicaSet"
     );
-    let list = snapshot.resources_by_kind.entry(canonical).or_default();
+    let list = snapshot.kind_records_mut(canonical);
     if let Some(existing) = list
         .iter_mut()
         .find(|r| r.key.namespace == rec.key.namespace && r.key.name == rec.key.name)
@@ -1172,16 +1238,20 @@ fn apply_scale_simulation(
     let mut updated_rec: Option<ResourceRecord> = None;
 
     for recs in snapshot.resources_by_kind.values_mut() {
-        for r in recs.iter_mut() {
-            if keys_match(&r.key, target_key) {
-                let u = u32::try_from(clamped).unwrap_or(0);
-                r.ready_ratio = Some((u, u));
-                if let Some(j) = r.summary_json.as_mut()
-                    && let Some(spec) = j.get_mut("spec").and_then(Value::as_object_mut)
-                {
-                    spec.insert("replicas".to_owned(), json!(clamped));
+        if recs.iter().any(|r| keys_match(&r.key, target_key)) {
+            for r in std::sync::Arc::make_mut(recs).iter_mut() {
+                if keys_match(&r.key, target_key) {
+                    let u = u32::try_from(clamped).unwrap_or(0);
+                    r.ready_ratio = Some((u, u));
+                    if let Some(j) = r.summary_json.as_mut()
+                        && let Some(spec) = std::sync::Arc::make_mut(j)
+                            .get_mut("spec")
+                            .and_then(Value::as_object_mut)
+                    {
+                        spec.insert("replicas".to_owned(), json!(clamped));
+                    }
+                    updated_rec = Some(r.clone());
                 }
-                updated_rec = Some(r.clone());
             }
         }
     }
@@ -1205,10 +1275,11 @@ fn sync_simulated_pods_for_workload(
     let first_node = snapshot
         .resources_by_kind
         .values()
-        .flatten()
+        .flat_map(|v| v.iter())
         .find(|r| r.key.kind.kind == "Node")
         .map(|n| n.key.name.clone());
-    let pods = snapshot.resources_by_kind.entry(pod_canonical).or_default();
+    let cluster_id = snapshot.cluster_id.clone();
+    let pods = snapshot.kind_records_mut(pod_canonical);
 
     // Remove existing pods matching this workload selector in the same namespace.
     let template_pod_spec = workload
@@ -1273,7 +1344,7 @@ fn sync_simulated_pods_for_workload(
 
         pods.push(ResourceRecord {
             key: ObjectKey {
-                cluster_id: snapshot.cluster_id.clone(),
+                cluster_id: cluster_id.clone(),
                 kind: ResourceKindRef::pod(),
                 namespace: ns.clone(),
                 name: pod_name.clone(),
@@ -1298,7 +1369,7 @@ fn sync_simulated_pods_for_workload(
             mem_request_bytes: inherited_mem_req,
             mem_limit_bytes: workload.mem_limit_bytes,
             extra_columns: BTreeMap::new(),
-            summary_json: Some(pod_json),
+            summary_json: Some(std::sync::Arc::new(pod_json)),
         });
     }
 }
@@ -1306,19 +1377,21 @@ fn sync_simulated_pods_for_workload(
 fn remove_record_from_snapshot(snapshot: &mut ClusterSnapshot, target_key: &ObjectKey) {
     let mut deleted_workload: Option<ResourceRecord> = None;
     for recs in snapshot.resources_by_kind.values_mut() {
-        recs.retain(|r| {
-            if keys_match(&r.key, target_key) {
-                if matches!(
-                    r.key.kind.kind.as_str(),
-                    "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet"
-                ) {
-                    deleted_workload = Some(r.clone());
+        if recs.iter().any(|r| keys_match(&r.key, target_key)) {
+            std::sync::Arc::make_mut(recs).retain(|r| {
+                if keys_match(&r.key, target_key) {
+                    if matches!(
+                        r.key.kind.kind.as_str(),
+                        "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet"
+                    ) {
+                        deleted_workload = Some(r.clone());
+                    }
+                    false
+                } else {
+                    true
                 }
-                false
-            } else {
-                true
-            }
-        });
+            });
+        }
     }
     if let Some(wl) = deleted_workload {
         sync_simulated_pods_for_workload(snapshot, &wl, 0, 0);
@@ -1329,7 +1402,7 @@ fn find_record<'a>(snapshot: &'a ClusterSnapshot, key: &ObjectKey) -> Option<&'a
     snapshot
         .resources_by_kind
         .values()
-        .flatten()
+        .flat_map(|v| v.iter())
         .find(|r| keys_match(&r.key, key))
 }
 
@@ -1492,12 +1565,12 @@ mod tests {
                 uid: ResourceUid::from("uid-node-1"),
             },
             health: HealthLevel::Healthy,
-            summary_json: Some(json!({
+            summary_json: Some(std::sync::Arc::new(json!({
                 "apiVersion": "v1",
                 "kind": "Node",
                 "metadata": { "name": "worker-1" },
                 "status": { "allocatable": { "cpu": "4000m", "memory": "8Gi", "pods": "110" } }
-            })),
+            }))),
             ..Default::default()
         };
 
@@ -1517,7 +1590,7 @@ mod tests {
             ready_ratio: Some((2, 2)),
             cpu_request_m: Some(250),
             mem_request_bytes: Some(256 * 1024 * 1024),
-            summary_json: Some(json!({
+            summary_json: Some(std::sync::Arc::new(json!({
                 "apiVersion": "apps/v1",
                 "kind": "Deployment",
                 "metadata": { "name": "checkout-api", "namespace": "payments", "labels": { "app": "checkout" } },
@@ -1545,7 +1618,7 @@ mod tests {
                         }
                     }
                 }
-            })),
+            }))),
             ..Default::default()
         };
 
@@ -1563,7 +1636,7 @@ mod tests {
             health: HealthLevel::Healthy,
             cpu_request_m: Some(250),
             mem_request_bytes: Some(256 * 1024 * 1024),
-            summary_json: Some(json!({
+            summary_json: Some(std::sync::Arc::new(json!({
                 "apiVersion": "v1",
                 "kind": "Pod",
                 "metadata": { "name": "checkout-api-0", "namespace": "payments", "labels": { "app": "checkout" } },
@@ -1578,7 +1651,7 @@ mod tests {
                     }]
                 },
                 "status": { "phase": "Running" }
-            })),
+            }))),
             ..Default::default()
         };
 
@@ -1593,13 +1666,13 @@ mod tests {
             labels: BTreeMap::from([("app".to_owned(), "orders-db".to_owned())]),
             node_name: Some("worker-1".to_owned()),
             health: HealthLevel::Healthy,
-            summary_json: Some(json!({
+            summary_json: Some(std::sync::Arc::new(json!({
                 "apiVersion": "v1",
                 "kind": "Pod",
                 "metadata": { "name": "orders-db-0", "namespace": "payments", "labels": { "app": "orders-db" } },
                 "spec": { "containers": [{ "name": "pg", "image": "postgres:16.2" }] },
                 "status": { "phase": "Running" }
-            })),
+            }))),
             ..Default::default()
         };
 
@@ -1612,12 +1685,12 @@ mod tests {
                 uid: ResourceUid::from("uid-svc-checkout"),
             },
             health: HealthLevel::Healthy,
-            summary_json: Some(json!({
+            summary_json: Some(std::sync::Arc::new(json!({
                 "apiVersion": "v1",
                 "kind": "Service",
                 "metadata": { "name": "checkout-svc", "namespace": "payments" },
                 "spec": { "selector": { "app": "checkout" }, "ports": [{ "port": 80, "targetPort": 8080 }] }
-            })),
+            }))),
             ..Default::default()
         };
 
@@ -1638,7 +1711,7 @@ mod tests {
                 uid: ResourceUid::from("uid-np-1"),
             },
             health: HealthLevel::Healthy,
-            summary_json: Some(json!({
+            summary_json: Some(std::sync::Arc::new(json!({
                 "apiVersion": "networking.k8s.io/v1",
                 "kind": "NetworkPolicy",
                 "metadata": { "name": "deny-all-db", "namespace": "payments" },
@@ -1647,7 +1720,7 @@ mod tests {
                     "policyTypes": ["Ingress"],
                     "ingress": []
                 }
-            })),
+            }))),
             ..Default::default()
         };
 
@@ -1668,13 +1741,13 @@ mod tests {
                 uid: ResourceUid::from("uid-pdb-1"),
             },
             health: HealthLevel::Healthy,
-            summary_json: Some(json!({
+            summary_json: Some(std::sync::Arc::new(json!({
                 "apiVersion": "policy/v1",
                 "kind": "PodDisruptionBudget",
                 "metadata": { "name": "checkout-pdb", "namespace": "payments" },
                 "spec": { "minAvailable": 1, "selector": { "matchLabels": { "app": "checkout" } } },
                 "status": { "disruptionsAllowed": 0 }
-            })),
+            }))),
             ..Default::default()
         };
 
@@ -1695,29 +1768,39 @@ mod tests {
                 uid: ResourceUid::from("uid-rq-1"),
             },
             health: HealthLevel::Healthy,
-            summary_json: Some(json!({
+            summary_json: Some(std::sync::Arc::new(json!({
                 "apiVersion": "v1",
                 "kind": "ResourceQuota",
                 "metadata": { "name": "payments-quota", "namespace": "payments" },
                 "spec": { "hard": { "requests.cpu": "2000m", "requests.memory": "2Gi" } }
-            })),
+            }))),
             ..Default::default()
         };
 
+        snap.resources_by_kind.insert(
+            node.key.kind.canonical_key(),
+            std::sync::Arc::new(vec![node]),
+        );
+        snap.resources_by_kind.insert(
+            deploy.key.kind.canonical_key(),
+            std::sync::Arc::new(vec![deploy]),
+        );
+        snap.resources_by_kind.insert(
+            pod.key.kind.canonical_key(),
+            std::sync::Arc::new(vec![pod, db_pod]),
+        );
         snap.resources_by_kind
-            .insert(node.key.kind.canonical_key(), vec![node]);
+            .insert(svc.key.kind.canonical_key(), std::sync::Arc::new(vec![svc]));
+        snap.resources_by_kind.insert(
+            netpol.key.kind.canonical_key(),
+            std::sync::Arc::new(vec![netpol]),
+        );
         snap.resources_by_kind
-            .insert(deploy.key.kind.canonical_key(), vec![deploy]);
-        snap.resources_by_kind
-            .insert(pod.key.kind.canonical_key(), vec![pod, db_pod]);
-        snap.resources_by_kind
-            .insert(svc.key.kind.canonical_key(), vec![svc]);
-        snap.resources_by_kind
-            .insert(netpol.key.kind.canonical_key(), vec![netpol]);
-        snap.resources_by_kind
-            .insert(pdb.key.kind.canonical_key(), vec![pdb]);
-        snap.resources_by_kind
-            .insert(quota.key.kind.canonical_key(), vec![quota]);
+            .insert(pdb.key.kind.canonical_key(), std::sync::Arc::new(vec![pdb]));
+        snap.resources_by_kind.insert(
+            quota.key.kind.canonical_key(),
+            std::sync::Arc::new(vec![quota]),
+        );
         snap
     }
 

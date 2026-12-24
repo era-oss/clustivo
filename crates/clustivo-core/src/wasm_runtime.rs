@@ -19,9 +19,11 @@
 //! Modules that do **not** export `clustivo_run` return `Ok(None)` so declarative
 //! `"clustivo.abi.v1"` custom-section extensions (`F-23.10`) remain 100% compatible.
 
-use std::sync::LazyLock;
+use std::collections::VecDeque;
+use std::sync::{LazyLock, Mutex as StdMutex};
 use std::time::Instant;
 
+use clustivo_platform::updater::crypto::sha256_hex;
 use clustivo_types::AppError;
 use serde_json::{Value, json};
 use wasmi::{
@@ -82,6 +84,9 @@ struct WasmHostState {
     limits: StoreLimits,
 }
 
+/// Maximum compiled `wasmi::Module` entries retained in the process-wide cache.
+const MAX_CACHED_WASM_MODULES: usize = 16;
+
 fn shared_wasm_engine() -> &'static Engine {
     static ENGINE: LazyLock<Engine> = LazyLock::new(|| {
         let mut cfg = Config::default();
@@ -89,6 +94,28 @@ fn shared_wasm_engine() -> &'static Engine {
         Engine::new(&cfg)
     });
     &ENGINE
+}
+
+fn compile_module_cached(engine: &Engine, wasm_bytes: &[u8]) -> Result<Module, AppError> {
+    static MODULE_CACHE: LazyLock<StdMutex<VecDeque<(String, Module)>>> =
+        LazyLock::new(|| StdMutex::new(VecDeque::new()));
+    let key = sha256_hex(wasm_bytes);
+    if let Ok(cache) = MODULE_CACHE.lock()
+        && let Some((_, module)) = cache.iter().find(|(k, _)| k == &key)
+    {
+        return Ok(module.clone());
+    }
+    let module = Module::new(engine, wasm_bytes)
+        .map_err(|e| AppError::validation(format!("invalid WASM module bytecode: {e}")))?;
+    if let Ok(mut cache) = MODULE_CACHE.lock()
+        && !cache.iter().any(|(k, _)| k == &key)
+    {
+        if cache.len() >= MAX_CACHED_WASM_MODULES {
+            drop(cache.pop_front());
+        }
+        cache.push_back((key, module.clone()));
+    }
+    Ok(module)
 }
 
 /// Executes `wasm_bytes` inside a fuel-metered, WASI-less `wasmi` sandbox if the module exports
@@ -101,8 +128,7 @@ pub fn execute_wasm_sandbox(
     let started = Instant::now();
     let engine = shared_wasm_engine();
 
-    let module = Module::new(engine, wasm_bytes)
-        .map_err(|e| AppError::validation(format!("invalid WASM module bytecode: {e}")))?;
+    let module = compile_module_cached(engine, wasm_bytes)?;
 
     // Fast path for declarative `"clustivo.abi.v1"` modules without executable entrypoint.
     if module.get_export(WASM_RUN_EXPORT).is_none() {

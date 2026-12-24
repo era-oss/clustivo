@@ -24,7 +24,7 @@ pub use pty::{
     EphemeralKubeconfigAuth, EphemeralKubeconfigExec, EphemeralKubeconfigGuard,
     EphemeralKubeconfigSpec, LocalPtyConfig, LocalPtyTransport, default_shell, hydrate_login_path,
     merge_env_for_pty, render_single_context_kubeconfig,
-    render_single_context_kubeconfig_with_auth,
+    render_single_context_kubeconfig_with_auth, sweep_stale_ephemeral_kubeconfigs,
 };
 pub use remote::RemoteStreamTransport;
 pub use transport::{TerminalOutputSignal, TerminalTransport};

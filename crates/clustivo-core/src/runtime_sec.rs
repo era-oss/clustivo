@@ -218,7 +218,7 @@ pub fn build_runtime_security_report(
     let mut has_falco_pods = false;
     let mut has_tetragon_pods = false;
     if let Some(snap) = snapshot {
-        for rec in snap.resources_by_kind.values().flatten() {
+        for rec in snap.resources_by_kind.values().flat_map(|v| v.iter()) {
             if !rec.key.kind.kind.eq_ignore_ascii_case("Pod") {
                 continue;
             }
@@ -1288,7 +1288,7 @@ mod tests {
                 name: "block-shadow-read".to_owned(),
                 uid: ResourceUid::from("uid-tp-1"),
             },
-            summary_json: Some(json!({
+            summary_json: Some(Arc::new(json!({
                 "spec": {
                     "kprobes": [{
                         "call": "security_file_open",
@@ -1297,12 +1297,12 @@ mod tests {
                         }]
                     }]
                 }
-            })),
+            }))),
             ..ResourceRecord::default()
         };
 
         let mut resources_by_kind = BTreeMap::new();
-        resources_by_kind.insert(tp_kind.canonical_key(), vec![tp_rec]);
+        resources_by_kind.insert(tp_kind.canonical_key(), Arc::new(vec![tp_rec]));
 
         let snapshot = ClusterSnapshot {
             cluster_id: cid.clone(),

@@ -1,6 +1,8 @@
 //! XRay OwnerReferences & Selector Hierarchy Tree view with expand/collapse,
 //! health rollups, inline status pills, pod restart counts, and click-to-inspect.
 
+use std::collections::HashMap;
+
 use clustivo_i18n::tr;
 use clustivo_types::{HealthLevel, XRayTreeNode};
 use rune::{El, ScrollSpec, Tx, col, el, row, text};
@@ -9,6 +11,8 @@ use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar};
 use crate::host::GuiHost;
 use crate::state::{GuiAction, InspectorTab};
 use crate::views::{ViewRenderCtx, chip_pill, empty_state, status_pill, view_header};
+
+const MAX_VISIBLE_XRAY_NODES: usize = 300;
 
 pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> El {
     let gui = ctx.gui;
@@ -72,7 +76,8 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         ));
     }
 
-    let (total_nodes, total_err, total_warn) = summarize_forest(roots);
+    let mut rollups: HashMap<&str, (usize, usize, usize)> = HashMap::new();
+    let (total_nodes, total_err, total_warn) = summarize_forest(roots, &mut rollups);
     content = content.child(
         row()
             .w_full()
@@ -101,9 +106,25 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             )),
     );
 
+    let mut rendered_count = 0usize;
     let mut tree_col = col().w_full().min_w(0.0).gap(4.0);
     for node in roots {
-        tree_col = tree_col.child(render_node(node, 0, ctx));
+        if rendered_count >= MAX_VISIBLE_XRAY_NODES {
+            break;
+        }
+        tree_col = tree_col.child(render_node(node, 0, &rollups, &mut rendered_count, ctx));
+    }
+    if total_nodes > rendered_count && rendered_count >= MAX_VISIBLE_XRAY_NODES {
+        tree_col = tree_col.child(
+            text(format!(
+                "… Showing first {rendered_count} visible nodes of {total_nodes} total (collapse branches to inspect others)"
+            ))
+            .font(theme.ty_overline)
+            .color(k.c.text_faint)
+            .wrap()
+            .w_full()
+            .min_w(0.0),
+        );
     }
     content = content.child(tree_col);
 
@@ -120,12 +141,15 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .scroll_bar(k)
 }
 
-fn summarize_forest(nodes: &[XRayTreeNode]) -> (usize, usize, usize) {
+fn summarize_forest<'a>(
+    nodes: &'a [XRayTreeNode],
+    rollups: &mut HashMap<&'a str, (usize, usize, usize)>,
+) -> (usize, usize, usize) {
     let mut total = 0usize;
     let mut err = 0usize;
     let mut warn = 0usize;
     for n in nodes {
-        let (t, e, w) = rollup_counts(n);
+        let (t, e, w) = rollup_counts(n, rollups);
         total += t;
         err += e;
         warn += w;
@@ -133,7 +157,10 @@ fn summarize_forest(nodes: &[XRayTreeNode]) -> (usize, usize, usize) {
     (total, err, warn)
 }
 
-fn rollup_counts(node: &XRayTreeNode) -> (usize, usize, usize) {
+fn rollup_counts<'a>(
+    node: &'a XRayTreeNode,
+    rollups: &mut HashMap<&'a str, (usize, usize, usize)>,
+) -> (usize, usize, usize) {
     let mut total = 1usize;
     let mut err = usize::from(node.health == HealthLevel::Error);
     let mut warn = usize::from(matches!(
@@ -141,15 +168,24 @@ fn rollup_counts(node: &XRayTreeNode) -> (usize, usize, usize) {
         HealthLevel::Warning | HealthLevel::Pending
     ));
     for c in &node.children {
-        let (ct, ce, cw) = rollup_counts(c);
+        let (ct, ce, cw) = rollup_counts(c, rollups);
         total += ct;
         err += ce;
         warn += cw;
     }
-    (total, err, warn)
+    let res = (total, err, warn);
+    rollups.insert(node.id.as_str(), res);
+    res
 }
 
-fn render_node<S: GuiHost>(node: &XRayTreeNode, depth: usize, ctx: &ViewRenderCtx<'_, S>) -> El {
+fn render_node<S: GuiHost>(
+    node: &XRayTreeNode,
+    depth: usize,
+    rollups: &HashMap<&str, (usize, usize, usize)>,
+    rendered_count: &mut usize,
+    ctx: &ViewRenderCtx<'_, S>,
+) -> El {
+    *rendered_count += 1;
     let gui = ctx.gui;
     let theme = ctx.theme;
     let k = &theme.kit;
@@ -161,7 +197,14 @@ fn render_node<S: GuiHost>(node: &XRayTreeNode, depth: usize, ctx: &ViewRenderCt
     let colors = theme.status_colors(&node.status, node.health);
     let indent = (depth as f32 * 20.0).min(140.0);
 
-    let (desc_total, desc_err, desc_warn) = rollup_counts(node);
+    let (desc_total, desc_err, desc_warn) = rollups.get(node.id.as_str()).copied().unwrap_or((
+        1,
+        usize::from(node.health == HealthLevel::Error),
+        usize::from(matches!(
+            node.health,
+            HealthLevel::Warning | HealthLevel::Pending
+        )),
+    ));
     let restarts = gui
         .find_record(&node.key)
         .and_then(|r| r.restarts)
@@ -286,7 +329,10 @@ fn render_node<S: GuiHost>(node: &XRayTreeNode, depth: usize, ctx: &ViewRenderCt
     let mut branch = col().w_full().min_w(0.0).gap(3.0).child(line);
     if !collapsed {
         for child in &node.children {
-            branch = branch.child(render_node(child, depth + 1, ctx));
+            if *rendered_count >= MAX_VISIBLE_XRAY_NODES {
+                break;
+            }
+            branch = branch.child(render_node(child, depth + 1, rollups, rendered_count, ctx));
         }
     }
     branch

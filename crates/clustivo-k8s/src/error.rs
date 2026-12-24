@@ -317,6 +317,47 @@ pub fn is_sign_in_error(err: &AppError) -> bool {
     matches!(err.kind, ErrorKind::SignInNeeded | ErrorKind::Auth)
 }
 
+/// Returns `true` when `err` represents a transient dropped-stream / reset transport error
+/// (e.g. idle HTTP/2 `SendRequest`, `GOAWAY`, `connection reset`, `broken pipe`, `UnexpectedEof`)
+/// where a bounded retry over a fresh connection is safe.
+///
+/// Never matches `ConnectionRefused`, DNS failures, TLS certificate errors, auth/SSO errors,
+/// `403 Forbidden`, or `404 NotFound`.
+#[must_use]
+pub(crate) fn is_transient_transport_error(err: &AppError) -> bool {
+    if err.kind != ErrorKind::Network {
+        return false;
+    }
+    let lower = err.message.to_ascii_lowercase();
+    [
+        "sendrequest",
+        "connection closed",
+        "connection reset",
+        "broken pipe",
+        "h2 protocol error",
+        "goaway",
+        "timed out",
+        "timeout",
+        "unexpected eof",
+        "eof in poll",
+        "incomplete message",
+        "error reading a body from connection",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Returns `true` when `err` is a network timeout (surfaced immediately on initial watch load
+/// so unreachable/firewalled clusters don't sit silent for 21–30 s).
+#[must_use]
+pub(crate) fn is_timeout_error(err: &AppError) -> bool {
+    if err.kind != ErrorKind::Network {
+        return false;
+    }
+    let lower = err.message.to_ascii_lowercase();
+    lower.contains("timed out") || lower.contains("timeout")
+}
+
 /// Walks the full [`std::error::Error::source`] chain of `err`, joining distinct non-empty
 /// segments with `": "` while skipping consecutive duplicates or redundant substrings.
 ///
@@ -421,6 +462,13 @@ pub fn network_troubleshooting_hint(error_chain: &str) -> Option<&'static str> {
         || lower.contains("host is unreachable")
         || lower.contains("no route to host")
         || lower.contains("connection reset")
+        || lower.contains("connection closed")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected eof")
+        || lower.contains("incomplete message")
+        || lower.contains("sendrequest")
+        || lower.contains("h2 protocol error")
+        || lower.contains("goaway")
     {
         return Some(
             "Cluster API server refused or dropped the connection. Verify the cluster is running, your VPN/SSH tunnel is active, and the kubeconfig server URL/port is reachable.",
@@ -788,5 +836,11 @@ mod tests {
 
         let dns = network_troubleshooting_hint("No such host is known. (os error 11001)");
         assert!(dns.is_some_and(|h| h.contains("DNS")));
+
+        let send_req = network_troubleshooting_hint("client error (SendRequest)");
+        assert!(send_req.is_some_and(|h| h.contains("refused or dropped")));
+
+        let h2 = network_troubleshooting_hint("h2 protocol error: GOAWAY received");
+        assert!(h2.is_some_and(|h| h.contains("refused or dropped")));
     }
 }

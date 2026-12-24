@@ -697,13 +697,18 @@ async fn mock_inspect_secret_reveal_triage_and_diff() {
     let (_, ev) = run_cmd(
         &backend,
         CoreCommand::DiffResources {
-            left: deploy_key(STAGING_CLUSTER_ID, "payments", "checkout-api", "stg-dep-co"),
-            right: deploy_key(
+            left: Box::new(deploy_key(
+                STAGING_CLUSTER_ID,
+                "payments",
+                "checkout-api",
+                "stg-dep-co",
+            )),
+            right: Box::new(deploy_key(
                 PROD_CLUSTER_ID,
                 "payments",
                 "checkout-api",
                 "prod-dep-checkout",
-            ),
+            )),
             strip_volatile: true,
         },
     )
@@ -747,7 +752,7 @@ async fn mock_logs_terminal_and_port_forward_lifecycles() {
     let log_task = tokio::spawn(async move {
         backend_log
             .execute(
-                CoreCommand::StartLogStream(LogStreamSpec {
+                CoreCommand::StartLogStream(Box::new(LogStreamSpec {
                     stream_id: LogStreamId::new("stream-1"),
                     cluster_id: ClusterId::from(PROD_CLUSTER_ID),
                     namespace: "payments".to_owned(),
@@ -765,7 +770,7 @@ async fn mock_logs_terminal_and_port_forward_lifecycles() {
                     watch_rollout: true,
                     additional_namespaces: Vec::new(),
                     additional_cluster_ids: Vec::new(),
-                }),
+                })),
                 tx,
                 cancel_task,
             )
@@ -840,8 +845,7 @@ async fn mock_logs_terminal_and_port_forward_lifecycles() {
         panic!("expected echoed terminal frame");
     };
     let rendered: String = snapshot
-        .rows
-        .iter()
+        .rows()
         .map(|row| row.iter().map(|c| c.ch).collect::<String>())
         .collect::<Vec<_>>()
         .join("\n");
@@ -1748,10 +1752,10 @@ async fn mock_backend_all_round_1_commands_and_sqlite_v2_persistence_body() {
         &backend,
         CoreCommand::ConfigureExternalPrometheus {
             cluster_id: dev.clone(),
-            config: clustivo_types::ExternalPrometheusConfig {
+            config: Box::new(clustivo_types::ExternalPrometheusConfig {
                 external_url: "http://127.0.0.1:9090".to_owned(),
                 ..clustivo_types::ExternalPrometheusConfig::default()
-            },
+            }),
             secret_token: None,
         },
     )
@@ -1975,9 +1979,10 @@ async fn mock_backend_all_round_1_commands_and_sqlite_v2_persistence_body() {
     let prop_id = ev
         .iter()
         .find_map(|e| match e {
-            CoreEvent::AiEvent(clustivo_types::AiEvent::ApprovalRequired(p)) => {
-                Some(p.proposal_id.clone())
-            }
+            CoreEvent::AiEvent(ev) => match ev.as_ref() {
+                clustivo_types::AiEvent::ApprovalRequired(p) => Some(p.proposal_id.clone()),
+                _ => None,
+            },
             _ => None,
         })
         .expect("expected ApprovalRequired");
@@ -1992,7 +1997,7 @@ async fn mock_backend_all_round_1_commands_and_sqlite_v2_persistence_body() {
     assert!(r.is_ok());
     assert!(ev.iter().any(|e| matches!(
         e,
-        CoreEvent::AiEvent(clustivo_types::AiEvent::ActionApproved { .. })
+        CoreEvent::AiEvent(ai) if matches!(ai.as_ref(), clustivo_types::AiEvent::ActionApproved { .. })
     )));
 
     // Deny flow
@@ -2011,9 +2016,10 @@ async fn mock_backend_all_round_1_commands_and_sqlite_v2_persistence_body() {
     let prop_id2 = ev
         .iter()
         .find_map(|e| match e {
-            CoreEvent::AiEvent(clustivo_types::AiEvent::ApprovalRequired(p)) => {
-                Some(p.proposal_id.clone())
-            }
+            CoreEvent::AiEvent(ev) => match ev.as_ref() {
+                clustivo_types::AiEvent::ApprovalRequired(p) => Some(p.proposal_id.clone()),
+                _ => None,
+            },
             _ => None,
         })
         .expect("expected second ApprovalRequired");
@@ -2027,13 +2033,13 @@ async fn mock_backend_all_round_1_commands_and_sqlite_v2_persistence_body() {
     assert!(r.is_ok());
     assert!(ev.iter().any(|e| matches!(
         e,
-        CoreEvent::AiEvent(clustivo_types::AiEvent::ActionDenied { .. })
+        CoreEvent::AiEvent(ai) if matches!(ai.as_ref(), clustivo_types::AiEvent::ActionDenied { .. })
     )));
 
     // MCP Server start (port 0) -> status -> stop
     let mut cfg = backend.config();
     cfg.mcp_config.port = 0;
-    let (r, _) = run_cmd(&backend, CoreCommand::SaveConfig(cfg)).await;
+    let (r, _) = run_cmd(&backend, CoreCommand::SaveConfig(Box::new(cfg))).await;
     assert!(r.is_ok());
     let (r, ev) = run_cmd(&backend, CoreCommand::StartMcpServer).await;
     assert!(r.is_ok());
@@ -2190,8 +2196,7 @@ async fn layer2_security_trivy_missing_and_operator_crds_parsing() {
         ..vuln_kind.clone()
     };
     snap.resources_by_kind.insert(
-        vuln_kind.canonical_key(),
-        vec![clustivo_types::ResourceRecord {
+        vuln_kind.canonical_key(), std::sync::Arc::new(vec![clustivo_types::ResourceRecord {
             key: ObjectKey {
                 cluster_id: cid.clone(),
                 kind: vuln_kind,
@@ -2199,7 +2204,7 @@ async fn layer2_security_trivy_missing_and_operator_crds_parsing() {
                 name: "replicaset-checkout-app".to_owned(),
                 uid: ResourceUid::from("vr-1"),
             },
-            summary_json: Some(json!({
+            summary_json: Some(std::sync::Arc::new(json!({
                 "report": {
                     "artifact": { "repository": "ghcr.io/acme/checkout", "tag": "1.2.3" },
                     "summary": { "criticalCount": 2, "highCount": 3, "mediumCount": 1, "lowCount": 0, "unknownCount": 0 },
@@ -2211,13 +2216,12 @@ async fn layer2_security_trivy_missing_and_operator_crds_parsing() {
                         "title": "Test CVE"
                     }]
                 }
-            })),
+            }))),
             ..clustivo_types::ResourceRecord::default()
-        }],
-    );
+        }]),);
     snap.resources_by_kind.insert(
         sbom_kind.canonical_key(),
-        vec![clustivo_types::ResourceRecord {
+        std::sync::Arc::new(vec![clustivo_types::ResourceRecord {
             key: ObjectKey {
                 cluster_id: cid,
                 kind: sbom_kind,
@@ -2225,13 +2229,13 @@ async fn layer2_security_trivy_missing_and_operator_crds_parsing() {
                 name: "sbom-checkout".to_owned(),
                 uid: ResourceUid::from("sb-1"),
             },
-            summary_json: Some(json!({
+            summary_json: Some(std::sync::Arc::new(json!({
                 "report": {
                     "components": { "components": [{"name": "openssl"}, {"name": "zlib"}] }
                 }
-            })),
+            }))),
             ..clustivo_types::ResourceRecord::default()
-        }],
+        }]),
     );
     let reports = extract_trivy_operator_reports(&snap, Some("payments"), 3000);
     assert_eq!(reports.len(), 2);
@@ -2456,15 +2460,15 @@ async fn layer2_ai_ask_first_redaction_and_ollama_loopback() {
     };
     snap.resources_by_kind.insert(
         secret_kind().canonical_key(),
-        vec![clustivo_types::ResourceRecord {
+        std::sync::Arc::new(vec![clustivo_types::ResourceRecord {
             key: sec_key.clone(),
-            summary_json: Some(json!({
+            summary_json: Some(std::sync::Arc::new(json!({
                 "kind": "Secret",
                 "metadata": { "name": "stripe-key", "namespace": "payments" },
                 "data": { "apiKey": "c2tfbGl2ZV9TVVBFUl9TRUNSRVQ=" }
-            })),
+            }))),
             ..clustivo_types::ResourceRecord::default()
-        }],
+        }]),
     );
 
     let ai_cfg = AiConfig {
@@ -2528,7 +2532,7 @@ async fn layer2_mcp_loopback_read_only_server_jsonrpc_and_redaction() {
     };
     snap.resources_by_kind.insert(
         secret_kind().canonical_key(),
-        vec![clustivo_types::ResourceRecord {
+        std::sync::Arc::new(vec![clustivo_types::ResourceRecord {
             key: ObjectKey {
                 cluster_id: cid.clone(),
                 kind: secret_kind(),
@@ -2536,18 +2540,18 @@ async fn layer2_mcp_loopback_read_only_server_jsonrpc_and_redaction() {
                 name: "db-secret".to_owned(),
                 uid: ResourceUid::from("mcp-sec-1"),
             },
-            summary_json: Some(json!({
+            summary_json: Some(std::sync::Arc::new(json!({
                 "kind": "Secret",
                 "metadata": { "name": "db-secret", "namespace": "allowed-ns" },
                 "data": { "password": "RAW_PASSWORD_MUST_NOT_LEAK" }
-            })),
+            }))),
             ..clustivo_types::ResourceRecord::default()
-        }],
+        }]),
     );
 
     snap.resources_by_kind.insert(
         ResourceKindRef::pod().canonical_key(),
-        vec![
+        std::sync::Arc::new(vec![
             clustivo_types::ResourceRecord {
                 key: ObjectKey {
                     cluster_id: cid.clone(),
@@ -2557,11 +2561,11 @@ async fn layer2_mcp_loopback_read_only_server_jsonrpc_and_redaction() {
                     uid: ResourceUid::from("mcp-pod-allowed"),
                 },
                 status_phase: "Running".to_owned(),
-                summary_json: Some(json!({
+                summary_json: Some(std::sync::Arc::new(json!({
                     "kind": "Pod",
                     "metadata": { "name": "allowed-pod", "namespace": "allowed-ns" },
                     "spec": { "containers": [{ "name": "app", "image": "nginx:latest" }] }
-                })),
+                }))),
                 ..clustivo_types::ResourceRecord::default()
             },
             clustivo_types::ResourceRecord {
@@ -2573,14 +2577,14 @@ async fn layer2_mcp_loopback_read_only_server_jsonrpc_and_redaction() {
                     uid: ResourceUid::from("mcp-pod-forbidden"),
                 },
                 status_phase: "Running".to_owned(),
-                summary_json: Some(json!({
+                summary_json: Some(std::sync::Arc::new(json!({
                     "kind": "Pod",
                     "metadata": { "name": "secret-admin-pod", "namespace": "forbidden-ns" },
                     "spec": { "containers": [{ "name": "app", "image": "nginx:latest" }] }
-                })),
+                }))),
                 ..clustivo_types::ResourceRecord::default()
             },
-        ],
+        ]),
     );
 
     let mut ds = StaticMcpDataSource::default();
@@ -3286,7 +3290,7 @@ async fn node_debug_shell_blocked_in_global_and_cluster_read_only() {
     // Blocked on dev cluster when global_read_only = true.
     let mut cfg = backend.config();
     cfg.global_read_only = true;
-    let (save_res, _) = run_cmd(&backend, CoreCommand::SaveConfig(cfg)).await;
+    let (save_res, _) = run_cmd(&backend, CoreCommand::SaveConfig(Box::new(cfg))).await;
     assert!(save_res.is_ok());
 
     let dev_cmd = CoreCommand::OpenTerminal {
@@ -3315,7 +3319,7 @@ async fn node_debug_shell_requires_typed_confirmation_in_production_and_writes_a
     let prod = ClusterId::from(PROD_CLUSTER_ID);
     let mut cfg = backend.config();
     cfg.cluster_override_or_inferred_mut(&prod).read_only = false;
-    let (r, _) = run_cmd(&backend, CoreCommand::SaveConfig(cfg)).await;
+    let (r, _) = run_cmd(&backend, CoreCommand::SaveConfig(Box::new(cfg))).await;
     assert!(r.is_ok());
 
     let unconfirmed = CoreCommand::OpenTerminal {
@@ -3381,10 +3385,10 @@ async fn configuring_external_prometheus_preserves_auto_prod_read_only_and_envir
         &backend,
         CoreCommand::ConfigureExternalPrometheus {
             cluster_id: cid.clone(),
-            config: ExternalPrometheusConfig {
+            config: Box::new(ExternalPrometheusConfig {
                 external_url: "https://prom.payments.internal".to_owned(),
                 ..ExternalPrometheusConfig::default()
-            },
+            }),
             secret_token: None,
         },
     )
@@ -3856,7 +3860,7 @@ async fn apply_yaml_force_conflicts_requires_confirmation_in_production() {
     let prod = ClusterId::from(PROD_CLUSTER_ID);
     let mut cfg = backend.config();
     cfg.cluster_override_or_inferred_mut(&prod).read_only = false;
-    let (r, _) = run_cmd(&backend, CoreCommand::SaveConfig(cfg)).await;
+    let (r, _) = run_cmd(&backend, CoreCommand::SaveConfig(Box::new(cfg))).await;
     assert!(r.is_ok());
 
     let yaml = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: app-cfg\n  namespace: payments\ndata:\n  key: val\n".to_owned();
@@ -3993,11 +3997,11 @@ fn redact_snapshot_for_storage_scrubs_secret_last_applied_annotation() {
             name: "stripe-creds".to_owned(),
             uid: ResourceUid::from("sec-snap-1"),
         },
-        summary_json: Some(json!({
+        summary_json: Some(std::sync::Arc::new(json!({
             "kind": "Secret",
             "metadata": { "name": "stripe-creds" },
             "data": { "api_key": "c2stbGl2ZS1yYXc=" }
-        })),
+        }))),
         ..clustivo_types::ResourceRecord::default()
     };
     rec.annotations.insert(
@@ -4017,8 +4021,10 @@ fn redact_snapshot_for_storage_scrubs_secret_last_applied_annotation() {
         cluster_id: cid,
         ..ClusterSnapshot::default()
     };
-    snap.resources_by_kind
-        .insert(secret_kind().canonical_key(), vec![rec]);
+    snap.resources_by_kind.insert(
+        secret_kind().canonical_key(),
+        std::sync::Arc::new(vec![rec]),
+    );
 
     let redacted = redact_snapshot_for_storage(&snap);
     let stored = &redacted.resources_by_kind[&secret_kind().canonical_key()][0];
@@ -4452,7 +4458,7 @@ fn mcp_allowed_namespaces_blocks_cluster_scoped_resources_and_hides_restricted_n
     };
     snap.resources_by_kind.insert(
         ResourceKindRef::node().canonical_key(),
-        vec![clustivo_types::ResourceRecord {
+        std::sync::Arc::new(vec![clustivo_types::ResourceRecord {
             key: ObjectKey {
                 cluster_id: cid.clone(),
                 kind: ResourceKindRef::node(),
@@ -4461,11 +4467,11 @@ fn mcp_allowed_namespaces_blocks_cluster_scoped_resources_and_hides_restricted_n
                 uid: ResourceUid::from("node-1"),
             },
             ..clustivo_types::ResourceRecord::default()
-        }],
+        }]),
     );
     snap.resources_by_kind.insert(
         ResourceKindRef::pod().canonical_key(),
-        vec![
+        std::sync::Arc::new(vec![
             clustivo_types::ResourceRecord {
                 key: ObjectKey {
                     cluster_id: cid.clone(),
@@ -4486,11 +4492,11 @@ fn mcp_allowed_namespaces_blocks_cluster_scoped_resources_and_hides_restricted_n
                 },
                 ..clustivo_types::ResourceRecord::default()
             },
-        ],
+        ]),
     );
     snap.resources_by_kind.insert(
         secret_kind().canonical_key(),
-        vec![clustivo_types::ResourceRecord {
+        std::sync::Arc::new(vec![clustivo_types::ResourceRecord {
             key: ObjectKey {
                 cluster_id: cid.clone(),
                 kind: secret_kind(),
@@ -4499,7 +4505,7 @@ fn mcp_allowed_namespaces_blocks_cluster_scoped_resources_and_hides_restricted_n
                 uid: ResourceUid::from("sec-dev"),
             },
             ..clustivo_types::ResourceRecord::default()
-        }],
+        }]),
     );
 
     let mut ds = StaticMcpDataSource::default();
@@ -4737,7 +4743,11 @@ async fn per_cluster_kubectl_and_helm_path_overrides_persist_and_drive_skew_chec
 
     let (tx, mut rx) = mpsc::channel(8);
     backend
-        .execute(CoreCommand::SaveConfig(cfg), tx, CancellationToken::new())
+        .execute(
+            CoreCommand::SaveConfig(Box::new(cfg)),
+            tx,
+            CancellationToken::new(),
+        )
         .await
         .unwrap();
     assert!(matches!(

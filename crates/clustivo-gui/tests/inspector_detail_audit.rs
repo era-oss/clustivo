@@ -724,7 +724,7 @@ fn node_overview_disk_kpi_and_storage_card_live_and_fallback_layout() {
                 .widgets
                 .inspector_pane
                 .set_open(presentation == InspectorPresentationMode::SideDrawer);
-            state.inspector.raw_json = node_rec.summary_json.clone();
+            state.inspector.raw_json = node_rec.summary_json.as_deref().cloned();
             state.reference_now_ms = Some(PREVIEW_NOW_MS);
 
             let mut rt = Runtime::new(state, view_gui, viewport, Env::new(true, 1.0));
@@ -828,7 +828,7 @@ fn node_overview_disk_kpi_and_storage_card_live_and_fallback_layout() {
         fallback_state.open_inspector_local(node_rec.key.clone(), InspectorTab::Overview);
         fallback_state.inspector.presentation = InspectorPresentationMode::SideDrawer;
         fallback_state.widgets.inspector_pane.set_open(true);
-        fallback_state.inspector.raw_json = node_rec.summary_json.clone();
+        fallback_state.inspector.raw_json = node_rec.summary_json.as_deref().cloned();
         fallback_state.reference_now_ms = Some(PREVIEW_NOW_MS);
 
         let mut rt_fb = Runtime::new(

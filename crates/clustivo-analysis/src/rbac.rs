@@ -3,6 +3,7 @@
 //! plus reverse "Who can?" lookup and privilege-escalation risk detection.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use clustivo_types::{
     ClusterSnapshot, RbacBindingEntry, RbacRuleEntry, RbacSubjectKind, RbacSubjectNode,
@@ -41,8 +42,8 @@ pub fn build_rbac_subject_tree(snapshot: &ClusterSnapshot) -> RbacSubjectTree {
     let role_bindings = resources_of_kind(snapshot, "RoleBinding");
     let cluster_role_bindings = resources_of_kind(snapshot, "ClusterRoleBinding");
 
-    // Index roles by (Option<ns>, kind, name) -> Vec<RbacRuleEntry>
-    let mut role_rules: HashMap<(Option<String>, String, String), Vec<RbacRuleEntry>> =
+    // Index roles by (Option<ns>, kind, name) -> Arc<[RbacRuleEntry]> for O(1) sharing across subjects.
+    let mut role_rules: HashMap<(Option<String>, String, String), Arc<[RbacRuleEntry]>> =
         HashMap::new();
     for r in roles.into_iter().chain(cluster_roles) {
         let ns_key = if r.key.kind.kind == "Role" {
@@ -50,7 +51,7 @@ pub fn build_rbac_subject_tree(snapshot: &ClusterSnapshot) -> RbacSubjectTree {
         } else {
             None
         };
-        let rules = extract_rules(r);
+        let rules: Arc<[RbacRuleEntry]> = extract_rules(r).into();
         role_rules.insert((ns_key, r.key.kind.kind.clone(), r.key.name.clone()), rules);
     }
 
@@ -75,10 +76,7 @@ pub fn build_rbac_subject_tree(snapshot: &ClusterSnapshot) -> RbacSubjectTree {
         } else {
             None
         };
-        let rules = role_rules
-            .get(&(role_ns, role_kind.to_owned(), role_name.to_owned()))
-            .cloned()
-            .unwrap_or_default();
+        let rules_opt = role_rules.get(&(role_ns, role_kind.to_owned(), role_name.to_owned()));
         let grants_cluster_admin =
             role_name == "cluster-admin" && binding.key.kind.kind == "ClusterRoleBinding";
 
@@ -122,12 +120,13 @@ pub fn build_rbac_subject_tree(snapshot: &ClusterSnapshot) -> RbacSubjectTree {
             if grants_cluster_admin {
                 entry.has_cluster_admin = true;
             }
+            let rules = rules_opt.map(Arc::clone).unwrap_or_else(|| Arc::from([]));
             entry.bindings.push(RbacBindingEntry {
                 binding_name: binding.key.name.clone(),
                 binding_namespace: binding.key.namespace.clone(),
                 role_kind: role_kind.to_owned(),
                 role_name: role_name.to_owned(),
-                rules: rules.clone(),
+                rules,
             });
         }
     }
@@ -147,7 +146,8 @@ pub fn build_rbac_subject_tree(snapshot: &ClusterSnapshot) -> RbacSubjectTree {
     }
 }
 
-/// Answers "Who can `<verb>` `<resource>` (in optional `namespace`)?".
+/// Answers "Who can `<verb>` `<resource>` (in optional `namespace`)?" directly from role/binding
+/// indexes without cloning every rule list into a full [`RbacSubjectTree`].
 #[must_use]
 pub fn who_can(
     snapshot: &ClusterSnapshot,
@@ -155,37 +155,67 @@ pub fn who_can(
     resource: &str,
     namespace: Option<&str>,
 ) -> Vec<RbacPermissionMatch> {
-    let tree = build_rbac_subject_tree(snapshot);
-    let mut matches = Vec::new();
+    let roles = resources_of_kind(snapshot, "Role");
+    let cluster_roles = resources_of_kind(snapshot, "ClusterRole");
+    let role_bindings = resources_of_kind(snapshot, "RoleBinding");
+    let cluster_role_bindings = resources_of_kind(snapshot, "ClusterRoleBinding");
 
-    for subj in &tree.subjects {
-        for b in &subj.bindings {
-            // ClusterRoleBinding applies everywhere; RoleBinding applies only inside its namespace.
-            let scope_ok = match (namespace, b.binding_namespace.as_deref()) {
-                (Some(req_ns), Some(b_ns)) => req_ns == b_ns,
-                (None, _) | (_, None) => true,
+    // Pre-index roles by (Option<&str>, &str, &str) -> Vec<RbacRuleEntry> without duplicating per subject.
+    let mut role_rules: HashMap<(Option<&str>, &str, &str), Vec<RbacRuleEntry>> = HashMap::new();
+    for r in roles.into_iter().chain(cluster_roles) {
+        let ns_key = if r.key.kind.kind == "Role" {
+            r.key.namespace.as_deref()
+        } else {
+            None
+        };
+        role_rules.insert(
+            (ns_key, r.key.kind.kind.as_str(), r.key.name.as_str()),
+            extract_rules(r),
+        );
+    }
+
+    // Collect matches keyed for deterministic ordering matching `build_rbac_subject_tree`.
+    type MatchSortKey = (u8, Option<String>, String, Option<String>, String);
+    let mut keyed_matches: Vec<(MatchSortKey, RbacPermissionMatch)> = Vec::new();
+
+    for binding in role_bindings.into_iter().chain(cluster_role_bindings) {
+        let binding_ns = binding.key.namespace.as_deref();
+        let scope_ok = match (namespace, binding_ns) {
+            (Some(req_ns), Some(b_ns)) => req_ns == b_ns,
+            (None, _) | (_, None) => true,
+        };
+        if !scope_ok {
+            continue;
+        }
+        let Some(j) = binding.summary_json.as_ref() else {
+            continue;
+        };
+        let Some(role_kind) = json_str(j, &["roleRef", "kind"]) else {
+            continue;
+        };
+        let Some(role_name) = json_str(j, &["roleRef", "name"]) else {
+            continue;
+        };
+        let Some(subjects) = j.get("subjects").and_then(Value::as_array) else {
+            continue;
+        };
+
+        let binding_grants_cluster_admin =
+            role_name == "cluster-admin" && binding.key.kind.kind == "ClusterRoleBinding";
+        let via_role = if binding_grants_cluster_admin {
+            format!("{role_kind}/{role_name}")
+        } else {
+            let role_ns = if role_kind == "Role" {
+                binding_ns
+            } else {
+                None
             };
-            if !scope_ok {
+            let Some(rules) = role_rules.get(&(role_ns, role_kind, role_name)) else {
                 continue;
-            }
-
-            let binding_grants_cluster_admin =
-                b.role_name == "cluster-admin" && b.binding_namespace.is_none();
-            if binding_grants_cluster_admin {
-                matches.push(RbacPermissionMatch {
-                    subject_kind: subj.kind,
-                    subject_name: subj.name.clone(),
-                    subject_namespace: subj.namespace.clone(),
-                    via_binding: b.binding_name.clone(),
-                    via_role: format!("{}/{}", b.role_kind, b.role_name),
-                    scope_namespace: b.binding_namespace.clone(),
-                });
-                continue;
-            }
-
+            };
             let mut matched_unrestricted = false;
-            let mut matched_resource_names: Vec<String> = Vec::new();
-            for r in &b.rules {
+            let mut matched_resource_names: Vec<&str> = Vec::new();
+            for r in rules {
                 let verb_ok = r
                     .verbs
                     .iter()
@@ -200,41 +230,68 @@ pub fn who_can(
                         break;
                     }
                     for rn in &r.resource_names {
-                        if !matched_resource_names.contains(rn) {
-                            matched_resource_names.push(rn.clone());
+                        if !matched_resource_names.contains(&rn.as_str()) {
+                            matched_resource_names.push(rn.as_str());
                         }
                     }
                 }
             }
-
             if matched_unrestricted {
-                matches.push(RbacPermissionMatch {
-                    subject_kind: subj.kind,
-                    subject_name: subj.name.clone(),
-                    subject_namespace: subj.namespace.clone(),
-                    via_binding: b.binding_name.clone(),
-                    via_role: format!("{}/{}", b.role_kind, b.role_name),
-                    scope_namespace: b.binding_namespace.clone(),
-                });
+                format!("{role_kind}/{role_name}")
             } else if !matched_resource_names.is_empty() {
-                matches.push(RbacPermissionMatch {
-                    subject_kind: subj.kind,
-                    subject_name: subj.name.clone(),
-                    subject_namespace: subj.namespace.clone(),
-                    via_binding: b.binding_name.clone(),
-                    via_role: format!(
-                        "{}/{} (only: {})",
-                        b.role_kind,
-                        b.role_name,
-                        matched_resource_names.join(",")
-                    ),
-                    scope_namespace: b.binding_namespace.clone(),
-                });
+                format!(
+                    "{role_kind}/{role_name} (only: {})",
+                    matched_resource_names.join(",")
+                )
+            } else {
+                continue;
             }
+        };
+
+        for s in subjects {
+            let (kind, kind_rank) = match s.get("kind").and_then(Value::as_str) {
+                Some("User") => (RbacSubjectKind::User, 0u8),
+                Some("Group") => (RbacSubjectKind::Group, 1u8),
+                Some("ServiceAccount") => (RbacSubjectKind::ServiceAccount, 2u8),
+                _ => continue,
+            };
+            let Some(name) = s.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let ns = s
+                .get("namespace")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| {
+                    if kind == RbacSubjectKind::ServiceAccount {
+                        binding.key.namespace.clone()
+                    } else {
+                        None
+                    }
+                });
+            let sort_key = (
+                kind_rank,
+                ns.clone(),
+                name.to_owned(),
+                binding.key.namespace.clone(),
+                binding.key.name.clone(),
+            );
+            keyed_matches.push((
+                sort_key,
+                RbacPermissionMatch {
+                    subject_kind: kind,
+                    subject_name: name.to_owned(),
+                    subject_namespace: ns,
+                    via_binding: binding.key.name.clone(),
+                    via_role: via_role.clone(),
+                    scope_namespace: binding.key.namespace.clone(),
+                },
+            ));
         }
     }
 
-    matches
+    keyed_matches.sort_by(|a, b| a.0.cmp(&b.0));
+    keyed_matches.into_iter().map(|(_, m)| m).collect()
 }
 
 fn rbac_resource_matches(rule_res: &str, target_res: &str) -> bool {
@@ -272,7 +329,7 @@ pub fn detect_rbac_escalation_risks(tree: &RbacSubjectTree) -> Vec<RbacRiskFindi
         let mut reported_exec = false;
 
         for b in &subj.bindings {
-            for r in &b.rules {
+            for r in b.rules.iter() {
                 if !reported_wildcard && r.is_wildcard {
                     reported_wildcard = true;
                     risks.push(RbacRiskFinding {

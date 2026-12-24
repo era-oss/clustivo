@@ -53,8 +53,8 @@ pub fn analyze_device_resources(
     }
 
     for records in snapshot.resources_by_kind.values() {
-        for rec in records {
-            let Some(json) = rec.summary_json.as_ref() else {
+        for rec in records.iter() {
+            let Some(json) = rec.summary_json.as_deref() else {
                 continue;
             };
             if rec.key.kind.group.eq_ignore_ascii_case("resource.k8s.io")

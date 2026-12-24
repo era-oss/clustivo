@@ -402,8 +402,11 @@ impl LocalStore {
 
         // Additive idempotent table for object-level ★ Favorites watchlist (`FL-05`),
         // created without bumping `user_version` so existing v3 DBs & daemons remain compatible.
+        // Also ensure composite index exists for namespace-filtered timeline queries.
         conn.execute_batch(
             "
+            CREATE INDEX IF NOT EXISTS idx_timeline_events_cluster_ns_time
+                ON timeline_events (cluster_id, namespace, timestamp_epoch_ms DESC);
             CREATE TABLE IF NOT EXISTS favorite_resources (
                 cluster_id TEXT NOT NULL,
                 group_name TEXT NOT NULL DEFAULT '',
@@ -576,7 +579,7 @@ impl LocalStore {
             let mut out = Vec::new();
             if let Some(cid) = cluster_id {
                 let mut stmt = conn
-                    .prepare(
+                    .prepare_cached(
                         "SELECT id, cluster_id, action, object_ref, diff_summary, created_at_epoch_ms
                          FROM audit_log WHERE cluster_id = ?1
                          ORDER BY created_at_epoch_ms DESC, id DESC LIMIT ?2",
@@ -592,7 +595,7 @@ impl LocalStore {
                 }
             } else {
                 let mut stmt = conn
-                    .prepare(
+                    .prepare_cached(
                         "SELECT id, cluster_id, action, object_ref, diff_summary, created_at_epoch_ms
                          FROM audit_log ORDER BY created_at_epoch_ms DESC, id DESC LIMIT ?1",
                     )
@@ -902,7 +905,7 @@ impl LocalStore {
             let mut out = Vec::new();
             if let Some(ns) = namespace {
                 let mut stmt = conn
-                    .prepare(
+                    .prepare_cached(
                         "SELECT id, cluster_id, namespace, target_uid, target_name, kind, timestamp_epoch_ms, summary, detail, health
                          FROM timeline_events
                          WHERE cluster_id = ?1 AND namespace = ?2 AND timestamp_epoch_ms >= ?3
@@ -922,7 +925,7 @@ impl LocalStore {
                 }
             } else {
                 let mut stmt = conn
-                    .prepare(
+                    .prepare_cached(
                         "SELECT id, cluster_id, namespace, target_uid, target_name, kind, timestamp_epoch_ms, summary, detail, health
                          FROM timeline_events
                          WHERE cluster_id = ?1 AND timestamp_epoch_ms >= ?2
@@ -1340,10 +1343,10 @@ impl LocalStore {
             let max_rows = i64::try_from(MAX_STORED_APP_ERROR_LOGS).unwrap_or(2_000);
             tx.execute(
                 "DELETE FROM app_error_logs
-                 WHERE id NOT IN (
+                 WHERE id IN (
                      SELECT id FROM app_error_logs
                      ORDER BY timestamp_epoch_ms DESC, id DESC
-                     LIMIT ?1
+                     LIMIT -1 OFFSET ?1
                  )",
                 params![max_rows],
             )
@@ -1371,18 +1374,60 @@ impl LocalStore {
                 .map_err(|e| AppError::storage(format!("app_error_logs count failed: {e}")))?;
             let total_stored = usize::try_from(total_i64).unwrap_or(0);
 
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, timestamp_epoch_ms, severity, source, target, error_kind, error_code,
-                            os_errno, cluster_id, message, detail, callsite, thread_name,
-                            span_trace_json, session_id, app_version, schema_version, origin,
-                            occurrence_count, first_seen_epoch_ms, last_seen_epoch_ms
-                     FROM app_error_logs
-                     ORDER BY timestamp_epoch_ms DESC, id DESC",
-                )
-                .map_err(|e| AppError::storage(format!("app_error_logs query prepare failed: {e}")))?;
+            let mut clauses: Vec<String> = Vec::new();
+            let mut bind_values: Vec<rusqlite::types::Value> = Vec::new();
+            if let Some(exact) = filter.exact_severity {
+                clauses.push(format!("severity = ?{}", bind_values.len() + 1));
+                bind_values.push(rusqlite::types::Value::Text(exact.as_db_str().to_owned()));
+            }
+            if let Some(source) = filter.source {
+                clauses.push(format!("source = ?{}", bind_values.len() + 1));
+                bind_values.push(rusqlite::types::Value::Text(source.as_str().to_owned()));
+            }
+            if let Some(ref cid) = filter.cluster_id {
+                clauses.push(format!("cluster_id = ?{}", bind_values.len() + 1));
+                bind_values.push(rusqlite::types::Value::Text(cid.as_str().to_owned()));
+            }
+            match filter.session {
+                AppErrorSessionFilter::All => {}
+                AppErrorSessionFilter::CurrentSession => {
+                    if let Some(cur) = current_session_id {
+                        clauses.push(format!("session_id = ?{}", bind_values.len() + 1));
+                        bind_values.push(rusqlite::types::Value::Text(cur.to_owned()));
+                    }
+                }
+                AppErrorSessionFilter::History => {
+                    if let Some(cur) = current_session_id {
+                        clauses.push(format!(
+                            "(session_id IS NULL OR session_id != ?{})",
+                            bind_values.len() + 1
+                        ));
+                        bind_values.push(rusqlite::types::Value::Text(cur.to_owned()));
+                    }
+                }
+            }
+            let where_sql = if clauses.is_empty() {
+                String::new()
+            } else {
+                format!(" WHERE {}", clauses.join(" AND "))
+            };
+            let sql = format!(
+                "SELECT id, timestamp_epoch_ms, severity, source, target, error_kind, error_code,
+                        os_errno, cluster_id, message, detail, callsite, thread_name,
+                        span_trace_json, session_id, app_version, schema_version, origin,
+                        occurrence_count, first_seen_epoch_ms, last_seen_epoch_ms
+                 FROM app_error_logs{where_sql}
+                 ORDER BY timestamp_epoch_ms DESC, id DESC"
+            );
+
+            let mut stmt = conn.prepare_cached(&sql).map_err(|e| {
+                AppError::storage(format!("app_error_logs query prepare failed: {e}"))
+            })?;
             let rows = stmt
-                .query_map([], map_app_error_log_row)
+                .query_map(
+                    rusqlite::params_from_iter(bind_values.iter()),
+                    map_app_error_log_row,
+                )
                 .map_err(|e| AppError::storage(format!("app_error_logs query failed: {e}")))?;
 
             let limit = filter.limit.clamp(1, MAX_STORED_APP_ERROR_LOGS);
@@ -1392,7 +1437,8 @@ impl LocalStore {
                     AppError::storage(format!("app_error_logs row decode failed: {e}"))
                 })?;
                 if entry.origin == AppErrorLogOrigin::Live
-                    && current_session_id.is_some_and(|cur| entry.session_id.as_deref() != Some(cur))
+                    && current_session_id
+                        .is_some_and(|cur| entry.session_id.as_deref() != Some(cur))
                 {
                     entry.origin = AppErrorLogOrigin::Database;
                 }

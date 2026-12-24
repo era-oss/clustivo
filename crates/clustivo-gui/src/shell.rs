@@ -1204,13 +1204,13 @@ fn render_icon_rail<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>)
         let (title, anchor_y, mut flyout_list) = match group {
             "kinds" => {
                 let mut list = col().w_full().min_w(0.0).gap(3.0).padding(8.0);
-                for rk in gui.available_kinds() {
+                for rk in gui.available_kinds_slice() {
                     let rk_click = rk.clone();
                     list = list.child(
                         Button::new(format!(
                             "{} ({})",
-                            localized_kind_nav_label(lang, &rk),
-                            gui.count_for_kind(&rk)
+                            localized_kind_nav_label(lang, rk),
+                            gui.count_for_kind(rk)
                         ))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
@@ -1788,6 +1788,7 @@ fn mount_hotbar_quick_menu<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut V
         .child(h_divider(k.c.border_weak));
 
     // T4-06: Contextual Connect / Disconnect / Reauth actions based on live connection state.
+    let cid_terminal = cid.clone();
     match conn_state {
         ClusterConnectionState::Connected | ClusterConnectionState::Connecting => {
             menu_col = menu_col.child(
@@ -1842,6 +1843,34 @@ fn mount_hotbar_quick_menu<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut V
     }
 
     menu_col = menu_col
+        .child(
+            Button::new(format!(">_ {}", tr(lang, "nav.terminal")))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    let switching_cluster = s.gui().active_cluster.as_ref() != Some(&cid_terminal);
+                    dispatch(s, tx, GuiAction::SelectCluster(cid_terminal.clone()));
+                    if switching_cluster {
+                        let ns_valid = match &s.gui().namespace_scope {
+                            NamespaceScope::All => true,
+                            NamespaceScope::Named(ns) => s
+                                .gui()
+                                .clusters
+                                .get(&cid_terminal)
+                                .is_some_and(|cs| cs.namespaces.iter().any(|n| n == ns)),
+                            NamespaceScope::Multiple(_) => false,
+                        };
+                        if !ns_valid {
+                            dispatch(s, tx, GuiAction::SelectNamespace(NamespaceScope::All));
+                        }
+                    }
+                    dispatch(s, tx, GuiAction::OpenLocalShell);
+                    dispatch(s, tx, GuiAction::ToggleHotbarMenu(None));
+                })
+                .build(k)
+                .key("hotbar-open-terminal-btn")
+                .help("Open built-in cluster terminal (Ctrl/Cmd+Shift+T)"),
+        )
         .child(
             Button::new(if is_ro {
                 "Disable Read-Only Lock"
@@ -2067,8 +2096,21 @@ fn mount_namespace_picker_popover<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer:
     layer.push(popover.pin(None, Some(44.0), Some(180.0), None));
 }
 
+/// Subtle 1px vertical separator used inside toolbar and status bar chrome.
+fn chrome_v_sep(color: Color, height: f32) -> El {
+    el().w(1.0)
+        .h(height)
+        .fill(color)
+        .shrink_by(0.0)
+        .a11y_hidden()
+}
+
 /// Unified single Toolbar header inside `SplitView::toolbar`, adapting cleanly between
 /// Global Mode (`All Clusters`) and Per-Cluster Mode (`lens-2026` §1.3, `BUG-18`).
+///
+/// 3-zone layout:
+/// - Leading: breadcrumb title + version / PROD / Break-Glass status pills
+/// - Trailing scope & actions: Namespace picker, Error Zoom | `+ YAML`, Terminal, `⌘K` | RO, Theme, Lang
 fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, toolbar_w: f32) -> Toolbar {
     let gui = ctx.gui;
     let theme = ctx.theme;
@@ -2079,8 +2121,8 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, toolbar_w: f32) -> Tool
     let font_scale = gui.config.clamped_font_scale();
     // Scale thresholds inversely with font scale so enlarged UI text also compacts gracefully.
     let eff_toolbar_w = toolbar_w / font_scale.max(1.0);
-    let compact_toolbar = eff_toolbar_w < 820.0;
-    let ultra_compact_toolbar = eff_toolbar_w < 640.0;
+    let compact_toolbar = eff_toolbar_w < 840.0;
+    let ultra_compact_toolbar = eff_toolbar_w < 660.0;
 
     let cluster_label = gui
         .active_cluster
@@ -2088,24 +2130,27 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, toolbar_w: f32) -> Tool
         .map(|cid| gui.cluster_display_name(cid))
         .unwrap_or_else(|| "No Cluster".to_owned());
 
-    let view_title = if in_global_scope {
-        format!(
-            "{} › {}",
-            tr(lang, "shell.all_clusters"),
-            tr(lang, gui.active_view.i18n_key())
+    let (crumb_prefix, crumb_leaf) = if in_global_scope {
+        (
+            tr(lang, "shell.all_clusters").to_owned(),
+            tr(lang, gui.active_view.i18n_key()).to_owned(),
         )
     } else if gui.active_view == ActiveView::Workloads {
         if gui.sweep_all.active {
-            format!("{cluster_label} › :all Resources")
+            (cluster_label, ":all Resources".to_owned())
         } else {
-            format!("{cluster_label} › {}", gui.active_kind.plural)
+            (cluster_label, gui.active_kind.plural.clone())
         }
     } else {
-        format!("{cluster_label} › {}", tr(lang, gui.active_view.i18n_key()))
+        (
+            cluster_label,
+            tr(lang, gui.active_view.i18n_key()).to_owned(),
+        )
     };
+    let view_title = format!("{crumb_prefix} › {crumb_leaf}");
 
     let mut title_row = row()
-        .gap(if compact_toolbar { 6.0 } else { 8.0 })
+        .gap(if compact_toolbar { 5.0 } else { 7.0 })
         .center_y()
         .shrink()
         .min_w(0.0)
@@ -2126,8 +2171,7 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, toolbar_w: f32) -> Tool
                 .active_cluster_state()
                 .and_then(|cs| cs.entry.server_version.as_deref())
         {
-            // T4-49: Attach full distro version hover tooltip on stripped version pill.
-            title_row = title_row.child(
+            title_row = title_row.child(chrome_v_sep(k.c.border_weak, 14.0)).child(
                 chip_pill(&strip_distro_version(ver), theme)
                     .key("header-version-pill")
                     .help(ver.to_owned()),
@@ -2141,7 +2185,7 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, toolbar_w: f32) -> Tool
             );
         }
 
-        // F-20.8 / BUG-18: Active-cluster-aware Break-Glass Countdown Pill with cluster name + `+N` count & 1-click Re-lock!
+        // F-20.8 / BUG-18: Active-cluster-aware Break-Glass Countdown Pill with 1-click Re-lock
         let all_bg = gui.active_break_glass_states();
         if let Some(bg) = gui.active_break_glass_preferred() {
             let rem_secs = ((bg.expires_at_epoch_ms - ctx.now_ms).max(0) / 1_000) as u64;
@@ -2168,28 +2212,41 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, toolbar_w: f32) -> Tool
                     })
                     .build(k)
                     .key("toolbar-break-glass-countdown-pill")
-                    .max_w(if compact_toolbar { 140.0 } else { 240.0 }),
+                    .max_w(if compact_toolbar { 132.0 } else { 220.0 }),
             );
         }
     }
 
-    // T4-46: Distinguish Global Read-Only vs Per-Cluster Read-Only on toolbar lock pill.
+    // T4-46: Distinguish Global Read-Only vs Per-Cluster Read-Only with semantic dot/tint.
     let global_ro = gui.config.global_read_only;
     let cluster_ro = !in_global_scope && gui.is_cluster_only_read_only(None);
     let ro_active = global_ro || cluster_ro;
     let ro_full_label = if global_ro {
-        "🔒 Global RO"
+        "Global RO"
     } else if cluster_ro {
-        "🔒 Cluster RO"
+        "Cluster RO"
     } else {
         "RW"
     };
     let ro_label = if compact_toolbar && ro_active {
-        "🔒 RO"
+        "RO"
     } else {
         ro_full_label
     };
+    let ro_dot = if ro_active {
+        theme.k8s.read_only.fg
+    } else {
+        theme.k8s.running.fg
+    };
+    let ro_display = ro_label.to_owned();
     let ro_btn = Button::new(ro_label)
+        .label_with(move |font, ink| {
+            row()
+                .gap(4.0)
+                .center_y()
+                .child(el().size(6.0, 6.0).radius(3.0).fill(ro_dot).a11y_hidden())
+                .child(text(ro_display).font(font).color(ink))
+        })
         .variant(if ro_active {
             ButtonVariant::Outline
         } else {
@@ -2204,8 +2261,26 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, toolbar_w: f32) -> Tool
         .label(tr(lang, "shell.read_only_badge"))
         .help(ro_full_label);
 
-    // Command Palette (`:` / `Ctrl+K`) Trigger
-    let palette_btn = Button::new("⌘K")
+    // Command Palette (`Ctrl+K`) search-style pill trigger
+    let palette_label = if compact_toolbar {
+        "⌘K"
+    } else {
+        "Search…  ⌘K"
+    };
+    let palette_display = palette_label.to_owned();
+    let palette_btn = Button::new(palette_label)
+        .label_with(move |font, ink| {
+            row()
+                .gap(5.0)
+                .center_y()
+                .child(
+                    icon(&sidebar_icons::ICON_SEARCH, 12.0)
+                        .color(ink)
+                        .shrink_by(0.0)
+                        .a11y_hidden(),
+                )
+                .child(text(palette_display).font(font).color(ink))
+        })
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -2213,9 +2288,10 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, toolbar_w: f32) -> Tool
         })
         .build(k)
         .key("header-palette-btn")
-        .label(tr(lang, "shell.command_palette"));
+        .label(tr(lang, "shell.command_palette"))
+        .help(tr(lang, "shell.command_palette"));
 
-    // Quick Theme Cycle & EN/VI Language Toggle (T4-42: localized short theme labels)
+    // Quick Theme Cycle & EN/VI Language Toggle
     let next_theme = match gui.config.theme {
         ThemeKind::Adaptive => ThemeKind::StudioLight,
         ThemeKind::StudioLight => ThemeKind::HighContrast,
@@ -2254,20 +2330,20 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, toolbar_w: f32) -> Tool
         .label(tr(lang, "settings.language"));
 
     let mut trailing = row()
-        .gap(if compact_toolbar { 4.0 } else { 5.0 })
+        .gap(if ultra_compact_toolbar { 3.0 } else { 4.0 })
         .center_y()
         .shrink()
         .min_w(0.0);
 
     if !in_global_scope {
-        // Searchable Namespace Picker trigger (`F-01.6`), truncated cleanly for narrow panes (`GUI-14`)
+        // Scope group: Namespace picker + Error Zoom
         let ns_label = match &gui.namespace_scope {
             NamespaceScope::All => "All NS ▾".to_owned(),
             NamespaceScope::Named(n) => format!("ns: {n} ▾"),
             NamespaceScope::Multiple(list) => format!("ns ({}) ▾", list.len()),
         };
         let ns_display = ns_label.clone();
-        let ns_max_w = if ultra_compact_toolbar { 86.0 } else { 116.0 };
+        let ns_max_w = if ultra_compact_toolbar { 76.0 } else { 112.0 };
         let ns_btn = Button::new(ns_label)
             .label_with(move |font, ink| {
                 text(ns_display)
@@ -2292,19 +2368,6 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, toolbar_w: f32) -> Tool
             .shrink()
             .min_w(0.0);
 
-        // T4-61: `+ New Manifest` launcher in toolbar (Blank YAML + 36 built-in templates).
-        let new_manifest_btn = Button::new(if ultra_compact_toolbar { "+" } else { "+ YAML" })
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::OpenNewManifestLauncher);
-            })
-            .build(k)
-            .key("header-new-manifest-btn")
-            .label("New Manifest")
-            .help("New Manifest (+ YAML)");
-
-        // Error Zoom Pill
         let ez_full_label = tr(lang, "shell.error_zoom");
         let ez_label = if ultra_compact_toolbar {
             if gui.error_zoom { "! ●" } else { "!" }.to_owned()
@@ -2328,10 +2391,61 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, toolbar_w: f32) -> Tool
             .label(ez_full_label)
             .help(ez_full_label);
 
-        trailing = trailing.child(new_manifest_btn).child(ns_btn).child(ez_btn);
+        // Action group: `+ YAML` + built-in cluster Terminal (`alacritty_terminal` + KUBECONFIG)
+        let new_manifest_btn = Button::new(if ultra_compact_toolbar { "+" } else { "+ YAML" })
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::OpenNewManifestLauncher);
+            })
+            .build(k)
+            .key("header-new-manifest-btn")
+            .label("New Manifest")
+            .help("New Manifest (+ YAML)");
+
+        let terminal_label = if ultra_compact_toolbar {
+            ">_".to_owned()
+        } else {
+            format!(">_ {}", tr(lang, "nav.terminal"))
+        };
+        let terminal_display = terminal_label.clone();
+        let terminal_btn = Button::new(terminal_label)
+            .label_with(move |font, ink| {
+                text(terminal_display)
+                    .font(font)
+                    .color(ink)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0)
+            })
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .disabled(gui.active_cluster.is_none())
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                if s.gui().active_cluster.is_none() {
+                    return;
+                }
+                dispatch(s, tx, GuiAction::OpenLocalShell);
+            })
+            .build(k)
+            .key("header-terminal-btn")
+            .label(tr(lang, "nav.terminal"))
+            .help("Open built-in cluster terminal (Ctrl/Cmd+Shift+T)")
+            .shrink()
+            .min_w(0.0);
+
+        trailing = trailing
+            .child(ns_btn)
+            .child(ez_btn)
+            .child(chrome_v_sep(k.c.border_weak, 14.0))
+            .child(new_manifest_btn)
+            .child(terminal_btn);
     }
 
-    trailing = trailing.child(ro_btn).child(palette_btn);
+    trailing = trailing
+        .child(palette_btn)
+        .child(chrome_v_sep(k.c.border_weak, 14.0))
+        .child(ro_btn);
     if let Some(tb) = theme_btn {
         trailing = trailing.child(tb);
     }
@@ -2360,7 +2474,7 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         return render_global_sidebar(ctx, row_h);
     }
 
-    let kinds = gui.available_kinds();
+    let kinds = gui.available_kinds_slice();
     let is_dev_persona = gui.config.persona == SidebarPersona::Developer;
 
     // Effective unified filter query (synced between `sidebar_filter_query` & `crd_search_query`)
@@ -2680,25 +2794,31 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
 
         let mut sec_rows: Vec<El> = Vec::new();
         let mut worst_health: Option<HealthLevel> = None;
+        let mut health_by_kind: std::collections::HashMap<String, Option<HealthLevel>> =
+            std::collections::HashMap::with_capacity(cat_kinds.len());
         for rk in &cat_kinds {
-            worst_health = merge_health_level(worst_health, kind_health_level(gui, rk));
+            let hl = kind_health_level(gui, rk);
+            worst_health = merge_health_level(worst_health, hl);
+            health_by_kind.insert(rk.canonical_key(), hl);
         }
 
         let build_kind_row = |rk: &ResourceKindRef| -> El {
             let count = gui.count_for_kind(rk);
+            let canonical = rk.canonical_key();
             let active = gui.active_view == ActiveView::Workloads
                 && !gui.sweep_all.active
-                && gui.active_kind.canonical_key() == rk.canonical_key();
+                && gui.active_kind.canonical_key() == canonical;
             let rk_cloned = rk.clone();
             let badge = (count > 0).then(|| count.to_string());
-            let pin_id = format!("kind:{}", rk.canonical_key());
+            let pin_id = format!("kind:{canonical}");
             let pinned = gui.is_sidebar_item_pinned(&pin_id);
+            let hl = health_by_kind.get(&canonical).copied().flatten();
             sidebar_icon_row(
                 &format!("nav-kind-{}-{}", rk.group, rk.plural),
                 localized_kind_nav_label(lang, rk),
                 icon_for_kind(rk),
                 badge,
-                kind_health_level(gui, rk),
+                hl,
                 active,
                 Some(pin_id),
                 pinned,
@@ -2812,7 +2932,7 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     sb = append_addons_sidebar_section(
         sb,
         gui,
-        &kinds,
+        kinds,
         modules,
         has_filter,
         &query_lower,
@@ -4923,60 +5043,120 @@ fn render_bottom_dock<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, center_split_h: f3
     let mut tabs = row()
         .key("bottom-dock-tabs")
         .w_full()
+        .min_h(34.0)
         .min_w(0.0)
         .px(10.0)
-        .py(4.0)
-        .gap(5.0)
+        .py(2.0)
+        .gap(4.0)
         .flex_wrap()
         .shrink()
         .center_y()
         .fill(k.c.bg_deep);
 
     let dock_builtins = [
-        (BottomDockTab::Logs, tr(lang, "nav.logs").to_owned()),
-        (BottomDockTab::Terminal, tr(lang, "nav.terminal").to_owned()),
+        (BottomDockTab::Logs, tr(lang, "nav.logs").to_owned(), None),
+        (
+            BottomDockTab::Terminal,
+            tr(lang, "nav.terminal").to_owned(),
+            None,
+        ),
         (
             BottomDockTab::PortForwards,
-            format!(
-                "{} ({})",
-                tr(lang, "nav.port_forwards"),
-                gui.port_forwards.len()
-            ),
+            tr(lang, "nav.port_forwards").to_owned(),
+            Some(gui.port_forwards.len()),
         ),
         (
             BottomDockTab::Audit,
-            format!("Audit ({})", gui.audit_log.len()),
+            "Audit".to_owned(),
+            Some(gui.audit_log.len()),
         ),
     ];
 
-    for (tab, label) in dock_builtins {
+    for (tab, label, count_opt) in dock_builtins {
         let active = gui.bottom_dock_tab == tab;
         let t_click = tab.clone();
-        tabs = tabs.child(
-            Button::new(label)
-                .variant(if active {
-                    ButtonVariant::Submit
+        let mut inner = row().gap(5.0).center_y().child(
+            text(label.clone())
+                .font(if active {
+                    k.ty.small_medium
                 } else {
-                    ButtonVariant::Ghost
+                    k.ty.small
                 })
-                .control_size(ControlSize::Small)
+                .color(if active {
+                    k.c.text_base
+                } else {
+                    k.c.text_muted
+                })
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        );
+        if let Some(count) = count_opt
+            && count > 0
+        {
+            inner = inner.child(
+                el().px(5.0)
+                    .py(1.0)
+                    .radius(999.0)
+                    .fill(if active { k.c.info.bg } else { k.c.layer_02 })
+                    .child(
+                        text(count.to_string())
+                            .font(theme.ty_overline)
+                            .color(if active {
+                                k.c.text_accent
+                            } else {
+                                k.c.text_muted
+                            }),
+                    ),
+            );
+        }
+        let tab_btn = k.interactive(
+            col()
+                .role("tab")
+                .label(match count_opt {
+                    Some(c) => format!("{label} ({c})"),
+                    None => label,
+                })
+                .px(8.0)
+                .pt(5.0)
+                .pb(3.0)
+                .gap(4.0)
+                .items_center()
+                .radius(k.radius.md)
+                .fill(if active {
+                    k.c.layer_01
+                } else {
+                    Color::TRANSPARENT
+                })
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetBottomDockTab(t_click.clone()));
                 })
-                .build(k),
+                .child(inner)
+                .child(
+                    el().w_full()
+                        .h(2.0)
+                        .radius(1.0)
+                        .fill(if active {
+                            k.c.border_focus
+                        } else {
+                            Color::TRANSPARENT
+                        })
+                        .a11y_hidden(),
+                ),
         );
+        tabs = tabs.child(tab_btn);
     }
 
-    // Minimized Inspector Drawers mounted as Bottom Dock Tabs!
+    // Minimized Inspector Drawers mounted as Bottom Dock Tabs
     for drawer in &gui.minimized_drawers {
         let tab_enum = BottomDockTab::MinimizedDrawer(drawer.id.clone());
         let active = gui.bottom_dock_tab == tab_enum;
         tabs = tabs.child(
             Button::new(format!("🗗 {}", drawer.title))
                 .variant(if active {
-                    ButtonVariant::Submit
-                } else {
                     ButtonVariant::Outline
+                } else {
+                    ButtonVariant::Ghost
                 })
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -4987,8 +5167,16 @@ fn render_bottom_dock<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, center_split_h: f3
         );
     }
 
-    // S / M / L / Max dock height presets + Pop-Out Logs modal trigger
+    // Right controls: segmented S | M | L | Max preset track + Pop-Out + Close
     tabs = tabs.child(spacer());
+    let mut preset_group = row()
+        .gap(1.0)
+        .padding(2.0)
+        .radius(6.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_muted)
+        .center_y()
+        .shrink_by(0.0);
     let presets: &[(BottomDockPreset, &str, &str)] = &[
         (BottomDockPreset::Small, "S", "dock-preset-s"),
         (BottomDockPreset::Medium, "M", "dock-preset-m"),
@@ -5011,7 +5199,7 @@ fn render_bottom_dock<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, center_split_h: f3
             BottomDockPreset::Maximized => tr(lang, "dock.maximize"),
             _ => tr(lang, "dock.resize_handle_label"),
         };
-        tabs = tabs.child(
+        preset_group = preset_group.child(
             Button::new(lbl)
                 .variant(if active {
                     ButtonVariant::Outline
@@ -5034,6 +5222,9 @@ fn render_bottom_dock<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, center_split_h: f3
                 .label(format!("{a11y} ({lbl})")),
         );
     }
+    tabs = tabs
+        .child(preset_group)
+        .child(chrome_v_sep(k.c.border_weak, 14.0));
 
     if gui.bottom_dock_tab == BottomDockTab::Logs {
         tabs = tabs.child(
@@ -5091,6 +5282,7 @@ fn render_bottom_dock<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, center_split_h: f3
         .min_w(0.0)
         .min_h(0.0)
         .fill(k.c.bg_base)
+        .child(el().w_full().h(1.0).fill(k.c.border_base).a11y_hidden())
         .child(tabs)
         .child(h_divider(k.c.border_weak))
         .child(
@@ -5110,11 +5302,21 @@ fn render_audit_dock<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let lang = ctx.lang;
     let dispatch = ctx.dispatch;
 
-    let top_bar = row()
+    let mut ok_count = 0usize;
+    let mut blocked_count = 0usize;
+    for entry in &gui.audit_log {
+        if entry.ok {
+            ok_count += 1;
+        } else {
+            blocked_count += 1;
+        }
+    }
+
+    let mut top_bar = row()
         .w_full()
         .min_w(0.0)
-        .px(10.0)
-        .py(5.0)
+        .px(12.0)
+        .py(6.0)
         .gap(8.0)
         .flex_wrap()
         .shrink()
@@ -5129,6 +5331,19 @@ fn render_audit_dock<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .min_w(0.0),
         )
         .child(chip_pill("SQLite WAL", theme))
+        .child(status_pill(
+            &format!("{ok_count} OK"),
+            theme.k8s.running,
+            theme,
+        ));
+    if blocked_count > 0 {
+        top_bar = top_bar.child(status_pill(
+            &format!("{blocked_count} Blocked"),
+            theme.k8s.failed,
+            theme,
+        ));
+    }
+    top_bar = top_bar
         .child(spacer())
         .child(
             Button::new(format!("{} →", tr(lang, "nav.error_logs")))
@@ -5158,9 +5373,54 @@ fn render_audit_dock<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             theme,
         )
     } else {
-        let mut list = col().w_full().min_w(0.0).padding(10.0).gap(6.0);
+        let col_header = row()
+            .w_full()
+            .min_w(0.0)
+            .px(12.0)
+            .py(5.0)
+            .gap(10.0)
+            .center_y()
+            .fill(k.c.bg_deep)
+            .child(
+                text("TIME")
+                    .font(theme.ty_overline)
+                    .color(k.c.text_faint)
+                    .w(70.0)
+                    .shrink_by(0.0),
+            )
+            .child(
+                text("STATUS")
+                    .font(theme.ty_overline)
+                    .color(k.c.text_faint)
+                    .w(68.0)
+                    .shrink_by(0.0),
+            )
+            .child(
+                text("ACTION")
+                    .font(theme.ty_overline)
+                    .color(k.c.text_faint)
+                    .w(118.0)
+                    .shrink_by(0.0),
+            )
+            .child(
+                text("TARGET")
+                    .font(theme.ty_overline)
+                    .color(k.c.text_faint)
+                    .w(160.0)
+                    .shrink()
+                    .min_w(0.0),
+            )
+            .child(
+                text("SUMMARY")
+                    .font(theme.ty_overline)
+                    .color(k.c.text_faint)
+                    .grow(1.0)
+                    .truncate()
+                    .min_w(0.0),
+            );
+
+        let mut list = col().w_full().min_w(0.0);
         for (idx, entry) in gui.audit_log.iter().take(100).enumerate() {
-            // T4-51: Audit dock displays UTC timestamp + expandable full diff/summary on click.
             let colors = if entry.ok {
                 theme.k8s.running
             } else {
@@ -5174,59 +5434,129 @@ fn render_audit_dock<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             let expanded = gui.expanded_audit_entries.contains(&entry_key);
             let key_click = entry_key.clone();
             let first_line = entry.summary.lines().next().unwrap_or("").to_owned();
-            let mut item_col = col().w_full().min_w(0.0).gap(4.0).child(
-                row()
-                    .w_full()
-                    .min_w(0.0)
-                    .gap(6.0)
-                    .flex_wrap()
-                    .shrink()
-                    .center_y()
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(
-                            s,
-                            tx,
-                            GuiAction::ToggleAuditEntryExpanded(key_click.clone()),
-                        );
-                    })
-                    .child(chip_pill(&ts_str, theme))
-                    .child(status_pill(&entry.action, colors, theme))
-                    .child(chip_pill(&entry.cluster_id.0, theme))
-                    .child(chip_pill(&entry.target, theme))
-                    .child(
-                        text(first_line)
-                            .font(k.ty.small)
-                            .color(k.c.text_base)
-                            .truncate()
-                            .grow(1.0)
-                            .min_w(0.0),
-                    )
-                    .child(
-                        text(if expanded { "▾" } else { "▸" })
-                            .font(theme.ty_mono_num)
-                            .color(k.c.text_faint),
-                    ),
+            let row_bg = if expanded {
+                k.c.layer_02
+            } else if idx % 2 == 1 {
+                k.c.layer_01.alpha(0.45)
+            } else {
+                Color::TRANSPARENT
+            };
+            let status_txt = if entry.ok { "OK" } else { "BLOCKED" };
+            let target_lbl = format!("{} · {}", entry.cluster_id.0, entry.target);
+
+            let mut item_col = col().w_full().min_w(0.0).fill(row_bg).child(
+                k.interactive(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .px(12.0)
+                        .py(6.0)
+                        .gap(10.0)
+                        .center_y()
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::ToggleAuditEntryExpanded(key_click.clone()),
+                            );
+                        })
+                        .child(
+                            text(ts_str)
+                                .font(theme.ty_mono_num)
+                                .color(k.c.text_muted)
+                                .w(70.0)
+                                .shrink_by(0.0),
+                        )
+                        .child(
+                            row()
+                                .w(68.0)
+                                .shrink_by(0.0)
+                                .center_y()
+                                .gap(5.0)
+                                .child(
+                                    el().size(6.0, 6.0)
+                                        .radius(3.0)
+                                        .fill(colors.fg)
+                                        .a11y_hidden(),
+                                )
+                                .child(
+                                    text(status_txt)
+                                        .font(theme.ty_overline)
+                                        .color(colors.fg)
+                                        .truncate()
+                                        .min_w(0.0),
+                                ),
+                        )
+                        .child(
+                            row().w(118.0).shrink_by(0.0).min_w(0.0).center_y().child(
+                                row()
+                                    .shrink()
+                                    .min_w(0.0)
+                                    .center_y()
+                                    .px(6.0)
+                                    .py(2.0)
+                                    .radius(4.0)
+                                    .fill(k.c.layer_02)
+                                    .border(1.0, k.c.border_weak)
+                                    .child(
+                                        text(&entry.action)
+                                            .font(theme.ty_mono_num)
+                                            .color(k.c.text_muted)
+                                            .truncate()
+                                            .shrink()
+                                            .min_w(0.0),
+                                    ),
+                            ),
+                        )
+                        .child(
+                            text(target_lbl)
+                                .font(theme.ty_mono_code)
+                                .color(k.c.text_base)
+                                .w(160.0)
+                                .truncate()
+                                .shrink()
+                                .min_w(0.0),
+                        )
+                        .child(
+                            text(first_line)
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .truncate()
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0),
+                        )
+                        .child(
+                            text(if expanded { "▾" } else { "▸" })
+                                .font(theme.ty_mono_num)
+                                .color(k.c.text_faint)
+                                .shrink_by(0.0),
+                        ),
+                ),
             );
             if expanded && !entry.summary.is_empty() {
                 item_col = item_col.child(
-                    col()
-                        .w_full()
-                        .min_w(0.0)
-                        .padding(8.0)
-                        .radius(6.0)
-                        .fill(k.c.layer_01)
-                        .border(1.0, k.c.border_weak)
-                        .child(
-                            text(entry.summary.clone())
-                                .font(theme.ty_mono_code)
-                                .color(k.c.text_muted)
-                                .selectable(true)
-                                .wrap()
-                                .w_full()
-                                .min_w(0.0),
-                        ),
+                    col().w_full().min_w(0.0).px(12.0).pb(8.0).child(
+                        col()
+                            .w_full()
+                            .min_w(0.0)
+                            .padding(10.0)
+                            .radius(6.0)
+                            .fill(k.c.bg_deep)
+                            .border(1.0, k.c.border_weak)
+                            .child(
+                                text(entry.summary.clone())
+                                    .font(theme.ty_mono_code)
+                                    .color(k.c.text_muted)
+                                    .selectable(true)
+                                    .wrap()
+                                    .w_full()
+                                    .min_w(0.0),
+                            ),
+                    ),
                 );
             }
+            item_col = item_col.child(h_divider(k.c.border_muted));
             list = list.child(item_col);
         }
         col()
@@ -5234,11 +5564,20 @@ fn render_audit_dock<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             .grow(1.0)
             .min_w(0.0)
             .min_h(0.0)
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            })
-            .child(list)
-            .scroll_bar(k)
+            .child(col_header)
+            .child(h_divider(k.c.border_weak))
+            .child(
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(list)
+                    .scroll_bar(k),
+            )
     };
 
     col()
@@ -5260,7 +5599,34 @@ fn render_status_bar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let dispatch = ctx.dispatch;
 
     let mode_tag = if gui.demo_mode { "DEMO" } else { "LIVE" };
+    let mode_colors = if gui.demo_mode {
+        theme.k8s.pending
+    } else {
+        theme.k8s.running
+    };
+    let mode_pill = row()
+        .gap(4.0)
+        .px(6.0)
+        .py(2.0)
+        .radius(4.0)
+        .fill(mode_colors.bg)
+        .border(1.0, mode_colors.border)
+        .center_y()
+        .shrink_by(0.0)
+        .child(
+            el().size(5.0, 5.0)
+                .radius(2.5)
+                .fill(mode_colors.fg)
+                .a11y_hidden(),
+        )
+        .child(text(mode_tag).font(theme.ty_overline).color(mode_colors.fg));
+
     let pf_count = gui.port_forwards.len();
+    let active_pf_count = gui
+        .port_forwards
+        .values()
+        .filter(|pf| matches!(pf.state, clustivo_types::PortForwardState::Active))
+        .count();
     let min_count = gui.minimized_drawers.len();
 
     let update_label = match &gui.update_state {
@@ -5319,7 +5685,7 @@ fn render_status_bar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let mut bar = row()
         .key("clustivo-status-bar")
         .w_full()
-        .min_h(28.0)
+        .min_h(30.0)
         .min_w(0.0)
         .px(10.0)
         .py(2.0)
@@ -5329,8 +5695,9 @@ fn render_status_bar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .center_y()
         .clip_soft(0.0)
         .fill(k.c.bg_deep)
-        .child(chip_pill(mode_tag, theme))
+        .child(mode_pill)
         .child(daemon_btn)
+        .child(chrome_v_sep(k.c.border_weak, 12.0))
         .child(
             text(gui.status_message.clone())
                 .font(k.ty.small)
@@ -5379,6 +5746,11 @@ fn render_status_bar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     };
     let pf_display = pf_short.clone();
     let dock_display = dock_short.clone();
+    let pf_dot_col = if active_pf_count > 0 {
+        theme.k8s.running.fg
+    } else {
+        k.c.text_faint
+    };
 
     let unread_errs = gui.unread_error_count;
     let err_btn_label = if unread_errs > 0 {
@@ -5408,6 +5780,41 @@ fn render_status_bar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .key("status-error-logs-btn")
                 .label(err_btn_a11y),
         )
+        .child(chrome_v_sep(k.c.border_weak, 12.0))
+        .child(
+            Button::new(pf_short)
+                .label_with(move |font, ink| {
+                    row()
+                        .gap(5.0)
+                        .center_y()
+                        .child(
+                            el().size(5.0, 5.0)
+                                .radius(2.5)
+                                .fill(pf_dot_col)
+                                .a11y_hidden(),
+                        )
+                        .child(
+                            text(pf_display)
+                                .font(font)
+                                .color(ink)
+                                .truncate()
+                                .shrink()
+                                .min_w(0.0)
+                                .max_w(150.0),
+                        )
+                })
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::SetBottomDockTab(BottomDockTab::PortForwards),
+                    );
+                })
+                .build(k)
+                .key("status-pf-btn"),
+        )
         .child(
             Button::new(update_label)
                 .variant(if update_highlighted {
@@ -5423,29 +5830,6 @@ fn render_status_bar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .key("status-update-btn"),
         )
         .child(
-            Button::new(pf_short)
-                .label_with(move |font, ink| {
-                    text(pf_display)
-                        .font(font)
-                        .color(ink)
-                        .truncate()
-                        .shrink()
-                        .min_w(0.0)
-                        .max_w(160.0)
-                })
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(
-                        s,
-                        tx,
-                        GuiAction::SetBottomDockTab(BottomDockTab::PortForwards),
-                    );
-                })
-                .build(k)
-                .key("status-pf-btn"),
-        )
-        .child(
             Button::new(dock_short)
                 .label_with(move |font, ink| {
                     text(dock_display)
@@ -5454,9 +5838,13 @@ fn render_status_bar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .truncate()
                         .shrink()
                         .min_w(0.0)
-                        .max_w(150.0)
+                        .max_w(140.0)
                 })
-                .variant(ButtonVariant::Ghost)
+                .variant(if gui.bottom_dock_open {
+                    ButtonVariant::Outline
+                } else {
+                    ButtonVariant::Ghost
+                })
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ToggleBottomDock);

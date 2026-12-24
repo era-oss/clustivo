@@ -11,7 +11,7 @@ use std::io::{ErrorKind as IoErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use clustivo_types::{AppError, ErrorKind, TerminalSize};
 use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -25,6 +25,41 @@ static EPHEMERAL_COUNTER: AtomicU64 = AtomicU64::new(1);
 /// Bounded queue depth for non-blocking PTY stdin writes (`CONC-01`).
 const PTY_WRITE_CHANNEL_CAPACITY: usize = 256;
 
+/// Maximum queued write chunks drained before flushing to keep bursts responsive.
+const PTY_MAX_COALESCED_WRITES: usize = 16;
+
+/// Small-buffer write payload avoiding heap allocation for interactive keystrokes and DSR replies.
+enum PtyWriteChunk {
+    Inline { len: u8, buf: [u8; 32] },
+    Heap(Vec<u8>),
+}
+
+impl PtyWriteChunk {
+    fn from_slice(data: &[u8]) -> Self {
+        if data.len() <= 32 {
+            let mut buf = [0u8; 32];
+            buf[..data.len()].copy_from_slice(data);
+            Self::Inline {
+                len: data.len() as u8,
+                buf,
+            }
+        } else {
+            Self::Heap(data.to_vec())
+        }
+    }
+
+    fn from_vec(data: Vec<u8>) -> Self {
+        Self::Heap(data)
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Inline { len, buf } => &buf[..usize::from(*len)],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
 /// Bounded wait window before escalating to SIGKILL / detaching during PTY teardown (`CONC-01`).
 const PTY_CLOSE_WAIT_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -36,6 +71,7 @@ const SIGKILL: i32 = 9;
 #[cfg(unix)]
 unsafe extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
+    fn geteuid() -> u32;
 }
 
 #[cfg(unix)]
@@ -81,6 +117,10 @@ pub struct EphemeralKubeconfigExec {
     pub interactive_mode: Option<String>,
     /// Optional Kubernetes `provideClusterInfo` boolean flag.
     pub provide_cluster_info: Option<bool>,
+    /// Optional Kubernetes `dropEnv` list of env var names removed before invoking `command`.
+    pub drop_env: Vec<String>,
+    /// Optional Kubernetes `installHint` shown when `command` is missing.
+    pub install_hint: Option<String>,
 }
 
 impl EphemeralKubeconfigExec {
@@ -94,6 +134,8 @@ impl EphemeralKubeconfigExec {
             env: BTreeMap::new(),
             interactive_mode: None,
             provide_cluster_info: None,
+            drop_env: Vec::new(),
+            install_hint: None,
         }
     }
 
@@ -167,6 +209,18 @@ pub struct EphemeralKubeconfigAuth {
     pub password: Option<String>,
     /// Optional Kubernetes exec credential plugin stanza (`users[].user.exec`).
     pub exec: Option<EphemeralKubeconfigExec>,
+    /// Optional impersonation username (`users[].user.as`).
+    pub impersonate: Option<String>,
+    /// Optional impersonation UID (`users[].user.as-uid`).
+    pub impersonate_uid: Option<String>,
+    /// Optional impersonation groups (`users[].user.as-groups`).
+    pub impersonate_groups: Vec<String>,
+    /// Optional impersonation extra attributes (`users[].user.as-user-extra`).
+    pub impersonate_user_extra: BTreeMap<String, Vec<String>>,
+    /// Optional legacy `auth-provider` name (`users[].user.auth-provider.name`).
+    pub auth_provider_name: Option<String>,
+    /// Optional legacy `auth-provider` config map (values redacted in `Debug`).
+    pub auth_provider_config: BTreeMap<String, String>,
 }
 
 impl EphemeralKubeconfigAuth {
@@ -235,6 +289,22 @@ impl std::fmt::Debug for EphemeralKubeconfigAuth {
             .field("has_username", &self.username.is_some())
             .field("has_password", &self.password.is_some())
             .field("exec", &self.exec)
+            .field("has_impersonate", &self.impersonate.is_some())
+            .field("has_impersonate_uid", &self.impersonate_uid.is_some())
+            .field("impersonate_groups_len", &self.impersonate_groups.len())
+            .field(
+                "impersonate_user_extra_len",
+                &self.impersonate_user_extra.len(),
+            )
+            .field("auth_provider_name", &self.auth_provider_name)
+            .field(
+                "auth_provider_config_keys",
+                &self
+                    .auth_provider_config
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+            )
             .finish()
     }
 }
@@ -251,6 +321,10 @@ pub struct EphemeralKubeconfigSpec {
     pub client_cert_data_b64: Option<String>,
     pub client_key_data_b64: Option<String>,
     pub token: Option<String>,
+    /// Optional TLS SNI override (`clusters[].cluster.tls-server-name`).
+    pub tls_server_name: Option<String>,
+    /// Optional per-cluster proxy URL (`clusters[].cluster.proxy-url`, redacted in `Debug`).
+    pub proxy_url: Option<String>,
 }
 
 impl std::fmt::Debug for EphemeralKubeconfigSpec {
@@ -265,6 +339,8 @@ impl std::fmt::Debug for EphemeralKubeconfigSpec {
             .field("has_client_cert", &self.client_cert_data_b64.is_some())
             .field("has_client_key", &self.client_key_data_b64.is_some())
             .field("has_token", &self.token.is_some())
+            .field("tls_server_name", &self.tls_server_name)
+            .field("has_proxy_url", &self.proxy_url.is_some())
             .finish()
     }
 }
@@ -283,10 +359,172 @@ impl std::fmt::Debug for EphemeralKubeconfigGuard {
     }
 }
 
+fn default_ephemeral_kubeconfig_dir() -> PathBuf {
+    if let Some(home) = std::env::var_os("CLUSTIVO_HOME").filter(|s| !s.is_empty()) {
+        return PathBuf::from(home).join("runtime").join("kubeconfigs");
+    }
+    #[cfg(unix)]
+    if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR").filter(|s| !s.is_empty()) {
+        return PathBuf::from(xdg).join("clustivo").join("kubeconfigs");
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: POSIX `geteuid()` takes no arguments and cannot fail.
+        let uid = unsafe { geteuid() };
+        std::env::temp_dir().join(format!("clustivo-kubeconfigs-{uid}"))
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir().join("clustivo-kubeconfigs")
+    }
+}
+
+fn ensure_private_kubeconfig_dir(dir: &Path) -> Result<(), AppError> {
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() {
+            return Err(AppError::new(
+                ErrorKind::Terminal,
+                format!(
+                    "refusing to use symlinked temp kubeconfig dir `{}`",
+                    dir.display()
+                ),
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(AppError::new(
+                ErrorKind::Terminal,
+                format!(
+                    "temp kubeconfig path `{}` is not a directory",
+                    dir.display()
+                ),
+            ));
+        }
+    } else {
+        fs::create_dir_all(dir).map_err(|err| {
+            AppError::new(
+                ErrorKind::Terminal,
+                format!(
+                    "failed to ensure temp kubeconfig dir `{}`: {err}",
+                    dir.display()
+                ),
+            )
+        })?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|err| {
+            AppError::new(
+                ErrorKind::Terminal,
+                format!(
+                    "failed to set 0700 permissions on temp kubeconfig dir `{}`: {err}",
+                    dir.display()
+                ),
+            )
+        })?;
+    }
+    // Note: On Windows, per-user `%LOCALAPPDATA%` / `%TEMP%` already restricts access to the
+    // owning user SID; applying a custom DACL here would require additional `windows-sys` ACL
+    // features not linked into `clustivo-terminal`.
+    Ok(())
+}
+
+fn random_hex_128() -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    #[cfg(unix)]
+    {
+        let mut buf = [0u8; 16];
+        if let Ok(mut f) = fs::File::open("/dev/urandom")
+            && f.read_exact(&mut buf).is_ok()
+        {
+            let mut hex = String::with_capacity(32);
+            for b in buf {
+                hex.push(HEX[(b >> 4) as usize] as char);
+                hex.push(HEX[(b & 0x0f) as usize] as char);
+            }
+            return hex;
+        }
+    }
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let s1 = RandomState::new().build_hasher().finish();
+    let s2 = RandomState::new().build_hasher().finish();
+    let _ = EPHEMERAL_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{s1:016x}{s2:016x}")
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == std::process::id() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(pid_i32) = i32::try_from(pid)
+            && pid_i32 > 0
+        {
+            // SAFETY: POSIX `kill(pid, 0)` probes process existence without sending a signal.
+            let rc = unsafe { kill(pid_i32, 0) };
+            if rc == 0 {
+                return true;
+            }
+            let errno = std::io::Error::last_os_error().raw_os_error();
+            return errno == Some(1); // EPERM means process exists under another UID.
+        }
+    }
+    false
+}
+
+/// Removes stale `clustivo-kube-*.yaml` files older than `max_age` from the default private
+/// ephemeral kubeconfig directory, skipping symlinks and files owned by live PIDs.
+pub fn sweep_stale_ephemeral_kubeconfigs(max_age: Duration) -> usize {
+    sweep_stale_ephemeral_kubeconfigs_in_dir(&default_ephemeral_kubeconfig_dir(), max_age)
+}
+
+/// Directory-scoped helper backing [`sweep_stale_ephemeral_kubeconfigs`].
+pub(crate) fn sweep_stale_ephemeral_kubeconfigs_in_dir(dir: &Path, max_age: Duration) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let now = SystemTime::now();
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("clustivo-kube-") || !name.ends_with(".yaml") {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        if let Some(rest) = name.strip_prefix("clustivo-kube-")
+            && let Some((pid_str, _)) = rest.split_once('-')
+            && let Ok(pid) = pid_str.parse::<u32>()
+            && is_pid_alive(pid)
+        {
+            continue;
+        }
+        let too_old = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age >= max_age);
+        if too_old && fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 impl EphemeralKubeconfigGuard {
-    /// Writes `yaml` to a newly created private temporary kubeconfig file in the OS temp dir.
+    /// Writes `yaml` to a newly created private temporary kubeconfig file inside a private
+    /// `0700` runtime/app subdirectory with a CSPRNG filename suffix.
     pub fn from_yaml(yaml: &str) -> Result<Self, AppError> {
-        Self::new_in_dir(&std::env::temp_dir(), yaml)
+        Self::new_in_dir(&default_ephemeral_kubeconfig_dir(), yaml)
     }
 
     /// Writes a single-context scoped kubeconfig rendered from `spec` to a private temp file.
@@ -307,22 +545,11 @@ impl EphemeralKubeconfigGuard {
 
     /// Writes `yaml` to a newly created private temporary kubeconfig file inside `dir`.
     pub fn new_in_dir(dir: &Path, yaml: &str) -> Result<Self, AppError> {
-        fs::create_dir_all(dir).map_err(|err| {
-            AppError::new(
-                ErrorKind::Terminal,
-                format!(
-                    "failed to ensure temp kubeconfig dir `{}`: {err}",
-                    dir.display()
-                ),
-            )
-        })?;
+        ensure_private_kubeconfig_dir(dir)?;
 
         let pid = std::process::id();
-        let seq = EPHEMERAL_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let path = dir.join(format!("clustivo-kube-{pid}-{seq}-{nanos}.yaml"));
+        let rand = random_hex_128();
+        let path = dir.join(format!("clustivo-kube-{pid}-{rand}.yaml"));
 
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
@@ -465,6 +692,26 @@ pub fn render_single_context_kubeconfig_with_auth(
         out.push_str(&yaml_quote(ca_file));
         out.push('\n');
     }
+    if let Some(sni) = spec
+        .tls_server_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.push_str("      tls-server-name: ");
+        out.push_str(&yaml_quote(sni));
+        out.push('\n');
+    }
+    if let Some(proxy) = spec
+        .proxy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.push_str("      proxy-url: ");
+        out.push_str(&yaml_quote(proxy));
+        out.push('\n');
+    }
 
     out.push_str("contexts:\n  - name: ");
     out.push_str(&yaml_quote(&spec.context_name));
@@ -532,6 +779,22 @@ pub fn render_single_context_kubeconfig_with_auth(
     let username = auth.username.as_deref().filter(|u| !u.is_empty());
     let password = auth.password.as_deref().filter(|p| !p.is_empty());
 
+    let impersonate = auth
+        .impersonate
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let impersonate_uid = auth
+        .impersonate_uid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let auth_provider_name = auth
+        .auth_provider_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
     let has_any_auth = token.is_some()
         || token_file.is_some()
         || client_cert_data.is_some()
@@ -540,7 +803,12 @@ pub fn render_single_context_kubeconfig_with_auth(
         || client_key_file.is_some()
         || username.is_some()
         || password.is_some()
-        || auth.exec.is_some();
+        || auth.exec.is_some()
+        || impersonate.is_some()
+        || impersonate_uid.is_some()
+        || !auth.impersonate_groups.is_empty()
+        || !auth.impersonate_user_extra.is_empty()
+        || auth_provider_name.is_some();
 
     out.push_str("users:\n  - name: ");
     out.push_str(&yaml_quote(&user_name));
@@ -631,6 +899,71 @@ pub fn render_single_context_kubeconfig_with_auth(
                 out.push_str("        provideClusterInfo: ");
                 out.push_str(if provide_info { "true\n" } else { "false\n" });
             }
+            if !exec.drop_env.is_empty() {
+                out.push_str("        dropEnv:\n");
+                for name in &exec.drop_env {
+                    out.push_str("          - ");
+                    out.push_str(&yaml_quote(name));
+                    out.push('\n');
+                }
+            }
+            if let Some(hint) = exec
+                .install_hint
+                .as_deref()
+                .map(str::trim)
+                .filter(|h| !h.is_empty())
+            {
+                out.push_str("        installHint: ");
+                out.push_str(&yaml_quote(hint));
+                out.push('\n');
+            }
+        }
+        if let Some(imp) = impersonate {
+            out.push_str("      as: ");
+            out.push_str(&yaml_quote(imp));
+            out.push('\n');
+        }
+        if let Some(imp_uid) = impersonate_uid {
+            out.push_str("      as-uid: ");
+            out.push_str(&yaml_quote(imp_uid));
+            out.push('\n');
+        }
+        if !auth.impersonate_groups.is_empty() {
+            out.push_str("      as-groups:\n");
+            for grp in &auth.impersonate_groups {
+                out.push_str("        - ");
+                out.push_str(&yaml_quote(grp));
+                out.push('\n');
+            }
+        }
+        if !auth.impersonate_user_extra.is_empty() {
+            out.push_str("      as-user-extra:\n");
+            for (k, vals) in &auth.impersonate_user_extra {
+                out.push_str("        ");
+                out.push_str(&yaml_quote(k));
+                out.push_str(":\n");
+                for v in vals {
+                    out.push_str("          - ");
+                    out.push_str(&yaml_quote(v));
+                    out.push('\n');
+                }
+            }
+        }
+        if let Some(provider_name) = auth_provider_name {
+            out.push_str("      auth-provider:\n");
+            out.push_str("        name: ");
+            out.push_str(&yaml_quote(provider_name));
+            out.push('\n');
+            if !auth.auth_provider_config.is_empty() {
+                out.push_str("        config:\n");
+                for (k, v) in &auth.auth_provider_config {
+                    out.push_str("          ");
+                    out.push_str(&yaml_quote(k));
+                    out.push_str(": ");
+                    out.push_str(&yaml_quote(v));
+                    out.push('\n');
+                }
+            }
         }
     }
 
@@ -638,6 +971,7 @@ pub fn render_single_context_kubeconfig_with_auth(
 }
 
 fn yaml_quote(s: &str) -> String {
+    use std::fmt::Write as _;
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for ch in s.chars() {
@@ -647,6 +981,10 @@ fn yaml_quote(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            '\x00'..='\x1f' | '\x7f' | '\u{0085}' | '\u{2028}' | '\u{2029}' => {
+                let code = ch as u32;
+                if write!(&mut out, "\\u{code:04x}").is_ok() {}
+            }
             c => out.push(c),
         }
     }
@@ -718,6 +1056,21 @@ fn looks_sensitive_env_key(key: &str) -> bool {
         || upper.contains("PASSWORD")
         || upper.contains("API_KEY")
         || upper.contains("CREDENTIAL")
+        || upper.contains("PROXY")
+}
+
+fn insert_env_case_aware(map: &mut BTreeMap<String, String>, key: String, value: String) {
+    #[cfg(windows)]
+    {
+        if let Some(existing_key) = map
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case(&key) && *k != &key)
+            .cloned()
+        {
+            map.remove(&existing_key);
+        }
+    }
+    map.insert(key, value);
 }
 
 /// Computes the environment map injected into a local PTY child process without mutating global env.
@@ -727,32 +1080,40 @@ pub fn merge_env_for_pty(
     base_path: Option<&str>,
 ) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
-    env.insert("TERM".to_owned(), "xterm-256color".to_owned());
-    env.insert("COLORTERM".to_owned(), "truecolor".to_owned());
+    insert_env_case_aware(&mut env, "TERM".to_owned(), "xterm-256color".to_owned());
+    insert_env_case_aware(&mut env, "COLORTERM".to_owned(), "truecolor".to_owned());
 
     let path_seed = config.login_path.as_deref().or(base_path);
     if let Some(hydrated) = hydrate_login_path(path_seed) {
-        env.insert("PATH".to_owned(), hydrated);
+        insert_env_case_aware(&mut env, "PATH".to_owned(), hydrated);
     }
 
     if let Some(guard) = &config.ephemeral_kubeconfig {
-        env.insert("KUBECONFIG".to_owned(), guard.path().display().to_string());
+        insert_env_case_aware(
+            &mut env,
+            "KUBECONFIG".to_owned(),
+            guard.path().display().to_string(),
+        );
     } else if let Some(kubeconfig) = &config.kubeconfig_path {
-        env.insert("KUBECONFIG".to_owned(), kubeconfig.display().to_string());
+        insert_env_case_aware(
+            &mut env,
+            "KUBECONFIG".to_owned(),
+            kubeconfig.display().to_string(),
+        );
     }
 
     if let Some(ctx) = &config.context_name {
-        env.insert("CLUSTIVO_CONTEXT".to_owned(), ctx.clone());
+        insert_env_case_aware(&mut env, "CLUSTIVO_CONTEXT".to_owned(), ctx.clone());
     }
     if let Some(ns) = &config.namespace {
-        env.insert("CLUSTIVO_NAMESPACE".to_owned(), ns.clone());
+        insert_env_case_aware(&mut env, "CLUSTIVO_NAMESPACE".to_owned(), ns.clone());
     }
 
     for (k, v) in &config.env {
-        env.insert(k.clone(), v.clone());
+        insert_env_case_aware(&mut env, k.clone(), v.clone());
     }
     for (k, v) in &config.secret_env {
-        env.insert(k.clone(), v.clone());
+        insert_env_case_aware(&mut env, k.clone(), v.clone());
     }
 
     env
@@ -808,12 +1169,12 @@ pub fn default_shell() -> String {
 /// Input writes go through a bounded channel + dedicated OS writer thread so `write_bytes`
 /// never blocks Tokio async workers or deadlocks `close()` (`CONC-01`).
 pub struct LocalPtyTransport {
-    writer_tx: Arc<Mutex<Option<std_mpsc::SyncSender<Vec<u8>>>>>,
+    writer_tx: Arc<Mutex<Option<std_mpsc::SyncSender<PtyWriteChunk>>>>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     child: Arc<Mutex<Option<Box<dyn Child + Send + Sync>>>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     child_pid: Option<u32>,
-    kill_requested: AtomicBool,
+    close_lock: Mutex<bool>,
     closed: Arc<AtomicBool>,
     output_signal: Option<Arc<TerminalOutputSignal>>,
     /// Optional legacy temp kubeconfig path deleted automatically on close/drop.
@@ -884,6 +1245,12 @@ impl LocalPtyTransport {
 
         let current_path = std::env::var("PATH").ok();
         let env_map = merge_env_for_pty(config, current_path.as_deref());
+        if config.ephemeral_kubeconfig.is_none()
+            && config.kubeconfig_path.is_none()
+            && !env_map.keys().any(|k| k.eq_ignore_ascii_case("KUBECONFIG"))
+        {
+            cmd.env_remove("KUBECONFIG");
+        }
         for (k, v) in &env_map {
             cmd.env(k, v);
         }
@@ -933,7 +1300,8 @@ impl LocalPtyTransport {
             }
         };
 
-        let (writer_tx, writer_rx) = std_mpsc::sync_channel::<Vec<u8>>(PTY_WRITE_CHANNEL_CAPACITY);
+        let (writer_tx, writer_rx) =
+            std_mpsc::sync_channel::<PtyWriteChunk>(PTY_WRITE_CHANNEL_CAPACITY);
         let writer_tx_slot = Arc::new(Mutex::new(Some(writer_tx)));
         let closed = Arc::new(AtomicBool::new(false));
         let closed_writer = Arc::clone(&closed);
@@ -942,8 +1310,23 @@ impl LocalPtyTransport {
             .name("clustivo-pty-writer".to_owned())
             .spawn(move || {
                 while let Ok(chunk) = writer_rx.recv() {
-                    if let Err(err) = writer.write_all(&chunk) {
+                    if let Err(err) = writer.write_all(chunk.as_bytes()) {
                         tracing::debug!(error = %err, "PTY writer write_all ended");
+                        break;
+                    }
+                    let mut failed = false;
+                    let mut batched = 1usize;
+                    while batched < PTY_MAX_COALESCED_WRITES
+                        && let Ok(next) = writer_rx.try_recv()
+                    {
+                        if let Err(err) = writer.write_all(next.as_bytes()) {
+                            tracing::debug!(error = %err, "PTY writer write_all ended");
+                            failed = true;
+                            break;
+                        }
+                        batched += 1;
+                    }
+                    if failed {
                         break;
                     }
                     if let Err(err) = writer.flush() {
@@ -1041,7 +1424,7 @@ impl LocalPtyTransport {
             child: child_arc,
             killer: Mutex::new(killer),
             child_pid,
-            kill_requested: AtomicBool::new(false),
+            close_lock: Mutex::new(false),
             closed,
             output_signal,
             ephemeral_kubeconfig: None,
@@ -1096,15 +1479,17 @@ impl TerminalTransport for LocalPtyTransport {
                 .clone()
                 .ok_or_else(|| AppError::new(ErrorKind::Terminal, "PTY session is closed"))?
         };
-        sender.try_send(data.to_vec()).map_err(|err| match err {
-            std_mpsc::TrySendError::Full(_) => AppError::new(
-                ErrorKind::Terminal,
-                "PTY input queue is full (shell not reading stdin)",
-            ),
-            std_mpsc::TrySendError::Disconnected(_) => {
-                AppError::new(ErrorKind::Terminal, "PTY writer thread disconnected")
-            }
-        })
+        sender
+            .try_send(PtyWriteChunk::from_slice(data))
+            .map_err(|err| match err {
+                std_mpsc::TrySendError::Full(_) => AppError::new(
+                    ErrorKind::Terminal,
+                    "PTY input queue is full (shell not reading stdin)",
+                ),
+                std_mpsc::TrySendError::Disconnected(_) => {
+                    AppError::new(ErrorKind::Terminal, "PTY writer thread disconnected")
+                }
+            })
     }
 
     fn resize(&self, size: TerminalSize) -> Result<(), AppError> {
@@ -1133,11 +1518,16 @@ impl TerminalTransport for LocalPtyTransport {
             drop(tx_guard.take());
         }
 
-        // Guard kill/reap behind `kill_requested` (never mutated by the reader thread) so
-        // `close()` ALWAYS kills the child via `clone_killer()` even if the reader thread
-        // already exited and set `closed = true` or is currently blocked inside `c.wait()` (`CONC-01`).
-        let already_killed = self.kill_requested.swap(true, Ordering::AcqRel);
-        if !already_killed {
+        // Serialize kill/reap/ephemeral cleanup behind `close_lock` so concurrent `close()`
+        // callers wait for kill/reap to finish BEFORE `ephemeral_guard` is dropped/unlinked
+        // (`#62` #12), and so `close()` ALWAYS kills the child even if the reader thread already
+        // set `closed = true` (`CONC-01`).
+        let mut close_done = match self.close_lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if !*close_done {
+            *close_done = true;
             #[cfg(unix)]
             {
                 let pgid = self
@@ -1175,6 +1565,9 @@ impl TerminalTransport for LocalPtyTransport {
             {
                 // On Windows ConPTY, terminate the child BEFORE closing the pseudo-console
                 // master handle so `ClosePseudoConsole` never deadlocks on undrained pipes.
+                // Note: Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) requires
+                // `windows-sys` JobObjects features not linked in `clustivo-terminal`; keep
+                // explicit `killer.kill()` + bounded wait + master drop ordering here.
                 if let Ok(mut killer) = self.killer.lock()
                     && let Err(err) = killer.kill()
                 {
@@ -1188,16 +1581,16 @@ impl TerminalTransport for LocalPtyTransport {
                     drop(master_guard.take());
                 }
             }
-        }
 
-        if let Ok(mut guard) = self.ephemeral_guard.lock() {
-            drop(guard.take());
-        }
-        if let Some(path) = &self.ephemeral_kubeconfig
-            && let Err(err) = fs::remove_file(path)
-            && err.kind() != IoErrorKind::NotFound
-        {
-            tracing::debug!(error = %err, path = %path.display(), "ephemeral kubeconfig cleanup failed");
+            if let Ok(mut guard) = self.ephemeral_guard.lock() {
+                drop(guard.take());
+            }
+            if let Some(path) = &self.ephemeral_kubeconfig
+                && let Err(err) = fs::remove_file(path)
+                && err.kind() != IoErrorKind::NotFound
+            {
+                tracing::debug!(error = %err, path = %path.display(), "ephemeral kubeconfig cleanup failed");
+            }
         }
         Ok(())
     }
@@ -1240,7 +1633,7 @@ fn wait_pty_child_bounded(child: &mut (dyn Child + Send + Sync), timeout: Durati
 /// non-blocking `try_send` so a full stdin queue can never deadlock the reader thread.
 fn forward_pty_writes(
     session: &TerminalSession,
-    writer_tx: &Mutex<Option<std_mpsc::SyncSender<Vec<u8>>>>,
+    writer_tx: &Mutex<Option<std_mpsc::SyncSender<PtyWriteChunk>>>,
 ) {
     let replies = session.drain_pty_writes();
     if replies.is_empty() {
@@ -1251,7 +1644,7 @@ fn forward_pty_writes(
         return;
     };
     for reply in replies {
-        match tx.try_send(reply) {
+        match tx.try_send(PtyWriteChunk::from_vec(reply)) {
             Ok(()) => {}
             Err(std_mpsc::TrySendError::Full(_)) => {
                 tracing::trace!("PTY input queue full; dropping emulator reply");
@@ -1334,13 +1727,13 @@ mod tests {
     #[test]
     fn forward_pty_writes_replies_to_dsr_and_never_deadlocks_when_stdin_is_full() {
         let session = TerminalSession::new(TerminalSize { cols: 80, rows: 24 });
-        let (tx, rx) = std_mpsc::sync_channel::<Vec<u8>>(1);
+        let (tx, rx) = std_mpsc::sync_channel::<PtyWriteChunk>(1);
         let slot = Mutex::new(Some(tx));
 
         // 1. ConPTY startup DSR (`ESC[6n`) produces `ESC[1;1R` immediately on the writer channel.
         session.process_bytes(b"\x1b[6n");
         forward_pty_writes(&session, &slot);
-        assert_eq!(rx.try_recv().expect("DSR reply"), b"\x1b[1;1R");
+        assert_eq!(rx.try_recv().expect("DSR reply").as_bytes(), b"\x1b[1;1R");
 
         // 2. When the bounded stdin channel is full, forwarding must drop non-blockingly without
         //    deadlocking the reader thread.
@@ -1348,11 +1741,14 @@ mod tests {
             .expect("lock")
             .as_ref()
             .expect("sender")
-            .try_send(b"fill-slot".to_vec())
+            .try_send(PtyWriteChunk::from_slice(b"fill-slot"))
             .expect("fill channel");
         session.process_bytes(b"hi\x1b[6n");
         forward_pty_writes(&session, &slot);
-        assert_eq!(rx.try_recv().expect("pre-filled item"), b"fill-slot");
+        assert_eq!(
+            rx.try_recv().expect("pre-filled item").as_bytes(),
+            b"fill-slot"
+        );
         assert!(
             rx.try_recv().is_err(),
             "reply should be dropped non-blockingly when channel is full"
@@ -1362,5 +1758,93 @@ mod tests {
         drop(slot.lock().expect("lock").take());
         session.process_bytes(b"\x1b[6n");
         forward_pty_writes(&session, &slot);
+    }
+
+    #[test]
+    fn yaml_quote_escapes_control_and_unicode_line_separators() {
+        let quoted = yaml_quote("a\x00b\x1bc\x7fd\u{0085}e\u{2028}f\u{2029}g\n\r\t\"\\");
+        assert_eq!(
+            quoted,
+            "\"a\\u0000b\\u001bc\\u007fd\\u0085e\\u2028f\\u2029g\\n\\r\\t\\\"\\\\\""
+        );
+    }
+
+    #[test]
+    fn renders_impersonation_proxy_sni_auth_provider_and_exec_extras_with_redaction() {
+        let spec = EphemeralKubeconfigSpec {
+            context_name: "prod".to_owned(),
+            server: "https://k8s.example.com".to_owned(),
+            tls_server_name: Some("api.internal".to_owned()),
+            proxy_url: Some("https://user:secretpass@proxy.internal:8443".to_owned()),
+            ..EphemeralKubeconfigSpec::default()
+        };
+        let mut extra = BTreeMap::new();
+        extra.insert("scopes".to_owned(), vec!["read".to_owned()]);
+        let mut ap_cfg = BTreeMap::new();
+        ap_cfg.insert("access-token".to_owned(), "super-secret-oidc".to_owned());
+        let mut exec = EphemeralKubeconfigExec::new("client.authentication.k8s.io/v1beta1", "aws");
+        exec.drop_env = vec!["AWS_SECRET_KEY".to_owned()];
+        exec.install_hint = Some("brew install awscli".to_owned());
+
+        let auth = EphemeralKubeconfigAuth {
+            impersonate: Some("alice".to_owned()),
+            impersonate_uid: Some("uid-42".to_owned()),
+            impersonate_groups: vec!["sre".to_owned()],
+            impersonate_user_extra: extra,
+            auth_provider_name: Some("oidc".to_owned()),
+            auth_provider_config: ap_cfg,
+            exec: Some(exec),
+            ..EphemeralKubeconfigAuth::default()
+        };
+
+        let yaml = render_single_context_kubeconfig_with_auth(&spec, &auth).expect("render");
+        assert!(yaml.contains("tls-server-name: \"api.internal\""));
+        assert!(yaml.contains("proxy-url: \"https://user:secretpass@proxy.internal:8443\""));
+        assert!(yaml.contains("as: \"alice\""));
+        assert!(yaml.contains("as-uid: \"uid-42\""));
+        assert!(yaml.contains("as-groups:\n        - \"sre\""));
+        assert!(yaml.contains("as-user-extra:\n        \"scopes\":\n          - \"read\""));
+        assert!(yaml.contains("auth-provider:\n        name: \"oidc\""));
+        assert!(yaml.contains("dropEnv:\n          - \"AWS_SECRET_KEY\""));
+        assert!(yaml.contains("installHint: \"brew install awscli\""));
+
+        let spec_dbg = format!("{spec:?}");
+        assert!(!spec_dbg.contains("secretpass"));
+        let auth_dbg = format!("{auth:?}");
+        assert!(!auth_dbg.contains("super-secret-oidc"));
+        assert!(looks_sensitive_env_key("HTTPS_PROXY"));
+        assert!(looks_sensitive_env_key("http_proxy"));
+    }
+
+    #[test]
+    fn sweep_stale_ephemeral_kubeconfigs_skips_live_pid_and_symlinks() {
+        let dir = std::env::temp_dir().join(format!(
+            "clustivo-sweep-test-{}-{}",
+            std::process::id(),
+            random_hex_128()
+        ));
+        ensure_private_kubeconfig_dir(&dir).expect("create dir");
+        let live_file = dir.join(format!("clustivo-kube-{}-live.yaml", std::process::id()));
+        let dead_file = dir.join("clustivo-kube-999999999-dead.yaml");
+        let other_file = dir.join("keep-me.yaml");
+        fs::write(&live_file, "live").expect("write live");
+        fs::write(&dead_file, "dead").expect("write dead");
+        fs::write(&other_file, "other").expect("write other");
+
+        #[cfg(unix)]
+        {
+            let link_path = dir.join("clustivo-kube-999999998-link.yaml");
+            std::os::unix::fs::symlink(&other_file, &link_path).expect("create symlink");
+        }
+
+        // With max_age = ZERO, dead-PID file is deleted; live-PID, symlink, and unrelated stay.
+        let removed = sweep_stale_ephemeral_kubeconfigs_in_dir(&dir, Duration::ZERO);
+        assert_eq!(removed, 1);
+        assert!(live_file.exists());
+        assert!(!dead_file.exists());
+        assert!(other_file.exists());
+
+        // Fresh cleanup.
+        drop(fs::remove_dir_all(&dir));
     }
 }

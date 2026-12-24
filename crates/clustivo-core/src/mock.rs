@@ -267,19 +267,14 @@ impl MockTerminalState {
             grid.push(vec![VtCell::default(); cols]);
         }
 
-        VtGridSnapshot {
-            size: self.size,
-            cursor: VtCursor {
-                col: cursor_col,
-                row: cursor_row,
-                visible: true,
-            },
-            title: self.title.clone(),
-            alt_screen: false,
-            bracketed_paste: false,
-            app_cursor: false,
-            rows: grid,
-        }
+        let mut snap = VtGridSnapshot::from_rows(self.size, grid);
+        snap.cursor = VtCursor {
+            col: cursor_col,
+            row: cursor_row,
+            visible: true,
+        };
+        snap.title = self.title.clone();
+        snap
     }
 }
 
@@ -789,7 +784,7 @@ impl MockCoreBackend {
         let rec = self.find_resource(key).ok_or_else(|| {
             AppError::not_found(format!("resource `{}` not found", key.display_qualified()))
         })?;
-        let mut json_val = rec.summary_json.clone().unwrap_or_else(|| {
+        let mut json_val = rec.summary_json.as_deref().cloned().unwrap_or_else(|| {
             json!({
                 "apiVersion": rec.key.kind.api_version(),
                 "kind": rec.key.kind.kind,
@@ -931,14 +926,7 @@ impl MockCoreBackend {
             let (raw, severity, is_json) = templates[(seq_start as usize + i) % templates.len()];
             let plain = strip_simple_ansi(raw);
             let spans = if raw.contains("\u{001b}[33m") {
-                vec![LogSpan {
-                    start: 0,
-                    end: 4,
-                    fg_rgb: Some([245, 165, 36]),
-                    bg_rgb: None,
-                    bold: true,
-                    dim: false,
-                }]
+                vec![LogSpan::new(0, 4, Some([245, 165, 36]), None, true, false)]
             } else {
                 Vec::new()
             };
@@ -947,10 +935,10 @@ impl MockCoreBackend {
                 timestamp_rfc3339: spec
                     .timestamps
                     .then(|| format!("2026-12-20T00:{:02}:{:02}Z", (i / 60) % 60, i % 60)),
-                pod_name: pod_name.clone(),
-                container_name: container_name.clone(),
+                pod_name: std::sync::Arc::from(pod_name.as_str()),
+                container_name: std::sync::Arc::from(container_name.as_str()),
                 pod_color_index: u8::try_from(i % active_pods.len() % 12).unwrap_or(0),
-                raw_text: raw.to_owned(),
+                raw_text: (raw != plain).then(|| raw.into()),
                 plain_text: plain,
                 severity,
                 is_json,
@@ -1799,9 +1787,9 @@ impl MockCoreBackend {
                 drop(
                     events
                         .send(CoreEvent::ResourceFullLoaded {
-                            key,
+                            key: Box::new(key),
                             yaml,
-                            triage,
+                            triage: triage.map(Box::new),
                             used_by,
                             raw_json,
                         })
@@ -1811,8 +1799,8 @@ impl MockCoreBackend {
                     drop(
                         events
                             .send(CoreEvent::GitOpsProvenanceReady {
-                                key: prov_key,
-                                chain,
+                                key: Box::new(prov_key),
+                                chain: Box::new(chain),
                             })
                             .await,
                     );
@@ -1970,7 +1958,7 @@ impl MockCoreBackend {
                     if let Some(spec) = rec
                         .summary_json
                         .as_mut()
-                        .and_then(|j| j.get_mut("spec"))
+                        .and_then(|j| std::sync::Arc::make_mut(j).get_mut("spec"))
                         .and_then(Value::as_object_mut)
                     {
                         spec.insert("replicas".to_owned(), json!(r_u32));
@@ -2223,7 +2211,7 @@ impl MockCoreBackend {
                 drop(
                     events
                         .send(CoreEvent::SecretRevealed {
-                            key,
+                            key: Box::new(key),
                             decoded_keys,
                             raw_base64,
                             binary_keys,
@@ -2233,6 +2221,7 @@ impl MockCoreBackend {
                 Ok(())
             }
             CoreCommand::StartLogStream(spec) => {
+                let spec = *spec;
                 let pods =
                     self.resolve_target_pods(&spec.cluster_id, &spec.namespace, &spec.target);
                 let total = pods.len();
@@ -2422,7 +2411,7 @@ impl MockCoreBackend {
                 };
                 drop(
                     events
-                        .send(CoreEvent::PortForwardUpdated(status.clone()))
+                        .send(CoreEvent::PortForwardUpdated(Box::new(status.clone())))
                         .await,
                 );
                 status.state = PortForwardState::Active;
@@ -2430,7 +2419,11 @@ impl MockCoreBackend {
                 if let Ok(mut guard) = self.port_forwards.write() {
                     guard.insert(spec.id.clone(), status.clone());
                 }
-                drop(events.send(CoreEvent::PortForwardUpdated(status)).await);
+                drop(
+                    events
+                        .send(CoreEvent::PortForwardUpdated(Box::new(status)))
+                        .await,
+                );
                 Ok(())
             }
             CoreCommand::StopPortForward { id } => {
@@ -2444,7 +2437,11 @@ impl MockCoreBackend {
                     None
                 };
                 if let Some(status) = stopped {
-                    drop(events.send(CoreEvent::PortForwardUpdated(status)).await);
+                    drop(
+                        events
+                            .send(CoreEvent::PortForwardUpdated(Box::new(status)))
+                            .await,
+                    );
                 }
                 Ok(())
             }
@@ -2569,7 +2566,11 @@ impl MockCoreBackend {
                     };
                     Self::compute_helm_diff(&from, &to)
                 };
-                drop(events.send(CoreEvent::HelmRevisionDiffReady(diff)).await);
+                drop(
+                    events
+                        .send(CoreEvent::HelmRevisionDiffReady(Box::new(diff)))
+                        .await,
+                );
                 Ok(())
             }
             CoreCommand::RunSanitizer { cluster_id } => {
@@ -2731,7 +2732,7 @@ impl MockCoreBackend {
                 );
                 for node_name in node_names {
                     let stats = self.build_mock_kubelet_node_stats(cluster_id.clone(), node_name);
-                    drop(events.try_send(CoreEvent::KubeletNodeStatsReady(stats)));
+                    drop(events.try_send(CoreEvent::KubeletNodeStatsReady(Box::new(stats))));
                 }
                 Ok(())
             }
@@ -2763,6 +2764,7 @@ impl MockCoreBackend {
                 Ok(())
             }
             CoreCommand::SaveConfig(next) => {
+                let next = *next;
                 if let Ok(mut guard) = self.config.write() {
                     *guard = next;
                 }
@@ -3159,7 +3161,7 @@ impl MockCoreBackend {
             CoreCommand::ConfigureExternalPrometheus {
                 cluster_id, config, ..
             } => {
-                self.mock_configure_external_prometheus(cluster_id, config, &events)
+                self.mock_configure_external_prometheus(cluster_id, *config, &events)
                     .await
             }
             CoreCommand::RunUpgradeReadinessScan {
@@ -3665,7 +3667,11 @@ impl MockCoreBackend {
                     entry.schema_version = Some(LATEST_SCHEMA_VERSION);
                 }
                 let saved = self.store.insert_or_collapse_app_error_log(&entry)?;
-                drop(events.send(CoreEvent::AppErrorLogRecorded(saved)).await);
+                drop(
+                    events
+                        .send(CoreEvent::AppErrorLogRecorded(Box::new(saved)))
+                        .await,
+                );
                 Ok(())
             }
             CoreCommand::ClearAppErrorLogs {
@@ -3913,7 +3919,7 @@ impl MockCoreBackend {
                 passphrase,
                 backend_secret,
             } => {
-                self.mock_configure_team_sync(config, passphrase, backend_secret, &events)
+                self.mock_configure_team_sync(*config, passphrase, backend_secret, &events)
                     .await
             }
             CoreCommand::ListTeamSyncSpaces => self.mock_list_team_sync_spaces(&events).await,
@@ -3938,7 +3944,7 @@ impl MockCoreBackend {
                 self.mock_resolve_team_sync_conflict(space_id, resolution, &events)
                     .await
             }
-            CoreCommand::StartWebServer(cfg) => self.mock_start_web_server(cfg, &events).await,
+            CoreCommand::StartWebServer(cfg) => self.mock_start_web_server(*cfg, &events).await,
             CoreCommand::StopWebServer => self.mock_stop_web_server(&events).await,
             CoreCommand::GetWebServerStatus => self.mock_get_web_server_status(&events).await,
             CoreCommand::FetchHubbleL7Flows(filter) => {
@@ -3957,7 +3963,7 @@ impl MockCoreBackend {
                 self.mock_build_optimization_plan(cluster_id, namespace, &events)
                     .await
             }
-            CoreCommand::CreateGitOpsPr(req) => self.mock_create_gitops_pr(req, &events).await,
+            CoreCommand::CreateGitOpsPr(req) => self.mock_create_gitops_pr(*req, &events).await,
             CoreCommand::ProbeLocalClusterProviders => {
                 self.mock_probe_local_cluster_providers(&events).await
             }
@@ -3976,7 +3982,7 @@ impl MockCoreBackend {
                 self.mock_probe_traffic_intercept_tools(&events).await
             }
             CoreCommand::PreviewTrafficIntercept(spec) => {
-                self.mock_preview_traffic_intercept(spec, &events).await
+                self.mock_preview_traffic_intercept(*spec, &events).await
             }
             ref cmd_ref @ CoreCommand::LaunchTrafficIntercept {
                 ref session_id,

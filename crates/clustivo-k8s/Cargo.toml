@@ -22,6 +22,8 @@ clustivo-types = { workspace = true }
 dashmap = { workspace = true }
 futures-util = { workspace = true }
 http = { workspace = true }
+http-body = { workspace = true }
+http-body-util = { workspace = true }
 k8s-metrics = { workspace = true }
 k8s-openapi = { workspace = true }
 kube = { workspace = true }

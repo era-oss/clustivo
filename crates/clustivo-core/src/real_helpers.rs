@@ -136,11 +136,7 @@ pub(crate) fn apply_watch_batch_to_indexed_snapshot(
     batch: &WatchBatch,
 ) {
     let key = batch.kind.canonical_key();
-    let list = entry
-        .snapshot
-        .resources_by_kind
-        .entry(key.clone())
-        .or_default();
+    let list = entry.snapshot.kind_records_mut(key.clone());
     let idx_map = entry.uid_index.entry(key).or_default();
 
     // Defensive resync if external callers mutated `snapshot.resources_by_kind` directly.
@@ -192,7 +188,7 @@ pub(crate) fn apply_watch_batch_to_indexed_snapshot(
 /// using UID-indexed lookups (`CONC-14`).
 pub fn apply_watch_batch_to_snapshot(snapshot: &mut ClusterSnapshot, batch: &WatchBatch) {
     let key = batch.kind.canonical_key();
-    let list = snapshot.resources_by_kind.entry(key).or_default();
+    let list = snapshot.kind_records_mut(key);
     if batch.is_reset {
         list.clear();
         let mut idx_map: HashMap<ResourceUid, usize> = HashMap::with_capacity(batch.upserts.len());
@@ -307,7 +303,7 @@ pub async fn load_helm_releases_for_cluster(
             }
         };
 
-        for rec in records {
+        for rec in records.iter() {
             if parse_helm_storage_name(&rec.key.name).is_none() {
                 continue;
             }
@@ -392,7 +388,7 @@ pub fn compute_used_by_refs(snapshot: &ClusterSnapshot, key: &ObjectKey) -> Vec<
         .resources_by_kind
         .get(&ResourceKindRef::pod().canonical_key())
     {
-        for pod in pods {
+        for pod in pods.iter() {
             if pod.key.namespace != key.namespace {
                 continue;
             }
@@ -438,7 +434,7 @@ pub fn compute_used_by_refs(snapshot: &ClusterSnapshot, key: &ObjectKey) -> Vec<
             if !kind_key.ends_with("/Ingress") {
                 continue;
             }
-            for ing in records {
+            for ing in records.iter() {
                 if ing.key.namespace != key.namespace {
                     continue;
                 }
@@ -467,7 +463,7 @@ pub fn compute_used_by_refs(snapshot: &ClusterSnapshot, key: &ObjectKey) -> Vec<
             if !is_rb && !is_crb {
                 continue;
             }
-            for binding in records {
+            for binding in records.iter() {
                 let Some(subjects) = binding
                     .summary_json
                     .as_ref()
@@ -646,7 +642,7 @@ pub(crate) fn refresh_service_ready_ratios(snapshot: &mut ClusterSnapshot, batch
         if !kind_key.ends_with("/EndpointSlice") {
             continue;
         }
-        for rec in records {
+        for rec in records.iter() {
             let svc_name = rec
                 .labels
                 .get("kubernetes.io/service-name")
@@ -693,7 +689,7 @@ pub(crate) fn refresh_service_ready_ratios(snapshot: &mut ClusterSnapshot, batch
         if !kind_key.ends_with("/Endpoints") {
             continue;
         }
-        for rec in records {
+        for rec in records.iter() {
             let mut ready: u32 = 0;
             let mut total: u32 = 0;
             if let Some(subsets) = rec
@@ -730,7 +726,7 @@ pub(crate) fn refresh_service_ready_ratios(snapshot: &mut ClusterSnapshot, batch
         if !kind_key.ends_with("/Service") {
             continue;
         }
-        for svc in records.iter_mut() {
+        for svc in Arc::make_mut(records).iter_mut() {
             let lookup = (svc.key.namespace.clone(), svc.key.name.clone());
             if let Some(&ratio) = from_slices.get(&lookup) {
                 svc.ready_ratio = Some(ratio);
@@ -793,7 +789,7 @@ pub(crate) fn hydrate_metrics_onto_snapshot(
 
     for (kind_key, records) in &mut snapshot.resources_by_kind {
         if kind_key.ends_with("/Node") {
-            for node in records.iter_mut() {
+            for node in Arc::make_mut(records).iter_mut() {
                 if let Some(&cpu) = node_cpu.get(&node.key.name) {
                     node.cpu_usage_m = Some(cpu);
                 }
@@ -802,7 +798,7 @@ pub(crate) fn hydrate_metrics_onto_snapshot(
                 }
             }
         } else if kind_key.ends_with("/Pod") {
-            for pod in records.iter_mut() {
+            for pod in Arc::make_mut(records).iter_mut() {
                 let ns = pod.key.namespace.as_deref().unwrap_or("default");
                 let key = (ns.to_owned(), pod.key.name.clone());
                 if let Some(&cpu) = pod_cpu.get(&key) {
@@ -816,41 +812,80 @@ pub(crate) fn hydrate_metrics_onto_snapshot(
     }
 }
 
+/// Extracted kubeconfig credentials and cluster-level transport options (`tls-server-name`,
+/// `proxy-url`) resolved across one or more merged kubeconfig files (`#62` #4, #10).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ExtractedKubeconfigAuth {
+    pub(crate) ca_data_b64: Option<String>,
+    pub(crate) insecure_skip_tls_verify: bool,
+    pub(crate) tls_server_name: Option<String>,
+    pub(crate) proxy_url: Option<String>,
+    pub(crate) auth: EphemeralKubeconfigAuth,
+}
+
 /// Extracts full authentication credentials (`token`, `tokenFile`, client cert/key data & files,
-/// CA data/file, `insecure-skip-tls-verify`, basic auth, and `exec` plugin block) for
-/// `context_name` from a kubeconfig file on disk (`T3-05`, `F-08.3`).
+/// CA data/file, `insecure-skip-tls-verify`, `tls-server-name`, `proxy-url`, basic auth,
+/// impersonation, `auth-provider`, and `exec` plugin block) for `context_name` from a single
+/// kubeconfig file on disk (`T3-05`, `F-08.3`).
 #[must_use]
+#[allow(dead_code)]
 pub(crate) fn extract_ephemeral_kubeconfig_auth(
     kubeconfig_path: &Path,
     context_name: &str,
 ) -> (Option<String>, bool, EphemeralKubeconfigAuth) {
-    let Ok(raw) = std::fs::read_to_string(kubeconfig_path) else {
-        return (None, false, EphemeralKubeconfigAuth::default());
-    };
-    let Ok(docs) = parse_yaml_documents(&raw) else {
-        return (None, false, EphemeralKubeconfigAuth::default());
-    };
-    let Some(doc) = docs.first() else {
-        return (None, false, EphemeralKubeconfigAuth::default());
-    };
-    let base_dir = kubeconfig_path.parent().unwrap_or_else(|| Path::new("."));
-    let resolve_path = |raw_path: &str| -> String {
+    let extracted = extract_ephemeral_kubeconfig_details_from_paths(
+        &[kubeconfig_path.to_path_buf()],
+        context_name,
+    );
+    (
+        extracted.ca_data_b64,
+        extracted.insecure_skip_tls_verify,
+        extracted.auth,
+    )
+}
+
+/// Resolves kubeconfig auth credentials and cluster transport settings across merged
+/// `KUBECONFIG=file1:file2` paths, resolving relative cert/key/CA/token paths against the
+/// **defining** file's parent directory (first file defining each named entry wins per kubeconfig
+/// merge rules).
+#[must_use]
+pub(crate) fn extract_ephemeral_kubeconfig_details_from_paths(
+    kubeconfig_paths: &[PathBuf],
+    context_name: &str,
+) -> ExtractedKubeconfigAuth {
+    let mut parsed_docs: Vec<(PathBuf, Value)> = Vec::new();
+    for path in kubeconfig_paths {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let Ok(docs) = parse_yaml_documents(&raw) else {
+            continue;
+        };
+        if let Some(doc) = docs.into_iter().next() {
+            parsed_docs.push((path.clone(), doc));
+        }
+    }
+
+    let resolve_relative = |defining_path: &Path, raw_path: &str| -> String {
         let p = Path::new(raw_path);
         if p.is_absolute() {
             raw_path.to_owned()
         } else {
+            let base_dir = defining_path.parent().unwrap_or_else(|| Path::new("."));
             base_dir.join(p).to_string_lossy().into_owned()
         }
     };
 
-    let ctx_entry = doc
-        .get("contexts")
-        .and_then(Value::as_array)
-        .and_then(|arr| {
-            arr.iter()
-                .find(|c| c.get("name").and_then(Value::as_str) == Some(context_name))
-        })
-        .and_then(|c| c.get("context"));
+    // First file defining `context_name` wins.
+    let ctx_entry = parsed_docs.iter().find_map(|(_, doc)| {
+        doc.get("contexts")
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|c| c.get("name").and_then(Value::as_str) == Some(context_name))
+            })
+            .and_then(|c| c.get("context"))
+    });
     let cluster_name = ctx_entry
         .and_then(|c| c.get("cluster"))
         .and_then(Value::as_str);
@@ -858,92 +893,163 @@ pub(crate) fn extract_ephemeral_kubeconfig_auth(
         .and_then(|c| c.get("user"))
         .and_then(Value::as_str);
 
-    let cluster_obj = cluster_name.and_then(|cname| {
-        doc.get("clusters")
-            .and_then(Value::as_array)
-            .and_then(|arr| {
-                arr.iter()
-                    .find(|c| c.get("name").and_then(Value::as_str) == Some(cname))
-            })
-            .and_then(|c| c.get("cluster"))
+    // First file defining `cluster_name` / `user_name` wins; track its defining path!
+    let cluster_found = cluster_name.and_then(|cname| {
+        parsed_docs.iter().find_map(|(path, doc)| {
+            doc.get("clusters")
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    arr.iter()
+                        .find(|c| c.get("name").and_then(Value::as_str) == Some(cname))
+                })
+                .and_then(|c| c.get("cluster"))
+                .map(|obj| (path.as_path(), obj))
+        })
     });
-    let user_obj = user_name.and_then(|uname| {
-        doc.get("users")
-            .and_then(Value::as_array)
-            .and_then(|arr| {
-                arr.iter()
-                    .find(|u| u.get("name").and_then(Value::as_str) == Some(uname))
-            })
-            .and_then(|u| u.get("user"))
+    let user_found = user_name.and_then(|uname| {
+        parsed_docs.iter().find_map(|(path, doc)| {
+            doc.get("users")
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    arr.iter()
+                        .find(|u| u.get("name").and_then(Value::as_str) == Some(uname))
+                })
+                .and_then(|u| u.get("user"))
+                .map(|obj| (path.as_path(), obj))
+        })
     });
 
-    let ca_data_b64 = cluster_obj
-        .and_then(|c| c.get("certificate-authority-data"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let insecure_skip_tls_verify = cluster_obj
-        .and_then(|c| c.get("insecure-skip-tls-verify"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
-    let mut auth = EphemeralKubeconfigAuth::default();
-    if let Some(ca_file) = cluster_obj
-        .and_then(|c| c.get("certificate-authority"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        auth.certificate_authority = Some(resolve_path(ca_file));
+    let mut out = ExtractedKubeconfigAuth::default();
+    if let Some((cluster_path, cluster_obj)) = cluster_found {
+        out.ca_data_b64 = cluster_obj
+            .get("certificate-authority-data")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        out.insecure_skip_tls_verify = cluster_obj
+            .get("insecure-skip-tls-verify")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        out.tls_server_name = cluster_obj
+            .get("tls-server-name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        out.proxy_url = cluster_obj
+            .get("proxy-url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let Some(ca_file) = cluster_obj
+            .get("certificate-authority")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.auth.certificate_authority = Some(resolve_relative(cluster_path, ca_file));
+        }
     }
 
-    if let Some(user) = user_obj {
-        auth.client_certificate_data = user
+    if let Some((user_path, user)) = user_found {
+        out.auth.client_certificate_data = user
             .get("client-certificate-data")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        auth.client_key_data = user
+        out.auth.client_key_data = user
             .get("client-key-data")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        auth.client_certificate = user
+        out.auth.client_certificate = user
             .get("client-certificate")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(resolve_path);
-        auth.client_key = user
+            .map(|p| resolve_relative(user_path, p));
+        out.auth.client_key = user
             .get("client-key")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(resolve_path);
-        auth.token = user
+            .map(|p| resolve_relative(user_path, p));
+        out.auth.token = user
             .get("token")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        auth.token_file = user
+        out.auth.token_file = user
             .get("tokenFile")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(resolve_path);
-        auth.username = user
+            .map(|p| resolve_relative(user_path, p));
+        out.auth.username = user
             .get("username")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        auth.password = user
+        out.auth.password = user
             .get("password")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+
+        // Impersonation fields (`as`, `as-uid`, `as-groups`, `as-user-extra`).
+        out.auth.impersonate = user
+            .get("as")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        out.auth.impersonate_uid = user
+            .get("as-uid")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let Some(groups) = user.get("as-groups").and_then(Value::as_array) {
+            out.auth.impersonate_groups = groups
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+        }
+        if let Some(extra) = user.get("as-user-extra").and_then(Value::as_object) {
+            for (k, v) in extra {
+                if let Some(vals) = v.as_array() {
+                    out.auth.impersonate_user_extra.insert(
+                        k.clone(),
+                        vals.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect(),
+                    );
+                }
+            }
+        }
+
+        // Legacy `auth-provider` block (`name` + `config`).
+        if let Some(ap) = user.get("auth-provider").and_then(Value::as_object) {
+            out.auth.auth_provider_name = ap
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if let Some(cfg) = ap.get("config").and_then(Value::as_object) {
+                for (k, v) in cfg {
+                    if let Some(s) = v.as_str() {
+                        out.auth
+                            .auth_provider_config
+                            .insert(k.clone(), s.to_owned());
+                    }
+                }
+            }
+        }
 
         if let Some(exec_val) = user.get("exec").and_then(Value::as_object)
             && let Some(cmd) = exec_val
@@ -975,16 +1081,53 @@ pub(crate) fn extract_ephemeral_kubeconfig_auth(
                     }
                 }
             }
+            if let Some(drop_env) = exec_val.get("dropEnv").and_then(Value::as_array) {
+                exec.drop_env = drop_env
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+            }
+            exec.install_hint = exec_val
+                .get("installHint")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             exec.interactive_mode = exec_val
                 .get("interactiveMode")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
             exec.provide_cluster_info = exec_val.get("provideClusterInfo").and_then(Value::as_bool);
-            auth.exec = Some(exec);
+            out.auth.exec = Some(exec);
         }
     }
 
-    (ca_data_b64, insecure_skip_tls_verify, auth)
+    out
+}
+
+/// RFC 3986 unreserved-only percent encoder for proxy userinfo (`user` / `pass`).
+pub(crate) fn percent_encode_userinfo(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            let hi = byte >> 4;
+            let lo = byte & 0x0f;
+            out.push(char::from(if hi < 10 {
+                b'0' + hi
+            } else {
+                b'A' + (hi - 10)
+            }));
+            out.push(char::from(if lo < 10 {
+                b'0' + lo
+            } else {
+                b'A' + (lo - 10)
+            }));
+        }
+    }
+    out
 }
 
 /// Builds proxy environment variables (`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`) and `PATH`
@@ -1016,7 +1159,9 @@ pub(crate) fn build_local_pty_env_and_path(
                     && let Some((scheme, rest)) = trimmed.split_once("://")
                     && !rest.contains('@')
                 {
-                    Some((format!("{scheme}://{user}:{pass}@{rest}"), true))
+                    let enc_user = percent_encode_userinfo(user);
+                    let enc_pass = percent_encode_userinfo(pass);
+                    Some((format!("{scheme}://{enc_user}:{enc_pass}@{rest}"), true))
                 } else {
                     Some((trimmed.to_owned(), false))
                 }
@@ -1274,10 +1419,10 @@ pub fn secret_entries_to_updates_and_removals(
 pub fn redact_snapshot_for_storage(snapshot: &ClusterSnapshot) -> ClusterSnapshot {
     let mut copy = snapshot.clone();
     for records in copy.resources_by_kind.values_mut() {
-        for rec in records.iter_mut() {
+        for rec in Arc::make_mut(records).iter_mut() {
             let is_secret = rec.key.kind.kind.eq_ignore_ascii_case("Secret");
             if let Some(ref json_val) = rec.summary_json {
-                rec.summary_json = Some(SafetyGuard::redact_json_secrets(json_val));
+                rec.summary_json = Some(Arc::new(SafetyGuard::redact_json_secrets(json_val)));
             }
             for (k, v) in &mut rec.annotations {
                 if k == "kubectl.kubernetes.io/last-applied-configuration" {
@@ -1323,7 +1468,7 @@ pub fn redact_helm_release_detail(detail: &HelmReleaseDetail) -> HelmReleaseDeta
 pub fn collect_gitops_apps_from_snapshot(snapshot: &ClusterSnapshot) -> Vec<GitOpsAppSummary> {
     let mut out = Vec::new();
     for records in snapshot.resources_by_kind.values() {
-        for rec in records {
+        for rec in records.iter() {
             let Some(ref raw) = rec.summary_json else {
                 continue;
             };
@@ -1562,7 +1707,7 @@ pub fn format_resource_export(
 /// Ensures `apiVersion`, `kind`, `metadata.name`, and `metadata.namespace` are populated on a
 /// [`ResourceRecord`]'s JSON representation for analyzers and drift engines.
 pub(crate) fn ensure_record_json(rec: &ResourceRecord) -> Option<Value> {
-    let mut val = rec.summary_json.clone()?;
+    let mut val = rec.summary_json.as_deref()?.clone();
     let map = val.as_object_mut()?;
     map.entry("apiVersion".to_owned())
         .or_insert_with(|| Value::String(rec.key.kind.api_version()));
@@ -1591,7 +1736,7 @@ pub(crate) fn extract_snapshot_objects_of_kind(
 ) -> Vec<Value> {
     let mut out = Vec::new();
     for records in snapshot.resources_by_kind.values() {
-        for rec in records {
+        for rec in records.iter() {
             if rec.key.kind.kind == kind
                 && let Some(val) = ensure_record_json(rec)
             {
@@ -1609,7 +1754,7 @@ pub(crate) fn extract_all_snapshot_manifests(
 ) -> Vec<Value> {
     let mut out = Vec::new();
     for records in snapshot.resources_by_kind.values() {
-        for rec in records {
+        for rec in records.iter() {
             if let Some(ns) = namespace
                 && rec.key.namespace.as_deref().is_some_and(|rns| rns != ns)
             {
@@ -1637,7 +1782,7 @@ pub(crate) fn compute_node_cfs_throttled_percent(
 
     let mut pods_on_node: HashSet<(Option<String>, String)> = HashSet::new();
     for records in snapshot.resources_by_kind.values() {
-        for rec in records {
+        for rec in records.iter() {
             if rec.key.kind.kind != "Pod" {
                 continue;
             }
@@ -1717,20 +1862,54 @@ pub(crate) fn label_prom_series(
 
 /// Merges `incoming` [`MetricsSeries`] into `existing`, replacing series with identical
 /// `id` while preserving unrelated series (e.g. CPU/memory + GPU/OOM).
-#[must_use]
-pub(crate) fn merge_metrics_series(
-    existing: &[MetricsSeries],
+/// Maximum distinct metrics series cached per cluster to bound memory on high-churn clusters.
+pub(crate) const MAX_METRICS_SERIES_PER_CLUSTER: usize = 512;
+/// Maximum recent log lines returned by [`RealMcpDataSource::get_recent_logs`].
+const MAX_MCP_RECENT_LOG_LINES: usize = 500;
+
+pub(crate) fn merge_metrics_series_in_place(
+    out: &mut Vec<MetricsSeries>,
     incoming: Vec<MetricsSeries>,
-) -> Vec<MetricsSeries> {
-    let mut out = existing.to_vec();
+) {
+    let mut index: HashMap<String, usize> = out
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.id.clone(), i))
+        .collect();
     for s in incoming {
-        if let Some(pos) = out.iter().position(|e| e.id == s.id) {
+        if let Some(&pos) = index.get(&s.id) {
             out[pos] = s;
         } else {
+            let pos = out.len();
+            index.insert(s.id.clone(), pos);
             out.push(s);
         }
     }
-    out
+    if out.len() > MAX_METRICS_SERIES_PER_CLUSTER {
+        let excess = out.len() - MAX_METRICS_SERIES_PER_CLUSTER;
+        let latest_ts = |s: &MetricsSeries| -> i64 {
+            s.points
+                .iter()
+                .map(|p| p.timestamp_epoch_ms)
+                .max()
+                .unwrap_or(i64::MIN)
+        };
+        let mut ranked: Vec<(i64, usize)> = out
+            .iter()
+            .enumerate()
+            .map(|(idx, s)| (latest_ts(s), idx))
+            .collect();
+        ranked.sort_by_key(|&(ts, idx)| (ts, idx));
+        let mut drop_indices: Vec<usize> = ranked
+            .into_iter()
+            .take(excess)
+            .map(|(_, idx)| idx)
+            .collect();
+        drop_indices.sort_unstable_by(|a, b| b.cmp(a));
+        for idx in drop_indices {
+            out.remove(idx);
+        }
+    }
 }
 
 /// Live [`McpDataSource`] backed by [`crate::real::RealCoreBackend`]'s sharded snapshots &
@@ -1767,11 +1946,160 @@ impl McpDataSource for RealMcpDataSource {
         let Some(sid) = stream_id else {
             return Vec::new();
         };
-        self.logs
-            .merged_lines(&sid)
+        let mut matched: Vec<String> = self
+            .logs
+            .recent_lines(&sid, MAX_MCP_RECENT_LOG_LINES * 4)
             .into_iter()
-            .filter(|l| l.pod_name == pod)
+            .filter(|l| l.pod_name.as_ref() == pod)
             .map(|l| l.plain_text)
-            .collect()
+            .collect();
+        if matched.len() > MAX_MCP_RECENT_LOG_LINES {
+            let excess = matched.len() - MAX_MCP_RECENT_LOG_LINES;
+            matched.drain(..excess);
+        }
+        matched
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod helper_fix_tests {
+    use super::*;
+    use clustivo_types::{MetricPoint, MetricUnit};
+
+    #[test]
+    fn percent_encode_userinfo_escapes_special_proxy_creds() {
+        assert_eq!(percent_encode_userinfo("alice"), "alice");
+        assert_eq!(
+            percent_encode_userinfo("p@ss:w/rd?a#b%20!"),
+            "p%40ss%3Aw%2Frd%3Fa%23b%2520%21"
+        );
+    }
+
+    #[test]
+    fn merged_kubeconfig_resolves_relative_paths_and_auth_extensions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_a = tmp.path().join("a");
+        let dir_b = tmp.path().join("b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let kc1 = dir_a.join("kube1.yaml");
+        let kc2 = dir_b.join("kube2.yaml");
+        std::fs::write(
+            &kc1,
+            r#"
+apiVersion: v1
+kind: Config
+clusters:
+  - name: corp-cluster
+    cluster:
+      server: https://corp.example.com:6443
+      certificate-authority: ca.pem
+      tls-server-name: api.corp.internal
+      proxy-url: http://proxy.internal:8080
+contexts:
+  - name: corp
+    context:
+      cluster: corp-cluster
+      user: corp-user
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &kc2,
+            r#"
+apiVersion: v1
+kind: Config
+users:
+  - name: corp-user
+    user:
+      client-certificate: cert.pem
+      client-key: key.pem
+      as: admin-sa
+      as-uid: "1234"
+      as-groups: ["system:masters"]
+      as-user-extra:
+        team: ["platform"]
+      auth-provider:
+        name: oidc
+        config:
+          id-token: tok-123
+      exec:
+        apiVersion: client.authentication.k8s.io/v1beta1
+        command: aws
+        args: ["eks", "get-token"]
+        dropEnv: ["AWS_PROFILE"]
+        installHint: "brew install awscli"
+"#,
+        )
+        .unwrap();
+
+        let extracted = extract_ephemeral_kubeconfig_details_from_paths(&[kc1, kc2], "corp");
+        assert_eq!(
+            extracted.tls_server_name.as_deref(),
+            Some("api.corp.internal")
+        );
+        assert_eq!(
+            extracted.proxy_url.as_deref(),
+            Some("http://proxy.internal:8080")
+        );
+        assert_eq!(
+            extracted.auth.certificate_authority,
+            Some(dir_a.join("ca.pem").to_string_lossy().into_owned())
+        );
+        assert_eq!(
+            extracted.auth.client_certificate,
+            Some(dir_b.join("cert.pem").to_string_lossy().into_owned())
+        );
+        assert_eq!(
+            extracted.auth.client_key,
+            Some(dir_b.join("key.pem").to_string_lossy().into_owned())
+        );
+        assert_eq!(extracted.auth.impersonate.as_deref(), Some("admin-sa"));
+        assert_eq!(extracted.auth.impersonate_uid.as_deref(), Some("1234"));
+        assert_eq!(extracted.auth.impersonate_groups, vec!["system:masters"]);
+        assert_eq!(
+            extracted.auth.impersonate_user_extra.get("team"),
+            Some(&vec!["platform".to_owned()])
+        );
+        assert_eq!(extracted.auth.auth_provider_name.as_deref(), Some("oidc"));
+        assert_eq!(
+            extracted.auth.auth_provider_config.get("id-token"),
+            Some(&"tok-123".to_owned())
+        );
+        let exec = extracted.auth.exec.expect("exec block parsed");
+        assert_eq!(exec.drop_env, vec!["AWS_PROFILE"]);
+        assert_eq!(exec.install_hint.as_deref(), Some("brew install awscli"));
+    }
+
+    #[test]
+    fn merge_metrics_series_evicts_stalest_not_freshly_updated_core_series() {
+        let mk = |id: &str, ts: i64| MetricsSeries {
+            id: id.to_owned(),
+            label: id.to_owned(),
+            unit: MetricUnit::Millicores,
+            source: clustivo_types::MetricsSourceKind::MetricsServer,
+            points: vec![MetricPoint {
+                timestamp_epoch_ms: ts,
+                value: 1.0,
+            }],
+        };
+
+        let mut out: Vec<MetricsSeries> = (0..MAX_METRICS_SERIES_PER_CLUSTER)
+            .map(|i| mk(&format!("s-{i}"), i as i64))
+            .collect();
+        // Refresh index 0 (`s-0`) to the newest timestamp while adding a new series `s-new`.
+        merge_metrics_series_in_place(&mut out, vec![mk("s-0", 999_999), mk("s-new", 999_998)]);
+        assert_eq!(out.len(), MAX_METRICS_SERIES_PER_CLUSTER);
+        assert!(
+            out.iter().any(|s| s.id == "s-0"),
+            "freshly refreshed earliest series must NOT be evicted"
+        );
+        assert!(
+            !out.iter().any(|s| s.id == "s-1"),
+            "stalest series `s-1` must be evicted first"
+        );
+        assert!(out.iter().any(|s| s.id == "s-new"));
     }
 }

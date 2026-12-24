@@ -37,14 +37,14 @@ fn emulator_renders_ansi_styles_colors_title_and_resize() {
     assert_eq!(first.ch, 'H');
     assert_eq!(first.fg, VtColor::Rgb([255, 120, 40]));
     assert_eq!(first.bg, VtColor::Indexed(236));
-    assert!(first.flags.bold);
-    assert!(first.flags.italic);
-    assert!(first.flags.underline);
-    assert!(first.flags.inverse);
+    assert!(first.flags.bold());
+    assert!(first.flags.italic());
+    assert!(first.flags.underline());
+    assert!(first.flags.inverse());
 
     let space_after = &snap.rows[0][6];
     assert_eq!(space_after.ch, 'W');
-    assert!(!space_after.flags.bold);
+    assert!(!space_after.flags.bold());
 
     // Selection round-trip
     session.set_selection(0, 0, 4, 0);
@@ -276,9 +276,9 @@ fn log_engine_ring_buffer_merges_filters_ansi_and_exports() {
     let (plain, spans) = parse_ansi_spans("\x1b[1;31mERROR\x1b[0m \x1b[38;2;10;20;30mconn\x1b[0m");
     assert_eq!(plain, "ERROR conn");
     assert_eq!(spans.len(), 2);
-    assert!(spans[0].bold);
-    assert_eq!(spans[0].fg_rgb, Some([224, 108, 117]));
-    assert_eq!(spans[1].fg_rgb, Some([10, 20, 30]));
+    assert!(spans[0].bold());
+    assert_eq!(spans[0].fg_rgb(), Some([224, 108, 117]));
+    assert_eq!(spans[1].fg_rgb(), Some([10, 20, 30]));
 
     // JSON & severity detection
     assert!(looks_like_json(r#"{"level":"warn","msg":"slow query"}"#));
@@ -962,13 +962,17 @@ fn log_engine_merged_lines_does_not_panic_on_mixed_timestamps_and_none() {
     assert!(styled_line.spans.len() >= 4);
     let plain_same_len = "x".repeat(styled_raw.len());
     let plain_line = engine.ingest_raw(&plain_sid, "p", "c", &plain_same_len, None, false);
-    let expected_diff =
-        styled_line.spans.len() * std::mem::size_of::<LogSpan>() + styled_line.plain_text.len();
-    let plain_extra = plain_line.plain_text.len();
+    // Plain line deduplicates `raw_text` (`None`), while styled line stores both `raw_text` and `plain_text`.
+    assert!(styled_line.raw_text.is_some());
+    assert!(plain_line.raw_text.is_none());
+    let styled_payload = styled_line.raw_text.as_ref().map_or(0, |r| r.len())
+        + styled_line.plain_text.len()
+        + styled_line.spans.len() * std::mem::size_of::<LogSpan>();
+    let plain_payload = plain_line.plain_text.len();
     assert_eq!(
-        engine.byte_count(&styled_sid) + plain_extra,
-        engine.byte_count(&plain_sid) + expected_diff,
-        "byte_count must account for spans.len() * size_of::<LogSpan>()"
+        engine.byte_count(&styled_sid) + plain_payload,
+        engine.byte_count(&plain_sid) + styled_payload,
+        "byte_count must account for spans.len() * size_of::<LogSpan>() and optional raw_text"
     );
 }
 
@@ -1376,29 +1380,32 @@ fn strip_and_parse_ansi_handles_reset_256_color_and_truecolor_and_pod_color_hash
     assert_eq!(spans.len(), 3);
 
     // Span 0: bold + 256-color index 196 -> rgb(255, 0, 0)
-    assert_eq!(&plain[spans[0].start..spans[0].end], "RED256");
-    assert!(spans[0].bold);
-    assert_eq!(spans[0].fg_rgb, Some([255, 0, 0]));
-    assert_eq!(spans[0].bg_rgb, None);
+    assert_eq!(
+        &plain[spans[0].start_usize()..spans[0].end_usize()],
+        "RED256"
+    );
+    assert!(spans[0].bold());
+    assert_eq!(spans[0].fg_rgb(), Some([255, 0, 0]));
+    assert_eq!(spans[0].bg_rgb(), None);
 
     // Span 1: 256-color grayscale index 240 -> rgb(88, 88, 88), bg index 21 -> rgb(0, 0, 255)
-    assert_eq!(&plain[spans[1].start..spans[1].end], "GRAY");
-    assert!(!spans[1].bold);
-    assert_eq!(spans[1].fg_rgb, Some([88, 88, 88]));
-    assert_eq!(spans[1].bg_rgb, Some([0, 0, 255]));
+    assert_eq!(&plain[spans[1].start_usize()..spans[1].end_usize()], "GRAY");
+    assert!(!spans[1].bold());
+    assert_eq!(spans[1].fg_rgb(), Some([88, 88, 88]));
+    assert_eq!(spans[1].bg_rgb(), Some([0, 0, 255]));
 
     // Span 2: truecolor fg + bg
-    assert_eq!(&plain[spans[2].start..spans[2].end], "TRUE");
-    assert_eq!(spans[2].fg_rgb, Some([12, 34, 56]));
-    assert_eq!(spans[2].bg_rgb, Some([200, 150, 100]));
+    assert_eq!(&plain[spans[2].start_usize()..spans[2].end_usize()], "TRUE");
+    assert_eq!(spans[2].fg_rgb(), Some([12, 34, 56]));
+    assert_eq!(spans[2].bg_rgb(), Some([200, 150, 100]));
 
     // Colon-separated subparameter SGR forms (`38:5:196`, `38:2::10:20:30`)
     let (colon_plain, colon_spans) =
         strip_and_parse_ansi("\x1b[38:5:196mA\x1b[0m\x1b[38:2::10:20:30mB\x1b[0m");
     assert_eq!(colon_plain, "AB");
     assert_eq!(colon_spans.len(), 2);
-    assert_eq!(colon_spans[0].fg_rgb, Some([255, 0, 0]));
-    assert_eq!(colon_spans[1].fg_rgb, Some([10, 20, 30]));
+    assert_eq!(colon_spans[0].fg_rgb(), Some([255, 0, 0]));
+    assert_eq!(colon_spans[1].fg_rgb(), Some([10, 20, 30]));
 
     // Deterministic pod+container color hashing stays within palette and differentiates containers.
     let c_app = color_index_for_pod("checkout-abc", "app");
@@ -1446,4 +1453,40 @@ fn vt_grid_snapshot_tracks_bracketed_paste_and_app_cursor_modes() {
     let snap = session.vt_snapshot();
     assert!(!snap.bracketed_paste);
     assert!(!snap.app_cursor);
+}
+
+#[test]
+fn log_engine_recent_lines_selects_newest_by_timestamp_across_out_of_order_pods() {
+    let engine = LogEngine::new();
+    let sid = LogStreamId::new("recent-ts-order");
+    // Ingest a newer line FIRST, followed by older backfilled lines from another pod.
+    engine.ingest_raw(
+        &sid,
+        "pod-a",
+        "app",
+        "newest-line",
+        Some("2026-01-01T00:00:05.000Z".to_owned()),
+        false,
+    );
+    engine.ingest_raw(
+        &sid,
+        "pod-b",
+        "app",
+        "oldest-line",
+        Some("2026-01-01T00:00:01.000Z".to_owned()),
+        false,
+    );
+    engine.ingest_raw(
+        &sid,
+        "pod-b",
+        "app",
+        "middle-line",
+        Some("2026-01-01T00:00:03.000Z".to_owned()),
+        false,
+    );
+
+    let recent = engine.recent_lines(&sid, 2);
+    assert_eq!(recent.len(), 2);
+    assert_eq!(recent[0].plain_text, "middle-line");
+    assert_eq!(recent[1].plain_text, "newest-line");
 }

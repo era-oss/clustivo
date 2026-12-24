@@ -1,6 +1,8 @@
 //! Versioned 16 MiB NDJSON IPC wire protocol and Kubernetes secret-safe error diagnostics.
 
 use clustivo_platform::StandardPaths;
+use std::sync::Arc;
+
 use clustivo_types::{
     AppConfig, AppError, AppErrorLogEntry, BreakGlassUnlockState, ClusterCatalogEntry,
     ClusterConnectionState, ClusterId, CoreCommand, CoreEvent, DaemonStatusInfo, ErrorKind,
@@ -445,7 +447,8 @@ pub enum ServerFrame {
     PushEvent {
         seq: u64,
         dropped: u64,
-        payload: Box<DaemonPushPayload>,
+        #[serde(with = "serde_arc_payload")]
+        payload: Arc<DaemonPushPayload>,
     },
     SubscriptionAck {
         #[serde(default)]
@@ -496,6 +499,65 @@ impl ServerFrame {
     }
 }
 
+mod serde_arc_payload {
+    use std::sync::Arc;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::DaemonPushPayload;
+
+    pub(super) fn serialize<S>(
+        payload: &Arc<DaemonPushPayload>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        DaemonPushPayload::serialize(payload.as_ref(), serializer)
+    }
+
+    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<Arc<DaemonPushPayload>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        DaemonPushPayload::deserialize(deserializer).map(Arc::new)
+    }
+}
+
+/// Writes one newline-terminated NDJSON frame reusing caller-provided `buf` to avoid allocating
+/// a fresh `Vec<u8>` per frame.
+pub async fn write_frame_typed_with_buf<W, T>(
+    writer: &mut W,
+    frame: &T,
+    buf: &mut Vec<u8>,
+) -> Result<(), FrameWriteError>
+where
+    W: AsyncWrite + Unpin,
+    T: Serialize,
+{
+    buf.clear();
+    serde_json::to_writer(&mut *buf, frame).map_err(|err| {
+        FrameWriteError::RejectedBeforeWrite(format!(
+            "failed to serialize daemon frame: {}",
+            sanitize_serde_json_error(&err)
+        ))
+    })?;
+    if buf.len() >= MAX_DAEMON_FRAME_BYTES {
+        let len = buf.len();
+        buf.clear();
+        return Err(FrameWriteError::RejectedBeforeWrite(format!(
+            "daemon frame exceeds {MAX_DAEMON_FRAME_BYTES} byte limit ({len} bytes)"
+        )));
+    }
+    buf.push(b'\n');
+    writer
+        .write_all(buf)
+        .await
+        .map_err(FrameWriteError::Transport)?;
+    writer.flush().await.map_err(FrameWriteError::Transport)?;
+    Ok(())
+}
+
 /// Writes one newline-terminated NDJSON frame, distinguishing pre-write framing rejection from
 /// transport I/O errors so callers can isolate oversized responses per `req_id`.
 pub async fn write_frame_typed<W, T>(writer: &mut W, frame: &T) -> Result<(), FrameWriteError>
@@ -503,26 +565,8 @@ where
     W: AsyncWrite + Unpin,
     T: Serialize,
 {
-    let mut line = serde_json::to_vec(frame).map_err(|err| {
-        FrameWriteError::RejectedBeforeWrite(format!(
-            "failed to serialize daemon frame: {}",
-            sanitize_serde_json_error(&err)
-        ))
-    })?;
-    if line.len() >= MAX_DAEMON_FRAME_BYTES {
-        return Err(FrameWriteError::RejectedBeforeWrite(format!(
-            "daemon frame exceeds {} byte limit ({} bytes)",
-            MAX_DAEMON_FRAME_BYTES,
-            line.len()
-        )));
-    }
-    line.push(b'\n');
-    writer
-        .write_all(&line)
-        .await
-        .map_err(FrameWriteError::Transport)?;
-    writer.flush().await.map_err(FrameWriteError::Transport)?;
-    Ok(())
+    let mut line = Vec::new();
+    write_frame_typed_with_buf(writer, frame, &mut line).await
 }
 
 /// Writes one newline-terminated NDJSON frame bounded by [`MAX_DAEMON_FRAME_BYTES`].
@@ -907,6 +951,8 @@ mod tests {
 
     #[test]
     fn push_event_all_payload_variants_round_trip_serde() {
+        use std::sync::Arc;
+
         use clustivo_types::{
             AppErrorLogOrigin, AppErrorSeverity, AppErrorSource, BreakGlassDuration, PortForwardId,
             PortForwardSpec, PortForwardState, PortForwardTarget,
@@ -1003,7 +1049,7 @@ mod tests {
             let frame = ServerFrame::PushEvent {
                 seq: (idx as u64) + 1,
                 dropped: 0,
-                payload: Box::new(payload.clone()),
+                payload: Arc::new(payload.clone()),
             };
             let raw = serde_json::to_string(&frame)
                 .unwrap_or_else(|e| panic!("failed to serialize push payload #{idx}: {e}"));

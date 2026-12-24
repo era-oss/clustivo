@@ -537,9 +537,23 @@ fn build_topology_canvas<S: GuiHost>(graph: &TopologyGraph, ctx: &ViewRenderCtx<
             combined_traffic_edges.push(e);
         }
     }
-    let traffic_edges_owned: Vec<TrafficEdgeMetric> =
-        combined_traffic_edges.into_iter().cloned().collect();
-    let traffic_edges = traffic_edges_owned.as_slice();
+    let traffic_edges: &[&TrafficEdgeMetric] = combined_traffic_edges.as_slice();
+    let traffic_by_workload: HashMap<&str, Vec<&TrafficEdgeMetric>> =
+        if gui.topology_traffic_overlay && !traffic_edges.is_empty() {
+            let mut idx: HashMap<&str, Vec<&TrafficEdgeMetric>> =
+                HashMap::with_capacity(traffic_edges.len().saturating_mul(2));
+            for &m in traffic_edges {
+                if !m.target_workload.is_empty() {
+                    idx.entry(m.target_workload.as_str()).or_default().push(m);
+                }
+                if !m.source_workload.is_empty() && m.source_workload != m.target_workload {
+                    idx.entry(m.source_workload.as_str()).or_default().push(m);
+                }
+            }
+            idx
+        } else {
+            HashMap::new()
+        };
 
     let devsec_on = gui.topology_overlay_mode == TopologyOverlayMode::DevSecAttackSurface;
     let attack_tags_by_obj = gui
@@ -694,7 +708,7 @@ fn build_topology_canvas<S: GuiHost>(graph: &TopologyGraph, ctx: &ViewRenderCtx<
                 node_by_id.get(edge.from.as_str()),
                 node_by_id.get(edge.to.as_str()),
             )
-            && let Some(m) = crate::state::match_traffic_edge(
+            && let Some(m) = match_traffic_edge_refs(
                 traffic_edges,
                 &fn_node.key.name,
                 fn_node.key.namespace.as_deref(),
@@ -733,7 +747,26 @@ fn build_topology_canvas<S: GuiHost>(graph: &TopologyGraph, ctx: &ViewRenderCtx<
         );
 
     // Group box title labels (+ live member health ratio in Grouped layout; zero fabricated 0.88 or inert scale badge)
-    for g in &graph.groups {
+    let group_member_counts: Vec<(usize, usize)> =
+        if gui.topology_layout == TopologyLayoutKind::Grouped && !graph.groups.is_empty() {
+            let mut counts = vec![(0usize, 0usize); graph.groups.len()];
+            for node in &graph.nodes {
+                let cx = node.x + node.w * 0.5;
+                let cy = node.y + node.h * 0.5;
+                let healthy = usize::from(node.health == HealthLevel::Healthy);
+                for (gi, g) in graph.groups.iter().enumerate() {
+                    if cx >= g.x && cx <= g.x + g.w && cy >= g.y && cy <= g.y + g.h {
+                        counts[gi].0 += 1;
+                        counts[gi].1 += healthy;
+                        break;
+                    }
+                }
+            }
+            counts
+        } else {
+            Vec::new()
+        };
+    for (gi, g) in graph.groups.iter().enumerate() {
         let mut grp_hdr = row()
             .absolute(g.x + 10.0, g.y + 6.0)
             .gap(6.0)
@@ -744,36 +777,24 @@ fn build_topology_canvas<S: GuiHost>(graph: &TopologyGraph, ctx: &ViewRenderCtx<
                     .color(k.c.text_muted),
             )
             .child(chip_pill(&g.kind, theme));
-        if gui.topology_layout == TopologyLayoutKind::Grouped {
-            let mut total_members = 0usize;
-            let mut healthy_members = 0usize;
-            for node in &graph.nodes {
-                let cx = node.x + node.w * 0.5;
-                let cy = node.y + node.h * 0.5;
-                if cx >= g.x && cx <= g.x + g.w && cy >= g.y && cy <= g.y + g.h {
-                    total_members += 1;
-                    if node.health == HealthLevel::Healthy {
-                        healthy_members += 1;
-                    }
-                }
-            }
-            if total_members > 0 {
-                let ratio = (healthy_members as f32 / total_members as f32).clamp(0.0, 1.0);
-                grp_hdr = grp_hdr
-                    .child(
-                        ProgressCircle::new(ratio)
-                            .size(16.0)
-                            .label(format!(
-                                "{healthy_members}/{total_members} healthy in {}",
-                                g.title
-                            ))
-                            .build(k),
-                    )
-                    .child(chip_pill(
-                        &format!("{healthy_members}/{total_members}"),
-                        theme,
-                    ));
-            }
+        if let Some(&(total_members, healthy_members)) = group_member_counts.get(gi)
+            && total_members > 0
+        {
+            let ratio = (healthy_members as f32 / total_members as f32).clamp(0.0, 1.0);
+            grp_hdr = grp_hdr
+                .child(
+                    ProgressCircle::new(ratio)
+                        .size(16.0)
+                        .label(format!(
+                            "{healthy_members}/{total_members} healthy in {}",
+                            g.title
+                        ))
+                        .build(k),
+                )
+                .child(chip_pill(
+                    &format!("{healthy_members}/{total_members}"),
+                    theme,
+                ));
         }
         stage = stage.child(grp_hdr);
     }
@@ -966,13 +987,26 @@ fn build_topology_canvas<S: GuiHost>(graph: &TopologyGraph, ctx: &ViewRenderCtx<
             let mut max_err = 0.0_f64;
             let mut max_p95: Option<f64> = None;
             let mut matched_any = false;
-            for m in traffic_edges {
+            let candidates: &[&TrafficEdgeMetric] = traffic_by_workload
+                .get(node.key.name.as_str())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            // Always preserve prefix/substring fallback when no exact workload name matches,
+            // regardless of edge count.
+            let use_fallback = candidates.is_empty();
+            let iter_edges = if use_fallback {
+                traffic_edges
+            } else {
+                candidates
+            };
+            for &m in iter_edges {
                 let ns_ok = match (node.key.namespace.as_deref(), m.target_namespace.as_deref()) {
                     (Some(a), Some(b)) => a == b,
                     _ => true,
                 };
                 if ns_ok
-                    && (node.key.name == m.target_workload
+                    && (!use_fallback
+                        || node.key.name == m.target_workload
                         || node.key.name == m.source_workload
                         || node.key.name.contains(&m.target_workload)
                         || node.key.name.contains(&m.source_workload))
@@ -1065,26 +1099,65 @@ fn build_topology_canvas<S: GuiHost>(graph: &TopologyGraph, ctx: &ViewRenderCtx<
     .build(&gui.widgets.topology_zoom, pane)
 }
 
+/// Zero-clone, zero-alloc counterpart to `state::match_traffic_edge` over borrowed edge refs.
+fn match_traffic_edge_refs<'a>(
+    metrics: &[&'a TrafficEdgeMetric],
+    from_name: &str,
+    from_ns: Option<&str>,
+    to_name: &str,
+    to_ns: Option<&str>,
+) -> Option<&'a TrafficEdgeMetric> {
+    let workload_matches = |node_name: &str, metric_wl: &str| {
+        node_name == metric_wl
+            || node_name
+                .strip_prefix(metric_wl)
+                .is_some_and(|rest| rest.starts_with('-'))
+            || metric_wl
+                .strip_prefix(node_name)
+                .is_some_and(|rest| rest.starts_with('-'))
+            || node_name.contains(metric_wl)
+    };
+    let ns_matches = |node_ns: Option<&str>, metric_ns: Option<&str>| match (node_ns, metric_ns) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    };
+    metrics.iter().copied().find(|m| {
+        workload_matches(from_name, &m.source_workload)
+            && workload_matches(to_name, &m.target_workload)
+            && ns_matches(from_ns, m.source_namespace.as_deref())
+            && ns_matches(to_ns, m.target_namespace.as_deref())
+    })
+}
+
 fn compute_ego_nodes(graph: &TopologyGraph, center: &str, max_hops: u8) -> BTreeSet<String> {
-    let mut visited = BTreeSet::new();
-    let mut queue = VecDeque::new();
-    visited.insert(center.to_owned());
-    queue.push_back((center.to_owned(), 0u8));
+    let mut adj: HashMap<&str, Vec<&str>> = HashMap::with_capacity(graph.nodes.len());
+    for edge in &graph.edges {
+        adj.entry(edge.from.as_str())
+            .or_default()
+            .push(edge.to.as_str());
+        adj.entry(edge.to.as_str())
+            .or_default()
+            .push(edge.from.as_str());
+    }
+
+    let mut visited: BTreeSet<&str> = BTreeSet::new();
+    let mut queue: VecDeque<(&str, u8)> = VecDeque::new();
+    visited.insert(center);
+    queue.push_back((center, 0u8));
 
     while let Some((cur, depth)) = queue.pop_front() {
         if depth >= max_hops {
             continue;
         }
-        for edge in &graph.edges {
-            if edge.from == cur && visited.insert(edge.to.clone()) {
-                queue.push_back((edge.to.clone(), depth + 1));
-            }
-            if edge.to == cur && visited.insert(edge.from.clone()) {
-                queue.push_back((edge.from.clone(), depth + 1));
+        if let Some(neighbors) = adj.get(cur) {
+            for &next in neighbors {
+                if visited.insert(next) {
+                    queue.push_back((next, depth + 1));
+                }
             }
         }
     }
-    visited
+    visited.into_iter().map(str::to_owned).collect()
 }
 
 fn edge_color(rel: TopologyRelationKind, theme: &ClustivoTheme) -> Color {
@@ -1596,6 +1669,14 @@ pub fn render_node_topology<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut
         ));
     }
 
+    // Pre-bucket pods by node_name once in O(Pods) instead of O(Nodes * Pods) scans.
+    let mut pods_by_node: HashMap<&str, Vec<&ResourceRecord>> = HashMap::with_capacity(nodes.len());
+    for pod in pods {
+        if let Some(nn) = pod.node_name.as_deref() {
+            pods_by_node.entry(nn).or_default().push(pod);
+        }
+    }
+
     let mut regions: BTreeMap<String, BTreeMap<String, Vec<&ResourceRecord>>> = BTreeMap::new();
     for node in nodes {
         let region = node
@@ -1662,10 +1743,10 @@ pub fn render_node_topology<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut
             for node in zone_nodes {
                 let nav_key = node.key.clone();
                 let colors = theme.status_colors(&node.status_phase, node.health);
-                let node_pods: Vec<&ResourceRecord> = pods
-                    .iter()
-                    .filter(|p| p.node_name.as_deref() == Some(node.key.name.as_str()))
-                    .collect();
+                let node_pods: &[&ResourceRecord] = pods_by_node
+                    .get(node.key.name.as_str())
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
 
                 let cpu_alloc = node.cpu_limit_m.unwrap_or(0);
                 let cpu_used = node.cpu_usage_m.or(node.cpu_request_m);
@@ -1688,7 +1769,8 @@ pub fn render_node_topology<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut
                             .color(k.c.text_faint),
                     );
                 } else {
-                    for p in &node_pods {
+                    const MAX_NODE_POD_SQUARES: usize = 48;
+                    for &p in node_pods.iter().take(MAX_NODE_POD_SQUARES) {
                         let p_key = p.key.clone();
                         let sq_col = health_dot_color(p.health, theme);
                         pod_squares = pod_squares.child(
@@ -1709,6 +1791,12 @@ pub fn render_node_topology<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut
                                     );
                                 }),
                         );
+                    }
+                    if node_pods.len() > MAX_NODE_POD_SQUARES {
+                        pod_squares = pod_squares.child(chip_pill(
+                            &format!("+{} more", node_pods.len() - MAX_NODE_POD_SQUARES),
+                            theme,
+                        ));
                     }
                 }
 

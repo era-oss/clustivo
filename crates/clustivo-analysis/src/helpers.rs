@@ -8,15 +8,36 @@ use clustivo_types::{ClusterSnapshot, ObjectKey, ResourceRecord};
 use serde_json::Value;
 
 /// Returns all records in `snapshot` matching `kind` (case-insensitive on `key.kind.kind`).
+///
+/// Fast-paths canonical bucket keys (`"<group>/<version>/<kind>"` or `"<kind>"`) so most calls
+/// skip every unrelated kind bucket instead of scanning the entire snapshot.
 pub(crate) fn resources_of_kind<'a>(
     snapshot: &'a ClusterSnapshot,
     kind: &str,
 ) -> Vec<&'a ResourceRecord> {
     let mut out = Vec::new();
-    for records in snapshot.resources_by_kind.values() {
-        for rec in records {
-            if rec.key.kind.kind.eq_ignore_ascii_case(kind) {
-                out.push(rec);
+    for (bucket_key, records) in &snapshot.resources_by_kind {
+        if records.is_empty() {
+            continue;
+        }
+        let key_kind = bucket_key.rsplit('/').next().unwrap_or(bucket_key.as_str());
+        if key_kind.eq_ignore_ascii_case(kind) {
+            for rec in records.iter() {
+                if rec.key.kind.kind.eq_ignore_ascii_case(kind) {
+                    out.push(rec);
+                }
+            }
+            continue;
+        }
+        // Only fall back to scanning records if the bucket key is non-canonical and mismatched
+        // (i.e. doesn't match its own first record's kind).
+        if let Some(first) = records.first()
+            && !first.key.kind.kind.eq_ignore_ascii_case(key_kind)
+        {
+            for rec in records.iter() {
+                if rec.key.kind.kind.eq_ignore_ascii_case(kind) {
+                    out.push(rec);
+                }
             }
         }
     }

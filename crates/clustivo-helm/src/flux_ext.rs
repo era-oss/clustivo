@@ -182,7 +182,7 @@ pub fn extract_flux_controllers_and_distribution(
     // 3. Agentless fallback: inspect ClusterSnapshot Deployments (flux-system or part-of=flux)
     if let Some(snap) = snapshot {
         for recs in snap.resources_by_kind.values() {
-            for rec in recs {
+            for rec in recs.iter() {
                 if rec.key.kind.kind != "Deployment" {
                     continue;
                 }
@@ -292,7 +292,7 @@ fn find_controller_pod_name(
 ) -> Option<String> {
     let snap = snapshot?;
     for recs in snap.resources_by_kind.values() {
-        for rec in recs {
+        for rec in recs.iter() {
             if rec.key.kind.kind != "Pod" {
                 continue;
             }
@@ -807,7 +807,7 @@ pub fn build_reconciler_deep_dive(
         && let Some(snap) = snapshot
     {
         for recs in snap.resources_by_kind.values() {
-            for rec in recs {
+            for rec in recs.iter() {
                 let by_flux_hr = rec
                     .labels
                     .get("helm.toolkit.fluxcd.io/name")
@@ -989,7 +989,7 @@ fn append_inventory_to_graph(
         {
             let mut pod_count = 0usize;
             for recs in snap.resources_by_kind.values() {
-                for rec in recs {
+                for rec in recs.iter() {
                     if rec.key.kind.kind != "Pod" || pod_count >= 4 {
                         continue;
                     }

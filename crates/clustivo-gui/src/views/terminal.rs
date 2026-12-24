@@ -108,14 +108,22 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let dispatch = ctx.dispatch;
     let term = &gui.terminal;
 
-    let ctx_name = gui
-        .active_cluster
+    let active_tab = term
+        .active_session_id
         .as_ref()
+        .and_then(|sid| term.sessions.iter().find(|sess| &sess.session_id == sid));
+    let ctx_name = active_tab
+        .and_then(|t| t.cluster_id.as_ref())
+        .or(gui.active_cluster.as_ref())
         .map(|cid| gui.cluster_display_name(cid))
         .unwrap_or_else(|| "no-cluster".to_owned());
-    let ns_name = gui
-        .selected_single_namespace()
+    let ns_name = active_tab
+        .and_then(|t| t.namespace.clone())
+        .or_else(|| gui.selected_single_namespace())
         .unwrap_or_else(|| "all".to_owned());
+    let active_closed_reason = active_tab
+        .and_then(|t| t.closed_reason.as_deref())
+        .or(term.closed_reason.as_deref());
 
     // Resolve active Pod key (for Container Picker, Shell selector, Attach, and Ephemeral Debug)
     let target_pod_key = term
@@ -285,14 +293,14 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .center_y()
         .fill(k.c.bg_deep)
         .child(status_pill(
-            if term.closed_reason.is_some() {
+            if active_closed_reason.is_some() {
                 "closed"
             } else if term.snapshot.is_some() {
                 "live"
             } else {
                 "idle"
             },
-            if term.snapshot.is_some() && term.closed_reason.is_none() {
+            if term.snapshot.is_some() && active_closed_reason.is_none() {
                 theme.k8s.running
             } else {
                 theme.k8s.neutral
@@ -545,11 +553,11 @@ fn render_cell_grid(snap: &VtGridSnapshot, theme: &ClustivoTheme) -> El {
         .fill(default_bg);
 
     let row_height = theme.ty_mono_code.line_height.max(14.0);
-    for (row_idx, grid_row) in snap.rows.iter().enumerate() {
+    for (row_idx, grid_row) in snap.rows().enumerate() {
         let is_cursor_row = snap.cursor.visible && row_idx == snap.cursor.row as usize;
         let last_non_space = grid_row
             .iter()
-            .rposition(|c| c.ch != ' ' || c.bg != VtColor::DefaultBg || c.flags.inverse);
+            .rposition(|c| c.ch != ' ' || c.bg != VtColor::DefaultBg || c.flags.inverse());
         let draw_end = match last_non_space {
             Some(pos) => (pos + 1).max(if is_cursor_row {
                 snap.cursor.col as usize + 1
@@ -570,49 +578,62 @@ fn render_cell_grid(snap: &VtGridSnapshot, theme: &ClustivoTheme) -> El {
         while col_idx < draw_end {
             let cell = &grid_row[col_idx];
             let is_cursor = is_cursor_row && col_idx == snap.cursor.col as usize;
+            if cell.flags.wide_char_spacer() && !is_cursor {
+                // Skip trailing placeholder cell of double-width CJK/emoji glyphs (`#62` #15).
+                col_idx += 1;
+                continue;
+            }
             if is_cursor {
+                let mut ch_buf = [0u8; 4];
+                let ch_str = cell.ch.encode_utf8(&mut ch_buf);
                 line_row = line_row.child(
-                    el().px(1.0).fill(k.c.text_accent).child(
-                        text(cell.ch.to_string())
-                            .font(theme.ty_mono_code)
-                            .color(default_bg),
-                    ),
+                    el().fill(k.c.text_accent)
+                        .child(text(ch_str).font(theme.ty_mono_code).color(default_bg)),
                 );
                 col_idx += 1;
                 continue;
             }
 
             let style_key = cell_style_key(cell);
-            let mut run = String::new();
+            let mut run = String::with_capacity(16);
             run.push(cell.ch);
             col_idx += 1;
             while col_idx < draw_end {
+                let next_cell = &grid_row[col_idx];
                 let next_is_cursor = is_cursor_row && col_idx == snap.cursor.col as usize;
-                if next_is_cursor || cell_style_key(&grid_row[col_idx]) != style_key {
+                if next_is_cursor
+                    || next_cell.flags.wide_char_spacer()
+                    || cell_style_key(next_cell) != style_key
+                {
                     break;
                 }
-                run.push(grid_row[col_idx].ch);
+                run.push(next_cell.ch);
                 col_idx += 1;
             }
 
             let mut fg = resolve_vt_color(cell.fg, default_fg, theme.dark);
             let mut bg = resolve_vt_color(cell.bg, default_bg, theme.dark);
-            if cell.flags.inverse {
+            if cell.flags.inverse() {
                 std::mem::swap(&mut fg, &mut bg);
             }
-            let span_font = if cell.flags.bold {
+            let span_font = if cell.flags.bold() || cell.flags.italic() {
                 TextStyle {
-                    weight: 700.0,
+                    weight: if cell.flags.bold() {
+                        700.0
+                    } else {
+                        theme.ty_mono_code.weight
+                    },
+                    italic: cell.flags.italic(),
                     ..theme.ty_mono_code
                 }
             } else {
                 theme.ty_mono_code
             };
             let mut txt = text(run).font(span_font).color(fg).selectable(true);
-            if cell.flags.dim {
+            if cell.flags.dim() {
                 txt = txt.opacity(0.65);
             }
-            if cell.flags.underline {
+            if cell.flags.underline() {
                 line_row = line_row.child(
                     col()
                         .fill(if bg != default_bg {
@@ -642,14 +663,16 @@ fn render_cell_grid(snap: &VtGridSnapshot, theme: &ClustivoTheme) -> El {
         .scroll_bar(k)
 }
 
-fn cell_style_key(c: &VtCell) -> (VtColor, VtColor, bool, bool, bool, bool) {
+fn cell_style_key(c: &VtCell) -> (VtColor, VtColor, bool, bool, bool, bool, bool, bool) {
     (
         c.fg,
         c.bg,
-        c.flags.bold,
-        c.flags.dim,
-        c.flags.underline,
-        c.flags.inverse,
+        c.flags.bold(),
+        c.flags.italic(),
+        c.flags.dim(),
+        c.flags.underline(),
+        c.flags.inverse(),
+        c.flags.wide_char(),
     )
 }
 

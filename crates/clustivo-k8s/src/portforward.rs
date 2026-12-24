@@ -27,6 +27,8 @@ use crate::error::map_kube_error;
 const LISTENER_STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 const CONN_SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
 const STOPPED_STATUS_SEND_TIMEOUT: Duration = Duration::from_millis(500);
+const MAX_CONCURRENT_PORTFORWARD_CONNS: usize = 128;
+const PORTFORWARD_COPY_BUF_BYTES: usize = 64 * 1024;
 
 struct ActiveForward {
     generation: u64,
@@ -319,9 +321,20 @@ async fn run_accept_loop(
     cleanup: ForwardCleanupGuard,
 ) {
     let target_state = Arc::new(RwLock::new((initial_pod, initial_remote_port)));
+    let conn_sem = Arc::new(tokio::sync::Semaphore::new(
+        MAX_CONCURRENT_PORTFORWARD_CONNS,
+    ));
     let mut conn_tasks: JoinSet<()> = JoinSet::new();
 
     loop {
+        let permit = tokio::select! {
+            biased;
+            () = cancel.cancelled() => break,
+            p = Arc::clone(&conn_sem).acquire_owned() => match p {
+                Ok(permit) => permit,
+                Err(_) => break,
+            },
+        };
         let accepted = if conn_tasks.is_empty() {
             tokio::select! {
                 biased;
@@ -332,7 +345,10 @@ async fn run_accept_loop(
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => break,
-                _ = conn_tasks.join_next() => continue,
+                _ = conn_tasks.join_next() => {
+                    drop(permit);
+                    continue;
+                }
                 res = listener.accept() => res,
             }
         };
@@ -351,6 +367,7 @@ async fn run_accept_loop(
         let conn_cancel = cancel.child_token();
 
         conn_tasks.spawn(async move {
+            let _permit = permit;
             let (mut pod_name, mut remote_port) = conn_target
                 .read()
                 .map(|g| g.clone())
@@ -565,12 +582,12 @@ async fn pump_connection(
     stats: Arc<ForwardStats>,
     cancel: CancellationToken,
 ) {
-    let (mut local_r, mut local_w) = tokio::io::split(local);
+    let (mut local_r, mut local_w) = local.into_split();
     let (mut remote_r, mut remote_w) = tokio::io::split(remote);
 
     let out_stats = Arc::clone(&stats);
     let client_to_pod = async move {
-        let mut buf = [0u8; 8192];
+        let mut buf = vec![0u8; PORTFORWARD_COPY_BUF_BYTES];
         loop {
             match local_r.read(&mut buf).await {
                 Ok(0) => {
@@ -590,7 +607,7 @@ async fn pump_connection(
 
     let in_stats = Arc::clone(&stats);
     let pod_to_client = async move {
-        let mut buf = [0u8; 8192];
+        let mut buf = vec![0u8; PORTFORWARD_COPY_BUF_BYTES];
         loop {
             match remote_r.read(&mut buf).await {
                 Ok(0) => {

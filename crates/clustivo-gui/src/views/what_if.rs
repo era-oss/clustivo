@@ -664,21 +664,28 @@ fn collect_what_if_targets<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Vec<Object
     let Some(cs) = ctx.gui.active_cluster_state() else {
         return Vec::new();
     };
-    let mut out = Vec::new();
-    for preferred_kind in [
-        "Deployment",
-        "StatefulSet",
-        "NetworkPolicy",
-        "PodDisruptionBudget",
-        "Service",
-    ] {
-        for recs in cs.resources_by_kind.values() {
-            for r in recs {
-                if r.key.kind.kind.eq_ignore_ascii_case(preferred_kind) {
-                    out.push(r.key.clone());
-                }
-            }
+    let mut buckets: [Vec<ObjectKey>; 5] = Default::default();
+    for recs in cs.resources_by_kind.values() {
+        for r in recs {
+            let slot = if r.key.kind.kind.eq_ignore_ascii_case("Deployment") {
+                0
+            } else if r.key.kind.kind.eq_ignore_ascii_case("StatefulSet") {
+                1
+            } else if r.key.kind.kind.eq_ignore_ascii_case("NetworkPolicy") {
+                2
+            } else if r.key.kind.kind.eq_ignore_ascii_case("PodDisruptionBudget") {
+                3
+            } else if r.key.kind.kind.eq_ignore_ascii_case("Service") {
+                4
+            } else {
+                continue;
+            };
+            buckets[slot].push(r.key.clone());
         }
+    }
+    let mut out = Vec::with_capacity(buckets.iter().map(Vec::len).sum());
+    for b in buckets {
+        out.extend(b);
     }
     out
 }

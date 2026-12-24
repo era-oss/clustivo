@@ -127,7 +127,7 @@ impl<'a> SanitizerContext<'a> {
 
         // Collect refs from Pods and Workloads
         for records in snapshot.resources_by_kind.values() {
-            for rec in records {
+            for rec in records.iter() {
                 let kind = rec.key.kind.kind.as_str();
                 if kind != "Pod" && !is_workload_kind(kind) {
                     continue;
@@ -388,16 +388,14 @@ pub fn run_sanitizer_with_options(
         }
     }
 
-    // Deterministic ordering: Error > Warn > Info, then rule_id, then target name
-    findings.sort_by(|a, b| {
-        b.severity
-            .cmp(&a.severity)
-            .then_with(|| a.rule_id.cmp(&b.rule_id))
-            .then_with(|| {
-                a.target
-                    .display_qualified()
-                    .cmp(&b.target.display_qualified())
-            })
+    // Deterministic ordering: Error > Warn > Info, then rule_id, then target qualified name.
+    // Precompute sort key once per finding instead of allocating `display_qualified()` per comparison.
+    findings.sort_by_cached_key(|f| {
+        (
+            std::cmp::Reverse(f.severity),
+            f.rule_id.clone(),
+            f.target.display_qualified(),
+        )
     });
 
     let (score, category_scores) = compute_scores(&ctx, &findings);
@@ -964,6 +962,16 @@ impl SanitizerRule for ServiceSelectorRule {
         "networking"
     }
     fn evaluate(&self, ctx: &SanitizerContext<'_>, out: &mut Vec<SanitizerFinding>) {
+        let mut pods_by_ns: std::collections::HashMap<
+            Option<&str>,
+            Vec<&clustivo_types::ResourceRecord>,
+        > = std::collections::HashMap::new();
+        for p in &ctx.pods {
+            pods_by_ns
+                .entry(p.key.namespace.as_deref())
+                .or_default()
+                .push(*p);
+        }
         for svc in &ctx.services {
             let svc_type = svc
                 .summary_json
@@ -979,10 +987,9 @@ impl SanitizerRule for ServiceSelectorRule {
             if sel.is_empty() {
                 continue;
             }
-            let has_pod = ctx
-                .pods
-                .iter()
-                .any(|p| p.key.namespace == svc.key.namespace && sel.matches(&p.labels));
+            let has_pod = pods_by_ns
+                .get(&svc.key.namespace.as_deref())
+                .is_some_and(|list| list.iter().any(|p| sel.matches(&p.labels)));
             if !has_pod {
                 out.push(finding(
                     "CLV-201",
@@ -1546,14 +1553,25 @@ impl SanitizerRule for PdbHpaRule {
         "resilience"
     }
     fn evaluate(&self, ctx: &SanitizerContext<'_>, out: &mut Vec<SanitizerFinding>) {
+        let mut pods_by_ns: std::collections::HashMap<
+            Option<&str>,
+            Vec<&clustivo_types::ResourceRecord>,
+        > = std::collections::HashMap::new();
+        if !ctx.pdbs.is_empty() && !ctx.pods.is_empty() {
+            for p in &ctx.pods {
+                pods_by_ns
+                    .entry(p.key.namespace.as_deref())
+                    .or_default()
+                    .push(*p);
+            }
+        }
         for pdb in &ctx.pdbs {
             if let Some(sel) = extract_workload_selector(pdb)
                 && !sel.is_empty()
                 && !ctx.pods.is_empty()
-                && !ctx
-                    .pods
-                    .iter()
-                    .any(|p| p.key.namespace == pdb.key.namespace && sel.matches(&p.labels))
+                && !pods_by_ns
+                    .get(&pdb.key.namespace.as_deref())
+                    .is_some_and(|list| list.iter().any(|p| sel.matches(&p.labels)))
             {
                 out.push(finding(
                     "CLV-551",

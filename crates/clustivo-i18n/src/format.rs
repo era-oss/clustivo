@@ -31,22 +31,30 @@ pub fn format_age(_lang: Language, created_at_epoch_ms: i64, now_epoch_ms: i64) 
 
 /// Formats an unsigned integer with locale-appropriate thousands separators.
 #[must_use]
-pub fn format_number(lang: Language, value: u64) -> String {
+pub fn format_number(lang: Language, mut value: u64) -> String {
     let sep = match lang {
         Language::En => ',',
         Language::Vi => '.',
     };
-    let digits = value.to_string();
-    let len = digits.len();
-    if len <= 3 {
-        return digits;
+    if value == 0 {
+        return "0".to_owned();
     }
-    let mut out = String::with_capacity(len + len / 3);
-    for (idx, ch) in digits.chars().enumerate() {
+    // `u64::MAX` has 20 decimal digits; format on the stack to avoid an intermediate String.
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    while value > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    let digits = &buf[pos..];
+    let len = digits.len();
+    let mut out = String::with_capacity(len + (len - 1) / 3);
+    for (idx, &b) in digits.iter().enumerate() {
         if idx > 0 && (len - idx).is_multiple_of(3) {
             out.push(sep);
         }
-        out.push(ch);
+        out.push(b as char);
     }
     out
 }

@@ -56,7 +56,8 @@ pub fn build_xray_tree(
         }
     }
 
-    // Build parent -> children adjacency list (preserving determinism with BTreeMap + Vec)
+    // Build parent -> children adjacency list (preserving determinism with BTreeMap + BTreeSet)
+    let mut children_set: BTreeMap<String, HashSet<String>> = BTreeMap::new();
     let mut children_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut has_parent: HashSet<String> = HashSet::new();
 
@@ -64,9 +65,15 @@ pub fn build_xray_tree(
         if parent_id == child_id {
             return;
         }
-        let list = children_map.entry(parent_id.to_owned()).or_default();
-        if !list.iter().any(|existing| existing == child_id) {
-            list.push(child_id.to_owned());
+        if children_set
+            .entry(parent_id.to_owned())
+            .or_default()
+            .insert(child_id.to_owned())
+        {
+            children_map
+                .entry(parent_id.to_owned())
+                .or_default()
+                .push(child_id.to_owned());
         }
         if mark_owned {
             has_parent.insert(child_id.to_owned());
@@ -308,15 +315,22 @@ pub fn build_xray_tree(
     };
 
     let mut visited_global = HashSet::new();
+    let mut rolled_health_cache: HashMap<String, HealthLevel> = HashMap::new();
+    let mut emitted_nodes = 0usize;
     let mut trees: Vec<XRayTreeNode> = Vec::new();
     for rid in root_ids {
+        if emitted_nodes >= MAX_XRAY_NODES {
+            break;
+        }
         let mut active_path = HashSet::new();
-        if let Some(node) = build_node(
+        if let (Some(node), _) = build_node(
             &rid,
             &by_id,
             &children_map,
             &mut active_path,
             &mut visited_global,
+            &mut rolled_health_cache,
+            &mut emitted_nodes,
             0,
         ) {
             trees.push(node);
@@ -332,16 +346,21 @@ pub fn build_xray_tree(
             .collect();
         sort_ids(&mut remaining);
         for rid in remaining {
+            if emitted_nodes >= MAX_XRAY_NODES {
+                break;
+            }
             if visited_global.contains(&rid) {
                 continue;
             }
             let mut active_path = HashSet::new();
-            if let Some(node) = build_node(
+            if let (Some(node), _) = build_node(
                 &rid,
                 &by_id,
                 &children_map,
                 &mut active_path,
                 &mut visited_global,
+                &mut rolled_health_cache,
+                &mut emitted_nodes,
                 0,
             ) {
                 trees.push(node);
@@ -352,39 +371,33 @@ pub fn build_xray_tree(
     trees
 }
 
+/// Hard node-emission budget preventing exponential blowup on dense shared-descendant DAGs.
+const MAX_XRAY_NODES: usize = 10_000;
+
+/// Returns `(node, truncated)`. Incomplete subtrees (depth or budget truncated) are NOT cached
+/// in `rolled_health_cache` so a partial rollup never poisons later visits.
+#[allow(clippy::too_many_arguments)]
 fn build_node(
     id: &str,
     by_id: &HashMap<String, &ResourceRecord>,
     children_map: &BTreeMap<String, Vec<String>>,
     active_path: &mut HashSet<String>,
     visited_global: &mut HashSet<String>,
+    rolled_health_cache: &mut HashMap<String, HealthLevel>,
+    emitted_nodes: &mut usize,
     depth: usize,
-) -> Option<XRayTreeNode> {
-    if depth > 32 || !active_path.insert(id.to_owned()) {
-        return None;
+) -> (Option<XRayTreeNode>, bool) {
+    if depth > 32 || *emitted_nodes >= MAX_XRAY_NODES {
+        return (None, true);
     }
-    visited_global.insert(id.to_owned());
-    let rec = by_id.get(id)?;
-
-    let mut children = Vec::new();
-    let mut rolled_health = rec.health;
-    if let Some(child_ids) = children_map.get(id) {
-        for cid in child_ids {
-            if let Some(child_node) = build_node(
-                cid,
-                by_id,
-                children_map,
-                active_path,
-                visited_global,
-                depth + 1,
-            ) {
-                rolled_health = worst_health(rolled_health, child_node.health);
-                children.push(child_node);
-            }
-        }
+    if !active_path.insert(id.to_owned()) {
+        return (None, false);
     }
-
-    active_path.remove(id);
+    let Some(rec) = by_id.get(id) else {
+        active_path.remove(id);
+        return (None, false);
+    };
+    *emitted_nodes += 1;
 
     let status = if let Some(d) = &rec.derived_pod_health {
         d.compact_label()
@@ -394,14 +407,69 @@ fn build_node(
         "Unknown".to_owned()
     };
 
-    Some(XRayTreeNode {
-        id: id.to_owned(),
-        key: rec.key.clone(),
-        label: format!("{}/{}", rec.key.kind.kind, rec.key.name),
-        status,
-        health: rolled_health,
-        children,
-    })
+    // If this node's subtree was already expanded elsewhere in the DAG, emit it as a leaf
+    // with its memoized rolled health instead of re-expanding its entire descendant subtree.
+    if !visited_global.insert(id.to_owned()) {
+        let cached_health = rolled_health_cache.get(id).copied().unwrap_or(rec.health);
+        active_path.remove(id);
+        return (
+            Some(XRayTreeNode {
+                id: id.to_owned(),
+                key: rec.key.clone(),
+                label: format!("{}/{}", rec.key.kind.kind, rec.key.name),
+                status,
+                health: cached_health,
+                children: Vec::new(),
+            }),
+            false,
+        );
+    }
+
+    let mut children = Vec::new();
+    let mut rolled_health = rec.health;
+    let mut truncated = false;
+    if let Some(child_ids) = children_map.get(id) {
+        for cid in child_ids {
+            if *emitted_nodes >= MAX_XRAY_NODES {
+                truncated = true;
+                break;
+            }
+            let (child_opt, child_truncated) = build_node(
+                cid,
+                by_id,
+                children_map,
+                active_path,
+                visited_global,
+                rolled_health_cache,
+                emitted_nodes,
+                depth + 1,
+            );
+            if child_truncated {
+                truncated = true;
+            }
+            if let Some(child_node) = child_opt {
+                rolled_health = worst_health(rolled_health, child_node.health);
+                children.push(child_node);
+            }
+        }
+    }
+
+    if !truncated {
+        rolled_health_cache.insert(id.to_owned(), rolled_health);
+    }
+    active_path.remove(id);
+
+    (
+        Some(XRayTreeNode {
+            id: id.to_owned(),
+            key: rec.key.clone(),
+            label: format!("{}/{}", rec.key.kind.kind, rec.key.name),
+            status,
+            health: rolled_health,
+            children,
+        }),
+        truncated,
+    )
 }
 
 fn worst_health(a: HealthLevel, b: HealthLevel) -> HealthLevel {
@@ -415,4 +483,101 @@ fn worst_health(a: HealthLevel, b: HealthLevel) -> HealthLevel {
         }
     }
     if rank(b) > rank(a) { b } else { a }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clustivo_types::{ClusterId, ResourceCategory, ResourceKindRef, ResourceUid};
+
+    fn make_rec(name: &str, health: HealthLevel) -> ResourceRecord {
+        ResourceRecord {
+            key: ObjectKey {
+                cluster_id: ClusterId::new("c1"),
+                kind: ResourceKindRef {
+                    group: String::new(),
+                    version: "v1".to_owned(),
+                    kind: "Pod".to_owned(),
+                    plural: "pods".to_owned(),
+                    namespaced: true,
+                    category: ResourceCategory::Custom,
+                    short_names: Vec::new(),
+                },
+                namespace: Some("default".to_owned()),
+                name: name.to_owned(),
+                uid: ResourceUid::new(format!("uid-{name}")),
+            },
+            health,
+            ..ResourceRecord::default()
+        }
+    }
+
+    #[test]
+    fn build_node_skips_caching_when_depth_or_budget_truncated() {
+        let parent = make_rec("parent", HealthLevel::Healthy);
+        let child = make_rec("child", HealthLevel::Error);
+        let parent_id = object_node_id(&parent.key);
+        let child_id = object_node_id(&child.key);
+
+        let by_id = HashMap::from([(parent_id.clone(), &parent), (child_id.clone(), &child)]);
+        let children_map = BTreeMap::from([(parent_id.clone(), vec![child_id.clone()])]);
+
+        // Depth truncation: child at depth 33 is skipped, so parent must not be cached.
+        let mut active_path = HashSet::new();
+        let mut visited_global = HashSet::new();
+        let mut cache = HashMap::new();
+        let mut emitted = 0usize;
+        let (node, truncated) = build_node(
+            &parent_id,
+            &by_id,
+            &children_map,
+            &mut active_path,
+            &mut visited_global,
+            &mut cache,
+            &mut emitted,
+            32,
+        );
+        assert!(node.is_some());
+        assert!(truncated);
+        assert!(!cache.contains_key(&parent_id));
+
+        // Budget truncation: parent emitted at MAX_XRAY_NODES - 1, child hits cap.
+        let mut active_path = HashSet::new();
+        let mut visited_global = HashSet::new();
+        let mut cache = HashMap::new();
+        let mut emitted = MAX_XRAY_NODES - 1;
+        let (node, truncated) = build_node(
+            &parent_id,
+            &by_id,
+            &children_map,
+            &mut active_path,
+            &mut visited_global,
+            &mut cache,
+            &mut emitted,
+            0,
+        );
+        assert!(node.is_some());
+        assert!(truncated);
+        assert!(!cache.contains_key(&parent_id));
+
+        // Full expansion: not truncated, rolled health is cached as Error.
+        let mut active_path = HashSet::new();
+        let mut visited_global = HashSet::new();
+        let mut cache = HashMap::new();
+        let mut emitted = 0usize;
+        let (node, truncated) = build_node(
+            &parent_id,
+            &by_id,
+            &children_map,
+            &mut active_path,
+            &mut visited_global,
+            &mut cache,
+            &mut emitted,
+            0,
+        );
+        assert_eq!(node.map(|n| n.health), Some(HealthLevel::Error));
+        assert!(!truncated);
+        assert_eq!(cache.get(&parent_id), Some(&HealthLevel::Error));
+        assert_eq!(cache.get(&child_id), Some(&HealthLevel::Error));
+    }
 }

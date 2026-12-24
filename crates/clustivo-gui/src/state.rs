@@ -4,6 +4,9 @@
 //! for fast headless state/logic unit testing.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+#[cfg(feature = "rune-ui")]
+use std::hash::{Hash, Hasher};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clustivo_core::{ClustivoDiagnosticEnv, ConfirmationLevel, MutationAction, SafetyGuard};
@@ -89,12 +92,14 @@ pub const MAX_LOG_RING_LINES: usize = 5_000;
 pub const MAX_LOG_RING_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_TIMELINE_ENTRIES: usize = 2_000;
 pub const MAX_AI_MESSAGES: usize = 200;
+const MAX_AI_MESSAGE_BYTES: usize = 512 * 1024;
 pub const MAX_AI_TOOL_NOTICES: usize = 100;
 pub const MAX_AI_PENDING_PROPOSALS: usize = 50;
 pub const MAX_MINIMIZED_DRAWERS: usize = 12;
 pub const MAX_WORKSPACE_TABS: usize = 20;
 pub const MAX_STOPPED_PORT_FORWARDS: usize = 50;
 pub const MAX_COLLAPSED_UI_IDS: usize = 1_000;
+const TIMELINE_EVICT_HYSTERESIS: usize = 256;
 pub const DEFAULT_TOAST_TTL_MS: u64 = 4_500;
 pub const ERROR_LOGS_PAGE_SIZE: usize = 50;
 pub const MAX_GUI_APP_ERROR_LOGS: usize = 500;
@@ -114,37 +119,96 @@ fn zeroize_string(buf: &mut String) {
     }
 }
 
-/// Case-insensitive fuzzy subsequence scorer for Command Palette ranking (`F-02.3`).
+/// Zero-allocation case-insensitive ASCII substring check.
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    let nb = needle_lower.as_bytes();
+    let hb = haystack.as_bytes();
+    if nb.len() > hb.len() {
+        return false;
+    }
+    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+}
+
+/// Zero-allocation case-insensitive fuzzy subsequence scorer for Command Palette ranking (`F-02.3`).
 /// Rewards exact prefix matches, contiguous character runs, word-boundary starts, and concise targets.
 fn fuzzy_match_score(haystack: &str, needle_lower: &str) -> Option<i32> {
     if needle_lower.is_empty() {
         return Some(0);
     }
-    let hay_chars: Vec<char> = haystack.chars().flat_map(char::to_lowercase).collect();
-    let needle_chars: Vec<char> = needle_lower.chars().collect();
-    if needle_chars.len() > hay_chars.len() {
-        return None;
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let hb = haystack.as_bytes();
+        let nb = needle_lower.as_bytes();
+        if nb.len() > hb.len() {
+            return None;
+        }
+        let mut score = 0_i32;
+        let mut hi = 0_usize;
+        let mut prev_match: Option<usize> = None;
+        for &nc in nb {
+            let mut found = None;
+            while hi < hb.len() {
+                if hb[hi].to_ascii_lowercase() == nc {
+                    found = Some(hi);
+                    hi += 1;
+                    break;
+                }
+                hi += 1;
+            }
+            let pos = found?;
+            score += 10;
+            if pos == 0 {
+                score += 24;
+            } else if matches!(hb[pos - 1], b' ' | b'-' | b'_' | b'/' | b':' | b'.') {
+                score += 14;
+            }
+            if let Some(prev) = prev_match {
+                if pos == prev + 1 {
+                    score += 12;
+                } else {
+                    score -= (pos - prev - 1).min(8) as i32;
+                }
+            }
+            prev_match = Some(pos);
+        }
+        if contains_ascii_ci(haystack, needle_lower) {
+            score += 30;
+        }
+        score -= (hb.len().saturating_sub(nb.len())).min(30) as i32;
+        return Some(score);
     }
 
+    // Streaming Unicode fallback without allocating `Vec<char>` or lowercased `String`.
     let mut score = 0_i32;
-    let mut hi = 0_usize;
+    let mut hay_iter = haystack.chars().flat_map(char::to_lowercase);
+    let mut hay_pos = 0_usize;
+    let mut prev_char: Option<char> = None;
     let mut prev_match: Option<usize> = None;
+    let mut needle_len = 0_usize;
 
-    for &nc in &needle_chars {
-        let mut found = None;
-        while hi < hay_chars.len() {
-            if hay_chars[hi] == nc {
-                found = Some(hi);
-                hi += 1;
+    for nc in needle_lower.chars() {
+        needle_len += 1;
+        let mut found_pos = None;
+        let mut matched_prev = None;
+        for hc in hay_iter.by_ref() {
+            let cur_pos = hay_pos;
+            hay_pos += 1;
+            if hc == nc {
+                found_pos = Some(cur_pos);
+                matched_prev = prev_char;
+                prev_char = Some(hc);
                 break;
             }
-            hi += 1;
+            prev_char = Some(hc);
         }
-        let pos = found?;
+        let pos = found_pos?;
         score += 10;
         if pos == 0 {
             score += 24;
-        } else if matches!(hay_chars[pos - 1], ' ' | '-' | '_' | '/' | ':' | '.') {
+        } else if matched_prev.is_some_and(|p| matches!(p, ' ' | '-' | '_' | '/' | ':' | '.')) {
             score += 14;
         }
         if let Some(prev) = prev_match {
@@ -156,18 +220,13 @@ fn fuzzy_match_score(haystack: &str, needle_lower: &str) -> Option<i32> {
         }
         prev_match = Some(pos);
     }
-
-    // Bonus for exact substring match and slight preference for shorter titles
-    let hay_str: String = hay_chars.iter().collect();
-    if hay_str.contains(needle_lower) {
-        score += 30;
-    }
-    score -= (hay_chars.len().saturating_sub(needle_chars.len())).min(30) as i32;
+    let hay_len = hay_pos + hay_iter.count();
+    score -= (hay_len.saturating_sub(needle_len)).min(30) as i32;
     Some(score)
 }
 
 fn log_line_byte_size(line: &LogLine) -> usize {
-    line.raw_text.len()
+    line.raw_text.as_deref().map_or(0, str::len)
         + line.plain_text.len()
         + line.pod_name.len()
         + line.container_name.len()
@@ -1296,15 +1355,22 @@ pub struct ClusterRuntimeState {
     pub last_slice_export: Option<SlicedExportResult>,
     // v0.3.0 :dns-probe Cache
     pub dns_probe: Option<DnsProbeReport>,
+    /// Monotonic counter bumped on every `CoreEvent::ResourceBatch` and `clear_heavy_caches()`.
+    pub resources_revision: u64,
 }
 
 impl ClusterRuntimeState {
     /// Clears heavy cached tables and derived analysis graphs when a cluster disconnects (`GUI-08`, `GUI-09`).
     pub fn clear_heavy_caches(&mut self) {
+        self.namespaces.clear();
+        self.discovered_kinds.clear();
         self.resources_by_kind.clear();
+        self.resources_revision = self.resources_revision.wrapping_add(1).max(1);
         self.resource_uid_index.clear();
         self.timeline_entries.clear();
         self.timeline_uid_index.clear();
+        self.config_snapshots.clear();
+        self.dns_probe = None;
         self.control_plane = None;
         self.rbac_summary = None;
         self.helm_releases.clear();
@@ -1678,6 +1744,9 @@ pub struct TerminalTabMeta {
     pub title: String,
     pub kind_badge: String,
     pub context_label: String,
+    pub cluster_id: Option<ClusterId>,
+    pub namespace: Option<String>,
+    pub closed_reason: Option<String>,
 }
 
 /// Reconstructs `(left, right)` texts from structured [`HelmDiffLine`]s so `DiffView` can render them.
@@ -1732,6 +1801,8 @@ pub struct LogDockState {
     pub exclude_bar_open: bool,
     pub container_filter: Option<String>,
     pub additional_namespaces: Vec<String>,
+    /// Monotonic counter bumped whenever the log buffer is cleared or switched to a new stream.
+    pub buffer_generation: u64,
 }
 
 impl Default for LogDockState {
@@ -1767,7 +1838,17 @@ impl Default for LogDockState {
             exclude_bar_open: false,
             container_filter: None,
             additional_namespaces: Vec::new(),
+            buffer_generation: 0,
         }
+    }
+}
+
+impl LogDockState {
+    /// Clears buffered lines and bumps `buffer_generation` so derived caches invalidate immediately.
+    pub fn reset_buffer(&mut self) {
+        self.lines.clear();
+        self.total_bytes = 0;
+        self.buffer_generation = self.buffer_generation.wrapping_add(1).max(1);
     }
 }
 
@@ -1788,6 +1869,43 @@ pub struct TerminalDockState {
     pub active_pod_key: Option<ObjectKey>,
     pub cols: u16,
     pub rows: u16,
+}
+
+impl TerminalDockState {
+    /// Registers or updates metadata for a terminal session tab with its own cluster/namespace.
+    pub fn register_tab(
+        &mut self,
+        session_id: TerminalSessionId,
+        title: String,
+        kind_badge: String,
+        cluster_id: Option<ClusterId>,
+        namespace: Option<String>,
+    ) {
+        let context_label = cluster_id.as_ref().map(|c| c.0.clone()).unwrap_or_default();
+        if let Some(existing) = self
+            .sessions
+            .iter_mut()
+            .find(|s| s.session_id == session_id)
+        {
+            existing.title = title;
+            existing.kind_badge = kind_badge;
+            existing.context_label = context_label;
+            existing.cluster_id = cluster_id;
+            existing.namespace = namespace;
+            existing.closed_reason = None;
+        } else {
+            self.sessions.push(TerminalTabMeta {
+                session_id,
+                title,
+                kind_badge,
+                context_label,
+                cluster_id,
+                namespace,
+                closed_reason: None,
+            });
+        }
+        self.closed_reason = None;
+    }
 }
 
 impl Default for TerminalDockState {
@@ -2669,6 +2787,54 @@ pub enum GuiAction {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FilteredResourcesCacheKey {
+    state_revision: u64,
+    active_kind_key: String,
+    namespace_scope: NamespaceScope,
+    filter_query: String,
+    error_zoom: bool,
+    sort_column: String,
+    sort_dir: TableSortDir,
+    sweep_active: bool,
+    sweep_exclude_kinds: Vec<String>,
+    active_clusters: Vec<ClusterId>,
+    now_bucket: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PaletteItemsCacheKey {
+    state_revision: u64,
+    palette_query: String,
+    plugin_count: usize,
+    saved_pf_count: usize,
+    promql_snippet_count: usize,
+    history_len: usize,
+    recent_len: usize,
+    mru_ids: Vec<String>,
+    favorites_len: usize,
+    tabs_len: usize,
+}
+
+#[derive(Default)]
+struct GuiQueryCache {
+    filtered_resources: Option<(FilteredResourcesCacheKey, Vec<FilteredResourceRow>)>,
+    palette_items: Option<(PaletteItemsCacheKey, Vec<CommandPaletteItem>)>,
+    #[cfg(feature = "rune-ui")]
+    yaml_diff_hash: Option<u64>,
+    #[cfg(feature = "rune-ui")]
+    helm_diff_hash: Option<u64>,
+}
+
+#[cfg(feature = "rune-ui")]
+fn diff_content_hash(label: &str, left: &str, right: &str) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    label.hash(&mut h);
+    left.hash(&mut h);
+    right.hash(&mut h);
+    h.finish()
+}
+
 /// Complete Clustivo UI state machine.
 pub struct GuiState {
     pub profile: PlatformProfile,
@@ -3005,6 +3171,8 @@ pub struct GuiState {
     // Persistent Rune widget states (gated behind `rune-ui`)
     #[cfg(feature = "rune-ui")]
     pub widgets: crate::widgets::GuiWidgets,
+    /// Revision-keyed query & diff memoization cache (isolated per `GuiState`, `Send + Sync`).
+    query_cache: Mutex<GuiQueryCache>,
 }
 
 impl GuiState {
@@ -3329,6 +3497,7 @@ impl GuiState {
             auth_health_ui: AuthHealthViewState::default(),
             #[cfg(feature = "rune-ui")]
             widgets: crate::widgets::GuiWidgets::default(),
+            query_cache: Mutex::new(GuiQueryCache::default()),
         }
     }
 
@@ -3989,12 +4158,14 @@ impl GuiState {
         if cs.metrics.is_empty() || cs.resources_by_kind.is_empty() {
             return;
         }
-        let mut pod_cpu: HashMap<(String, String), u64> = HashMap::new();
-        let mut pod_mem: HashMap<(String, String), u64> = HashMap::new();
-        let mut node_cpu: HashMap<String, u64> = HashMap::new();
-        let mut node_mem: HashMap<String, u64> = HashMap::new();
+        let metrics = &cs.metrics;
+        let resources_by_kind = &mut cs.resources_by_kind;
+        let mut pod_cpu: HashMap<(&str, &str), u64> = HashMap::new();
+        let mut pod_mem: HashMap<(&str, &str), u64> = HashMap::new();
+        let mut node_cpu: HashMap<&str, u64> = HashMap::new();
+        let mut node_mem: HashMap<&str, u64> = HashMap::new();
 
-        for series in &cs.metrics {
+        for series in metrics {
             let Some(latest) = series
                 .points
                 .iter()
@@ -4009,17 +4180,17 @@ impl GuiState {
                 if let Some(target) = rest.strip_suffix(":cpu")
                     && let Some((ns, name)) = target.split_once('/')
                 {
-                    pod_cpu.insert((ns.to_owned(), name.to_owned()), rounded);
+                    pod_cpu.insert((ns, name), rounded);
                 } else if let Some(target) = rest.strip_suffix(":memory")
                     && let Some((ns, name)) = target.split_once('/')
                 {
-                    pod_mem.insert((ns.to_owned(), name.to_owned()), rounded);
+                    pod_mem.insert((ns, name), rounded);
                 }
             } else if let Some(rest) = series.id.strip_prefix("node:") {
                 if let Some(name) = rest.strip_suffix(":cpu") {
-                    node_cpu.insert(name.to_owned(), rounded);
+                    node_cpu.insert(name, rounded);
                 } else if let Some(name) = rest.strip_suffix(":memory") {
-                    node_mem.insert(name.to_owned(), rounded);
+                    node_mem.insert(name, rounded);
                 }
             }
         }
@@ -4028,14 +4199,14 @@ impl GuiState {
             return;
         }
 
-        for (canonical, records) in &mut cs.resources_by_kind {
+        for (canonical, records) in resources_by_kind {
             if canonical == "/v1/Pod" || canonical.ends_with("/Pod") {
                 for rec in records.iter_mut() {
                     if rec.key.kind.kind != "Pod" {
                         continue;
                     }
                     let ns = rec.key.namespace.as_deref().unwrap_or("default");
-                    let lookup = (ns.to_owned(), rec.key.name.clone());
+                    let lookup = (ns, rec.key.name.as_str());
                     if let Some(&cpu) = pod_cpu.get(&lookup) {
                         rec.cpu_usage_m = Some(cpu);
                     }
@@ -4048,10 +4219,10 @@ impl GuiState {
                     if rec.key.kind.kind != "Node" {
                         continue;
                     }
-                    if let Some(&cpu) = node_cpu.get(&rec.key.name) {
+                    if let Some(&cpu) = node_cpu.get(rec.key.name.as_str()) {
                         rec.cpu_usage_m = Some(cpu);
                     }
-                    if let Some(&mem) = node_mem.get(&rec.key.name) {
+                    if let Some(&mem) = node_mem.get(rec.key.name.as_str()) {
                         rec.mem_usage_bytes = Some(mem);
                     }
                 }
@@ -4176,17 +4347,29 @@ impl GuiState {
                         return false;
                     }
                 }
-                let hay = line.plain_text.to_ascii_lowercase();
+                let hay = &line.plain_text;
                 if !inc_q.is_empty() {
                     let matched = match self.logs.search_mode {
-                        LogSearchMode::Substring | LogSearchMode::Regex => hay.contains(&inc_q),
-                        LogSearchMode::Fuzzy => fuzzy_match_score(&hay, &inc_q).is_some(),
+                        LogSearchMode::Substring | LogSearchMode::Regex => {
+                            if inc_q.is_ascii() {
+                                contains_ascii_ci(hay, &inc_q)
+                            } else {
+                                hay.to_ascii_lowercase().contains(&inc_q)
+                            }
+                        }
+                        LogSearchMode::Fuzzy => fuzzy_match_score(hay, &inc_q).is_some(),
                     };
                     if !matched {
                         return false;
                     }
                 }
-                exc_q.is_empty() || !hay.contains(&exc_q)
+                if exc_q.is_empty() {
+                    true
+                } else if exc_q.is_ascii() {
+                    !contains_ascii_ci(hay, &exc_q)
+                } else {
+                    !hay.to_ascii_lowercase().contains(&exc_q)
+                }
             })
             .collect()
     }
@@ -4429,20 +4612,32 @@ impl GuiState {
         self.active_cluster.iter().cloned().collect()
     }
 
-    /// Returns discovered kinds for the active cluster, falling back to core kinds.
+    /// Returns a zero-allocation slice of discovered kinds for the active cluster, falling back
+    /// to core kinds.
     #[must_use]
-    pub fn available_kinds(&self) -> Vec<ResourceKindRef> {
+    pub fn available_kinds_slice(&self) -> &[ResourceKindRef] {
+        static DEFAULT_KINDS: OnceLock<[ResourceKindRef; 4]> = OnceLock::new();
         if let Some(cs) = self.active_cluster_state()
             && !cs.discovered_kinds.is_empty()
         {
-            return cs.discovered_kinds.clone();
+            return cs.discovered_kinds.as_slice();
         }
-        vec![
-            ResourceKindRef::pod(),
-            ResourceKindRef::deployment(),
-            ResourceKindRef::service(),
-            ResourceKindRef::node(),
-        ]
+        DEFAULT_KINDS
+            .get_or_init(|| {
+                [
+                    ResourceKindRef::pod(),
+                    ResourceKindRef::deployment(),
+                    ResourceKindRef::service(),
+                    ResourceKindRef::node(),
+                ]
+            })
+            .as_slice()
+    }
+
+    /// Returns discovered kinds for the active cluster, falling back to core kinds.
+    #[must_use]
+    pub fn available_kinds(&self) -> Vec<ResourceKindRef> {
+        self.available_kinds_slice().to_vec()
     }
 
     /// Returns resource count for a given kind across active table clusters & namespace filter.
@@ -4450,17 +4645,20 @@ impl GuiState {
     #[must_use]
     pub fn count_for_kind(&self, kind: &ResourceKindRef) -> usize {
         let canonical = kind.canonical_key();
+        let count_all = !kind.namespaced || matches!(self.namespace_scope, NamespaceScope::All);
         let mut count = 0usize;
         for cid in self.active_table_clusters() {
             if let Some(cs) = self.clusters.get(&cid)
                 && let Some(rows) = cs.resources_by_kind.get(&canonical)
             {
-                count += rows
-                    .iter()
-                    .filter(|r| {
-                        !kind.namespaced || self.namespace_scope.matches(r.key.namespace.as_deref())
-                    })
-                    .count();
+                if count_all {
+                    count += rows.len();
+                } else {
+                    count += rows
+                        .iter()
+                        .filter(|r| self.namespace_scope.matches(r.key.namespace.as_deref()))
+                        .count();
+                }
             }
         }
         count
@@ -4511,8 +4709,44 @@ impl GuiState {
 
     /// Evaluates active cluster(s), namespace scope, Error Zoom, Property Filter DSL, and sorting.
     /// When `:all` sweep mode is active, filters across `sweep_all.result` records instead.
+    /// Results are memoized per `(state_revision, view/filter/sort parameters)`.
     #[must_use]
     pub fn filtered_resources(&self, now_ms: i64) -> Vec<FilteredResourceRow> {
+        let active_clusters = if self.sweep_all.active {
+            Vec::new()
+        } else {
+            self.active_table_clusters()
+        };
+        let sweep_exclude_kinds = if self.sweep_all.active {
+            self.sweep_all.exclude_kinds.clone()
+        } else {
+            Vec::new()
+        };
+        let now_bucket = if self.filter_query.is_empty() {
+            0
+        } else {
+            now_ms / 1_000
+        };
+        let cache_key = FilteredResourcesCacheKey {
+            state_revision: self.state_revision,
+            active_kind_key: self.active_kind.canonical_key(),
+            namespace_scope: self.namespace_scope.clone(),
+            filter_query: self.filter_query.clone(),
+            error_zoom: self.error_zoom,
+            sort_column: self.sort_column.clone(),
+            sort_dir: self.sort_dir,
+            sweep_active: self.sweep_all.active,
+            sweep_exclude_kinds,
+            active_clusters: active_clusters.clone(),
+            now_bucket,
+        };
+        if let Ok(guard) = self.query_cache.lock()
+            && let Some((ref k, ref rows)) = guard.filtered_resources
+            && *k == cache_key
+        {
+            return rows.clone();
+        }
+
         let visible_cols = self.visible_table_columns();
         let mut out = Vec::new();
 
@@ -4549,8 +4783,8 @@ impl GuiState {
             }
         } else {
             let canonical = self.active_kind.canonical_key();
-            for cid in self.active_table_clusters() {
-                let Some(cs) = self.clusters.get(&cid) else {
+            for cid in &active_clusters {
+                let Some(cs) = self.clusters.get(cid) else {
                     continue;
                 };
                 let Some(records) = cs.resources_by_kind.get(&canonical) else {
@@ -4581,127 +4815,167 @@ impl GuiState {
 
         let col = self.sort_column.as_str();
         let desc = self.sort_dir == TableSortDir::Descending;
-        out.sort_by(|a, b| {
-            let ord = match col {
-                "kind" => a.record.key.kind.kind.cmp(&b.record.key.kind.kind),
-                "namespace" => a.record.key.namespace.cmp(&b.record.key.namespace),
-                "cluster" => a.record.key.cluster_id.cmp(&b.record.key.cluster_id),
-                "status" => {
-                    effective_status_label(&a.record).cmp(&effective_status_label(&b.record))
-                }
-                "restarts" => a
-                    .record
-                    .restarts
-                    .unwrap_or(0)
-                    .cmp(&b.record.restarts.unwrap_or(0)),
-                "node" => a.record.node_name.cmp(&b.record.node_name),
-                "cpu" => a
-                    .record
-                    .cpu_usage_m
-                    .unwrap_or(0)
-                    .cmp(&b.record.cpu_usage_m.unwrap_or(0)),
-                "node_cpu_bar" => {
-                    let a_used = u128::from(a.record.cpu_usage_m.unwrap_or(0));
-                    let a_alloc = u128::from(
-                        a.record
-                            .cpu_limit_m
-                            .or(a.record.cpu_request_m)
-                            .unwrap_or(4000)
-                            .max(1),
-                    );
-                    let b_used = u128::from(b.record.cpu_usage_m.unwrap_or(0));
-                    let b_alloc = u128::from(
-                        b.record
-                            .cpu_limit_m
-                            .or(b.record.cpu_request_m)
-                            .unwrap_or(4000)
-                            .max(1),
-                    );
-                    (a_used * b_alloc)
-                        .cmp(&(b_used * a_alloc))
-                        .then_with(|| a_used.cmp(&b_used))
-                }
-                "memory" => a
-                    .record
-                    .mem_usage_bytes
-                    .unwrap_or(0)
-                    .cmp(&b.record.mem_usage_bytes.unwrap_or(0)),
-                "node_mem_bar" => {
-                    let a_used = u128::from(a.record.mem_usage_bytes.unwrap_or(0));
-                    let a_alloc = u128::from(
-                        a.record
-                            .mem_limit_bytes
-                            .or(a.record.mem_request_bytes)
-                            .unwrap_or(8 * 1024 * 1024 * 1024)
-                            .max(1),
-                    );
-                    let b_used = u128::from(b.record.mem_usage_bytes.unwrap_or(0));
-                    let b_alloc = u128::from(
-                        b.record
-                            .mem_limit_bytes
-                            .or(b.record.mem_request_bytes)
-                            .unwrap_or(8 * 1024 * 1024 * 1024)
-                            .max(1),
-                    );
-                    (a_used * b_alloc)
-                        .cmp(&(b_used * a_alloc))
-                        .then_with(|| a_used.cmp(&b_used))
-                }
-                "node_disk_bar" => {
-                    let disk_sort_key = |rec: &ResourceRecord| -> (u8, u64, u64, u64) {
-                        let stats = self.clusters.get(&rec.key.cluster_id).and_then(|cs| {
-                            cs.kubelet_stats
-                                .iter()
-                                .find(|s| s.node_name == rec.key.name)
-                        });
-                        match clustivo_types::resolve_node_disk_summary(
-                            rec.summary_json.as_ref(),
-                            stats,
-                        ) {
-                            Some(d) => match (d.used_percent, d.used_bytes, d.total_bytes) {
-                                (Some(pct), Some(used), Some(total)) => {
-                                    (2, (pct * 100.0).round() as u64, used, total)
-                                }
-                                (_, _, Some(total)) => (1, 0, 0, total),
-                                _ => (0, 0, 0, 0),
-                            },
-                            None => (0, 0, 0, 0),
-                        }
-                    };
-                    disk_sort_key(&a.record).cmp(&disk_sort_key(&b.record))
-                }
-                "age" => a
-                    .record
-                    .created_at_epoch_ms
-                    .cmp(&b.record.created_at_epoch_ms),
-                col_name => {
-                    if let Some(lbl_key) = col_name.strip_prefix("label:") {
-                        a.record
-                            .labels
-                            .get(lbl_key)
-                            .cmp(&b.record.labels.get(lbl_key))
-                    } else if let Some(extra_key) = col_name.strip_prefix("extra:") {
-                        a.record
-                            .extra_columns
-                            .get(extra_key)
-                            .cmp(&b.record.extra_columns.get(extra_key))
-                    } else {
-                        a.record.key.name.cmp(&b.record.key.name)
+
+        if col == "status" {
+            // Precompute status labels once (O(N)) instead of allocating inside comparator (O(N log N)).
+            let mut keyed: Vec<(String, FilteredResourceRow)> = out
+                .into_iter()
+                .map(|r| (effective_status_label(&r.record), r))
+                .collect();
+            keyed.sort_by(|a, b| {
+                let ord =
+                    a.0.cmp(&b.0)
+                        .then_with(|| a.1.record.key.name.cmp(&b.1.record.key.name));
+                if desc { ord.reverse() } else { ord }
+            });
+            out = keyed.into_iter().map(|(_, r)| r).collect();
+        } else if col == "node_disk_bar" {
+            // Pre-index kubelet_stats by (cluster_id, node_name) and compute disk sort keys once.
+            let mut stats_idx: HashMap<(&ClusterId, &str), &KubeletNodeStats> = HashMap::new();
+            for cid in &active_clusters {
+                if let Some(cs) = self.clusters.get(cid) {
+                    for s in &cs.kubelet_stats {
+                        stats_idx.insert((cid, s.node_name.as_str()), s);
                     }
                 }
             }
-            .then_with(|| a.record.key.name.cmp(&b.record.key.name));
-            if desc { ord.reverse() } else { ord }
-        });
+            let mut keyed: Vec<((u8, u64, u64, u64), FilteredResourceRow)> = out
+                .into_iter()
+                .map(|r| {
+                    let stats = stats_idx
+                        .get(&(&r.record.key.cluster_id, r.record.key.name.as_str()))
+                        .copied();
+                    let k = match clustivo_types::resolve_node_disk_summary(
+                        r.record.summary_json.as_deref(),
+                        stats,
+                    ) {
+                        Some(d) => match (d.used_percent, d.used_bytes, d.total_bytes) {
+                            (Some(pct), Some(used), Some(total)) => {
+                                (2, (pct * 100.0).round() as u64, used, total)
+                            }
+                            (_, _, Some(total)) => (1, 0, 0, total),
+                            _ => (0, 0, 0, 0),
+                        },
+                        None => (0, 0, 0, 0),
+                    };
+                    (k, r)
+                })
+                .collect();
+            keyed.sort_by(|a, b| {
+                let ord =
+                    a.0.cmp(&b.0)
+                        .then_with(|| a.1.record.key.name.cmp(&b.1.record.key.name));
+                if desc { ord.reverse() } else { ord }
+            });
+            out = keyed.into_iter().map(|(_, r)| r).collect();
+        } else {
+            out.sort_by(|a, b| {
+                let ord = match col {
+                    "kind" => a.record.key.kind.kind.cmp(&b.record.key.kind.kind),
+                    "namespace" => a.record.key.namespace.cmp(&b.record.key.namespace),
+                    "cluster" => a.record.key.cluster_id.cmp(&b.record.key.cluster_id),
+                    "restarts" => a
+                        .record
+                        .restarts
+                        .unwrap_or(0)
+                        .cmp(&b.record.restarts.unwrap_or(0)),
+                    "node" => a.record.node_name.cmp(&b.record.node_name),
+                    "cpu" => a
+                        .record
+                        .cpu_usage_m
+                        .unwrap_or(0)
+                        .cmp(&b.record.cpu_usage_m.unwrap_or(0)),
+                    "node_cpu_bar" => {
+                        let a_used = u128::from(a.record.cpu_usage_m.unwrap_or(0));
+                        let a_alloc = u128::from(
+                            a.record
+                                .cpu_limit_m
+                                .or(a.record.cpu_request_m)
+                                .unwrap_or(4000)
+                                .max(1),
+                        );
+                        let b_used = u128::from(b.record.cpu_usage_m.unwrap_or(0));
+                        let b_alloc = u128::from(
+                            b.record
+                                .cpu_limit_m
+                                .or(b.record.cpu_request_m)
+                                .unwrap_or(4000)
+                                .max(1),
+                        );
+                        (a_used * b_alloc)
+                            .cmp(&(b_used * a_alloc))
+                            .then_with(|| a_used.cmp(&b_used))
+                    }
+                    "memory" => a
+                        .record
+                        .mem_usage_bytes
+                        .unwrap_or(0)
+                        .cmp(&b.record.mem_usage_bytes.unwrap_or(0)),
+                    "node_mem_bar" => {
+                        let a_used = u128::from(a.record.mem_usage_bytes.unwrap_or(0));
+                        let a_alloc = u128::from(
+                            a.record
+                                .mem_limit_bytes
+                                .or(a.record.mem_request_bytes)
+                                .unwrap_or(8 * 1024 * 1024 * 1024)
+                                .max(1),
+                        );
+                        let b_used = u128::from(b.record.mem_usage_bytes.unwrap_or(0));
+                        let b_alloc = u128::from(
+                            b.record
+                                .mem_limit_bytes
+                                .or(b.record.mem_request_bytes)
+                                .unwrap_or(8 * 1024 * 1024 * 1024)
+                                .max(1),
+                        );
+                        (a_used * b_alloc)
+                            .cmp(&(b_used * a_alloc))
+                            .then_with(|| a_used.cmp(&b_used))
+                    }
+                    "age" => a
+                        .record
+                        .created_at_epoch_ms
+                        .cmp(&b.record.created_at_epoch_ms),
+                    col_name => {
+                        if let Some(lbl_key) = col_name.strip_prefix("label:") {
+                            a.record
+                                .labels
+                                .get(lbl_key)
+                                .cmp(&b.record.labels.get(lbl_key))
+                        } else if let Some(extra_key) = col_name.strip_prefix("extra:") {
+                            a.record
+                                .extra_columns
+                                .get(extra_key)
+                                .cmp(&b.record.extra_columns.get(extra_key))
+                        } else {
+                            a.record.key.name.cmp(&b.record.key.name)
+                        }
+                    }
+                }
+                .then_with(|| a.record.key.name.cmp(&b.record.key.name));
+                if desc { ord.reverse() } else { ord }
+            });
+        }
 
+        if let Ok(mut guard) = self.query_cache.lock() {
+            guard.filtered_resources = Some((cache_key, out.clone()));
+        }
         out
     }
 
-    /// Finds a cached `ResourceRecord` by `ObjectKey`.
+    /// Finds a cached `ResourceRecord` by `ObjectKey`, using `resource_uid_index` for O(1) lookup.
     #[must_use]
     pub fn find_record(&self, key: &ObjectKey) -> Option<&ResourceRecord> {
         let cs = self.clusters.get(&key.cluster_id)?;
-        let list = cs.resources_by_kind.get(&key.kind.canonical_key())?;
+        let canonical = key.kind.canonical_key();
+        let list = cs.resources_by_kind.get(&canonical)?;
+        if let Some(idx_map) = cs.resource_uid_index.get(&canonical)
+            && let Some(&pos) = idx_map.get(&key.uid)
+            && let Some(rec) = list.get(pos)
+            && rec.key.uid == key.uid
+        {
+            return Some(rec);
+        }
         list.iter().find(|r| {
             r.key.uid == key.uid || (r.key.name == key.name && r.key.namespace == key.namespace)
         })
@@ -5245,10 +5519,10 @@ impl GuiState {
                     None => format!("{ns}/{target}"),
                 };
                 self.logs.previous = previous;
-                self.logs.lines.clear();
+                self.logs.reset_buffer();
                 self.bottom_dock_open = true;
                 self.bottom_dock_tab = BottomDockTab::Logs;
-                cmds.push(CoreCommand::StartLogStream(LogStreamSpec {
+                cmds.push(CoreCommand::StartLogStream(Box::new(LogStreamSpec {
                     stream_id,
                     cluster_id: cid,
                     namespace: ns,
@@ -5263,7 +5537,7 @@ impl GuiState {
                     watch_rollout: self.logs.watch_rollout,
                     additional_cluster_ids: Vec::new(),
                     additional_namespaces: Vec::new(),
-                }));
+                })));
             }
             ParsedK9sCommand::Exec {
                 target,
@@ -5285,7 +5559,7 @@ impl GuiState {
                 let ctr = container
                     .or_else(|| {
                         self.find_record(&resolved_pod)
-                            .and_then(|r| r.summary_json.as_ref())
+                            .and_then(|r| r.summary_json.as_deref())
                             .and_then(|raw| raw.get("spec"))
                             .and_then(|s| s.get("containers"))
                             .and_then(serde_json::Value::as_array)
@@ -5494,8 +5768,8 @@ impl GuiState {
                 let right_key = resolve_any(&right)?;
                 self.open_inspector_local(left_key.clone(), InspectorTab::Diff);
                 cmds.push(CoreCommand::DiffResources {
-                    left: left_key,
-                    right: right_key,
+                    left: Box::new(left_key),
+                    right: Box::new(right_key),
                     strip_volatile: true,
                 });
             }
@@ -5708,7 +5982,7 @@ impl GuiState {
                         "Global Read-Only mode disabled"
                     };
                     self.push_toast(GuiToastLevel::Info, "SafetyGuard", status);
-                    cmds.push(CoreCommand::SaveConfig(self.config.clone()));
+                    cmds.push(CoreCommand::SaveConfig(Box::new(self.config.clone())));
                 }
                 "timeline" => {
                     self.active_view = ActiveView::Timeline;
@@ -6006,13 +6280,15 @@ impl GuiState {
                             },
                             WhatIfActionMode::Delete => WhatIfAction::Delete,
                         };
-                        cmds.push(CoreCommand::RunWhatIfSimulation(WhatIfSimulationRequest {
-                            cluster_id: cid,
-                            action,
-                            yaml,
-                            target_key: self.what_if_ui.selected_target.clone(),
-                            namespace: self.selected_single_namespace(),
-                        }));
+                        cmds.push(CoreCommand::RunWhatIfSimulation(Box::new(
+                            WhatIfSimulationRequest {
+                                cluster_id: cid,
+                                action,
+                                yaml,
+                                target_key: self.what_if_ui.selected_target.clone(),
+                                namespace: self.selected_single_namespace(),
+                            },
+                        )));
                     }
                 }
                 "images" | "img" => {
@@ -6520,6 +6796,30 @@ impl GuiState {
     #[must_use]
     pub fn palette_items(&self) -> Vec<CommandPaletteItem> {
         use crate::command_parser::{PaletteFilterScope, parse_palette_prefix};
+
+        let cache_key = PaletteItemsCacheKey {
+            state_revision: self.state_revision,
+            palette_query: self.palette_query.clone(),
+            plugin_count: self.plugin_defs.len(),
+            saved_pf_count: self.saved_port_forwards.len(),
+            promql_snippet_count: self.promql_snippets.len(),
+            history_len: self.palette_history.k9s_history.len(),
+            recent_len: self.palette_history.recent_inspected_keys.len(),
+            mru_ids: self
+                .palette_history
+                .mru_palette_ids
+                .iter()
+                .cloned()
+                .collect(),
+            favorites_len: self.favorites.len(),
+            tabs_len: self.workspace_tabs.len(),
+        };
+        if let Ok(guard) = self.query_cache.lock()
+            && let Some((ref k, ref cached)) = guard.palette_items
+            && *k == cache_key
+        {
+            return cached.clone();
+        }
 
         let (scope, query) = parse_palette_prefix(&self.palette_query);
         let include_actions =
@@ -7036,7 +7336,7 @@ impl GuiState {
             });
         }
 
-        if query.is_empty() {
+        let result = if query.is_empty() {
             if !self.palette_history.mru_palette_ids.is_empty() {
                 let mut ranked: Vec<(i32, usize, CommandPaletteItem)> = items
                     .into_iter()
@@ -7044,27 +7344,32 @@ impl GuiState {
                     .map(|(idx, item)| (self.palette_history.mru_boost(&item.id), idx, item))
                     .collect();
                 ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                return ranked.into_iter().map(|(_, _, item)| item).collect();
+                ranked.into_iter().map(|(_, _, item)| item).collect()
+            } else {
+                items
             }
-            return items;
+        } else {
+            let mut scored: Vec<(i32, usize, CommandPaletteItem)> = items
+                .into_iter()
+                .enumerate()
+                .filter_map(|(idx, item)| {
+                    let best = fuzzy_match_score(&item.title, &query)
+                        .map(|s| s + 20)
+                        .into_iter()
+                        .chain(fuzzy_match_score(&item.subtitle, &query))
+                        .chain(fuzzy_match_score(&item.badge, &query))
+                        .max()?;
+                    let boosted = best + self.palette_history.mru_boost(&item.id);
+                    Some((boosted, idx, item))
+                })
+                .collect();
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            scored.into_iter().map(|(_, _, item)| item).collect()
+        };
+        if let Ok(mut guard) = self.query_cache.lock() {
+            guard.palette_items = Some((cache_key, result.clone()));
         }
-
-        let mut scored: Vec<(i32, usize, CommandPaletteItem)> = items
-            .into_iter()
-            .enumerate()
-            .filter_map(|(idx, item)| {
-                let best = fuzzy_match_score(&item.title, &query)
-                    .map(|s| s + 20)
-                    .into_iter()
-                    .chain(fuzzy_match_score(&item.subtitle, &query))
-                    .chain(fuzzy_match_score(&item.badge, &query))
-                    .max()?;
-                let boosted = best + self.palette_history.mru_boost(&item.id);
-                Some((boosted, idx, item))
-            })
-            .collect();
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        scored.into_iter().map(|(_, _, item)| item).collect()
+        result
     }
 
     fn prune_toast_heights(&mut self) {
@@ -7210,9 +7515,80 @@ impl GuiState {
         }
     }
 
+    /// Invalidates the cached `widgets.yaml_diff` hash after any direct write to `yaml_diff`.
+    #[cfg(feature = "rune-ui")]
+    pub fn invalidate_yaml_diff_cache(&self) {
+        if let Ok(mut guard) = self.query_cache.lock() {
+            guard.yaml_diff_hash = None;
+        }
+    }
+
+    /// Updates `widgets.yaml_diff` only when `(label, left, right)` content hash changed.
+    #[cfg(feature = "rune-ui")]
+    pub(crate) fn set_yaml_diff_cached(
+        &mut self,
+        label: impl Into<String>,
+        left: &str,
+        right: &str,
+    ) {
+        let label = label.into();
+        let hash = diff_content_hash(&label, left, right);
+        if let Ok(guard) = self.query_cache.lock()
+            && guard.yaml_diff_hash == Some(hash)
+        {
+            return;
+        }
+        let file_diff = rune_kit::diff::FileDiff::from_texts(label, left, right);
+        self.widgets.yaml_diff.set_files(vec![file_diff]);
+        if let Ok(mut guard) = self.query_cache.lock() {
+            guard.yaml_diff_hash = Some(hash);
+        }
+    }
+
+    /// Updates `widgets.helm_diff_state` only when `(label, left, right)` content hash changed.
+    #[cfg(feature = "rune-ui")]
+    pub(crate) fn set_helm_diff_cached(
+        &mut self,
+        label: impl Into<String>,
+        left: &str,
+        right: &str,
+    ) {
+        let label = label.into();
+        let hash = diff_content_hash(&label, left, right);
+        if let Ok(guard) = self.query_cache.lock()
+            && guard.helm_diff_hash == Some(hash)
+        {
+            return;
+        }
+        let file_diff = rune_kit::diff::FileDiff::from_texts(label, left, right);
+        self.widgets.helm_diff_state.set_files(vec![file_diff]);
+        if let Ok(mut guard) = self.query_cache.lock() {
+            guard.helm_diff_hash = Some(hash);
+        }
+    }
+
     /// Applies a single [`CoreEvent`] streamed from `CoreBackend` into UI state.
     /// Returns `true` if visible state changed.
     pub fn apply_core_event(&mut self, event: CoreEvent) -> bool {
+        self.apply_core_event_inner(event, None)
+    }
+
+    /// Applies a single [`CoreEvent`] while optionally deferring `apply_metrics_to_cluster_resources`
+    /// so a batch flush executes it at most once per dirty cluster.
+    #[cfg(feature = "rune-ui")]
+    pub(crate) fn apply_core_event_deferred_metrics(
+        &mut self,
+        event: CoreEvent,
+        metrics_dirty_clusters: &mut HashSet<ClusterId>,
+    ) -> bool {
+        self.apply_core_event_inner(event, Some(metrics_dirty_clusters))
+    }
+
+    fn apply_core_event_inner(
+        &mut self,
+        event: CoreEvent,
+        metrics_dirty_clusters: Option<&mut HashSet<ClusterId>>,
+    ) -> bool {
         match event {
             CoreEvent::CatalogUpdated(entries) => {
                 let current_ctx = entries
@@ -7326,6 +7702,7 @@ impl GuiState {
                 let canonical = kind.canonical_key();
                 let is_event_kind = kind.kind == "Event";
                 let cs = self.clusters.entry(cluster_id.clone()).or_default();
+                cs.resources_revision = cs.resources_revision.wrapping_add(1).max(1);
                 let bucket = cs.resources_by_kind.entry(canonical.clone()).or_default();
                 let idx_map = cs.resource_uid_index.entry(canonical).or_default();
 
@@ -7426,18 +7803,19 @@ impl GuiState {
                             bucket.push(rec);
                         }
                     }
-                    if is_event_kind && cs.timeline_entries.len() > MAX_TIMELINE_ENTRIES {
-                        let overflow = cs.timeline_entries.len() - MAX_TIMELINE_ENTRIES;
-                        cs.timeline_entries.drain(..overflow);
-                        cs.timeline_uid_index.clear();
-                        cs.timeline_uid_index.reserve(cs.timeline_entries.len());
-                        for (pos, entry) in cs.timeline_entries.iter().enumerate() {
-                            cs.timeline_uid_index.insert(entry.id.clone(), pos);
-                        }
+                    if is_event_kind
+                        && cs.timeline_entries.len()
+                            > MAX_TIMELINE_ENTRIES + TIMELINE_EVICT_HYSTERESIS
+                    {
+                        cs.trim_timeline_entries();
                     }
                 }
                 if kind.kind == "Pod" || kind.kind == "Node" {
-                    Self::apply_metrics_to_cluster_resources(cs);
+                    if let Some(dirty) = metrics_dirty_clusters {
+                        dirty.insert(cluster_id.clone());
+                    } else {
+                        Self::apply_metrics_to_cluster_resources(cs);
+                    }
                 }
                 if self.active_view == ActiveView::Workloads
                     && kind.canonical_key() == self.active_kind.canonical_key()
@@ -7446,9 +7824,16 @@ impl GuiState {
                         self.table_pending_scroll_top = true;
                     }
                     if !deletes.is_empty() && !self.table_selected_keys.is_empty() {
-                        self.table_selected_keys.retain(|sel| {
-                            sel.cluster_id != cluster_id || !deletes.contains(&sel.uid)
-                        });
+                        if deletes.len() > 8 && self.table_selected_keys.len() > 8 {
+                            let del_set: HashSet<&ResourceUid> = deletes.iter().collect();
+                            self.table_selected_keys.retain(|sel| {
+                                sel.cluster_id != cluster_id || !del_set.contains(&sel.uid)
+                            });
+                        } else {
+                            self.table_selected_keys.retain(|sel| {
+                                sel.cluster_id != cluster_id || !deletes.contains(&sel.uid)
+                            });
+                        }
                     }
                 }
             }
@@ -7459,6 +7844,8 @@ impl GuiState {
                 used_by,
                 raw_json,
             } => {
+                let key = *key;
+                let triage = triage.map(|t| *t);
                 let is_current = self.inspector.key.as_ref() == Some(&key);
                 if is_current || !self.inspector.open {
                     self.inspector.key = Some(key);
@@ -7473,14 +7860,11 @@ impl GuiState {
                         self.inspector.diff_left = left_live.clone();
                         self.inspector.diff_right = right_mine.clone();
                         #[cfg(feature = "rune-ui")]
-                        {
-                            let file_diff = rune_kit::diff::FileDiff::from_texts(
-                                "409-conflict-merge.yaml",
-                                &left_live,
-                                &right_mine,
-                            );
-                            self.widgets.yaml_diff.set_files(vec![file_diff]);
-                        }
+                        self.set_yaml_diff_cached(
+                            "409-conflict-merge.yaml",
+                            &left_live,
+                            &right_mine,
+                        );
                     } else if !self.inspector.yaml_editing {
                         self.inspector.yaml_draft = yaml;
                         #[cfg(feature = "rune-ui")]
@@ -7501,6 +7885,7 @@ impl GuiState {
                 raw_base64,
                 binary_keys,
             } => {
+                let key = *key;
                 if self.inspector.key.as_ref() == Some(&key) {
                     let binary_set: BTreeSet<String> = binary_keys.into_iter().collect();
                     let mut all_keys: BTreeSet<String> = decoded_keys.keys().cloned().collect();
@@ -7550,9 +7935,7 @@ impl GuiState {
                 self.inspector.open = true;
                 #[cfg(feature = "rune-ui")]
                 {
-                    let file_diff =
-                        rune_kit::diff::FileDiff::from_texts(title, &left_yaml, &right_yaml);
-                    self.widgets.yaml_diff.set_files(vec![file_diff]);
+                    self.set_yaml_diff_cached(title, &left_yaml, &right_yaml);
                     self.widgets.inspector_pane.set_open(
                         self.inspector.presentation == InspectorPresentationMode::SideDrawer,
                     );
@@ -7581,14 +7964,7 @@ impl GuiState {
                 self.inspector.diff_left = effective_left.clone();
                 self.inspector.diff_right = diff_right.clone();
                 #[cfg(feature = "rune-ui")]
-                {
-                    let file_diff = rune_kit::diff::FileDiff::from_texts(
-                        "manifest.yaml",
-                        &effective_left,
-                        &diff_right,
-                    );
-                    self.widgets.yaml_diff.set_files(vec![file_diff]);
-                }
+                self.set_yaml_diff_cached("manifest.yaml", &effective_left, &diff_right);
                 if ok {
                     self.inspector.tab = InspectorTab::Diff;
                     self.push_toast(
@@ -7653,28 +8029,60 @@ impl GuiState {
                             .as_ref()
                             .map(|c| c.0.clone())
                             .unwrap_or_default(),
+                        cluster_id: self.active_cluster.clone(),
+                        namespace: self.selected_single_namespace(),
+                        closed_reason: None,
                     });
                 }
-                self.terminal
-                    .snapshots_by_session
-                    .insert(session_id.clone(), snapshot.clone());
                 if self.terminal.active_session_id.is_none() {
                     self.terminal.active_session_id = Some(session_id.clone());
                 }
                 if self.terminal.active_session_id.as_ref() == Some(&session_id) {
+                    self.terminal
+                        .snapshots_by_session
+                        .insert(session_id.clone(), snapshot.clone());
                     self.terminal.snapshot = Some(snapshot);
                     self.terminal.closed_reason = None;
+                    if let Some(meta) = self
+                        .terminal
+                        .sessions
+                        .iter_mut()
+                        .find(|s| s.session_id == session_id)
+                    {
+                        meta.closed_reason = None;
+                    }
+                } else {
+                    if let Some(meta) = self
+                        .terminal
+                        .sessions
+                        .iter_mut()
+                        .find(|s| s.session_id == session_id)
+                    {
+                        meta.closed_reason = None;
+                    }
+                    self.terminal
+                        .snapshots_by_session
+                        .insert(session_id, snapshot);
                 }
             }
             CoreEvent::TerminalClosed {
                 session_id,
                 exit_reason,
             } => {
+                if let Some(meta) = self
+                    .terminal
+                    .sessions
+                    .iter_mut()
+                    .find(|s| s.session_id == session_id)
+                {
+                    meta.closed_reason = Some(exit_reason.clone());
+                }
                 if self.terminal.active_session_id.as_ref() == Some(&session_id) {
                     self.terminal.closed_reason = Some(exit_reason);
                 }
             }
             CoreEvent::PortForwardUpdated(status) => {
+                let status = *status;
                 self.port_forwards.insert(status.spec.id.clone(), status);
                 self.prune_stopped_port_forwards();
             }
@@ -7709,6 +8117,7 @@ impl GuiState {
                 cs.helm_detail = Some(*detail);
             }
             CoreEvent::HelmRevisionDiffReady(diff) => {
+                let diff = *diff;
                 let cid = diff.cluster_id.clone();
                 let effective_target = if self.helm_diff_target == HelmDiffTarget::Manifest
                     && diff.manifest_added == 0
@@ -7742,8 +8151,7 @@ impl GuiState {
                         diff.from_revision,
                         diff.to_revision
                     );
-                    let file_diff = rune_kit::diff::FileDiff::from_texts(label, &left, &right);
-                    self.widgets.helm_diff_state.set_files(vec![file_diff]);
+                    self.set_helm_diff_cached(label, &left, &right);
                 }
                 let cs = self.clusters.entry(cid).or_default();
                 cs.helm_diff = Some(diff);
@@ -7808,9 +8216,13 @@ impl GuiState {
                 cs.rbac_tree = Some(tree);
             }
             CoreEvent::MetricsUpdated { cluster_id, series } => {
-                let cs = self.clusters.entry(cluster_id).or_default();
+                let cs = self.clusters.entry(cluster_id.clone()).or_default();
                 cs.metrics = series;
-                Self::apply_metrics_to_cluster_resources(cs);
+                if let Some(dirty) = metrics_dirty_clusters {
+                    dirty.insert(cluster_id);
+                } else {
+                    Self::apply_metrics_to_cluster_resources(cs);
+                }
             }
             CoreEvent::SweepAllResourcesReady(result) => {
                 self.sweep_all.result = Some(result);
@@ -7898,6 +8310,7 @@ impl GuiState {
                 path,
                 entries,
             } => {
+                let key = *key;
                 if self.inspector.key.as_ref() == Some(&key) {
                     self.inspector.file_browser.container = container;
                     self.inspector.file_browser.path = path;
@@ -7910,6 +8323,7 @@ impl GuiState {
                 container,
                 content,
             } => {
+                let key = *key;
                 if self.inspector.key.as_ref() == Some(&key) {
                     self.inspector.file_browser.container = container;
                     self.inspector.file_browser.preview = Some(content);
@@ -8011,12 +8425,24 @@ impl GuiState {
                 }
                 self.ai_agents = agents;
             }
-            CoreEvent::AiEvent(ev) => match ev {
+            CoreEvent::AiEvent(ev) => match *ev {
                 AiEvent::TextDelta { text, .. } => {
                     if let Some((role, body)) = self.ai_messages.last_mut()
                         && role == "assistant"
                     {
-                        body.push_str(&text);
+                        if body.len() < MAX_AI_MESSAGE_BYTES {
+                            let remaining = MAX_AI_MESSAGE_BYTES - body.len();
+                            if text.len() <= remaining {
+                                body.push_str(&text);
+                            } else {
+                                let mut cut = remaining;
+                                while cut > 0 && !text.is_char_boundary(cut) {
+                                    cut -= 1;
+                                }
+                                body.push_str(&text[..cut]);
+                                body.push_str("\n…[truncated at 512 KiB]");
+                            }
+                        }
                     } else {
                         self.push_ai_message("assistant", text);
                     }
@@ -8075,6 +8501,7 @@ impl GuiState {
                 self.gitops_fleet_matrix = Some(matrix);
             }
             CoreEvent::KubeletNodeStatsReady(stats) => {
+                let stats = *stats;
                 let cs = self.clusters.entry(stats.cluster_id.clone()).or_default();
                 cs.kubelet_stats.retain(|s| s.node_name != stats.node_name);
                 cs.kubelet_stats.push(stats);
@@ -8119,6 +8546,7 @@ impl GuiState {
                 cs.config_snapshots = snapshots;
             }
             CoreEvent::ConfigSnapshotDiffReady(diff) => {
+                let diff = *diff;
                 let cid = diff.left.cluster_id.clone();
                 let cs = self.clusters.entry(cid).or_default();
                 cs.config_snapshot_diff = Some(diff);
@@ -8279,14 +8707,7 @@ impl GuiState {
                     self.inspector.diff_left = live.clone();
                     self.inspector.diff_right = local.clone();
                     #[cfg(feature = "rune-ui")]
-                    {
-                        let file_diff = rune_kit::diff::FileDiff::from_texts(
-                            format!("drift-{name}.yaml"),
-                            &live,
-                            &local,
-                        );
-                        self.widgets.yaml_diff.set_files(vec![file_diff]);
-                    }
+                    self.set_yaml_diff_cached(format!("drift-{name}.yaml"), &live, &local);
                 }
             }
             CoreEvent::WebhooksReady { cluster_id, report } => {
@@ -8318,7 +8739,7 @@ impl GuiState {
                 self.merge_app_error_logs(entries, total_stored, log_file_path);
             }
             CoreEvent::AppErrorLogRecorded(entry) => {
-                self.push_app_error_log(entry);
+                self.push_app_error_log(*entry);
             }
             CoreEvent::AppErrorLogsCleared {
                 deleted_rows,
@@ -8344,6 +8765,7 @@ impl GuiState {
                 self.update_daemon_status(status);
             }
             CoreEvent::YamlBlameReady(report) => {
+                let report = *report;
                 if self.inspector.key.as_ref() == Some(&report.key) || !self.inspector.open {
                     self.inspector.blame_report = Some(report);
                     self.inspector.blame_enabled = true;
@@ -8394,11 +8816,13 @@ impl GuiState {
                 cs.attack_paths = Some(report);
             }
             CoreEvent::PodResizePreviewReady(preview) => {
+                let preview = *preview;
                 self.pod_resize_modal.loading = false;
                 self.pod_resize_modal.key = Some(preview.key.clone());
                 self.pod_resize_modal.preview = Some(preview);
             }
             CoreEvent::PodResizeApplied(status) => {
+                let status = *status;
                 self.pod_resize_modal.loading = false;
                 let phase = status
                     .status_resize
@@ -8412,6 +8836,7 @@ impl GuiState {
                 );
             }
             CoreEvent::PodStartupWaterfallReady(waterfall) => {
+                let waterfall = *waterfall;
                 if self.inspector.key.as_ref() == Some(&waterfall.key) || !self.inspector.open {
                     self.inspector.startup_waterfall = Some(waterfall);
                 }
@@ -8519,6 +8944,7 @@ impl GuiState {
                 cs.pipelines = Some(report);
             }
             CoreEvent::RuntimeSecurityReady(report) => {
+                let report = *report;
                 let cid = report.cluster_id.clone();
                 self.falco_webhook_state = report.webhook_state.clone();
                 let cs = self.clusters.entry(cid).or_default();
@@ -8532,16 +8958,28 @@ impl GuiState {
                         cluster_id,
                         ..Default::default()
                     });
-                let existing_ids: HashSet<String> =
-                    rep.alerts.iter().map(|a| a.id.clone()).collect();
-                let mut added = 0u64;
-                for alert in alerts {
-                    if !existing_ids.contains(&alert.id) {
-                        rep.alerts.push(alert);
-                        added += 1;
-                    }
-                }
+                let new_alerts: Vec<_> = {
+                    let existing_ids: HashSet<&str> =
+                        rep.alerts.iter().map(|a| a.id.as_str()).collect();
+                    let mut seen_incoming: HashSet<&str> = HashSet::new();
+                    let keep_flags: Vec<bool> = alerts
+                        .iter()
+                        .map(|a| {
+                            !existing_ids.contains(a.id.as_str())
+                                && seen_incoming.insert(a.id.as_str())
+                        })
+                        .collect();
+                    drop(seen_incoming);
+                    drop(existing_ids);
+                    alerts
+                        .into_iter()
+                        .zip(keep_flags)
+                        .filter_map(|(a, keep)| keep.then_some(a))
+                        .collect()
+                };
+                let added = new_alerts.len() as u64;
                 if added > 0 {
+                    rep.alerts.extend(new_alerts);
                     self.falco_webhook_state.received_events = self
                         .falco_webhook_state
                         .received_events
@@ -8566,7 +9004,7 @@ impl GuiState {
                 self.falco_webhook_state = state;
             }
             CoreEvent::OtlpTracesUpdated(report) => {
-                self.otlp_traces = report;
+                self.otlp_traces = *report;
             }
             CoreEvent::OtlpTracesExported {
                 output_path,
@@ -8580,6 +9018,7 @@ impl GuiState {
                 );
             }
             CoreEvent::DnsProbeReportReady(report) => {
+                let report = *report;
                 let cid = report.cluster_id.clone();
                 let cs = self.clusters.entry(cid).or_default();
                 cs.dns_probe = Some(report);
@@ -8600,21 +9039,25 @@ impl GuiState {
                 cs.ecosystem_modules = Some(modules);
             }
             CoreEvent::AutoScalingReportReady(report) => {
+                let report = *report;
                 let cid = report.cluster_id.clone();
                 let cs = self.clusters.entry(cid).or_default();
                 cs.autoscaling = Some(report);
             }
             CoreEvent::DeviceResourcesReportReady(report) => {
+                let report = *report;
                 let cid = report.cluster_id.clone();
                 let cs = self.clusters.entry(cid).or_default();
                 cs.device_resources = Some(report);
             }
             CoreEvent::ArgoCdDashboardReady(report) => {
+                let report = *report;
                 let cid = report.cluster_id.clone();
                 let cs = self.clusters.entry(cid).or_default();
                 cs.argocd = Some(report);
             }
             CoreEvent::FluxCdDashboardReady(report) => {
+                let report = *report;
                 let cid = report.cluster_id.clone();
                 let cs = self.clusters.entry(cid).or_default();
                 cs.fluxcd = Some(report);
@@ -8623,26 +9066,30 @@ impl GuiState {
                 self.favorites = favs;
             }
             CoreEvent::GitOpsProvenanceReady { key, chain } => {
-                if self.inspector.key.as_ref() == Some(&key) {
-                    self.inspector.gitops_provenance = Some(chain);
+                if self.inspector.key.as_ref() == Some(&*key) {
+                    self.inspector.gitops_provenance = Some(*chain);
                 }
             }
             CoreEvent::ExternalSecretsDashboardReady(report) => {
+                let report = *report;
                 let cid = report.cluster_id.clone();
                 let cs = self.clusters.entry(cid).or_default();
                 cs.external_secrets = Some(report);
             }
             CoreEvent::CrossplaneReportReady(report) => {
+                let report = *report;
                 let cid = report.cluster_id.clone();
                 let cs = self.clusters.entry(cid).or_default();
                 cs.crossplane = Some(report);
             }
             CoreEvent::WhatIfReportReady(report) => {
+                let report = *report;
                 let cid = report.cluster_id.clone();
                 let cs = self.clusters.entry(cid).or_default();
                 cs.what_if_report = Some(report);
             }
             CoreEvent::ImageInventoryReady(report) => {
+                let report = *report;
                 let cid = report.cluster_id.clone();
                 let cs = self.clusters.entry(cid).or_default();
                 cs.image_inventory = Some(report);
@@ -8662,6 +9109,7 @@ impl GuiState {
                 self.custom_views = views;
             }
             CoreEvent::ContainerTailChunkReceived(chunk) => {
+                let chunk = *chunk;
                 let cid = chunk.key.cluster_id.clone();
                 let cs = self.clusters.entry(cid).or_default();
                 cs.tail_chunks.push(chunk);
@@ -8701,6 +9149,7 @@ impl GuiState {
                 cs.ai_workloads = Some(report);
             }
             CoreEvent::AutoFixPatchReady(proposal) => {
+                let proposal = *proposal;
                 let cid = proposal.target.cluster_id.clone();
                 let cs = self.clusters.entry(cid).or_default();
                 cs.autofix_proposal = Some(proposal);
@@ -8711,6 +9160,7 @@ impl GuiState {
                 cs.vcluster_lineage = Some(report);
             }
             CoreEvent::DesktopAlertTriggered(alert) => {
+                let alert = *alert;
                 let level = match alert.severity {
                     HealthLevel::Error => GuiToastLevel::Error,
                     HealthLevel::Warning | HealthLevel::Pending => GuiToastLevel::Warn,
@@ -8804,14 +9254,7 @@ impl GuiState {
                     self.inspector.diff_left = live.clone();
                     self.inspector.diff_right = mine.clone();
                     #[cfg(feature = "rune-ui")]
-                    {
-                        let file_diff = rune_kit::diff::FileDiff::from_texts(
-                            "409-conflict-merge.yaml",
-                            &live,
-                            &mine,
-                        );
-                        self.widgets.yaml_diff.set_files(vec![file_diff]);
-                    }
+                    self.set_yaml_diff_cached("409-conflict-merge.yaml", &live, &mine);
                 }
                 if !matches!(
                     err.kind,
@@ -9364,7 +9807,11 @@ impl GuiState {
     }
 
     fn apply_log_chunk(&mut self, chunk: LogChunk) {
+        let stream_changed = self.logs.active_stream_id.as_ref() != Some(&chunk.stream_id);
         self.logs.active_stream_id = Some(chunk.stream_id);
+        if stream_changed {
+            self.logs.buffer_generation = self.logs.buffer_generation.wrapping_add(1).max(1);
+        }
         self.logs.active_pod_count = chunk.active_pod_count;
         self.logs.total_matching_pods = chunk.total_matching_pods;
         if !chunk.notices.is_empty() {
@@ -9460,13 +9907,13 @@ impl GuiState {
                 true
             }
             DaemonPushPayload::PortForwardUpdated(status) => {
-                self.apply_core_event(CoreEvent::PortForwardUpdated(status))
+                self.apply_core_event(CoreEvent::PortForwardUpdated(Box::new(status)))
             }
             DaemonPushPayload::McpStatus(mcp) => {
                 self.apply_core_event(CoreEvent::McpServerStatus(mcp))
             }
             DaemonPushPayload::ErrorLog(entry) => {
-                self.apply_core_event(CoreEvent::AppErrorLogRecorded(entry))
+                self.apply_core_event(CoreEvent::AppErrorLogRecorded(Box::new(entry)))
             }
             DaemonPushPayload::BreakGlassState(states) => {
                 self.apply_core_event(CoreEvent::BreakGlassStateUpdated(states))
@@ -10048,7 +10495,7 @@ mod tests {
         decoded.insert("API_KEY".to_owned(), "sk_test_123".to_owned());
         decoded.insert("LEGACY".to_owned(), "old".to_owned());
         state.apply_core_event(CoreEvent::SecretRevealed {
-            key: key.clone(),
+            key: Box::new(key.clone()),
             decoded_keys: decoded,
             raw_base64: BTreeMap::new(),
             binary_keys: Vec::new(),
@@ -10258,6 +10705,9 @@ mod tests {
             title: "pod-shell".to_owned(),
             kind_badge: "exec".to_owned(),
             context_label: "prod".to_owned(),
+            cluster_id: Some(ClusterId::from("prod")),
+            namespace: None,
+            closed_reason: None,
         });
         let warn = state
             .active_k8s_sessions_warning()
@@ -10494,7 +10944,7 @@ status:
         assert_eq!(state.inspector.tab, InspectorTab::Diff);
 
         state.apply_core_event(CoreEvent::ResourceFullLoaded {
-            key,
+            key: Box::new(key),
             yaml: "apiVersion: apps/v1\nkind: Deployment\nspec:\n  replicas: 4\n".to_owned(),
             triage: None,
             used_by: Vec::new(),
@@ -10617,6 +11067,9 @@ status:
             title: "node-debug (node-1)".to_owned(),
             kind_badge: "node".to_owned(),
             context_label: STAGING_CLUSTER_ID.to_owned(),
+            cluster_id: Some(ClusterId::from(STAGING_CLUSTER_ID)),
+            namespace: None,
+            closed_reason: None,
         });
         gui.terminal.active_session_id = Some(sid.clone());
         let cmds = crate::host::apply_action_local(
@@ -10699,6 +11152,9 @@ status:
             title: "shell".to_owned(),
             kind_badge: "local".to_owned(),
             context_label: "prod".to_owned(),
+            cluster_id: Some(ClusterId::from("prod")),
+            namespace: None,
+            closed_reason: None,
         });
         let first_cmds =
             crate::host::apply_action_local(&mut gui, &mut tx, GuiAction::ApplyStagedUpdate);
@@ -12152,9 +12608,9 @@ status:
             health: HealthLevel::Healthy,
             ..Default::default()
         };
-        svc_rec.summary_json = Some(serde_json::json!({
+        svc_rec.summary_json = Some(std::sync::Arc::new(serde_json::json!({
             "spec": { "ports": [{ "protocol": "TCP", "port": 9090 }] }
-        }));
+        })));
         gui.apply_core_event(CoreEvent::ResourceBatch {
             cluster_id: cid.clone(),
             kind: ResourceKindRef::service(),
@@ -12231,7 +12687,7 @@ status:
         raw_b64.insert("MODE".to_owned(), "cHJvZA==".to_owned());
         raw_b64.insert("CERT_DER".to_owned(), "//8AAQ==".to_owned());
         gui.apply_core_event(CoreEvent::SecretRevealed {
-            key: sec_key,
+            key: Box::new(sec_key),
             decoded_keys: decoded,
             raw_base64: raw_b64,
             binary_keys: vec!["CERT_DER".to_owned()],

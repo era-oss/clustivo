@@ -47,18 +47,14 @@ fn rec(
             name: name.to_owned(),
             uid: ResourceUid::from(uid),
         },
-        summary_json,
+        summary_json: summary_json.map(std::sync::Arc::new),
         ..ResourceRecord::default()
     }
 }
 
 fn push_rec(snapshot: &mut ClusterSnapshot, record: ResourceRecord) {
     let key = record.key.kind.canonical_key();
-    snapshot
-        .resources_by_kind
-        .entry(key)
-        .or_default()
-        .push(record);
+    snapshot.kind_records_mut(key).push(record);
 }
 
 #[test]

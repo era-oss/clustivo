@@ -365,7 +365,7 @@ impl MockCoreBackend {
         drop(
             events
                 .send(CoreEvent::SecretRevealed {
-                    key: key.clone(),
+                    key: Box::new(key.clone()),
                     decoded_keys,
                     raw_base64,
                     binary_keys,
@@ -411,7 +411,7 @@ impl MockCoreBackend {
                 if let Some(spec) = rec
                     .summary_json
                     .as_mut()
-                    .and_then(|j| j.get_mut("spec"))
+                    .and_then(|j| Arc::make_mut(j).get_mut("spec"))
                     .and_then(Value::as_object_mut)
                 {
                     spec.insert("unschedulable".to_owned(), Value::Bool(cordon));
@@ -623,7 +623,7 @@ impl MockCoreBackend {
         drop(
             events
                 .send(CoreEvent::ContainerFilesListed {
-                    key,
+                    key: Box::new(key),
                     container,
                     path: clean_path,
                     entries,
@@ -654,7 +654,7 @@ impl MockCoreBackend {
         drop(
             events
                 .send(CoreEvent::ContainerFileLoaded {
-                    key,
+                    key: Box::new(key),
                     container,
                     content,
                 })
@@ -797,7 +797,7 @@ impl MockCoreBackend {
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
         let snap = redact_snapshot_for_storage(&self.mock_cluster_snapshot(&cluster_id)?);
-        let resource_count: usize = snap.resources_by_kind.values().map(Vec::len).sum();
+        let resource_count: usize = snap.resources_by_kind.values().map(|v| v.len()).sum();
         let seq = self.next_snapshot_seq();
         let now_ms = self.mock_now_ms() + i64::try_from(seq).unwrap_or(0);
         let meta = ConfigSnapshotMeta {
@@ -853,7 +853,11 @@ impl MockCoreBackend {
         let left_snap: ClusterSnapshot = serde_json::from_str(&left_raw)?;
         let right_snap: ClusterSnapshot = serde_json::from_str(&right_raw)?;
         let diff = diff_cluster_snapshots(left_meta, &left_snap, right_meta, &right_snap);
-        drop(events.send(CoreEvent::ConfigSnapshotDiffReady(diff)).await);
+        drop(
+            events
+                .send(CoreEvent::ConfigSnapshotDiffReady(Box::new(diff)))
+                .await,
+        );
         Ok(())
     }
 
@@ -1422,7 +1426,11 @@ impl MockCoreBackend {
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
         let stats = self.build_mock_kubelet_node_stats(cluster_id, node_name);
-        drop(events.send(CoreEvent::KubeletNodeStatsReady(stats)).await);
+        drop(
+            events
+                .send(CoreEvent::KubeletNodeStatsReady(Box::new(stats)))
+                .await,
+        );
         Ok(())
     }
 
@@ -1972,19 +1980,19 @@ impl MockCoreBackend {
         let safe_prompt = SafetyGuard::redact_text_secrets(&prompt);
         drop(
             events
-                .send(CoreEvent::AiEvent(AiEvent::ToolCallNotice {
+                .send(CoreEvent::AiEvent(Box::new(AiEvent::ToolCallNotice {
                     session_id: session_id.clone(),
                     tool_name: "context_redactor".to_owned(),
                     summary: "Redacted secrets before mock AI evaluation".to_owned(),
-                }))
+                })))
                 .await,
         );
         drop(
             events
-                .send(CoreEvent::AiEvent(AiEvent::TextDelta {
+                .send(CoreEvent::AiEvent(Box::new(AiEvent::TextDelta {
                     session_id: session_id.clone(),
                     text: format!("Mock Ask-First diagnosis for: {safe_prompt}"),
-                }))
+                })))
                 .await,
         );
 
@@ -2024,17 +2032,19 @@ impl MockCoreBackend {
             });
             drop(
                 events
-                    .send(CoreEvent::AiEvent(AiEvent::ApprovalRequired(proposal)))
+                    .send(CoreEvent::AiEvent(Box::new(AiEvent::ApprovalRequired(
+                        proposal,
+                    ))))
                     .await,
             );
         }
 
         drop(
             events
-                .send(CoreEvent::AiEvent(AiEvent::Completed {
+                .send(CoreEvent::AiEvent(Box::new(AiEvent::Completed {
                     session_id,
                     summary: "Mock AI turn finished".to_owned(),
-                }))
+                })))
                 .await,
         );
         Ok(())
@@ -2069,10 +2079,10 @@ impl MockCoreBackend {
         };
         drop(
             events
-                .send(CoreEvent::AiEvent(AiEvent::ActionApproved {
+                .send(CoreEvent::AiEvent(Box::new(AiEvent::ActionApproved {
                     proposal_id,
                     result_summary: summary,
-                }))
+                })))
                 .await,
         );
         Ok(())
@@ -2086,7 +2096,9 @@ impl MockCoreBackend {
         let _ = self.ai_approvals().take(&proposal_id);
         drop(
             events
-                .send(CoreEvent::AiEvent(AiEvent::ActionDenied { proposal_id }))
+                .send(CoreEvent::AiEvent(Box::new(AiEvent::ActionDenied {
+                    proposal_id,
+                })))
                 .await,
         );
         Ok(())
@@ -2695,7 +2707,7 @@ impl MockCoreBackend {
     ) -> Result<(), AppError> {
         let _ = self.mock_cluster_snapshot(&key.cluster_id)?;
         let base_json = if let Some(rec) = self.find_resource(&key) {
-            rec.summary_json.unwrap_or_else(|| {
+            rec.summary_json.as_deref().cloned().unwrap_or_else(|| {
                 json!({
                     "apiVersion": rec.key.kind.api_version(),
                     "kind": rec.key.kind.kind,
@@ -2824,7 +2836,11 @@ impl MockCoreBackend {
         }
 
         let report = compute_yaml_blame(&key, &safe_json);
-        drop(events.send(CoreEvent::YamlBlameReady(report)).await);
+        drop(
+            events
+                .send(CoreEvent::YamlBlameReady(Box::new(report)))
+                .await,
+        );
         Ok(())
     }
 
@@ -3135,7 +3151,7 @@ impl MockCoreBackend {
             }
         }
 
-        let before_raw = rec.summary_json.unwrap_or_else(|| {
+        let before_raw = rec.summary_json.as_deref().cloned().unwrap_or_else(|| {
             json!({
                 "apiVersion": "v1",
                 "kind": "Pod",
@@ -3291,7 +3307,7 @@ impl MockCoreBackend {
         let computed = self.build_mock_pod_resize_preview(&key, &container_resizes)?;
         drop(
             events
-                .send(CoreEvent::PodResizePreviewReady(computed.preview))
+                .send(CoreEvent::PodResizePreviewReady(Box::new(computed.preview)))
                 .await,
         );
         Ok(())
@@ -3348,7 +3364,7 @@ impl MockCoreBackend {
                     AppError::not_found(format!("pod `{}` not found", key.display_qualified()))
                 })?;
             rec.resource_version = rv;
-            rec.summary_json = Some(after_json);
+            rec.summary_json = Some(Arc::new(after_json));
             if let Some(first) = container_resizes.first() {
                 if let Some(ref c_req) = first.cpu_request
                     && let Ok(parsed) = CpuMillicores::parse_k8s(c_req)
@@ -3402,12 +3418,12 @@ impl MockCoreBackend {
         );
         drop(
             events
-                .send(CoreEvent::PodResizeApplied(PodResizeStatus {
+                .send(CoreEvent::PodResizeApplied(Box::new(PodResizeStatus {
                     key: key.clone(),
                     status_resize: Some("InProgress".to_owned()),
                     allocated_resources,
                     conditions: vec!["PodResizeInProgress: True".to_owned()],
-                }))
+                })))
                 .await,
         );
         Ok(())
@@ -3458,7 +3474,7 @@ impl MockCoreBackend {
             if let Some(spec) = rec
                 .summary_json
                 .as_mut()
-                .and_then(|j| j.get_mut("spec"))
+                .and_then(|j| Arc::make_mut(j).get_mut("spec"))
                 .and_then(Value::as_object_mut)
             {
                 spec.insert("volumeAttributesClassName".to_owned(), json!(trimmed));
@@ -3587,12 +3603,14 @@ impl MockCoreBackend {
         let total_duration_ms = d_sched + d_vol + d_pull + d_init + d_start + d_probe;
         drop(
             events
-                .send(CoreEvent::PodStartupWaterfallReady(PodStartupWaterfall {
-                    key,
-                    total_duration_ms,
-                    is_ready,
-                    phases,
-                }))
+                .send(CoreEvent::PodStartupWaterfallReady(Box::new(
+                    PodStartupWaterfall {
+                        key,
+                        total_duration_ms,
+                        is_ready,
+                        phases,
+                    },
+                )))
                 .await,
         );
         Ok(())
@@ -4926,7 +4944,11 @@ impl MockCoreBackend {
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
         let report = self.build_mock_runtime_report(&cluster_id, namespace.as_deref())?;
-        drop(events.send(CoreEvent::RuntimeSecurityReady(report)).await);
+        drop(
+            events
+                .send(CoreEvent::RuntimeSecurityReady(Box::new(report)))
+                .await,
+        );
         Ok(())
     }
 
@@ -4954,7 +4976,11 @@ impl MockCoreBackend {
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
         let report = self.build_mock_runtime_report(&cluster_id, None)?;
-        drop(events.send(CoreEvent::RuntimeSecurityReady(report)).await);
+        drop(
+            events
+                .send(CoreEvent::RuntimeSecurityReady(Box::new(report)))
+                .await,
+        );
         Ok(())
     }
 
@@ -5444,9 +5470,7 @@ fn seed_mock_ecosystem_operators(snap: &mut ClusterSnapshot, cluster_id: &Cluste
         if !snap.discovered_kinds.contains(&kind_ref) {
             snap.discovered_kinds.push(kind_ref.clone());
         }
-        snap.resources_by_kind
-            .entry(kind_ref.canonical_key())
-            .or_default()
+        snap.kind_records_mut(kind_ref.canonical_key())
             .push(ResourceRecord {
                 key: ObjectKey {
                     cluster_id: cluster_id.clone(),
@@ -5458,7 +5482,7 @@ fn seed_mock_ecosystem_operators(snap: &mut ClusterSnapshot, cluster_id: &Cluste
                 created_at_epoch_ms: now_ms - 86_400_000,
                 status_phase: "Ready".to_owned(),
                 health: HealthLevel::Healthy,
-                summary_json: Some(summary_json),
+                summary_json: Some(Arc::new(summary_json)),
                 ..ResourceRecord::default()
             });
     };
@@ -5787,7 +5811,11 @@ fn cluster_state_to_snapshot(cluster: &MockClusterState, now_ms: i64) -> Cluster
         namespaces: cluster.namespaces.clone(),
         discovered_kinds: cluster.discovered_kinds.clone(),
         control_plane: Some(cluster.control_plane.clone()),
-        resources_by_kind: cluster.resources.clone(),
+        resources_by_kind: cluster
+            .resources
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::new(v.clone())))
+            .collect(),
         captured_at_epoch_ms: now_ms,
     };
 
@@ -5804,7 +5832,7 @@ fn cluster_state_to_snapshot(cluster: &MockClusterState, now_ms: i64) -> Cluster
     snap.resources_by_kind
         .entry(ev_kind.canonical_key())
         .or_insert_with(|| {
-            vec![ResourceRecord {
+            Arc::new(vec![ResourceRecord {
                 key: ObjectKey {
                     cluster_id: cluster.catalog.cluster_id.clone(),
                     kind: ev_kind.clone(),
@@ -5815,16 +5843,16 @@ fn cluster_state_to_snapshot(cluster: &MockClusterState, now_ms: i64) -> Cluster
                 created_at_epoch_ms: now_ms - 60_000,
                 status_phase: "Normal".to_owned(),
                 health: HealthLevel::Healthy,
-                summary_json: Some(json!({
+                summary_json: Some(Arc::new(json!({
                     "apiVersion": "v1",
                     "kind": "Event",
                     "type": "Normal",
                     "reason": "ScalingReplicaSet",
                     "message": "Scaled up replica set checkout-api to 3",
                     "involvedObject": { "kind": "Deployment", "name": "checkout-api" }
-                })),
+                }))),
                 ..ResourceRecord::default()
-            }]
+            }])
         });
     snap
 }
@@ -5865,7 +5893,7 @@ fn mock_extract_kind_json(
                 continue;
             }
             if let Some(raw) = &rec.summary_json {
-                out.push(raw.clone());
+                out.push((**raw).clone());
             }
         }
     }
@@ -5889,7 +5917,7 @@ fn mock_extract_group_json(
                 continue;
             }
             if let Some(raw) = &rec.summary_json {
-                out.push(raw.clone());
+                out.push((**raw).clone());
             }
         }
     }
@@ -5916,16 +5944,16 @@ fn mock_patch_record(
             {
                 continue;
             }
-            let raw = rec.summary_json.get_or_insert_with(|| {
-                json!({
+            let raw = Arc::make_mut(rec.summary_json.get_or_insert_with(|| {
+                Arc::new(json!({
                     "apiVersion": rec.key.kind.api_version(),
                     "kind": rec.key.kind.kind,
                     "metadata": {
                         "name": rec.key.name,
                         "namespace": rec.key.namespace,
                     }
-                })
-            });
+                }))
+            }));
             mock_merge_json_patch(raw, patch);
             if let Some(ann_map) = raw
                 .pointer("/metadata/annotations")
@@ -6033,7 +6061,7 @@ impl MockCoreBackend {
                 Box::pin(async move { self.mock_load_favorites(&events).await })
             }
             CoreCommand::ToggleFavorite(fav) => {
-                Box::pin(async move { self.mock_toggle_favorite(fav, &events).await })
+                Box::pin(async move { self.mock_toggle_favorite(*fav, &events).await })
             }
             CoreCommand::InspectExternalSecrets {
                 cluster_id,
@@ -6100,7 +6128,11 @@ impl MockCoreBackend {
                 &evs,
             )
         };
-        drop(events.send(CoreEvent::AutoScalingReportReady(report)).await);
+        drop(
+            events
+                .send(CoreEvent::AutoScalingReportReady(Box::new(report)))
+                .await,
+        );
         Ok(())
     }
 
@@ -6167,7 +6199,7 @@ impl MockCoreBackend {
                         if let Some(obj) = next.as_object_mut() {
                             obj.insert("status".to_owned(), json!({ "conditions": cond }));
                         }
-                        rec.summary_json = Some(next);
+                        rec.summary_json = Some(Arc::new(next));
                         break;
                     }
                 }
@@ -6232,7 +6264,7 @@ impl MockCoreBackend {
         };
         drop(
             events
-                .send(CoreEvent::DeviceResourcesReportReady(report))
+                .send(CoreEvent::DeviceResourcesReportReady(Box::new(report)))
                 .await,
         );
         Ok(())
@@ -6296,7 +6328,11 @@ impl MockCoreBackend {
                 &settings_cms,
             )
         };
-        drop(events.send(CoreEvent::ArgoCdDashboardReady(report)).await);
+        drop(
+            events
+                .send(CoreEvent::ArgoCdDashboardReady(Box::new(report)))
+                .await,
+        );
         Ok(())
     }
 
@@ -6496,7 +6532,11 @@ impl MockCoreBackend {
                 },
             )
         };
-        drop(events.send(CoreEvent::FluxCdDashboardReady(report)).await);
+        drop(
+            events
+                .send(CoreEvent::FluxCdDashboardReady(Box::new(report)))
+                .await,
+        );
         Ok(())
     }
 
@@ -6544,7 +6584,7 @@ impl MockCoreBackend {
                             && r.key.namespace == key.namespace
                             && r.key.name == key.name
                     })
-                    .and_then(|r| r.summary_json.clone());
+                    .and_then(|r| r.summary_json.as_deref().cloned());
                 let Some(ref obj) = current_obj else {
                     return Err(AppError::not_found(format!(
                         "unknown Flux resource `{}`",
@@ -6634,7 +6674,7 @@ impl MockCoreBackend {
                         && r.key.namespace == key.namespace
                         && r.key.name == key.name
                 })
-                .and_then(|r| r.summary_json.clone());
+                .and_then(|r| r.summary_json.as_deref().cloned());
             let mut src_label = None;
             if let Some(ref obj) = current_obj
                 && let Some((src_kind, src_ns_opt, src_name)) = extract_flux_source_ref(obj)
@@ -6728,7 +6768,7 @@ impl MockCoreBackend {
         };
         drop(
             events
-                .send(CoreEvent::ExternalSecretsDashboardReady(report))
+                .send(CoreEvent::ExternalSecretsDashboardReady(Box::new(report)))
                 .await,
         );
         Ok(())

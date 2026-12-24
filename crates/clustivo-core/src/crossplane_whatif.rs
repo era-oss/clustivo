@@ -51,7 +51,7 @@ impl RealCoreBackend {
                         .await
                 }
                 CoreCommand::RunWhatIfSimulation(req) => {
-                    self.handle_run_what_if_simulation(req, &events).await
+                    self.handle_run_what_if_simulation(*req, &events).await
                 }
                 _ => Err(AppError::internal(
                     "command unexpectedly routed to execute_xplane_whatif_command",
@@ -99,7 +99,11 @@ impl RealCoreBackend {
         .await
         .map_err(|e| AppError::internal(format!("Crossplane DAG analysis task failed: {e}")))?;
 
-        drop(events.send(CoreEvent::CrossplaneReportReady(report)).await);
+        drop(
+            events
+                .send(CoreEvent::CrossplaneReportReady(Box::new(report)))
+                .await,
+        );
         Ok(())
     }
 
@@ -151,7 +155,11 @@ impl RealCoreBackend {
         .await
         .map_err(|e| AppError::internal(format!("What-If simulation task failed: {e}")))?;
 
-        drop(events.send(CoreEvent::WhatIfReportReady(report)).await);
+        drop(
+            events
+                .send(CoreEvent::WhatIfReportReady(Box::new(report)))
+                .await,
+        );
         Ok(())
     }
 }
@@ -181,7 +189,7 @@ impl MockCoreBackend {
                         .await
                 }
                 CoreCommand::RunWhatIfSimulation(req) => {
-                    self.mock_run_what_if_simulation(req, &events).await
+                    self.mock_run_what_if_simulation(*req, &events).await
                 }
                 _ => Err(AppError::internal(
                     "command unexpectedly routed to mock execute_xplane_whatif_command",
@@ -213,7 +221,11 @@ impl MockCoreBackend {
             managed_resources: &seed.managed_resources,
             events: &seed.events,
         });
-        drop(events.send(CoreEvent::CrossplaneReportReady(report)).await);
+        drop(
+            events
+                .send(CoreEvent::CrossplaneReportReady(Box::new(report)))
+                .await,
+        );
         Ok(())
     }
 
@@ -257,7 +269,11 @@ impl MockCoreBackend {
             req.target_key.as_ref(),
             now_ms,
         );
-        drop(events.send(CoreEvent::WhatIfReportReady(report)).await);
+        drop(
+            events
+                .send(CoreEvent::WhatIfReportReady(Box::new(report)))
+                .await,
+        );
         Ok(())
     }
 }

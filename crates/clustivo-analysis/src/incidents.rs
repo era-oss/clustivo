@@ -118,21 +118,21 @@ pub fn build_correlated_incidents(
 
     // 2. Collect Warning Events within the 10-minute window (falling back to snapshot Events if
     // caller passed an empty slice).
-    let fallback_events: Vec<Value> = if events.is_empty() {
+    let fallback_event_refs: Vec<&Value> = if events.is_empty() {
         resources_of_kind(snapshot, "Event")
             .into_iter()
-            .filter_map(|r| r.summary_json.clone())
+            .filter_map(|r| r.summary_json.as_deref())
             .collect()
     } else {
         Vec::new()
     };
-    let event_slice: &[Value] = if events.is_empty() {
-        &fallback_events
+    let event_iter: Box<dyn Iterator<Item = &Value>> = if events.is_empty() {
+        Box::new(fallback_event_refs.into_iter())
     } else {
-        events
+        Box::new(events.iter())
     };
 
-    for ev in event_slice {
+    for ev in event_iter {
         if !ev.is_object() {
             continue;
         }
@@ -329,30 +329,34 @@ pub fn build_correlated_incidents(
             };
 
             // BFS up to 2 hops in the topology graph to find neighboring signaled nodes.
-            let mut hop_queue: VecDeque<(String, u8)> = VecDeque::new();
-            let mut hop_seen: HashSet<String> = HashSet::new();
-            hop_seen.insert(curr.clone());
-            hop_queue.push_back((curr, 0));
+            // Track expanded bridge nodes globally per component to avoid `O(sum(deg^2))`
+            // re-traversal of high-degree hubs (Nodes/Services).
+            let mut expanded_bridges: HashSet<&str> = HashSet::new();
+            let mut hop_queue: VecDeque<(&str, u8)> = VecDeque::new();
+            let mut hop_seen: HashSet<&str> = HashSet::new();
+            hop_seen.insert(curr.as_str());
+            hop_queue.push_back((curr.as_str(), 0));
 
             while let Some((node, depth)) = hop_queue.pop_front() {
                 if depth >= 2 {
                     continue;
                 }
-                let Some(neighbors) = undirected.get(&node) else {
+                let Some(neighbors) = undirected.get(node) else {
                     continue;
                 };
                 for nb in neighbors {
-                    if !hop_seen.insert(nb.clone()) {
+                    let nb_s = nb.as_str();
+                    if !hop_seen.insert(nb_s) {
                         continue;
                     }
-                    if let Some(nb_sig) = signals.get(nb) {
+                    if let Some(nb_sig) = signals.get(nb_s) {
                         if signals_within_window(curr_sig, nb_sig)
                             && visited_signals.insert(nb.clone())
                         {
                             queue.push_back(nb.clone());
                         }
-                    } else {
-                        hop_queue.push_back((nb.clone(), depth + 1));
+                    } else if depth + 1 < 2 && expanded_bridges.insert(nb_s) {
+                        hop_queue.push_back((nb_s, depth + 1));
                     }
                 }
             }
@@ -414,7 +418,18 @@ pub fn build_correlated_incidents(
             .iter()
             .filter_map(|ck| signals.get(ck).map(|s| s.key.clone()))
             .collect();
-        affected_resources.sort_by_key(canon_key);
+        affected_resources.sort_by(|a, b| {
+            a.kind
+                .kind
+                .cmp(&b.kind.kind)
+                .then_with(|| {
+                    a.namespace
+                        .as_deref()
+                        .unwrap_or("_cluster")
+                        .cmp(b.namespace.as_deref().unwrap_or("_cluster"))
+                })
+                .then_with(|| a.name.cmp(&b.name))
+        });
 
         let alert_vec: Vec<String> = alert_names.into_iter().collect();
         let reason_vec: Vec<String> = reasons.into_iter().collect();

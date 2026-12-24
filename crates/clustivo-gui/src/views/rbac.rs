@@ -102,11 +102,27 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     let active_ns = gui.selected_single_namespace();
     let parsed_query = parse_who_can_query(&gui.rbac_who_can_query, active_ns.as_deref());
 
+    let mut admin_count = 0usize;
+    let mut wildcard_count = 0usize;
+    let mut escalate_count = 0usize;
+    let mut exec_count = 0usize;
     let matching: Vec<(&RbacSubjectNode, SubjectRisks)> = tree
         .subjects
         .iter()
         .filter_map(|subj| {
             let risks = detect_subject_risks(subj);
+            if risks.admin {
+                admin_count += 1;
+            }
+            if risks.wildcard {
+                wildcard_count += 1;
+            }
+            if risks.escalate {
+                escalate_count += 1;
+            }
+            if risks.exec {
+                exec_count += 1;
+            }
             if gui.rbac_wildcards_only && !risks.any_risk() {
                 return None;
             }
@@ -117,26 +133,6 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             }
         })
         .collect();
-
-    let mut admin_count = 0usize;
-    let mut wildcard_count = 0usize;
-    let mut escalate_count = 0usize;
-    let mut exec_count = 0usize;
-    for subj in &tree.subjects {
-        let r = detect_subject_risks(subj);
-        if r.admin {
-            admin_count += 1;
-        }
-        if r.wildcard {
-            wildcard_count += 1;
-        }
-        if r.escalate {
-            escalate_count += 1;
-        }
-        if r.exec {
-            exec_count += 1;
-        }
-    }
 
     content = content.child(
         row()
@@ -194,8 +190,8 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
 
     for (subj_idx, (subj, risks)) in matching.into_iter().enumerate() {
         let subj_id = format!("{:?}:{:?}:{}", subj.kind, subj.namespace, subj.name);
-        let is_expanded = gui.rbac_selected_subject.as_deref() == Some(subj_id.as_str())
-            || gui.rbac_selected_subject.is_none();
+        // Collapse subjects by default to avoid expanding thousands of rule widgets on load.
+        let is_expanded = gui.rbac_selected_subject.as_deref() == Some(subj_id.as_str());
 
         let kind_label = match subj.kind {
             RbacSubjectKind::User => "User",
@@ -385,7 +381,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             ))
                             .child(chip_pill(&scope_note, theme)),
                     );
-                for rule in &binding.rules {
+                for rule in binding.rules.iter() {
                     let rule_str = format!(
                         "[{}] {} (group: {})",
                         rule.verbs.join(", "),
@@ -479,7 +475,7 @@ fn detect_subject_risks(subj: &RbacSubjectNode) -> SubjectRisks {
         ..Default::default()
     };
     for b in &subj.bindings {
-        for r in &b.rules {
+        for r in b.rules.iter() {
             if r.is_wildcard {
                 risks.wildcard = true;
             }
@@ -686,7 +682,7 @@ mod tests {
                 binding_namespace: None,
                 role_kind: "ClusterRole".to_owned(),
                 role_name: "cluster-admin".to_owned(),
-                rules: Vec::new(),
+                rules: std::sync::Arc::from([]),
             }],
         };
         let wildcard_sa = RbacSubjectNode {
@@ -699,13 +695,13 @@ mod tests {
                 binding_namespace: Some("prod".to_owned()),
                 role_kind: "Role".to_owned(),
                 role_name: "power".to_owned(),
-                rules: vec![RbacRuleEntry {
+                rules: std::sync::Arc::from([RbacRuleEntry {
                     api_groups: vec!["".to_owned()],
                     resources: vec!["pods/*".to_owned()],
                     verbs: vec!["*".to_owned()],
                     resource_names: Vec::new(),
                     is_wildcard: true,
-                }],
+                }]),
             }],
         };
         let q = parse_who_can_query("create pods/exec", Some("prod"));
@@ -730,7 +726,7 @@ mod tests {
                 binding_namespace: Some("ops".to_owned()),
                 role_kind: "Role".to_owned(),
                 role_name: "debugger".to_owned(),
-                rules: vec![
+                rules: std::sync::Arc::from([
                     RbacRuleEntry {
                         api_groups: vec!["".to_owned()],
                         resources: vec!["pods/exec".to_owned()],
@@ -745,7 +741,7 @@ mod tests {
                         resource_names: Vec::new(),
                         is_wildcard: false,
                     },
-                ],
+                ]),
             }],
         };
         let risks = detect_subject_risks(&subj);

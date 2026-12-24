@@ -1212,7 +1212,7 @@ fn count_matching_events(gui: &crate::state::GuiState, key: &ObjectKey) -> (usiz
     (count, has_warn)
 }
 
-/// Exact UID or `(kind, name)` Event matching (`T4-16`, shared by badge counter & Events tab).
+/// Exact UID or `(kind, name)` Event matching (`T4-16`, zero per-event heap allocations).
 fn event_matches_object(e: &ResourceRecord, key: &ObjectKey) -> bool {
     if e.key.namespace != key.namespace {
         return false;
@@ -1233,18 +1233,17 @@ fn event_matches_object(e: &ResourceRecord, key: &ObjectKey) -> bool {
         .or_else(|| e.extra_columns.get("object"))
         .map(String::as_str);
     if let Some(obj) = obj_col {
-        let exact_kind_name = format!("{}/{}", key.kind.kind, key.name);
-        let exact_lower = format!("{}/{}", key.kind.kind.to_ascii_lowercase(), key.name);
-        return obj == exact_kind_name
-            || obj == exact_lower
-            || obj == key.name
-            || obj.split_once('/').is_some_and(|(k_part, n_part)| {
-                k_part.eq_ignore_ascii_case(&key.kind.kind) && n_part == key.name
-            });
+        if obj == key.name {
+            return true;
+        }
+        return obj.split_once('/').is_some_and(|(k_part, n_part)| {
+            k_part.eq_ignore_ascii_case(&key.kind.kind) && n_part == key.name
+        });
     }
     e.key
         .name
-        .strip_prefix(&format!("{}.", key.name))
+        .strip_prefix(key.name.as_str())
+        .and_then(|rest| rest.strip_prefix('.'))
         .is_some_and(|suffix| !suffix.is_empty() && !suffix.contains('-'))
 }
 
@@ -2385,7 +2384,7 @@ fn render_hero_kpi_strip<S: GuiHost>(
             ));
         }
         "Node" => {
-            let node_json = raw_json.or_else(|| record.and_then(|r| r.summary_json.as_ref()));
+            let node_json = raw_json.or_else(|| record.and_then(|r| r.summary_json.as_deref()));
             let kubelet_stats = ctx
                 .gui
                 .clusters
@@ -3376,7 +3375,7 @@ fn render_overview_summary_list<S: GuiHost>(
             ));
         }
         "Node" => {
-            let node_json = raw_json.or_else(|| record.and_then(|r| r.summary_json.as_ref()));
+            let node_json = raw_json.or_else(|| record.and_then(|r| r.summary_json.as_deref()));
             if let Some(kubelet) = node_json
                 .and_then(|v| v.pointer("/status/nodeInfo/kubeletVersion"))
                 .and_then(serde_json::Value::as_str)
@@ -5367,7 +5366,7 @@ fn render_primary_kind_section<S: GuiHost>(
     }
 
     if key.kind.kind == "Node" {
-        let node_json = raw_json.or_else(|| record.and_then(|r| r.summary_json.as_ref()));
+        let node_json = raw_json.or_else(|| record.and_then(|r| r.summary_json.as_deref()));
         let kubelet_stats = gui
             .clusters
             .get(&key.cluster_id)
@@ -7056,15 +7055,61 @@ fn render_yaml<S: GuiHost>(
         );
     }
 
-    // Clickable YAML Cross-Resource Jump Links (`F-06.3`: configMapRef, secretKeyRef, claimName, serviceAccountName)
-    let active_yaml_text = if editing {
-        gui.widgets.yaml_editor_edit.text.clone()
-    } else if gui.inspector.export_neat_yaml && !gui.inspector.yaml.is_empty() {
-        gui.format_inspector_yaml_for_export(&gui.inspector.yaml)
-    } else {
-        gui.inspector.yaml.clone()
+    // Clickable YAML Cross-Resource Jump Links (`F-06.3`), cached per YAML text + neat toggle.
+    let (active_yaml_text, cross_refs) = {
+        use std::hash::{Hash, Hasher};
+        struct CachedYamlRender {
+            hash: u64,
+            neat: bool,
+            text: std::rc::Rc<str>,
+            refs: Vec<crate::state::YamlCrossRef>,
+        }
+        thread_local! {
+            static YAML_RENDER_CACHE: std::cell::RefCell<Option<CachedYamlRender>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        let raw_src: &str = if editing {
+            gui.widgets.yaml_editor_edit.text.as_str()
+        } else {
+            gui.inspector.yaml.as_str()
+        };
+        let neat = !editing && gui.inspector.export_neat_yaml && !raw_src.is_empty();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        raw_src.len().hash(&mut h);
+        raw_src.hash(&mut h);
+        // `format_inspector_yaml_for_export` may consult `raw_json` when neat-exporting.
+        if neat {
+            if let Some(ref raw_j) = gui.inspector.raw_json {
+                true.hash(&mut h);
+                raw_j.hash(&mut h);
+            } else {
+                false.hash(&mut h);
+            }
+        }
+        let hash = h.finish();
+        YAML_RENDER_CACHE.with(|cache| {
+            let mut slot = cache.borrow_mut();
+            if let Some(c) = slot.as_ref()
+                && c.hash == hash
+                && c.neat == neat
+            {
+                return (std::rc::Rc::clone(&c.text), c.refs.clone());
+            }
+            let formatted: std::rc::Rc<str> = if neat {
+                std::rc::Rc::from(gui.format_inspector_yaml_for_export(raw_src))
+            } else {
+                std::rc::Rc::from(raw_src)
+            };
+            let refs = extract_yaml_cross_refs(&formatted);
+            *slot = Some(CachedYamlRender {
+                hash,
+                neat,
+                text: std::rc::Rc::clone(&formatted),
+                refs: refs.clone(),
+            });
+            (formatted, refs)
+        })
     };
-    let cross_refs = extract_yaml_cross_refs(&active_yaml_text);
     if !cross_refs.is_empty() {
         let mut ref_bar = row()
             .key("yaml-cross-resource-links")
@@ -7771,16 +7816,19 @@ fn render_diff<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types::Obj
                 .child(h_divider(k.c.border_weak));
         }
     } else {
-        // Cross-Resource Drift Diff Picker (`F-06.5`)
+        // Cross-Resource Drift Diff Picker (`F-06.5`) — stop collecting at 6 peers.
         let canonical = key.kind.canonical_key();
-        let mut peers = Vec::new();
-        for cid in &gui.cluster_order {
+        let mut peers = Vec::with_capacity(6);
+        'peer_scan: for cid in &gui.cluster_order {
             if let Some(cs) = gui.clusters.get(cid)
                 && let Some(recs) = cs.resources_by_kind.get(&canonical)
             {
                 for r in recs {
                     if r.key != *key {
                         peers.push(r.key.clone());
+                        if peers.len() >= 6 {
+                            break 'peer_scan;
+                        }
                     }
                 }
             }
@@ -8486,13 +8534,15 @@ fn render_events<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types::O
         ));
     }
 
+    const MAX_INSPECTOR_EVENTS: usize = 100;
+    let total_events = events.len();
     let mut list = col()
         .w_full()
         .min_w(0.0)
         .padding(10.0)
         .gap(8.0)
         .child(summary);
-    for ev in events {
+    for ev in events.into_iter().take(MAX_INSPECTOR_EVENTS) {
         let colors = theme.status_colors(&ev.status_phase, ev.health);
         // T4-16: Read capitalized "Message" first (with lowercase fallback)
         let message_text = ev
@@ -8560,6 +8610,18 @@ fn render_events<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types::O
                                 .min_w(0.0),
                         ),
                 ),
+        );
+    }
+    if total_events > MAX_INSPECTOR_EVENTS {
+        list = list.child(
+            text(format!(
+                "… Showing {MAX_INSPECTOR_EVENTS} of {total_events} events (switch to `:ev` to inspect all)"
+            ))
+            .font(theme.ty_overline)
+            .color(k.c.text_faint)
+            .wrap()
+            .w_full()
+            .min_w(0.0),
         );
     }
 
@@ -10495,6 +10557,9 @@ fn render_yaml_blame_gutter<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .fill(k.c.bg_deep)
         .border(1.0, k.c.border_weak);
 
+    const MAX_BLAME_LINES: usize = 400;
+    let mut emitted_blame_lines = 0usize;
+    let mut truncated_blame_lines = 0usize;
     for (idx, raw_line) in report.canonical_yaml.lines().enumerate() {
         let line_no = idx + 1;
         let blame = line_map.get(&line_no).copied();
@@ -10503,6 +10568,11 @@ fn render_yaml_blame_gutter<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         {
             continue;
         }
+        if emitted_blame_lines >= MAX_BLAME_LINES {
+            truncated_blame_lines += 1;
+            continue;
+        }
+        emitted_blame_lines += 1;
         let mgr_name = blame.map(|b| b.manager.as_str()).unwrap_or("—");
         let is_conflict = blame.is_some_and(|b| b.conflict);
         let mgr_hash = mgr_name.bytes().fold(0u32, |acc, b| {
@@ -10565,6 +10635,18 @@ fn render_yaml_blame_gutter<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             l_row = l_row.fill(theme.k8s.failed.bg);
         }
         lines_col = lines_col.child(l_row);
+    }
+    if truncated_blame_lines > 0 {
+        lines_col = lines_col.child(
+            text(format!(
+                "… {truncated_blame_lines} more blame lines omitted (filter by manager above to inspect specific fields)"
+            ))
+            .font(theme.ty_overline)
+            .color(k.c.text_faint)
+            .wrap()
+            .w_full()
+            .min_w(0.0),
+        );
     }
 
     out.child(lines_col)

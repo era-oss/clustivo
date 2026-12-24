@@ -172,7 +172,7 @@ pub fn build_change_timeline(
     });
 
     if compact_window_ms > 0 {
-        compact_timeline_entries(entries, compact_window_ms)
+        compact_sorted_timeline_entries(entries, compact_window_ms)
     } else {
         entries
     }
@@ -193,6 +193,16 @@ pub fn compact_timeline_entries(
             .cmp(&b.timestamp_epoch_ms)
             .then_with(|| a.id.cmp(&b.id))
     });
+    compact_sorted_timeline_entries(entries, window_ms)
+}
+
+fn compact_sorted_timeline_entries(
+    entries: Vec<ChangeTimelineEntry>,
+    window_ms: i64,
+) -> Vec<ChangeTimelineEntry> {
+    if entries.is_empty() {
+        return entries;
+    }
 
     let mut compacted: Vec<(ChangeTimelineEntry, u32)> = Vec::new();
     for entry in entries {

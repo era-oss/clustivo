@@ -49,8 +49,10 @@ impl CpuMillicores {
             return format!("{}", self.0 / 1000);
         }
         let cores = self.0 as f64 / 1000.0;
-        let s = format!("{cores:.2}");
-        s.trim_end_matches('0').trim_end_matches('.').to_owned()
+        let mut s = format!("{cores:.2}");
+        let trimmed_len = s.trim_end_matches('0').trim_end_matches('.').len();
+        s.truncate(trimmed_len);
+        s
     }
 }
 
@@ -104,9 +106,11 @@ impl MemoryBytes {
                     return format!("{}{suffix}", self.0 / unit);
                 }
                 let val = self.0 as f64 / unit as f64;
-                let s = format!("{val:.1}");
-                let trimmed = s.trim_end_matches('0').trim_end_matches('.');
-                return format!("{trimmed}{suffix}");
+                let mut s = format!("{val:.1}");
+                let trimmed_len = s.trim_end_matches('0').trim_end_matches('.').len();
+                s.truncate(trimmed_len);
+                s.push_str(suffix);
+                return s;
             }
         }
         format!("{}B", self.0)

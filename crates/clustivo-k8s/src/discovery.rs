@@ -15,7 +15,7 @@ use kube::discovery::{ApiCapabilities, ApiResource, Discovery, Scope, verbs};
 use tokio::sync::Semaphore;
 
 use crate::codec::now_epoch_ms;
-use crate::error::map_kube_error;
+use crate::error::{is_transient_transport_error, map_kube_error};
 use crate::projection::{
     REDACTED_ANNOTATION_VALUE, is_sensitive_secret_annotation_key, project_dynamic_object,
     redact_eso_object_in_place,
@@ -94,7 +94,22 @@ impl DiscoveryCache {
     /// Indexes all served versions alongside preferred versions and fetches paginated CRD
     /// `additionalPrinterColumns` from `apiextensions.k8s.io/v1`.
     pub async fn refresh(&self, client: &Client) -> Result<Vec<ResourceKindRef>, AppError> {
-        let (discovery, used_agg) = match Discovery::new(client.clone()).run_aggregated().await {
+        let mut agg_attempt = Discovery::new(client.clone()).run_aggregated().await;
+        if let Err(ref first_err) = agg_attempt {
+            let first_mapped = map_kube_error("API discovery", first_err);
+            // Retry aggregated discovery once on a transient dropped-stream/reset error
+            // (e.g. idle HTTP/2 `SendRequest`, `GOAWAY`, proxy EOF) without retrying
+            // `ConnectionRefused`, DNS, TLS, auth, or `403`.
+            if is_transient_transport_error(&first_mapped) {
+                tracing::debug!(
+                    error = %first_mapped,
+                    "aggregated API discovery hit transient transport error; retrying once"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                agg_attempt = Discovery::new(client.clone()).run_aggregated().await;
+            }
+        }
+        let (discovery, used_agg) = match agg_attempt {
             Ok(d) => (d, true),
             Err(agg_err) => {
                 let agg_mapped = map_kube_error("API discovery", &agg_err);
@@ -1381,12 +1396,77 @@ impl FluxRawSnapshot {
     }
 }
 
+fn discovery_allows_group_kind(
+    discovery: Option<&DiscoveryCache>,
+    group: &str,
+    kind: &str,
+) -> bool {
+    let Some(cache) = discovery else {
+        return true;
+    };
+    if cache.used_fallback() {
+        return true;
+    }
+    let Ok(all) = cache.all_versions.read() else {
+        return true;
+    };
+    if all.is_empty() {
+        return true;
+    }
+    all.values()
+        .any(|r| r.kind_ref.group == group && r.kind_ref.kind == kind)
+}
+
+async fn list_optional_if_discovered(
+    client: &Client,
+    discovery: Option<&DiscoveryCache>,
+    group: &str,
+    versions: &[&str],
+    kind: &str,
+    plural: &str,
+    namespace: Option<&str>,
+) -> Result<Vec<serde_json::Value>, AppError> {
+    if !discovery_allows_group_kind(discovery, group, kind) {
+        return Ok(Vec::new());
+    }
+    list_optional_resource_with_version_fallback(client, group, versions, kind, plural, namespace)
+        .await
+}
+
+async fn list_optional_if_discovered_tracked(
+    client: &Client,
+    discovery: Option<&DiscoveryCache>,
+    group: &str,
+    versions: &[&str],
+    kind: &str,
+    plural: &str,
+    namespace: Option<&str>,
+) -> Result<(Option<String>, Vec<serde_json::Value>), AppError> {
+    if !discovery_allows_group_kind(discovery, group, kind) {
+        return Ok((None, Vec::new()));
+    }
+    list_optional_resource_with_version_fallback_tracked(
+        client, group, versions, kind, plural, namespace,
+    )
+    .await
+}
+
 /// Gracefully probes and fetches all Flux CD toolkit, Flux Operator (`fluxcd.controlplane.io/v1`),
 /// source extension (`source.extensions.fluxcd.io/v1beta1`), and image automation
 /// (`image.toolkit.fluxcd.io`) kinds across preferred and fallback API versions.
 pub async fn fetch_flux_resources(
     client: &Client,
     namespace: Option<&str>,
+) -> Result<FluxRawSnapshot, AppError> {
+    fetch_flux_resources_with_discovery(client, namespace, None).await
+}
+
+/// Same as [`fetch_flux_resources`], but skips HTTP probes for Flux CRD kinds absent from a
+/// non-fallback [`DiscoveryCache`].
+pub async fn fetch_flux_resources_with_discovery(
+    client: &Client,
+    namespace: Option<&str>,
+    discovery: Option<&DiscoveryCache>,
 ) -> Result<FluxRawSnapshot, AppError> {
     const KUSTOMIZE_VERS: &[&str] = &["v1", "v1beta2"];
     const HELM_VERS: &[&str] = &["v2", "v2beta2", "v2beta1"];
@@ -1398,80 +1478,90 @@ pub async fn fetch_flux_resources(
 
     let core_fut = async {
         tokio::try_join!(
-            list_optional_resource_with_version_fallback(
+            list_optional_if_discovered(
                 client,
+                discovery,
                 "kustomize.toolkit.fluxcd.io",
                 KUSTOMIZE_VERS,
                 "Kustomization",
                 "kustomizations",
                 namespace,
             ),
-            list_optional_resource_with_version_fallback(
+            list_optional_if_discovered(
                 client,
+                discovery,
                 "helm.toolkit.fluxcd.io",
                 HELM_VERS,
                 "HelmRelease",
                 "helmreleases",
                 namespace,
             ),
-            list_optional_resource_with_version_fallback(
+            list_optional_if_discovered(
                 client,
+                discovery,
                 "source.toolkit.fluxcd.io",
                 SOURCE_VERS,
                 "GitRepository",
                 "gitrepositories",
                 namespace,
             ),
-            list_optional_resource_with_version_fallback(
+            list_optional_if_discovered(
                 client,
+                discovery,
                 "source.toolkit.fluxcd.io",
                 SOURCE_VERS,
                 "HelmRepository",
                 "helmrepositories",
                 namespace,
             ),
-            list_optional_resource_with_version_fallback(
+            list_optional_if_discovered(
                 client,
+                discovery,
                 "source.toolkit.fluxcd.io",
                 SOURCE_VERS,
                 "HelmChart",
                 "helmcharts",
                 namespace,
             ),
-            list_optional_resource_with_version_fallback(
+            list_optional_if_discovered(
                 client,
+                discovery,
                 "source.toolkit.fluxcd.io",
                 SOURCE_VERS,
                 "OCIRepository",
                 "ocirepositories",
                 namespace,
             ),
-            list_optional_resource_with_version_fallback(
+            list_optional_if_discovered(
                 client,
+                discovery,
                 "source.toolkit.fluxcd.io",
                 SOURCE_VERS,
                 "Bucket",
                 "buckets",
                 namespace,
             ),
-            list_optional_resource_with_version_fallback(
+            list_optional_if_discovered(
                 client,
+                discovery,
                 "notification.toolkit.fluxcd.io",
                 NOTIF_VERS,
                 "Alert",
                 "alerts",
                 namespace,
             ),
-            list_optional_resource_with_version_fallback(
+            list_optional_if_discovered(
                 client,
+                discovery,
                 "notification.toolkit.fluxcd.io",
                 NOTIF_VERS,
                 "Provider",
                 "providers",
                 namespace,
             ),
-            list_optional_resource_with_version_fallback(
+            list_optional_if_discovered(
                 client,
+                discovery,
                 "notification.toolkit.fluxcd.io",
                 NOTIF_VERS,
                 "Receiver",
@@ -1483,72 +1573,81 @@ pub async fn fetch_flux_resources(
 
     let ext_fut = async {
         tokio::try_join!(
-            list_optional_resource_with_version_fallback(
+            list_optional_if_discovered(
                 client,
+                discovery,
                 "fluxcd.controlplane.io",
                 CONTROLPLANE_VERS,
                 "FluxInstance",
                 "fluxinstances",
                 namespace,
             ),
-            list_optional_resource_with_version_fallback(
+            list_optional_if_discovered(
                 client,
+                discovery,
                 "fluxcd.controlplane.io",
                 CONTROLPLANE_VERS,
                 "FluxReport",
                 "fluxreports",
                 namespace,
             ),
-            list_optional_resource_with_version_fallback(
+            list_optional_if_discovered(
                 client,
+                discovery,
                 "fluxcd.controlplane.io",
                 CONTROLPLANE_VERS,
                 "ResourceSet",
                 "resourcesets",
                 namespace,
             ),
-            list_optional_resource_with_version_fallback(
+            list_optional_if_discovered(
                 client,
+                discovery,
                 "fluxcd.controlplane.io",
                 CONTROLPLANE_VERS,
                 "ResourceSetInputProvider",
                 "resourcesetinputproviders",
                 namespace,
             ),
-            list_optional_resource_with_version_fallback(
+            list_optional_if_discovered(
                 client,
+                discovery,
                 "source.extensions.fluxcd.io",
                 SOURCE_EXT_VERS,
                 "ArtifactGenerator",
                 "artifactgenerators",
                 namespace,
             ),
-            list_optional_resource_with_version_fallback(
+            list_optional_if_discovered(
                 client,
+                discovery,
                 "source.extensions.fluxcd.io",
                 SOURCE_EXT_VERS,
                 "ExternalArtifact",
                 "externalartifacts",
                 namespace,
             ),
-            list_optional_resource_with_version_fallback(
+            list_optional_if_discovered(
                 client,
+                discovery,
                 "image.toolkit.fluxcd.io",
                 IMAGE_VERS,
                 "ImageRepository",
                 "imagerepositories",
                 namespace,
             ),
-            list_optional_resource_with_version_fallback(
+            list_optional_if_discovered(
                 client,
+                discovery,
                 "image.toolkit.fluxcd.io",
                 IMAGE_VERS,
                 "ImagePolicy",
                 "imagepolicies",
                 namespace,
             ),
-            list_optional_resource_with_version_fallback(
+            list_optional_if_discovered(
                 client,
+                discovery,
                 "image.toolkit.fluxcd.io",
                 IMAGE_VERS,
                 "ImageUpdateAutomation",
@@ -1701,40 +1800,45 @@ pub async fn fetch_eso_resources(
         (ces_ver, cluster_external_secrets),
         (ps_ver, push_secrets),
     ) = tokio::try_join!(
-        list_optional_resource_with_version_fallback_tracked(
+        list_optional_if_discovered_tracked(
             client,
+            discovery,
             "external-secrets.io",
             ESO_CORE_VERS,
             "ExternalSecret",
             "externalsecrets",
             namespace,
         ),
-        list_optional_resource_with_version_fallback_tracked(
+        list_optional_if_discovered_tracked(
             client,
+            discovery,
             "external-secrets.io",
             ESO_CORE_VERS,
             "SecretStore",
             "secretstores",
             namespace,
         ),
-        list_optional_resource_with_version_fallback_tracked(
+        list_optional_if_discovered_tracked(
             client,
+            discovery,
             "external-secrets.io",
             ESO_CORE_VERS,
             "ClusterSecretStore",
             "clustersecretstores",
             None,
         ),
-        list_optional_resource_with_version_fallback_tracked(
+        list_optional_if_discovered_tracked(
             client,
+            discovery,
             "external-secrets.io",
             ESO_ALPHA_VERS,
             "ClusterExternalSecret",
             "clusterexternalsecrets",
             None,
         ),
-        list_optional_resource_with_version_fallback_tracked(
+        list_optional_if_discovered_tracked(
             client,
+            discovery,
             "external-secrets.io",
             ESO_ALPHA_VERS,
             "PushSecret",
@@ -2313,21 +2417,26 @@ pub async fn find_runtime_security_pods(
         "app in (falco,tetragon)",
         "k8s-app in (falco,tetragon)",
     ];
+    let lists = futures_util::future::try_join_all(selectors.iter().map(|selector| {
+        let pods_api = pods_api.clone();
+        async move {
+            let lp = ListParams::default().labels(selector);
+            match pods_api.list(&lp).await {
+                Ok(l) => Ok(l.items),
+                Err(kube::Error::Api(status)) if status.code == 403 || status.code == 404 => {
+                    Ok(Vec::new())
+                }
+                Err(err) => Err(map_kube_error("list runtime security pods", &err)),
+            }
+        }
+    }))
+    .await?;
+
     let mut seen: HashSet<(String, String)> = HashSet::new();
     let mut found: Vec<RuntimeSecurityPodTarget> = Vec::new();
 
-    for selector in selectors {
-        let lp = ListParams::default().labels(selector);
-        let list = match pods_api.list(&lp).await {
-            Ok(l) => l,
-            Err(kube::Error::Api(status)) if status.code == 403 || status.code == 404 => {
-                continue;
-            }
-            Err(err) => {
-                return Err(map_kube_error("list runtime security pods", &err));
-            }
-        };
-        for pod in list.items {
+    for items in lists {
+        for pod in items {
             let Some(pod_name) = pod.metadata.name.clone().filter(|s| !s.is_empty()) else {
                 continue;
             };
@@ -2808,11 +2917,16 @@ pub async fn sweep_all_resources(
         .filter(|&s| s > 0)
         .map(|s| now_epoch_ms().saturating_sub(s.saturating_mul(1000)));
 
+    const SWEEP_PAGE_LIMIT: u32 = 500;
     let sem = Arc::new(Semaphore::new(MAX_SWEEP_CONCURRENCY));
+    let collected = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let truncated_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut join_set = tokio::task::JoinSet::new();
 
     for res in candidates {
         let permit_sem = Arc::clone(&sem);
+        let collected_ref = Arc::clone(&collected);
+        let truncated_ref = Arc::clone(&truncated_flag);
         let client = client.clone();
         let cid = cluster_id.clone();
         let ns_owned = ns_scope.map(str::to_owned);
@@ -2822,39 +2936,82 @@ pub async fn sweep_all_resources(
             let Ok(_permit) = permit_sem.acquire_owned().await else {
                 return Vec::new();
             };
+            if collected_ref.load(std::sync::atomic::Ordering::Relaxed) >= cap {
+                truncated_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                return Vec::new();
+            }
             let api: Api<DynamicObject> = match (&ns_owned, res.kind_ref.namespaced) {
                 (Some(ns), true) => Api::namespaced_with(client, ns, &res.api_resource),
                 _ => Api::all_with(client, &res.api_resource),
             };
-            let mut lp = ListParams::default();
-            if let Some(ref sel) = label_selector
-                && !sel.trim().is_empty()
-            {
-                lp = lp.labels(sel.trim());
-            }
-            match api.list(&lp).await {
-                Ok(list) => list
-                    .items
-                    .into_iter()
-                    .map(|obj| {
-                        project_dynamic_object(&cid, &res.kind_ref, &obj, &res.printer_columns)
-                    })
-                    .filter(|rec| {
-                        cutoff_epoch_ms.is_none_or(|cutoff| rec.created_at_epoch_ms >= cutoff)
-                    })
-                    .collect(),
-                Err(kube::Error::Api(status)) if matches!(status.code, 403 | 404 | 405 | 422) => {
-                    Vec::new()
+            let mut batch = Vec::new();
+            let mut continue_token: Option<String> = None;
+            loop {
+                if collected_ref.load(std::sync::atomic::Ordering::Relaxed) >= cap {
+                    truncated_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                    break;
                 }
-                Err(err) => {
-                    tracing::debug!(
-                        kind = %res.kind_ref.canonical_key(),
-                        error = %err,
-                        "skipping kind during :all sweep"
-                    );
-                    Vec::new()
+                let mut lp = ListParams::default().limit(SWEEP_PAGE_LIMIT);
+                if let Some(ref sel) = label_selector
+                    && !sel.trim().is_empty()
+                {
+                    lp = lp.labels(sel.trim());
+                }
+                if let Some(ref tok) = continue_token {
+                    lp = lp.continue_token(tok);
+                }
+                match api.list(&lp).await {
+                    Ok(list) => {
+                        let next_tok = list.metadata.continue_.filter(|t| !t.is_empty());
+                        let mut matched_this_page = 0usize;
+                        for obj in list.items {
+                            let rec = project_dynamic_object(
+                                &cid,
+                                &res.kind_ref,
+                                &obj,
+                                &res.printer_columns,
+                            );
+                            if cutoff_epoch_ms
+                                .is_none_or(|cutoff| rec.created_at_epoch_ms >= cutoff)
+                            {
+                                batch.push(rec);
+                                matched_this_page += 1;
+                            }
+                        }
+                        if matched_this_page > 0 {
+                            collected_ref
+                                .fetch_add(matched_this_page, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        match next_tok {
+                            Some(tok) => continue_token = Some(tok),
+                            None => break,
+                        }
+                    }
+                    Err(kube::Error::Api(status)) if status.code == 410 => {
+                        // Expired `continue_token` mid-sweep means remaining pages were skipped.
+                        truncated_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                        tracing::debug!(
+                            kind = %res.kind_ref.canonical_key(),
+                            "continue token expired (410) during :all sweep; marking truncated"
+                        );
+                        break;
+                    }
+                    Err(kube::Error::Api(status))
+                        if matches!(status.code, 403 | 404 | 405 | 422) =>
+                    {
+                        break;
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            kind = %res.kind_ref.canonical_key(),
+                            error = %err,
+                            "skipping kind during :all sweep"
+                        );
+                        break;
+                    }
                 }
             }
+            batch
         });
     }
 
@@ -2882,6 +3039,7 @@ pub async fn sweep_all_resources(
     }
     // Dropping `join_set` automatically aborts any remaining tasks if cap truncation occurred.
     drop(join_set);
+    truncated |= truncated_flag.load(std::sync::atomic::Ordering::Relaxed);
 
     records.sort_by(|a, b| {
         a.key
@@ -3217,5 +3375,137 @@ mod tests {
             &serde_err,
             &mapped_serde
         ));
+    }
+
+    #[tokio::test]
+    async fn discovery_retries_once_on_transient_drop_during_aggregated_discovery() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_srv = Arc::clone(&attempts);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = [0u8; 4096];
+                drop(stream.read(&mut req_buf).await);
+                let n = attempts_srv.fetch_add(1, Ordering::SeqCst);
+                let req = String::from_utf8_lossy(&req_buf);
+                if n == 0 {
+                    // Simulate proxy / API server dropping the first aggregated discovery stream.
+                    drop(stream);
+                    continue;
+                }
+                let body = if req.starts_with("GET /api ") || req.starts_with("GET /api?") {
+                    r#"{"kind":"APIGroupDiscoveryList","apiVersion":"apidiscovery.k8s.io/v2","metadata":{},"items":[{"metadata":{"name":""},"versions":[{"version":"v1","freshness":"Current","resources":[{"resource":"pods","responseKind":{"group":"","version":"v1","kind":"Pod"},"scope":"Namespaced","singularResource":"pod","verbs":["get","list","watch"]}]}]}]}"#
+                } else if req.starts_with("GET /apis ") || req.starts_with("GET /apis?") {
+                    r#"{"kind":"APIGroupDiscoveryList","apiVersion":"apidiscovery.k8s.io/v2","metadata":{},"items":[]}"#
+                } else {
+                    r#"{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404}"#
+                };
+                let status_line = if req.starts_with("GET /api ")
+                    || req.starts_with("GET /api?")
+                    || req.starts_with("GET /apis ")
+                    || req.starts_with("GET /apis?")
+                {
+                    "HTTP/1.1 200 OK"
+                } else {
+                    "HTTP/1.1 404 Not Found"
+                };
+                let resp = format!(
+                    "{status_line}\r\nContent-Type: application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                drop(stream.write_all(resp.as_bytes()).await);
+                drop(stream.flush().await);
+            }
+        });
+
+        let uri: http::Uri = format!("http://{addr}").parse().unwrap();
+        let cfg = kube::Config::new(uri);
+        let client = Client::try_from(cfg).unwrap();
+        let cache = DiscoveryCache::new();
+        let kinds = cache
+            .refresh(&client)
+            .await
+            .expect("discovery should recover after one transient stream drop");
+        assert!(kinds.iter().any(|k| k.kind == "Pod"));
+        assert!(attempts.load(Ordering::SeqCst) >= 2);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn sweep_all_resources_sets_truncated_on_cap_skip_and_410_continue() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = [0u8; 4096];
+                drop(stream.read(&mut req_buf).await);
+                let req = String::from_utf8_lossy(&req_buf);
+                let (status, body) = if req.contains("continue=expired-tok") {
+                    (
+                        "HTTP/1.1 410 Gone",
+                        r#"{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Expired","code":410}"#,
+                    )
+                } else if req.starts_with("GET /api/v1/pods") {
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"apiVersion":"v1","kind":"PodList","metadata":{"resourceVersion":"1","continue":"expired-tok"},"items":[{"metadata":{"name":"p1","namespace":"default","uid":"u1"}}]}"#,
+                    )
+                } else {
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"apiVersion":"v1","kind":"ConfigMapList","metadata":{"resourceVersion":"1"},"items":[{"metadata":{"name":"cm1","namespace":"default","uid":"u2"}}]}"#,
+                    )
+                };
+                let resp = format!(
+                    "{status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                drop(stream.write_all(resp.as_bytes()).await);
+                drop(stream.flush().await);
+            }
+        });
+
+        let client =
+            Client::try_from(kube::Config::new(format!("http://{addr}").parse().unwrap())).unwrap();
+        let cache = DiscoveryCache::new();
+        cache.seed_builtin_fallback();
+
+        // 1. Expired continue token (410) mid-sweep must set `truncated = true`.
+        let filter = clustivo_types::SweepAllFilter::default();
+        let cid = ClusterId::from("c-sweep");
+        let res_410 = sweep_all_resources(&client, &cid, &cache, &filter, 100)
+            .await
+            .unwrap();
+        assert!(
+            res_410.truncated,
+            "410 expired continue token must mark truncated"
+        );
+
+        // 2. Exact cap match when additional kinds exist must still mark `truncated = true`.
+        let res_cap = sweep_all_resources(&client, &cid, &cache, &filter, 1)
+            .await
+            .unwrap();
+        assert_eq!(res_cap.records.len(), 1);
+        assert!(
+            res_cap.truncated,
+            "cap hit with remaining kinds/pages must mark truncated"
+        );
+        srv.abort();
     }
 }

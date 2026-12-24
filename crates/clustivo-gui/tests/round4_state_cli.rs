@@ -584,10 +584,10 @@ fn gui09_catalog_pruning_disconnect_cache_clear_timeline_log_bytes_and_ai_caps()
             lines: vec![LogLine {
                 seq,
                 timestamp_rfc3339: None,
-                pod_name: "big".to_owned(),
-                container_name: "app".to_owned(),
+                pod_name: "big".into(),
+                container_name: "app".into(),
                 pod_color_index: 0,
-                raw_text: big_payload.clone(),
+                raw_text: None,
                 plain_text: big_payload.clone(),
                 severity: LogSeverity::Info,
                 is_json: false,
@@ -605,10 +605,10 @@ fn gui09_catalog_pruning_disconnect_cache_clear_timeline_log_bytes_and_ai_caps()
 
     // AI TextDelta coalescing & caps
     for token in ["Hello", " ", "world", "!"] {
-        gui.apply_core_event(CoreEvent::AiEvent(AiEvent::TextDelta {
+        gui.apply_core_event(CoreEvent::AiEvent(Box::new(AiEvent::TextDelta {
             session_id: clustivo_types::AiSessionId::new("s1"),
             text: token.to_owned(),
-        }));
+        })));
     }
     assert_eq!(gui.ai_messages.len(), 1);
     assert_eq!(
@@ -622,30 +622,30 @@ fn gui09_catalog_pruning_disconnect_cache_clear_timeline_log_bytes_and_ai_caps()
     assert_eq!(gui.ai_messages.len(), MAX_AI_MESSAGES);
 
     for i in 0..(MAX_AI_TOOL_NOTICES + 20) {
-        gui.apply_core_event(CoreEvent::AiEvent(AiEvent::ToolCallNotice {
+        gui.apply_core_event(CoreEvent::AiEvent(Box::new(AiEvent::ToolCallNotice {
             session_id: clustivo_types::AiSessionId::new("s1"),
             tool_name: "get_pod".to_owned(),
             summary: format!("call-{i}"),
-        }));
+        })));
     }
     assert_eq!(gui.ai_tool_notices.len(), MAX_AI_TOOL_NOTICES);
 
     for i in 0..(MAX_AI_PENDING_PROPOSALS + 15) {
-        gui.apply_core_event(CoreEvent::AiEvent(AiEvent::ApprovalRequired(
+        gui.apply_core_event(CoreEvent::AiEvent(Box::new(AiEvent::ApprovalRequired(
             AiActionProposal {
                 proposal_id: format!("prop-{i}"),
                 title: "Scale".to_owned(),
                 description: "Scale up".to_owned(),
                 ..Default::default()
             },
-        )));
+        ))));
     }
     assert_eq!(gui.ai_pending_proposals.len(), MAX_AI_PENDING_PROPOSALS);
 
     // Stopped port-forwards capped at MAX_STOPPED_PORT_FORWARDS
     for i in 0..(MAX_STOPPED_PORT_FORWARDS + 15) {
         let id = PortForwardId::new(format!("pf:dev-1:default:svc-{i}"));
-        gui.apply_core_event(CoreEvent::PortForwardUpdated(PortForwardStatus {
+        gui.apply_core_event(CoreEvent::PortForwardUpdated(Box::new(PortForwardStatus {
             spec: PortForwardSpec {
                 id,
                 cluster_id: c1.clone(),
@@ -667,7 +667,7 @@ fn gui09_catalog_pruning_disconnect_cache_clear_timeline_log_bytes_and_ai_caps()
             bytes_in: 0,
             bytes_out: 0,
             started_at_epoch_ms: 1_000 + i as i64,
-        }));
+        })));
     }
     assert_eq!(gui.port_forwards.len(), MAX_STOPPED_PORT_FORWARDS);
 
@@ -771,7 +771,7 @@ fn gui15_count_for_kind_preserves_cluster_scoped_and_node_bar_sorting() {
 
     // Sort descending by node_disk_bar puts higher disk utilization first (node-b 85% > node-a 40%)
     let gib = 1024_u64 * 1024 * 1024;
-    gui.apply_core_event(CoreEvent::KubeletNodeStatsReady(
+    gui.apply_core_event(CoreEvent::KubeletNodeStatsReady(Box::new(
         clustivo_types::KubeletNodeStats {
             cluster_id: ClusterId::from("dev"),
             node_name: "node-a".to_owned(),
@@ -780,8 +780,8 @@ fn gui15_count_for_kind_preserves_cluster_scoped_and_node_bar_sorting() {
             fs_available_bytes: 60 * gib,
             ..clustivo_types::KubeletNodeStats::default()
         },
-    ));
-    gui.apply_core_event(CoreEvent::KubeletNodeStatsReady(
+    )));
+    gui.apply_core_event(CoreEvent::KubeletNodeStatsReady(Box::new(
         clustivo_types::KubeletNodeStats {
             cluster_id: ClusterId::from("dev"),
             node_name: "node-b".to_owned(),
@@ -790,7 +790,7 @@ fn gui15_count_for_kind_preserves_cluster_scoped_and_node_bar_sorting() {
             fs_available_bytes: 15 * gib,
             ..clustivo_types::KubeletNodeStats::default()
         },
-    ));
+    )));
     gui.sort_column = "node_disk_bar".to_owned();
     gui.sort_dir = TableSortDir::Descending;
     let rows_disk = gui.filtered_resources(1_735_000_000_000);
@@ -1365,8 +1365,10 @@ mod rune_ui_tests {
             );
         }
 
-        let paste_ev = KeyEvent::from(Key::Text("ls -la".to_owned()));
-        let paste_bytes = encode_key_event_to_tty(&paste_ev).expect("encoded paste");
+        let ime_ev = KeyEvent::from(Key::Text("tiếng Việt".to_owned()));
+        let ime_bytes = encode_key_event_to_tty(&ime_ev).expect("encoded IME commit");
+        assert_eq!(ime_bytes, "tiếng Việt".as_bytes());
+        let paste_bytes = clustivo_gui::host::encode_bracketed_paste_tty("ls -la", true);
         assert_eq!(paste_bytes, b"\x1b[200~ls -la\x1b[201~");
     }
 
@@ -1882,9 +1884,7 @@ mod rune_ui_tests {
                 encode_key_event_to_tty_with_modes(&stab, false, false),
                 Some(b"\x1b[Z".to_vec())
             );
-            let malicious_paste = KeyEvent::from(Key::Text("ok\x1b[201~evil".to_owned()));
-            let encoded =
-                encode_key_event_to_tty_with_modes(&malicious_paste, true, false).expect("paste");
+            let encoded = clustivo_gui::host::encode_bracketed_paste_tty("ok\x1b[201~evil", true);
             assert_eq!(encoded, b"\x1b[200~okevil\x1b[201~");
 
             // T4-28: OpenLocalShell allocates distinct multi-tab local:{cid}:N IDs
@@ -2116,10 +2116,10 @@ fn wave_c1_f19_f20_f23_views_k9s_aliases_events_and_break_glass() {
     );
     assert!(gui.web_server_state.running);
 
-    gui.apply_core_event(CoreEvent::YamlBlameReady(YamlBlameReport {
+    gui.apply_core_event(CoreEvent::YamlBlameReady(Box::new(YamlBlameReport {
         key: pod_key.clone(),
         ..Default::default()
-    }));
+    })));
     assert!(gui.inspector.blame_report.is_some());
 
     gui.apply_core_event(CoreEvent::OrphanedResourcesReady(OrphanSweepReport {
@@ -2161,10 +2161,12 @@ fn wave_c1_f19_f20_f23_views_k9s_aliases_events_and_break_glass() {
     }));
     assert!(gui.clusters[&cid].pipelines.is_some());
 
-    gui.apply_core_event(CoreEvent::RuntimeSecurityReady(RuntimeSecurityReport {
-        cluster_id: cid.clone(),
-        ..Default::default()
-    }));
+    gui.apply_core_event(CoreEvent::RuntimeSecurityReady(Box::new(
+        RuntimeSecurityReport {
+            cluster_id: cid.clone(),
+            ..Default::default()
+        },
+    )));
     assert!(gui.clusters[&cid].runtime_security.is_some());
 
     gui.apply_core_event(CoreEvent::FederationReady(FederationReport {

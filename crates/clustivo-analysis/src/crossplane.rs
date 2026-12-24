@@ -77,6 +77,8 @@ pub fn analyze_crossplane_raw(input: &CrossplaneAnalysisInput<'_>) -> Crossplane
     let mut mr_node_by_gkn: HashMap<(String, String, String), String> = HashMap::new();
     let mut mr_node_by_name: HashMap<String, String> = HashMap::new();
     let mut xrd_by_xr_kind: HashMap<(String, String), String> = HashMap::new(); // (group, kind) -> xrd_name
+    let mut xrd_by_claim_kind: HashMap<(String, String), String> = HashMap::new(); // (group, claim_kind) -> xrd_name
+    let mut step_to_managed_targets: HashSet<String> = HashSet::new();
 
     let push_node = |node: CrossplaneNode,
                      nodes_vec: &mut Vec<CrossplaneNode>,
@@ -290,6 +292,12 @@ pub fn analyze_crossplane_raw(input: &CrossplaneAnalysisInput<'_>) -> Crossplane
         );
         if !group.is_empty() && !kind.is_empty() {
             xrd_by_xr_kind.insert((group.clone(), kind.clone()), name.clone());
+        }
+        if !group.is_empty()
+            && let Some(ref ck) = claim_kind
+            && !ck.is_empty()
+        {
+            xrd_by_claim_kind.insert((group.clone(), ck.clone()), name.clone());
         }
         xrds_out.push(CrossplaneXrdSummary {
             name,
@@ -707,10 +715,9 @@ pub fn analyze_crossplane_raw(input: &CrossplaneAnalysisInput<'_>) -> Crossplane
         let xr_ref_av = json_str(obj, &["spec", "resourceRef", "apiVersion"]).map(str::to_owned);
         let comp_name = json_str(obj, &["spec", "compositionRef", "name"]).map(str::to_owned);
 
-        let xrd_name = xrds_out
-            .iter()
-            .find(|x| x.group == group && x.claim_kind.as_deref() == Some(kind.as_str()))
-            .map(|x| x.name.clone());
+        let xrd_name = xrd_by_claim_kind
+            .get(&(group.clone(), kind.clone()))
+            .cloned();
         if let Some(xn) = &xrd_name {
             *xrd_claim_counts.entry(xn.clone()).or_insert(0) += 1;
         }
@@ -930,6 +937,7 @@ pub fn analyze_crossplane_raw(input: &CrossplaneAnalysisInput<'_>) -> Crossplane
                     &mut edges,
                     &mut edge_seen,
                 );
+                step_to_managed_targets.insert(nid.clone());
                 linked_via_step = true;
             }
             if !linked_via_step {
@@ -969,10 +977,7 @@ pub fn analyze_crossplane_raw(input: &CrossplaneAnalysisInput<'_>) -> Crossplane
                 .cloned();
             if let Some(tnid) = target_nid {
                 // Only add direct XR -> Managed if not already reachable via StepToManaged.
-                let already_via_step = edges
-                    .iter()
-                    .any(|e| e.to == tnid && e.relation == CrossplaneRelationKind::StepToManaged);
-                if !already_via_step {
+                if !step_to_managed_targets.contains(&tnid) {
                     push_edge(
                         xr_nid.clone(),
                         tnid,
@@ -1079,42 +1084,54 @@ pub fn analyze_crossplane_raw(input: &CrossplaneAnalysisInput<'_>) -> Crossplane
     }
 }
 
-/// 3-color DFS cycle detection over the directed Crossplane graph.
+/// Iterative 3-color DFS cycle detection over the directed Crossplane graph (stack-safe).
 fn detect_graph_cycles(nodes: &[CrossplaneNode], edges: &[CrossplaneEdge]) -> Vec<String> {
-    let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
+    let idx_by_id: HashMap<&str, usize> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.id.as_str(), i))
+        .collect();
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
     for e in edges {
-        adj.entry(e.from.as_str()).or_default().push(e.to.as_str());
+        if let (Some(&u), Some(&v)) = (idx_by_id.get(e.from.as_str()), idx_by_id.get(e.to.as_str()))
+        {
+            adj[u].push(v);
+        }
     }
     // 0 = unvisited, 1 = visiting, 2 = done
-    let mut state: HashMap<&str, u8> = HashMap::new();
+    let mut state: Vec<u8> = vec![0; nodes.len()];
     let mut warnings = Vec::new();
-    let mut seen_pairs: HashSet<(String, String)> = HashSet::new();
+    let mut seen_pairs: HashSet<(usize, usize)> = HashSet::new();
+    let mut stack: Vec<(usize, usize)> = Vec::new();
 
-    fn dfs<'a>(
-        u: &'a str,
-        adj: &HashMap<&'a str, Vec<&'a str>>,
-        state: &mut HashMap<&'a str, u8>,
-        warnings: &mut Vec<String>,
-        seen_pairs: &mut HashSet<(String, String)>,
-    ) {
-        state.insert(u, 1);
-        if let Some(neighbors) = adj.get(u) {
-            for &v in neighbors {
-                match state.get(v).copied().unwrap_or(0) {
-                    0 => dfs(v, adj, state, warnings, seen_pairs),
-                    1 if seen_pairs.insert((u.to_owned(), v.to_owned())) => {
-                        warnings.push(format!("Cycle detected in Crossplane DAG: {u} -> {v}"));
-                    }
-                    _ => {}
-                }
-            }
+    for start in 0..nodes.len() {
+        if state[start] != 0 {
+            continue;
         }
-        state.insert(u, 2);
-    }
-
-    for n in nodes {
-        if state.get(n.id.as_str()).copied().unwrap_or(0) == 0 {
-            dfs(&n.id, &adj, &mut state, &mut warnings, &mut seen_pairs);
+        state[start] = 1;
+        stack.push((start, 0));
+        while let Some((u, next_i)) = stack.last_mut() {
+            let u = *u;
+            if *next_i >= adj[u].len() {
+                state[u] = 2;
+                stack.pop();
+                continue;
+            }
+            let v = adj[u][*next_i];
+            *next_i += 1;
+            match state[v] {
+                0 => {
+                    state[v] = 1;
+                    stack.push((v, 0));
+                }
+                1 if seen_pairs.insert((u, v)) => {
+                    warnings.push(format!(
+                        "Cycle detected in Crossplane DAG: {} -> {}",
+                        nodes[u].id, nodes[v].id
+                    ));
+                }
+                _ => {}
+            }
         }
     }
     warnings
@@ -1147,15 +1164,13 @@ fn propagate_errors_bottom_up(
                 continue;
             }
             let child_health = nodes[to_i].health;
-            let child_err = nodes[to_i].propagated_error.clone();
-            let child_label = format!("{} `{}`", nodes[to_i].resource_kind, nodes[to_i].name);
-
             if child_health == HealthLevel::Error {
                 if nodes[from_i].health != HealthLevel::Error {
                     nodes[from_i].health = HealthLevel::Error;
                     changed = true;
                 }
-                let child_has_specific = child_err
+                let child_has_specific = nodes[to_i]
+                    .propagated_error
                     .as_deref()
                     .is_some_and(|m| !is_generic_parent_wait_error(m));
                 let parent_needs_root_cause = nodes[from_i]
@@ -1165,10 +1180,16 @@ fn propagate_errors_bottom_up(
                 if parent_needs_root_cause
                     && (child_has_specific || nodes[from_i].propagated_error.is_none())
                 {
-                    let msg = match child_err {
-                        Some(m) if m.starts_with("Downstream ") => m,
-                        Some(m) => format!("Downstream {child_label}: {m}"),
-                        None => format!("Downstream {child_label} is not Ready/Synced"),
+                    let msg = match nodes[to_i].propagated_error.as_deref() {
+                        Some(m) if m.starts_with("Downstream ") => m.to_owned(),
+                        Some(m) => format!(
+                            "Downstream {} `{}`: {m}",
+                            nodes[to_i].resource_kind, nodes[to_i].name
+                        ),
+                        None => format!(
+                            "Downstream {} `{}` is not Ready/Synced",
+                            nodes[to_i].resource_kind, nodes[to_i].name
+                        ),
                     };
                     if nodes[from_i].propagated_error.as_deref() != Some(msg.as_str()) {
                         nodes[from_i].propagated_error = Some(msg);
@@ -1180,9 +1201,12 @@ fn propagate_errors_bottom_up(
             {
                 nodes[from_i].health = HealthLevel::Warning;
                 if nodes[from_i].propagated_error.is_none()
-                    && let Some(m) = child_err
+                    && let Some(m) = nodes[to_i].propagated_error.as_deref()
                 {
-                    nodes[from_i].propagated_error = Some(format!("Downstream {child_label}: {m}"));
+                    nodes[from_i].propagated_error = Some(format!(
+                        "Downstream {} `{}`: {m}",
+                        nodes[to_i].resource_kind, nodes[to_i].name
+                    ));
                 }
                 changed = true;
             }
@@ -1234,30 +1258,26 @@ fn compute_topological_layout(
         let Some(indices) = layers.get_mut(&layer_idx) else {
             continue;
         };
-        // Sort by average parent y (barycenter) then name for clean, crossing-minimized rows.
+        // Precompute average parent y (barycenter) once per node before sorting.
+        let mut barycenter: Vec<f32> = vec![f32::MAX; nodes.len()];
+        for &idx in indices.iter() {
+            if let Some(ps) = parents_of.get(&idx) {
+                let mut sum = 0.0f32;
+                let mut count = 0usize;
+                for p in ps {
+                    if let Some(&py) = assigned_y.get(p) {
+                        sum += py;
+                        count += 1;
+                    }
+                }
+                if count > 0 {
+                    barycenter[idx] = sum / count as f32;
+                }
+            }
+        }
         indices.sort_by(|&a, &b| {
-            let avg_a = parents_of
-                .get(&a)
-                .and_then(|ps| {
-                    let ys: Vec<f32> = ps
-                        .iter()
-                        .filter_map(|p| assigned_y.get(p).copied())
-                        .collect();
-                    (!ys.is_empty()).then(|| ys.iter().sum::<f32>() / ys.len() as f32)
-                })
-                .unwrap_or(f32::MAX);
-            let avg_b = parents_of
-                .get(&b)
-                .and_then(|ps| {
-                    let ys: Vec<f32> = ps
-                        .iter()
-                        .filter_map(|p| assigned_y.get(p).copied())
-                        .collect();
-                    (!ys.is_empty()).then(|| ys.iter().sum::<f32>() / ys.len() as f32)
-                })
-                .unwrap_or(f32::MAX);
-            avg_a
-                .partial_cmp(&avg_b)
+            barycenter[a]
+                .partial_cmp(&barycenter[b])
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| nodes[a].name.cmp(&nodes[b].name))
         });

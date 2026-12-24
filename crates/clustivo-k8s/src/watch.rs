@@ -15,6 +15,7 @@ use futures_util::StreamExt;
 use kube::Client;
 use kube::api::{Api, DynamicObject, ListParams};
 use kube::discovery::ApiResource;
+#[cfg(any(test, feature = "test-support"))]
 use kube::runtime::reflector::{self, Store};
 use kube::runtime::watcher::{self, Event as WatcherEvent};
 use tokio::sync::{Semaphore, mpsc};
@@ -23,7 +24,9 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 
 use crate::discovery::{DiscoveryCache, PrinterColumnSpec};
-use crate::error::{is_sign_in_error, map_kube_error};
+use crate::error::{
+    is_sign_in_error, is_timeout_error, is_transient_transport_error, map_kube_error,
+};
 use crate::projection::project_dynamic_object;
 
 /// Maximum rows emitted per initial-load chunk so UI tables remain responsive at 100k+ rows.
@@ -51,8 +54,11 @@ pub struct WatchKey {
 struct ActiveWatch {
     watch_gen: u64,
     cancel: CancellationToken,
+    #[cfg(any(test, feature = "test-support"))]
     store: Store<DynamicObject>,
+    #[cfg(any(test, feature = "test-support"))]
     kind: ResourceKindRef,
+    #[cfg(any(test, feature = "test-support"))]
     printer_columns: Vec<PrinterColumnSpec>,
 }
 
@@ -175,7 +181,9 @@ impl WatchManager {
         let watch_gen = self.next_gen.fetch_add(1, Ordering::Relaxed);
 
         let (ar, printer_columns) = discovery.api_resource_for(&kind);
+        #[cfg(any(test, feature = "test-support"))]
         let writer = reflector::store::Writer::<DynamicObject>::new(ar.clone());
+        #[cfg(any(test, feature = "test-support"))]
         let store = writer.as_reader();
         let cancel = parent_cancel.child_token();
 
@@ -185,8 +193,11 @@ impl WatchManager {
             ActiveWatch {
                 watch_gen,
                 cancel: cancel.clone(),
+                #[cfg(any(test, feature = "test-support"))]
                 store,
+                #[cfg(any(test, feature = "test-support"))]
                 kind: kind.clone(),
+                #[cfg(any(test, feature = "test-support"))]
                 printer_columns: printer_columns.clone(),
             },
         ) {
@@ -241,6 +252,7 @@ impl WatchManager {
                 kind,
                 namespace,
                 printer_columns,
+                #[cfg(any(test, feature = "test-support"))]
                 writer,
                 tx,
                 cancel,
@@ -299,27 +311,44 @@ impl WatchManager {
 
     /// Returns a point-in-time snapshot of all cached [`ResourceRecord`]s currently held in the
     /// reflector `Store` for `(kind, namespace)`.
+    ///
+    /// Note: production builds stream deltas directly without retaining a duplicate full
+    /// `DynamicObject` store in RAM (returns empty unless compiled with `test-support`/`cfg(test)`).
     #[must_use]
     pub fn cached_records(
         &self,
+        #[cfg_attr(not(any(test, feature = "test-support")), allow(unused_variables))]
         kind: &ResourceKindRef,
+        #[cfg_attr(not(any(test, feature = "test-support")), allow(unused_variables))]
         namespace: Option<&str>,
     ) -> Vec<ResourceRecord> {
-        let key = WatchKey {
-            kind_canonical: kind.canonical_key(),
-            namespace: namespace.map(str::to_owned),
-        };
-        let Some(entry) = self.watches.get(&key) else {
-            return Vec::new();
-        };
-        entry
-            .store
-            .state()
-            .into_iter()
-            .map(|obj| {
-                project_dynamic_object(&self.cluster_id, &entry.kind, &obj, &entry.printer_columns)
-            })
-            .collect()
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            let key = WatchKey {
+                kind_canonical: kind.canonical_key(),
+                namespace: namespace.map(str::to_owned),
+            };
+            let Some(entry) = self.watches.get(&key) else {
+                return Vec::new();
+            };
+            entry
+                .store
+                .state()
+                .into_iter()
+                .map(|obj| {
+                    project_dynamic_object(
+                        &self.cluster_id,
+                        &entry.kind,
+                        &obj,
+                        &entry.printer_columns,
+                    )
+                })
+                .collect()
+        }
+        #[cfg(not(any(test, feature = "test-support")))]
+        {
+            Vec::new()
+        }
     }
 
     /// Lists resources across a list of explicit namespaces capped at
@@ -393,6 +422,10 @@ async fn send_watch_item(
     }
 }
 
+/// Maximum consecutive transient watch transport errors (e.g. idle HTTP/2 `SendRequest` drops,
+/// connection resets, EOF) retried silently with backoff before forwarding `Err` to callers.
+const TRANSIENT_WATCH_ERROR_REPORT_THRESHOLD: u32 = 3;
+
 fn is_watch_gone_410(err: &watcher::Error) -> bool {
     match err {
         watcher::Error::WatchError(status) => status.code == 410,
@@ -404,11 +437,20 @@ fn is_watch_gone_410(err: &watcher::Error) -> bool {
 }
 
 fn strip_summary_managed_fields(rec: &mut ResourceRecord) {
-    if let Some(root) = rec
-        .summary_json
-        .as_mut()
-        .and_then(serde_json::Value::as_object_mut)
-    {
+    let Some(summary) = rec.summary_json.as_mut() else {
+        return;
+    };
+    let needs_strip = summary.as_object().is_some_and(|root| {
+        root.contains_key("managedFields")
+            || root
+                .get("metadata")
+                .and_then(serde_json::Value::as_object)
+                .is_some_and(|meta| meta.contains_key("managedFields"))
+    });
+    if !needs_strip {
+        return;
+    }
+    if let Some(root) = std::sync::Arc::make_mut(summary).as_object_mut() {
         root.remove("managedFields");
         if let Some(meta) = root
             .get_mut("metadata")
@@ -427,7 +469,7 @@ async fn run_reflector_loop(
     kind: ResourceKindRef,
     namespace: Option<String>,
     printer_columns: Vec<PrinterColumnSpec>,
-    writer: reflector::store::Writer<DynamicObject>,
+    #[cfg(any(test, feature = "test-support"))] writer: reflector::store::Writer<DynamicObject>,
     tx: mpsc::Sender<Result<WatchBatch, AppError>>,
     cancel: CancellationToken,
     fallback_namespaces: Arc<RwLock<Vec<String>>>,
@@ -439,12 +481,16 @@ async fn run_reflector_loop(
     };
 
     let raw_stream = watcher::watcher(api, watcher::Config::default());
+    #[cfg(any(test, feature = "test-support"))]
     let mut reflected = std::pin::pin!(reflector::reflector(writer, raw_stream));
+    #[cfg(not(any(test, feature = "test-support")))]
+    let mut reflected = std::pin::pin!(raw_stream);
 
     let mut known_rvs: HashMap<ResourceUid, String> = HashMap::new();
     let mut init_buffer: Vec<ResourceRecord> = Vec::new();
     let mut has_completed_initial_load = false;
     let mut backoff_ms: u64 = 500;
+    let mut consecutive_transient_errors: u32 = 0;
     let mut fallback_target_namespaces: Option<Vec<String>> = None;
 
     loop {
@@ -470,6 +516,7 @@ async fn run_reflector_loop(
             }
             Ok(WatcherEvent::InitDone) => {
                 backoff_ms = 500;
+                consecutive_transient_errors = 0;
                 if !has_completed_initial_load {
                     has_completed_initial_load = true;
                     known_rvs.clear();
@@ -494,14 +541,17 @@ async fn run_reflector_loop(
                             break;
                         }
                     } else {
-                        for (idx, chunk) in init_buffer.chunks(INITIAL_CHUNK_SIZE).enumerate() {
+                        let mut idx = 0usize;
+                        while !init_buffer.is_empty() {
+                            let take = init_buffer.len().min(INITIAL_CHUNK_SIZE);
+                            let chunk: Vec<ResourceRecord> = init_buffer.drain(..take).collect();
                             if !send_watch_item(
                                 &tx,
                                 Ok(WatchBatch {
                                     cluster_id: cluster_id.clone(),
                                     kind: kind.clone(),
                                     is_reset: idx == 0,
-                                    upserts: chunk.to_vec(),
+                                    upserts: chunk,
                                     deletes: Vec::new(),
                                 }),
                                 &cancel,
@@ -510,6 +560,7 @@ async fn run_reflector_loop(
                             {
                                 return;
                             }
+                            idx += 1;
                         }
                     }
                 } else {
@@ -551,7 +602,9 @@ async fn run_reflector_loop(
                         }
                     } else {
                         let mut pending_deletes = deletes;
-                        for chunk in upserts.chunks(INITIAL_CHUNK_SIZE) {
+                        while !upserts.is_empty() {
+                            let take = upserts.len().min(INITIAL_CHUNK_SIZE);
+                            let chunk: Vec<ResourceRecord> = upserts.drain(..take).collect();
                             let batch_deletes = std::mem::take(&mut pending_deletes);
                             if !send_watch_item(
                                 &tx,
@@ -559,7 +612,7 @@ async fn run_reflector_loop(
                                     cluster_id: cluster_id.clone(),
                                     kind: kind.clone(),
                                     is_reset: false,
-                                    upserts: chunk.to_vec(),
+                                    upserts: chunk,
                                     deletes: batch_deletes,
                                 }),
                                 &cancel,
@@ -575,6 +628,7 @@ async fn run_reflector_loop(
             }
             Ok(WatcherEvent::Apply(obj)) => {
                 backoff_ms = 500;
+                consecutive_transient_errors = 0;
                 let mut rec = project_dynamic_object(&cluster_id, &kind, &obj, &printer_columns);
                 strip_summary_managed_fields(&mut rec);
                 known_rvs.insert(rec.key.uid.clone(), rec.resource_version.clone());
@@ -596,6 +650,7 @@ async fn run_reflector_loop(
             }
             Ok(WatcherEvent::Delete(obj)) => {
                 backoff_ms = 500;
+                consecutive_transient_errors = 0;
                 let rec = project_dynamic_object(&cluster_id, &kind, &obj, &printer_columns);
                 let uid = rec.key.uid;
                 known_rvs.remove(&uid);
@@ -651,8 +706,27 @@ async fn run_reflector_loop(
                     }
                 }
                 let halt = is_sign_in_error(&app_err) || app_err.kind == ErrorKind::Forbidden;
-                if !send_watch_item(&tx, Err(app_err), &cancel).await || halt {
-                    break;
+                let suppress_transient = is_transient_transport_error(&app_err)
+                    && !(is_timeout_error(&app_err) && !has_completed_initial_load);
+                if suppress_transient {
+                    consecutive_transient_errors = consecutive_transient_errors.saturating_add(1);
+                    if consecutive_transient_errors < TRANSIENT_WATCH_ERROR_REPORT_THRESHOLD {
+                        tracing::debug!(
+                            cluster = %cluster_id,
+                            resource = %ar.plural,
+                            attempt = consecutive_transient_errors,
+                            threshold = TRANSIENT_WATCH_ERROR_REPORT_THRESHOLD,
+                            error = %app_err.message,
+                            "watch transport error; retrying silently with backoff"
+                        );
+                    } else if !send_watch_item(&tx, Err(app_err), &cancel).await {
+                        break;
+                    }
+                } else {
+                    consecutive_transient_errors = 0;
+                    if !send_watch_item(&tx, Err(app_err), &cancel).await || halt {
+                        break;
+                    }
                 }
                 // Bounded exponential backoff (500ms -> 1s -> 2s -> ... -> 30s) honoring cancellation.
                 let delay = Duration::from_millis(backoff_ms);
@@ -703,6 +777,7 @@ async fn run_namespaced_fallback_loop(
         let mut known_rvs: HashMap<ResourceUid, String> = HashMap::new();
         let mut has_completed_initial_load = false;
         let mut backoff_ms: u64 = 500;
+        let mut consecutive_transient_errors: u32 = 0;
 
         loop {
             let next_event = tokio::select! {
@@ -721,17 +796,12 @@ async fn run_namespaced_fallback_loop(
                 Ok(WatcherEvent::InitApply(obj)) => {
                     let mut rec =
                         project_dynamic_object(&cluster_id, &kind, &obj, &printer_columns);
-                    if let Some(meta) = rec
-                        .summary_json
-                        .as_mut()
-                        .and_then(serde_json::Value::as_object_mut)
-                    {
-                        meta.remove("managedFields");
-                    }
+                    strip_summary_managed_fields(&mut rec);
                     init_buffer.push(rec);
                 }
                 Ok(WatcherEvent::InitDone) => {
                     backoff_ms = 500;
+                    consecutive_transient_errors = 0;
                     if !has_completed_initial_load {
                         has_completed_initial_load = true;
                         known_rvs.clear();
@@ -812,7 +882,10 @@ async fn run_namespaced_fallback_loop(
                 }
                 Ok(WatcherEvent::Apply(obj)) => {
                     backoff_ms = 500;
-                    let rec = project_dynamic_object(&cluster_id, &kind, &obj, &printer_columns);
+                    consecutive_transient_errors = 0;
+                    let mut rec =
+                        project_dynamic_object(&cluster_id, &kind, &obj, &printer_columns);
+                    strip_summary_managed_fields(&mut rec);
                     known_rvs.insert(rec.key.uid.clone(), rec.resource_version.clone());
                     if !send_watch_item(
                         &tx,
@@ -832,6 +905,7 @@ async fn run_namespaced_fallback_loop(
                 }
                 Ok(WatcherEvent::Delete(obj)) => {
                     backoff_ms = 500;
+                    consecutive_transient_errors = 0;
                     let rec = project_dynamic_object(&cluster_id, &kind, &obj, &printer_columns);
                     let uid = rec.key.uid;
                     known_rvs.remove(&uid);
@@ -853,13 +927,39 @@ async fn run_namespaced_fallback_loop(
                 }
                 Err(watch_err) => {
                     if is_watch_gone_410(&watch_err) {
+                        tracing::debug!(
+                            cluster = %cluster_id,
+                            resource = %ar.plural,
+                            error = %watch_err,
+                            "namespaced watch received 410 Gone (etcd compaction); relisting silently"
+                        );
                         backoff_ms = 500;
                         continue;
                     }
                     let app_err = classify_watcher_error(&ar.plural, &watch_err);
                     let halt = is_sign_in_error(&app_err) || app_err.kind == ErrorKind::Forbidden;
-                    if !send_watch_item(&tx, Err(app_err), &cancel).await || halt {
-                        break;
+                    let suppress_transient = is_transient_transport_error(&app_err)
+                        && !(is_timeout_error(&app_err) && !has_completed_initial_load);
+                    if suppress_transient {
+                        consecutive_transient_errors =
+                            consecutive_transient_errors.saturating_add(1);
+                        if consecutive_transient_errors < TRANSIENT_WATCH_ERROR_REPORT_THRESHOLD {
+                            tracing::debug!(
+                                cluster = %cluster_id,
+                                resource = %ar.plural,
+                                attempt = consecutive_transient_errors,
+                                threshold = TRANSIENT_WATCH_ERROR_REPORT_THRESHOLD,
+                                error = %app_err.message,
+                                "namespaced watch transport error; retrying silently with backoff"
+                            );
+                        } else if !send_watch_item(&tx, Err(app_err), &cancel).await {
+                            break;
+                        }
+                    } else {
+                        consecutive_transient_errors = 0;
+                        if !send_watch_item(&tx, Err(app_err), &cancel).await || halt {
+                            break;
+                        }
                     }
                     let delay = Duration::from_millis(backoff_ms);
                     backoff_ms = (backoff_ms.saturating_mul(2)).min(30_000);
@@ -875,15 +975,17 @@ async fn run_namespaced_fallback_loop(
     }
 
     // Multi-namespace fallback: bounded 16-concurrency list across all allowed namespaces with
-    // periodic refresh until cancelled.
+    // periodic refresh and exponential error backoff until cancelled.
     let mut known_rvs: HashMap<ResourceUid, String> = HashMap::new();
     let mut is_initial = true;
+    let mut error_backoff_secs: u64 = 10;
+    let mut consecutive_transient_errors: u32 = 0;
+    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_NAMESPACE_LISTS));
 
     loop {
         if cancel.is_cancelled() {
             break;
         }
-        let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_NAMESPACE_LISTS));
         let mut join_set = JoinSet::new();
         for ns in &namespaces {
             let permit_sem = Arc::clone(&semaphore);
@@ -904,7 +1006,12 @@ async fn run_namespaced_fallback_loop(
                     Ok(list) => Ok(list
                         .items
                         .iter()
-                        .map(|obj| project_dynamic_object(&cluster_id, &kind_cloned, obj, &cols))
+                        .map(|obj| {
+                            let mut rec =
+                                project_dynamic_object(&cluster_id, &kind_cloned, obj, &cols);
+                            strip_summary_managed_fields(&mut rec);
+                            rec
+                        })
                         .collect::<Vec<_>>()),
                     Err(kube::Error::Api(status)) if status.code == 403 => Ok(Vec::new()),
                     Err(err) => Err(map_kube_error(&format!("list {ns}/{}", ar.plural), &err)),
@@ -930,92 +1037,123 @@ async fn run_namespaced_fallback_loop(
             }
         }
 
-        if let Some(err) = list_err {
+        let sleep_secs = if let Some(err) = list_err {
             let halt = is_sign_in_error(&err) || err.kind == ErrorKind::Forbidden;
-            if !send_watch_item(&tx, Err(err), &cancel).await || halt {
-                break;
-            }
-        } else if is_initial {
-            is_initial = false;
-            known_rvs.clear();
-            for rec in &records {
-                known_rvs.insert(rec.key.uid.clone(), rec.resource_version.clone());
-            }
-            if records.is_empty() {
-                if !send_watch_item(
-                    &tx,
-                    Ok(WatchBatch {
-                        cluster_id: cluster_id.clone(),
-                        kind: kind.clone(),
-                        is_reset: true,
-                        upserts: Vec::new(),
-                        deletes: Vec::new(),
-                    }),
-                    &cancel,
-                )
-                .await
-                {
+            let suppress_transient =
+                is_transient_transport_error(&err) && !(is_timeout_error(&err) && is_initial);
+            if suppress_transient {
+                consecutive_transient_errors = consecutive_transient_errors.saturating_add(1);
+                if consecutive_transient_errors < TRANSIENT_WATCH_ERROR_REPORT_THRESHOLD {
+                    tracing::debug!(
+                        cluster = %cluster_id,
+                        resource = %ar.plural,
+                        attempt = consecutive_transient_errors,
+                        threshold = TRANSIENT_WATCH_ERROR_REPORT_THRESHOLD,
+                        error = %err.message,
+                        "multi-namespace fallback list transport error; retrying silently with backoff"
+                    );
+                } else if !send_watch_item(&tx, Err(err), &cancel).await {
                     break;
                 }
             } else {
-                for (idx, chunk) in records.chunks(INITIAL_CHUNK_SIZE).enumerate() {
+                consecutive_transient_errors = 0;
+                if !send_watch_item(&tx, Err(err), &cancel).await || halt {
+                    break;
+                }
+            }
+            let delay = error_backoff_secs;
+            error_backoff_secs = (error_backoff_secs.saturating_mul(2)).min(60);
+            delay
+        } else {
+            error_backoff_secs = 10;
+            consecutive_transient_errors = 0;
+            if is_initial {
+                is_initial = false;
+                known_rvs.clear();
+                for rec in &records {
+                    known_rvs.insert(rec.key.uid.clone(), rec.resource_version.clone());
+                }
+                if records.is_empty() {
                     if !send_watch_item(
                         &tx,
                         Ok(WatchBatch {
                             cluster_id: cluster_id.clone(),
                             kind: kind.clone(),
-                            is_reset: idx == 0,
-                            upserts: chunk.to_vec(),
+                            is_reset: true,
+                            upserts: Vec::new(),
                             deletes: Vec::new(),
                         }),
                         &cancel,
                     )
                     .await
                     {
-                        return;
+                        break;
+                    }
+                } else {
+                    let mut idx = 0usize;
+                    while !records.is_empty() {
+                        let take = records.len().min(INITIAL_CHUNK_SIZE);
+                        let chunk: Vec<ResourceRecord> = records.drain(..take).collect();
+                        if !send_watch_item(
+                            &tx,
+                            Ok(WatchBatch {
+                                cluster_id: cluster_id.clone(),
+                                kind: kind.clone(),
+                                is_reset: idx == 0,
+                                upserts: chunk,
+                                deletes: Vec::new(),
+                            }),
+                            &cancel,
+                        )
+                        .await
+                        {
+                            return;
+                        }
+                        idx += 1;
                     }
                 }
-            }
-        } else {
-            let mut next_rvs = HashMap::with_capacity(records.len());
-            let mut upserts = Vec::new();
-            for rec in records {
-                next_rvs.insert(rec.key.uid.clone(), rec.resource_version.clone());
-                let unchanged = known_rvs
-                    .get(&rec.key.uid)
-                    .is_some_and(|rv| !rv.is_empty() && rv == &rec.resource_version);
-                if !unchanged {
-                    upserts.push(rec);
+            } else {
+                let mut next_rvs = HashMap::with_capacity(records.len());
+                let mut upserts = Vec::new();
+                for rec in records {
+                    next_rvs.insert(rec.key.uid.clone(), rec.resource_version.clone());
+                    let unchanged = known_rvs
+                        .get(&rec.key.uid)
+                        .is_some_and(|rv| !rv.is_empty() && rv == &rec.resource_version);
+                    if !unchanged {
+                        upserts.push(rec);
+                    }
+                }
+                let deletes: Vec<ResourceUid> = known_rvs
+                    .keys()
+                    .filter(|uid| !next_rvs.contains_key(*uid))
+                    .cloned()
+                    .collect();
+                known_rvs = next_rvs;
+                if (!upserts.is_empty() || !deletes.is_empty())
+                    && !send_watch_item(
+                        &tx,
+                        Ok(WatchBatch {
+                            cluster_id: cluster_id.clone(),
+                            kind: kind.clone(),
+                            is_reset: false,
+                            upserts,
+                            deletes,
+                        }),
+                        &cancel,
+                    )
+                    .await
+                {
+                    break;
                 }
             }
-            let deletes: Vec<ResourceUid> = known_rvs
-                .keys()
-                .filter(|uid| !next_rvs.contains_key(*uid))
-                .cloned()
-                .collect();
-            known_rvs = next_rvs;
-            if (!upserts.is_empty() || !deletes.is_empty())
-                && !send_watch_item(
-                    &tx,
-                    Ok(WatchBatch {
-                        cluster_id: cluster_id.clone(),
-                        kind: kind.clone(),
-                        is_reset: false,
-                        upserts,
-                        deletes,
-                    }),
-                    &cancel,
-                )
-                .await
-            {
-                break;
-            }
-        }
+            10
+        };
 
         tokio::select! {
             biased;
             () = cancel.cancelled() => break,
-            () = tokio::time::sleep(Duration::from_secs(10)) => {}
+            () = tokio::time::sleep(Duration::from_secs(sleep_secs)) => {}
         }
     }
 }
@@ -1043,5 +1181,126 @@ fn classify_watcher_error(resource: &str, err: &watcher::Error) -> AppError {
             ErrorKind::Validation,
             format!("watch {resource}: server omitted metadata.resourceVersion"),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn classifies_transient_watch_transport_errors_conservatively() {
+        for msg in [
+            "watch deployments: client error (SendRequest)",
+            "watch pods: connection reset by peer (os error 54)",
+            "watch pods: h2 protocol error: GOAWAY",
+            "watch pods: Broken pipe (os error 32)",
+            "watch pods: connection closed before message completed",
+            "watch pods: operation timed out",
+            "watch pods: eof in poll: UnexpectedEof",
+            "watch pods: incomplete message",
+        ] {
+            let err = AppError::new(ErrorKind::Network, msg);
+            assert!(
+                is_transient_transport_error(&err),
+                "expected transient for: {msg}"
+            );
+        }
+
+        for (kind, msg) in [
+            (ErrorKind::SignInNeeded, "watch pods: token expired"),
+            (ErrorKind::Auth, "watch pods: client error (SendRequest)"),
+            (ErrorKind::Forbidden, "watch pods: forbidden (403)"),
+            (ErrorKind::NotFound, "watch pods: not found (404)"),
+            (
+                ErrorKind::Validation,
+                "watch pods: server omitted metadata.resourceVersion",
+            ),
+            (ErrorKind::Network, "watch pods: dns lookup failed"),
+        ] {
+            let err = AppError::new(kind, msg);
+            assert!(
+                !is_transient_transport_error(&err),
+                "expected non-transient for: {kind:?} {msg}"
+            );
+        }
+
+        assert!(is_timeout_error(&AppError::new(
+            ErrorKind::Network,
+            "watch pods: operation timed out"
+        )));
+        assert!(!is_timeout_error(&AppError::new(
+            ErrorKind::Network,
+            "watch pods: client error (SendRequest)"
+        )));
+    }
+
+    #[tokio::test]
+    async fn reflector_retries_silently_on_transient_drops_then_succeeds() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_srv = Arc::clone(&attempts);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = [0u8; 4096];
+                drop(stream.read(&mut req_buf).await);
+                let n = attempts_srv.fetch_add(1, Ordering::SeqCst);
+                let req = String::from_utf8_lossy(&req_buf);
+                if n < 2 {
+                    // Drop the connection abruptly to simulate idle HTTP/2 / proxy disconnect.
+                    drop(stream);
+                    continue;
+                }
+                if req.contains("watch=true") {
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+                    drop(stream.write_all(resp.as_bytes()).await);
+                    drop(stream.flush().await);
+                    break;
+                }
+                let body = r#"{"apiVersion":"apps/v1","kind":"DeploymentList","metadata":{"resourceVersion":"10"},"items":[]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                drop(stream.write_all(resp.as_bytes()).await);
+                drop(stream.flush().await);
+            }
+        });
+
+        let cfg = kube::Config::new(format!("http://{addr}").parse().unwrap());
+        let client = Client::try_from(cfg).unwrap();
+        let discovery = DiscoveryCache::default();
+        let manager = WatchManager::new(ClusterId::new("test-transient-watch"));
+        let cancel = CancellationToken::new();
+        let (_key, mut stream) = manager.watch_stream(
+            client,
+            &discovery,
+            ResourceKindRef::deployment(),
+            None,
+            cancel.clone(),
+        );
+
+        let first = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("watch should recover within timeout")
+            .expect("watch stream should emit initial batch");
+        assert!(
+            first.is_ok(),
+            "first two transient drops must retry silently, got: {first:?}"
+        );
+        assert!(first.unwrap().is_reset);
+        assert!(attempts.load(Ordering::SeqCst) >= 3);
+
+        cancel.cancel();
+        manager.stop_all();
+        srv.abort();
     }
 }

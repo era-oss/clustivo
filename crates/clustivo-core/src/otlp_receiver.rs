@@ -41,6 +41,8 @@ pub const OTLP_BIND_ADDR: &str = "127.0.0.1";
 pub const MAX_OTLP_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum HTTP header block accepted per request (16 KiB).
 const MAX_OTLP_HEADER_BYTES: usize = 16 * 1024;
+/// Maximum concurrent HTTP/2 streams tracked per OTLP/gRPC connection.
+const MAX_H2_CONCURRENT_STREAMS: usize = 64;
 /// Maximum concurrent connections per listener.
 pub const MAX_OTLP_CONNECTIONS: usize = 32;
 /// Per-connection I/O timeout.
@@ -108,6 +110,7 @@ impl RingInner {
 #[derive(Debug)]
 pub struct OtlpTraceRing {
     inner: RwLock<RingInner>,
+    generation: AtomicU64,
     ingested_spans: AtomicU64,
     dropped_spans: AtomicU64,
     grpc_requests: AtomicU64,
@@ -129,6 +132,7 @@ impl OtlpTraceRing {
         let clamped_traces = max_traces.clamp(2, 10_000);
         Self {
             inner: RwLock::new(RingInner::new(clamped_spans, clamped_traces)),
+            generation: AtomicU64::new(0),
             ingested_spans: AtomicU64::new(0),
             dropped_spans: AtomicU64::new(0),
             grpc_requests: AtomicU64::new(0),
@@ -146,6 +150,7 @@ impl OtlpTraceRing {
             let dropped = guard.enforce_caps();
             if dropped > 0 {
                 self.dropped_spans.fetch_add(dropped, Ordering::Relaxed);
+                self.generation.fetch_add(1, Ordering::Release);
             }
         }
     }
@@ -179,6 +184,7 @@ impl OtlpTraceRing {
             if dropped > 0 {
                 self.dropped_spans.fetch_add(dropped, Ordering::Relaxed);
             }
+            self.generation.fetch_add(1, Ordering::Release);
         }
         count
     }
@@ -189,7 +195,14 @@ impl OtlpTraceRing {
             guard.trace_order.clear();
             guard.spans_by_trace.clear();
             guard.total_spans = 0;
+            self.generation.fetch_add(1, Ordering::Release);
         }
+    }
+
+    /// Monotonic generation bumped on every ring mutation.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 
     /// Returns a cloned snapshot of all currently retained spans.
@@ -302,6 +315,7 @@ pub struct OtlpLocalReceiver {
     grpc_port: Arc<AtomicU16>,
     http_port: Arc<AtomicU16>,
     last_error: Arc<RwLock<Option<String>>>,
+    cached_report: RwLock<Option<(u64, TraceAnalyticsReport)>>,
     active: Mutex<Option<ActiveOtlpServer>>,
 }
 
@@ -321,6 +335,7 @@ impl OtlpLocalReceiver {
             grpc_port: Arc::new(AtomicU16::new(DEFAULT_OTLP_GRPC_PORT)),
             http_port: Arc::new(AtomicU16::new(DEFAULT_OTLP_HTTP_PORT)),
             last_error: Arc::new(RwLock::new(None)),
+            cached_report: RwLock::new(None),
             active: Mutex::new(None),
         }
     }
@@ -359,11 +374,38 @@ impl OtlpLocalReceiver {
         }
     }
 
-    /// Builds a complete [`TraceAnalyticsReport`] from currently buffered spans + status.
+    /// Builds a complete [`TraceAnalyticsReport`] from currently buffered spans + status,
+    /// reusing the cached report when the ring buffer generation has not changed.
     #[must_use]
     pub fn snapshot_report(&self) -> TraceAnalyticsReport {
+        let ring_gen = self.ring.generation();
+        let status = self.status();
+        if let Ok(guard) = self.cached_report.read()
+            && let Some((cached_gen, ref cached)) = *guard
+            && cached_gen == ring_gen
+        {
+            let mut report = cached.clone();
+            report.receiver = status;
+            return report;
+        }
         let spans = self.ring.all_spans();
-        build_trace_analytics_report(&spans, self.status())
+        let report = build_trace_analytics_report(&spans, status);
+        if let Ok(mut guard) = self.cached_report.write() {
+            *guard = Some((ring_gen, report.clone()));
+        }
+        report
+    }
+
+    /// Best-effort synchronous stop for `Drop` paths where awaiting is unavailable.
+    pub fn stop_sync(&self) {
+        if let Ok(mut guard) = self.active.try_lock()
+            && let Some(srv) = guard.take()
+        {
+            srv.cancel.cancel();
+            srv.grpc_task.abort();
+            srv.http_task.abort();
+        }
+        self.running.store(false, Ordering::Release);
     }
 
     /// Clears all buffered traces and returns the updated report.
@@ -904,8 +946,11 @@ async fn handle_grpc_http2_connection(
         return;
     }
 
-    // 2. Send server SETTINGS frame (empty defaults).
-    if write_h2_frame(&mut stream, 0x04, 0x00, 0, &[])
+    // 2. Send server SETTINGS frame advertising SETTINGS_MAX_CONCURRENT_STREAMS.
+    let mut settings_payload = [0_u8; 6];
+    settings_payload[0..2].copy_from_slice(&0x0003_u16.to_be_bytes());
+    settings_payload[2..6].copy_from_slice(&(MAX_H2_CONCURRENT_STREAMS as u32).to_be_bytes());
+    if write_h2_frame(&mut stream, 0x04, 0x00, 0, &settings_payload)
         .await
         .is_err()
     {
@@ -978,6 +1023,22 @@ async fn handle_grpc_http2_connection(
                     break;
                 }
                 let frag = extract_h2_header_fragment(frame_type, flags, &payload);
+                if !streams.contains_key(&stream_id) && streams.len() >= MAX_H2_CONCURRENT_STREAMS {
+                    // Keep HPACK `dyn_table` synchronized before dropping the stream!
+                    // Multi-frame CONTINUATION headers past the cap close the connection via
+                    // `GOAWAY(ENHANCE_YOUR_CALM)` instead of corrupting dynamic table state.
+                    if flags & 0x04 != 0 {
+                        let _ = decode_hpack_block(frag, &mut dyn_table);
+                        let err_code = 0x07_u32.to_be_bytes(); // REFUSED_STREAM
+                        drop(write_h2_frame(&mut stream, 0x03, 0x00, stream_id, &err_code).await);
+                        continue;
+                    }
+                    let mut goaway = Vec::with_capacity(8);
+                    goaway.extend_from_slice(&0_u32.to_be_bytes());
+                    goaway.extend_from_slice(&0x0b_u32.to_be_bytes()); // ENHANCE_YOUR_CALM
+                    drop(write_h2_frame(&mut stream, 0x07, 0x00, 0, &goaway).await);
+                    break;
+                }
                 let st = streams.entry(stream_id).or_default();
                 if st.headers_block.len().saturating_add(frag.len()) > MAX_OTLP_HEADER_BYTES {
                     streams.remove(&stream_id);

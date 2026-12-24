@@ -51,6 +51,21 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.3.1" date="2026-12-24">
+      <description>
+        <p>
+          Clustivo 0.3.1 fixes the v0.3.0 cluster-connect regression caused by
+          interleaved hydration slots, delivers workspace-wide performance and
+          memory upgrades (compact CoreCommand/CoreEvent/VtCell/LogSpan layouts,
+          CoW ClusterSnapshot buckets, O(1) i18n lookup, cached GUI queries,
+          bounded event queues, pooled HTTPS, and streaming HTTP limits), hardens
+          embedded alacritty_terminal and ephemeral 0600 kubeconfig handling, moves
+          the Status column immediately before Age, and refreshes the Top bar,
+          Filter bar, Bottom bar, Bottom Dock (Logs, Port Forward, Audit), Auto
+          Scaling Dashboard, and Error Logs UI.
+        </p>
+      </description>
+    </release>
     <release version="0.3.0" date="2026-12-24">
       <description>
         <p>

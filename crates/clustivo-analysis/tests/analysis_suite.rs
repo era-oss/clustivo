@@ -79,17 +79,14 @@ fn make_record(
         status_phase: phase.to_owned(),
         health,
         created_at_epoch_ms: 1_700_000_000_000,
-        summary_json,
+        summary_json: summary_json.map(std::sync::Arc::new),
         ..ResourceRecord::default()
     }
 }
 
 fn insert_record(snapshot: &mut ClusterSnapshot, rec: ResourceRecord) {
-    snapshot
-        .resources_by_kind
-        .entry(rec.key.kind.canonical_key())
-        .or_default()
-        .push(rec);
+    let key = rec.key.kind.canonical_key();
+    snapshot.kind_records_mut(key).push(rec);
 }
 
 fn empty_snapshot(name: &str) -> ClusterSnapshot {

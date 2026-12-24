@@ -23,14 +23,14 @@ use clustivo_types::{
     PlatformProfile, UpdateProgress, UpdateState,
 };
 use tokio::io::{AsyncWriteExt, BufReader};
-use tokio::sync::{Mutex, OnceCell, broadcast, mpsc, oneshot, watch};
+use tokio::sync::{Mutex, Notify, OnceCell, broadcast, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::daemon::build_id;
 use crate::daemon::protocol::{
     ClientFrame, DAEMON_PROTOCOL_VERSION, DaemonPushEvent, DaemonTopicSet, FrameWriteError,
     ServerFrame, daemon_build_mismatch_error, daemon_busy_error, is_daemon_build_mismatch_error,
-    read_frame, write_frame, write_frame_typed,
+    read_frame, write_frame, write_frame_typed_with_buf,
 };
 use crate::daemon::pubsub::DAEMON_EVENT_BUS_CAPACITY;
 use crate::real::RealCoreBackend;
@@ -517,9 +517,132 @@ impl From<PendingTerminalError> for AppError {
     }
 }
 
+/// Per-request bounded event queue between the multiplexed IPC reader and the command forwarder.
+/// Prevents unbounded memory growth under bursty streams while never blocking the IPC reader task
+/// or silently dropping critical state/error events.
+const CLIENT_EVENT_QUEUE_CAPACITY: usize = 512;
+/// Hard safety ceiling when the queue is saturated exclusively by non-droppable critical events.
+const CLIENT_EVENT_CRITICAL_CEILING: usize = CLIENT_EVENT_QUEUE_CAPACITY * 4;
+
+struct BoundedEventQueue {
+    queue: StdMutex<VecDeque<CoreEvent>>,
+    closed: AtomicBool,
+    dropped_stream_events: AtomicU64,
+    notify: Notify,
+}
+
+impl BoundedEventQueue {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            queue: StdMutex::new(VecDeque::new()),
+            closed: AtomicBool::new(false),
+            dropped_stream_events: AtomicU64::new(0),
+            notify: Notify::new(),
+        })
+    }
+
+    fn is_droppable_stream_event(ev: &CoreEvent) -> bool {
+        matches!(
+            ev,
+            CoreEvent::TerminalFrameUpdated { .. }
+                | CoreEvent::LogChunkReceived(_)
+                | CoreEvent::HubbleFlowBatchReady(_)
+                | CoreEvent::OtlpTracesUpdated(_)
+                | CoreEvent::RuntimeSecurityAlertsBatch { .. }
+        )
+    }
+
+    fn is_critical_event(ev: &CoreEvent) -> bool {
+        matches!(
+            ev,
+            CoreEvent::ResourceBatch { is_reset: true, .. }
+                | CoreEvent::ClusterStateChanged { .. }
+                | CoreEvent::Error(_)
+                | CoreEvent::AppErrorLogRecorded(_)
+                | CoreEvent::ConfigLoaded(_)
+                | CoreEvent::DaemonStatusUpdated(_)
+                | CoreEvent::CatalogUpdated(_)
+                | CoreEvent::NamespacesUpdated { .. }
+                | CoreEvent::DiscoveredKindsUpdated { .. }
+                | CoreEvent::TerminalClosed { .. }
+        )
+    }
+
+    fn push(&self, ev: CoreEvent) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(mut q) = self.queue.lock() {
+            // Coalesce consecutive terminal frames for the same session to keep the latest frame.
+            if let CoreEvent::TerminalFrameUpdated { session_id, .. } = &ev
+                && let Some(CoreEvent::TerminalFrameUpdated {
+                    session_id: last_sid,
+                    ..
+                }) = q.back()
+                && last_sid == session_id
+            {
+                q.pop_back();
+                q.push_back(ev);
+                drop(q);
+                self.notify.notify_one();
+                return;
+            }
+            if q.len() >= CLIENT_EVENT_QUEUE_CAPACITY {
+                if let Some(pos) = q.iter().position(Self::is_droppable_stream_event) {
+                    q.remove(pos);
+                    self.dropped_stream_events.fetch_add(1, Ordering::Relaxed);
+                } else if Self::is_droppable_stream_event(&ev) {
+                    self.dropped_stream_events.fetch_add(1, Ordering::Relaxed);
+                    return;
+                } else if q.len() >= CLIENT_EVENT_CRITICAL_CEILING {
+                    if let Some(pos) = q.iter().position(|item| !Self::is_critical_event(item)) {
+                        q.remove(pos);
+                        tracing::warn!(
+                            ceiling = CLIENT_EVENT_CRITICAL_CEILING,
+                            "daemon client event queue hit critical ceiling; evicted oldest non-critical event"
+                        );
+                    } else {
+                        tracing::error!(
+                            ceiling = CLIENT_EVENT_CRITICAL_CEILING,
+                            "daemon client event queue saturated with critical events; evicting oldest"
+                        );
+                        q.pop_front();
+                    }
+                }
+            }
+            q.push_back(ev);
+        }
+        self.notify.notify_one();
+    }
+
+    async fn pop(&self) -> Option<CoreEvent> {
+        loop {
+            // Register the waiter BEFORE checking `queue`/`closed` so a concurrent `close()`
+            // calling `notify_waiters()` can never be missed (lost-wakeup deadlock).
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Ok(mut q) = self.queue.lock()
+                && let Some(ev) = q.pop_front()
+            {
+                return Some(ev);
+            }
+            if self.closed.load(Ordering::Acquire) {
+                return None;
+            }
+            notified.await;
+        }
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+}
+
 enum PendingRequest {
     Execute {
-        events: mpsc::UnboundedSender<CoreEvent>,
+        events: Arc<BoundedEventQueue>,
         done: oneshot::Sender<Result<(), PendingTerminalError>>,
     },
     Single(oneshot::Sender<Result<ServerFrame, PendingTerminalError>>),
@@ -1102,6 +1225,7 @@ impl DaemonSessionManager {
         let writer_closed = closed.clone();
         let writer_pending = Arc::clone(&pending);
         tokio::spawn(async move {
+            let mut scratch = Vec::with_capacity(4096);
             loop {
                 let next = tokio::select! {
                     biased;
@@ -1115,7 +1239,9 @@ impl DaemonSessionManager {
                 if let Some(flag) = &outbound.dispatched_to_socket {
                     flag.store(true, Ordering::SeqCst);
                 }
-                match write_frame_typed(&mut write_half, &outbound.frame).await {
+                match write_frame_typed_with_buf(&mut write_half, &outbound.frame, &mut scratch)
+                    .await
+                {
                     Ok(()) => {}
                     Err(FrameWriteError::RejectedBeforeWrite(reason)) => {
                         if let Some(flag) = &outbound.dispatched_to_socket {
@@ -1387,12 +1513,13 @@ impl DaemonSessionManager {
         cancel: &CancellationToken,
     ) -> Result<(), (PendingTerminalError, bool)> {
         let req_id = conn.alloc_req_id();
-        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<CoreEvent>();
+        let ev_queue = BoundedEventQueue::new();
+        let ev_queue_fwd = Arc::clone(&ev_queue);
         let (done_tx, done_rx) = oneshot::channel::<Result<(), PendingTerminalError>>();
         conn.pending.lock().await.insert(
             req_id,
             PendingRequest::Execute {
-                events: ev_tx,
+                events: ev_queue,
                 done: done_tx,
             },
         );
@@ -1400,7 +1527,7 @@ impl DaemonSessionManager {
         let dispatched = Arc::new(AtomicBool::new(false));
         let fwd_cancel = cancel.clone();
         let forwarder = AbortOnDrop::new(tokio::spawn(async move {
-            while let Some(ev) = ev_rx.recv().await {
+            while let Some(ev) = ev_queue_fwd.pop().await {
                 let sent = tokio::select! {
                     biased;
                     () = fwd_cancel.cancelled() => false,
@@ -1464,18 +1591,19 @@ impl DaemonSessionManager {
         cancel: &CancellationToken,
     ) -> Result<(), PendingTerminalError> {
         let req_id = conn.alloc_req_id();
-        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<CoreEvent>();
+        let ev_queue = BoundedEventQueue::new();
+        let ev_queue_fwd = Arc::clone(&ev_queue);
         let (done_tx, done_rx) = oneshot::channel::<Result<(), PendingTerminalError>>();
         conn.pending.lock().await.insert(
             req_id,
             PendingRequest::Execute {
-                events: ev_tx,
+                events: ev_queue,
                 done: done_tx,
             },
         );
         let fwd_cancel = cancel.clone();
         let forwarder = AbortOnDrop::new(tokio::spawn(async move {
-            while let Some(ev) = ev_rx.recv().await {
+            while let Some(ev) = ev_queue_fwd.pop().await {
                 let sent = tokio::select! {
                     biased;
                     () = fwd_cancel.cancelled() => false,
@@ -1685,7 +1813,8 @@ impl DaemonControl for DaemonSessionManager {
 
 fn fail_pending_entry(entry: PendingRequest, err: PendingTerminalError) {
     match entry {
-        PendingRequest::Execute { done, .. } => {
+        PendingRequest::Execute { events, done } => {
+            events.close();
             drop(done.send(Err(err)));
         }
         PendingRequest::Single(tx) => {
@@ -1703,12 +1832,13 @@ async fn dispatch_server_frame(
         ServerFrame::CommandEvent { req_id, event } => {
             let guard = pending.lock().await;
             if let Some(PendingRequest::Execute { events, .. }) = guard.get(&req_id) {
-                drop(events.send(*event));
+                events.push(*event);
             }
         }
         ServerFrame::CommandDone { req_id, ok, error } => {
             let removed = pending.lock().await.remove(&req_id);
-            if let Some(PendingRequest::Execute { done, .. }) = removed {
+            if let Some(PendingRequest::Execute { events, done }) = removed {
+                events.close();
                 let res = if ok {
                     Ok(())
                 } else {
@@ -1727,7 +1857,7 @@ async fn dispatch_server_frame(
             drop(push_tx.send(DaemonPushEvent {
                 seq,
                 dropped,
-                payload: *payload,
+                payload: Arc::unwrap_or_clone(payload),
             }));
         }
         frame @ (ServerFrame::Status { .. }
@@ -2049,7 +2179,7 @@ impl DaemonCoreBackend {
                     drop(
                         DaemonSessionManager::execute_remote_once(
                             &conn,
-                            CoreCommand::SaveConfig(next_cfg),
+                            CoreCommand::SaveConfig(Box::new(next_cfg)),
                             noop_tx,
                             &cancel,
                         )
@@ -2092,7 +2222,7 @@ impl DaemonCoreBackend {
                     drop(
                         DaemonSessionManager::execute_remote_once(
                             &conn,
-                            CoreCommand::SaveConfig(next_cfg),
+                            CoreCommand::SaveConfig(Box::new(next_cfg)),
                             noop_tx,
                             &cancel,
                         )
@@ -2175,7 +2305,7 @@ impl CoreBackend for DaemonCoreBackend {
         }
 
         let updated_cfg_on_success = match &cmd {
-            CoreCommand::SaveConfig(cfg) => Some(cfg.clone()),
+            CoreCommand::SaveConfig(cfg) => Some((**cfg).clone()),
             _ => None,
         };
         let retryable = is_idempotent_retryable_command(&cmd);
@@ -2854,7 +2984,7 @@ mod tests {
             CoreCommand::RelockCluster {
                 cluster_id: cid.clone(),
             },
-            CoreCommand::SaveConfig(AppConfig::default()),
+            CoreCommand::SaveConfig(Box::default()),
         ];
         for cmd in &non_retryable_cmds {
             assert!(
@@ -2906,5 +3036,79 @@ mod tests {
                 .is_ok(),
             "flap breaker should close after circuit_open_duration"
         );
+    }
+
+    #[tokio::test]
+    async fn bounded_event_queue_preserves_critical_events_under_stream_burst() {
+        let q = BoundedEventQueue::new();
+        q.push(CoreEvent::ClusterStateChanged {
+            cluster_id: clustivo_types::ClusterId::from("prod"),
+            state: clustivo_types::ClusterConnectionState::Connected,
+            version: Some("1.34".to_owned()),
+        });
+        q.push(CoreEvent::ResourceBatch {
+            cluster_id: clustivo_types::ClusterId::from("prod"),
+            kind: clustivo_types::ResourceKindRef::pod(),
+            is_reset: true,
+            upserts: Vec::new(),
+            deletes: Vec::new(),
+        });
+        // Flood with more than 2x queue capacity of droppable log chunks.
+        for i in 0..(CLIENT_EVENT_QUEUE_CAPACITY * 2) {
+            q.push(CoreEvent::LogChunkReceived(clustivo_types::LogChunk {
+                stream_id: clustivo_types::LogStreamId::new("s1"),
+                lines: vec![clustivo_types::LogLine {
+                    seq: i as u64,
+                    timestamp_rfc3339: None,
+                    pod_name: "pod-a".into(),
+                    container_name: "app".into(),
+                    pod_color_index: 0,
+                    severity: clustivo_types::LogSeverity::Info,
+                    plain_text: format!("line-{i}"),
+                    raw_text: None,
+                    spans: Vec::new(),
+                    is_json: false,
+                    pod_terminated: false,
+                }],
+                active_pod_count: 1,
+                total_matching_pods: 1,
+                notices: Vec::new(),
+                terminated_pods: Vec::new(),
+            }));
+        }
+        q.close();
+
+        let mut drained = Vec::new();
+        while let Some(ev) = q.pop().await {
+            drained.push(ev);
+        }
+        assert!(
+            drained
+                .iter()
+                .any(|e| matches!(e, CoreEvent::ClusterStateChanged { .. })),
+            "ClusterStateChanged must never be dropped under stream burst"
+        );
+        assert!(
+            drained
+                .iter()
+                .any(|e| matches!(e, CoreEvent::ResourceBatch { is_reset: true, .. })),
+            "ResourceBatch(is_reset=true) must never be dropped under stream burst"
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_event_queue_close_never_deadlocks_waiter() {
+        for _ in 0..64 {
+            let q = BoundedEventQueue::new();
+            let q_consumer = Arc::clone(&q);
+            let consumer = tokio::spawn(async move { q_consumer.pop().await });
+            tokio::task::yield_now().await;
+            q.close();
+            let res = tokio::time::timeout(Duration::from_secs(2), consumer)
+                .await
+                .expect("consumer must not deadlock on close()")
+                .expect("consumer task join");
+            assert!(res.is_none());
+        }
     }
 }

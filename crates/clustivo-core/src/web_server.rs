@@ -701,7 +701,9 @@ impl WebConsoleServer {
             backend,
             request_count: Arc::clone(&self.request_count),
             catalog_loaded: Arc::new(AtomicBool::new(false)),
-            connected_clusters: Arc::new(AsyncMutex::new(HashSet::new())),
+            catalog_load_lock: Arc::new(AsyncMutex::new(())),
+            connected_clusters: Arc::new(RwLock::new(HashSet::new())),
+            cluster_connect_locks: Arc::new(RwLock::new(BTreeMap::new())),
         });
         let active_conns = Arc::clone(&self.active_connections);
         let conn_semaphore = Arc::new(Semaphore::new(MAX_WEB_CONCURRENT_CONNECTIONS));
@@ -742,8 +744,15 @@ impl WebConsoleServer {
                         let conns = Arc::clone(&active_conns);
                         let conn_cancel = loop_token.child_token();
                         tokio::spawn(async move {
+                            struct ConnCountGuard(Arc<AtomicU32>);
+                            impl Drop for ConnCountGuard {
+                                fn drop(&mut self) {
+                                    self.0.fetch_sub(1, Ordering::SeqCst);
+                                }
+                            }
                             let _permit = permit;
                             conns.fetch_add(1, Ordering::SeqCst);
+                            let _conn_guard = ConnCountGuard(conns);
                             let stream_res = match tls_cfg {
                                 Some(cfg) => {
                                     match tokio::time::timeout(
@@ -774,7 +783,6 @@ impl WebConsoleServer {
                                     .await,
                                 );
                             }
-                            conns.fetch_sub(1, Ordering::SeqCst);
                         });
                     }
                 }
@@ -860,7 +868,9 @@ struct WebRequestContext {
     backend: Arc<dyn CoreBackend>,
     request_count: Arc<AtomicU64>,
     catalog_loaded: Arc<AtomicBool>,
-    connected_clusters: Arc<AsyncMutex<HashSet<ClusterId>>>,
+    catalog_load_lock: Arc<AsyncMutex<()>>,
+    connected_clusters: Arc<RwLock<HashSet<ClusterId>>>,
+    cluster_connect_locks: Arc<RwLock<BTreeMap<ClusterId, Arc<AsyncMutex<()>>>>>,
 }
 
 #[derive(Debug)]
@@ -1512,6 +1522,8 @@ fn namespace_allowed(ns: &str, cfg: &WebServerConfig) -> bool {
     cfg.allowed_namespaces.is_empty() || cfg.allowed_namespaces.iter().any(|a| a == ns)
 }
 
+const WEB_MAX_COLLECTED_EVENTS: usize = 1024;
+
 async fn run_backend_collect_events(
     backend: &Arc<dyn CoreBackend>,
     cmd: CoreCommand,
@@ -1520,18 +1532,40 @@ async fn run_backend_collect_events(
     let (tx, mut rx) = mpsc::channel(128);
     let collector = tokio::spawn(async move {
         let mut events = Vec::new();
+        let mut dropped: usize = 0;
         while let Some(ev) = rx.recv().await {
-            events.push(ev);
+            if events.len() < WEB_MAX_COLLECTED_EVENTS {
+                events.push(ev);
+            } else if matches!(ev, CoreEvent::Error(_)) {
+                // Never silently discard errors past the soft collection cap.
+                events.push(ev);
+            } else {
+                dropped = dropped.saturating_add(1);
+            }
+        }
+        if dropped > 0 {
+            tracing::warn!(
+                dropped,
+                cap = WEB_MAX_COLLECTED_EVENTS,
+                "web backend event collector truncated excess events"
+            );
         }
         events
     });
     let child_cancel = cancel.child_token();
-    let exec_res = tokio::time::timeout(
+    let exec_res = match tokio::time::timeout(
         WEB_BACKEND_CMD_TIMEOUT,
-        backend.execute(cmd, tx, child_cancel),
+        backend.execute(cmd, tx, child_cancel.clone()),
     )
     .await
-    .map_err(|_| AppError::internal("web backend command timed out"))?;
+    {
+        Ok(res) => res,
+        Err(_) => {
+            child_cancel.cancel();
+            collector.abort();
+            return Err(AppError::internal("web backend command timed out"));
+        }
+    };
     let events = collector
         .await
         .map_err(|e| AppError::internal(format!("web backend event collector failed: {e}")))?;
@@ -1541,20 +1575,48 @@ async fn run_backend_collect_events(
 
 /// Ensures the requested cluster has an active session in `ctx.backend` before live cluster
 /// endpoints execute (`SweepAllResources`, `FetchResourceFull`, `ProbeControlPlane`, logs, or
-/// actions). Lazily reloads kubeconfigs once if needed and deduplicates concurrent connects.
+/// actions). Lazily reloads kubeconfigs once if needed and deduplicates concurrent connects
+/// per-cluster so connecting one cluster never blocks already-connected clusters.
 async fn ensure_cluster_connected(
     ctx: &WebRequestContext,
     cid: &ClusterId,
     cancel: &CancellationToken,
 ) -> Result<(), AppError> {
-    let mut guard = ctx.connected_clusters.lock().await;
-    if guard.contains(cid) {
+    if ctx
+        .connected_clusters
+        .read()
+        .ok()
+        .is_some_and(|g| g.contains(cid))
+    {
+        return Ok(());
+    }
+    let cluster_lock = {
+        let mut map = ctx
+            .cluster_connect_locks
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry(cid.clone())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    };
+    let _cluster_guard = cluster_lock.lock().await;
+    if ctx
+        .connected_clusters
+        .read()
+        .ok()
+        .is_some_and(|g| g.contains(cid))
+    {
         return Ok(());
     }
     if !ctx.catalog_loaded.load(Ordering::Acquire) {
-        let _ = run_backend_collect_events(&ctx.backend, CoreCommand::ReloadKubeconfigs, cancel)
-            .await?;
-        ctx.catalog_loaded.store(true, Ordering::Release);
+        let _cat_guard = ctx.catalog_load_lock.lock().await;
+        if !ctx.catalog_loaded.load(Ordering::Acquire) {
+            let _ =
+                run_backend_collect_events(&ctx.backend, CoreCommand::ReloadKubeconfigs, cancel)
+                    .await?;
+            ctx.catalog_loaded.store(true, Ordering::Release);
+        }
     }
     run_backend_collect_events(
         &ctx.backend,
@@ -1564,7 +1626,17 @@ async fn ensure_cluster_connected(
         cancel,
     )
     .await?;
-    guard.insert(cid.clone());
+    if let Ok(mut guard) = ctx.connected_clusters.write() {
+        guard.insert(cid.clone());
+    }
+    if let Ok(mut locks) = ctx.cluster_connect_locks.write()
+        && locks.len() > 32
+    {
+        let connected = ctx.connected_clusters.read().ok();
+        locks.retain(|k, lock| {
+            Arc::strong_count(lock) > 1 || connected.as_ref().is_some_and(|set| set.contains(k))
+        });
+    }
     Ok(())
 }
 
@@ -1768,7 +1840,7 @@ async fn route_api_json(
                 }
                 let safe_summary = rec
                     .summary_json
-                    .as_ref()
+                    .as_deref()
                     .map(SafetyGuard::redact_json_secrets);
                 rows.push(json!({
                     "kind": rec.key.kind.kind,
@@ -2215,7 +2287,7 @@ async fn handle_sse_pod_logs(
     let exec_task = tokio::spawn(async move {
         drop(
             backend
-                .execute(CoreCommand::StartLogStream(spec), tx, exec_cancel)
+                .execute(CoreCommand::StartLogStream(Box::new(spec)), tx, exec_cancel)
                 .await,
         );
     });
@@ -2760,7 +2832,7 @@ mod tests {
             backend
                 .execute(
                     CoreCommand::RecordAppErrorLog {
-                        entry: AppErrorLogEntry {
+                        entry: Box::new(AppErrorLogEntry {
                             id: 0,
                             timestamp_epoch_ms: 1_750_000_000_000,
                             severity: AppErrorSeverity::Error,
@@ -2782,7 +2854,7 @@ mod tests {
                             occurrence_count: 1,
                             first_seen_epoch_ms: None,
                             last_seen_epoch_ms: None,
-                        },
+                        }),
                     },
                     tx,
                     CancellationToken::new(),

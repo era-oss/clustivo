@@ -71,44 +71,77 @@ pub fn send_desktop_notification(title: &str, body: &str) -> Result<bool, AppErr
         return Ok(false);
     }
 
+    const NOTIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn run_notifier_with_timeout(
+        cmd: &mut std::process::Command,
+        label: &str,
+        timeout: std::time::Duration,
+    ) -> Result<bool, AppError> {
+        use std::process::Stdio;
+        let mut child = match cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => {
+                return Err(AppError::internal(format!(
+                    "failed invoking {label}: {err}"
+                )));
+            }
+        };
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return Ok(status.success()),
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        drop(child.kill());
+                        drop(child.wait());
+                        tracing::debug!(notifier = label, "desktop notification timed out");
+                        return Ok(false);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(err) => {
+                    drop(child.kill());
+                    drop(child.wait());
+                    return Err(AppError::internal(format!(
+                        "failed waiting for {label}: {err}"
+                    )));
+                }
+            }
+        }
+    }
+
     #[cfg(target_os = "linux")]
     {
         use crate::process::std_command_no_window;
-        match std_command_no_window("notify-send")
-            .args(["--", &safe_title, &safe_body])
-            .status()
-        {
-            Ok(status) => Ok(status.success()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(err) => Err(AppError::internal(format!(
-                "failed invoking notify-send: {err}"
-            ))),
-        }
+        let mut cmd = std_command_no_window("notify-send");
+        cmd.args(["--", &safe_title, &safe_body]);
+        run_notifier_with_timeout(&mut cmd, "notify-send", NOTIFY_TIMEOUT)
     }
 
     #[cfg(target_os = "macos")]
     {
         use crate::process::std_command_no_window;
-        match std_command_no_window("osascript")
-            .args([
-                "-e",
-                "on run argv",
-                "-e",
-                "display notification (item 2 of argv) with title (item 1 of argv)",
-                "-e",
-                "end run",
-                "--",
-                &safe_title,
-                &safe_body,
-            ])
-            .status()
-        {
-            Ok(status) => Ok(status.success()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(err) => Err(AppError::internal(format!(
-                "failed invoking osascript: {err}"
-            ))),
-        }
+        let mut cmd = std_command_no_window("osascript");
+        cmd.args([
+            "-e",
+            "on run argv",
+            "-e",
+            "display notification (item 2 of argv) with title (item 1 of argv)",
+            "-e",
+            "end run",
+            "--",
+            &safe_title,
+            &safe_body,
+        ]);
+        run_notifier_with_timeout(&mut cmd, "osascript", NOTIFY_TIMEOUT)
     }
 
     #[cfg(target_os = "windows")]
@@ -127,18 +160,11 @@ $xml.LoadXml(\"<toast><visual><binding template='ToastGeneric'><text>$escT</text
 $toast = [Windows.UI.Notifications.ToastNotification]::new($xml); \
 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Clustivo').Show($toast)";
 
-        match std_command_no_window("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", PS_SCRIPT])
+        let mut cmd = std_command_no_window("powershell.exe");
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", PS_SCRIPT])
             .env("CLUSTIVO_NOTIF_TITLE", &safe_title)
-            .env("CLUSTIVO_NOTIF_BODY", &safe_body)
-            .status()
-        {
-            Ok(status) => Ok(status.success()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(err) => Err(AppError::internal(format!(
-                "failed invoking powershell toast notification: {err}"
-            ))),
-        }
+            .env("CLUSTIVO_NOTIF_BODY", &safe_body);
+        run_notifier_with_timeout(&mut cmd, "powershell toast notification", NOTIFY_TIMEOUT)
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]

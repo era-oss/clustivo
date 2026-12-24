@@ -1,5 +1,7 @@
 //! 4-Layout Topology Map, XRay Tree, Static Network Reachability, RBAC Tree & Change Timeline DTOs.
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 use crate::identity::{ClusterId, ObjectKey, ResourceUid};
@@ -171,7 +173,7 @@ pub struct RbacBindingEntry {
     pub binding_namespace: Option<String>,
     pub role_kind: String,
     pub role_name: String,
-    pub rules: Vec<RbacRuleEntry>,
+    pub rules: Arc<[RbacRuleEntry]>,
 }
 
 /// Single subject entry inside [`RbacSubjectTree`].

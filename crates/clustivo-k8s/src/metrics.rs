@@ -23,7 +23,9 @@ use kube::api::{Api, ListParams};
 use serde_json::Value;
 
 use crate::codec::{base64_encode, now_epoch_ms};
-use crate::error::{detect_encrypted_client_key, ensure_rustls_provider, map_kube_error};
+use crate::error::{
+    detect_encrypted_client_key, ensure_rustls_provider, is_sign_in_error, map_kube_error,
+};
 use crate::network::{
     SshTunnelEndpointHook, TlsOverrideOptions, apply_network_profile_to_kube_config,
     apply_tls_override_to_kube_config,
@@ -129,13 +131,37 @@ impl DiscoveredPrometheusService {
 }
 
 /// Metrics & Prometheus proxy query client bound to a cluster's [`kube::Client`].
-#[derive(Clone, Debug, Default)]
-pub struct MetricsClient;
+#[derive(Clone, Default)]
+pub struct MetricsClient {
+    prom_discovery_cache: Arc<std::sync::Mutex<Option<CachedPrometheusDiscovery>>>,
+}
+
+#[derive(Clone)]
+struct CachedPrometheusDiscovery {
+    key: (Option<String>, Option<String>, Option<String>),
+    service: Option<DiscoveredPrometheusService>,
+    expires_at: std::time::Instant,
+}
+
+impl std::fmt::Debug for MetricsClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MetricsClient").finish()
+    }
+}
+
+const PROMETHEUS_DISCOVERY_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
 impl MetricsClient {
     #[must_use]
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Clears the cached auto-discovered Prometheus service target.
+    pub fn invalidate_prometheus_cache(&self) {
+        if let Ok(mut guard) = self.prom_discovery_cache.lock() {
+            *guard = None;
+        }
     }
 
     /// Polls `metrics.k8s.io/v1beta1` for both `NodeMetrics` and `PodMetrics` (optionally scoped
@@ -283,6 +309,50 @@ impl MetricsClient {
             return Ok(Some(discovered));
         }
 
+        let tenant_org_id = override_cfg.and_then(|c| c.tenant_org_id.clone());
+        let cache_key = (
+            override_scheme.clone(),
+            override_prefix.clone(),
+            tenant_org_id.clone(),
+        );
+        if let Some(cached) = self
+            .prom_discovery_cache
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            && cached.key == cache_key
+            && std::time::Instant::now() < cached.expires_at
+        {
+            match cached.service {
+                None => return Ok(None),
+                Some(ref svc) => {
+                    // Single targeted GET verifies the cached Service still exists (avoiding
+                    // 6 namespace LISTs while reacting immediately if the Service is deleted).
+                    let svcs: Api<Service> = Api::namespaced(client.clone(), &svc.namespace);
+                    match svcs.get(&svc.service_name).await {
+                        Ok(_) => return Ok(Some(svc.clone())),
+                        Err(kube::Error::Api(status)) if status.code == 404 => {
+                            self.invalidate_prometheus_cache();
+                        }
+                        Err(err) => {
+                            let mapped = map_kube_error("validate cached Prometheus service", &err);
+                            if is_sign_in_error(&mapped) {
+                                self.invalidate_prometheus_cache();
+                                return Err(mapped);
+                            }
+                            tracing::debug!(
+                                namespace = %svc.namespace,
+                                service = %svc.service_name,
+                                error = %mapped.message,
+                                "cached Prometheus service validation GET failed; keeping cached target"
+                            );
+                            return Ok(Some(svc.clone()));
+                        }
+                    }
+                }
+            }
+        }
+
         const CANDIDATE_NAMESPACES: &[&str] = &[
             "monitoring",
             "prometheus",
@@ -292,16 +362,28 @@ impl MetricsClient {
             "default",
         ];
 
-        let tenant_org_id = override_cfg.and_then(|c| c.tenant_org_id.clone());
+        let lists = futures_util::future::join_all(CANDIDATE_NAMESPACES.iter().enumerate().map(
+            |(ns_rank, ns)| {
+                let svcs: Api<Service> = Api::namespaced(client.clone(), ns);
+                async move {
+                    let items = svcs
+                        .list(&ListParams::default())
+                        .await
+                        .ok()
+                        .map(|l| l.items);
+                    (ns_rank, *ns, items)
+                }
+            },
+        ))
+        .await;
 
         let mut best: Option<(i32, DiscoveredPrometheusService)> = None;
-        for (ns_rank, ns) in CANDIDATE_NAMESPACES.iter().enumerate() {
-            let svcs: Api<Service> = Api::namespaced(client.clone(), ns);
-            let Ok(list) = svcs.list(&ListParams::default()).await else {
+        for (ns_rank, ns, items_opt) in lists {
+            let Some(items) = items_opt else {
                 continue;
             };
             if let Some((score, mut found)) =
-                find_best_prometheus_in_services(ns, &list.items, tenant_org_id.clone())
+                find_best_prometheus_in_services(ns, &items, tenant_org_id.clone())
             {
                 // Prefer dedicated observability namespaces (`monitoring`, `prometheus`,
                 // `observability`, `metrics`) over `kube-system`/`default` when tied.
@@ -320,7 +402,15 @@ impl MetricsClient {
                 }
             }
         }
-        Ok(best.map(|(_, found)| found))
+        let discovered = best.map(|(_, found)| found);
+        if let Ok(mut guard) = self.prom_discovery_cache.lock() {
+            *guard = Some(CachedPrometheusDiscovery {
+                key: cache_key,
+                service: discovered.clone(),
+                expires_at: std::time::Instant::now() + PROMETHEUS_DISCOVERY_TTL,
+            });
+        }
+        Ok(discovered)
     }
 
     /// Executes a PromQL instant query (`/api/v1/query`) routed through the Kubernetes API
@@ -337,7 +427,13 @@ impl MetricsClient {
             .append_pair("query", promql)
             .finish();
         let uri = format!("{base_path}/api/v1/query?{encoded_query}");
-        let body = execute_prom_proxy_get(client, &uri, service.tenant_org_id.as_deref()).await?;
+        let body = execute_prom_proxy_get(client, &uri, service.tenant_org_id.as_deref())
+            .await
+            .inspect_err(|err| {
+                if matches!(err.kind, ErrorKind::NotFound | ErrorKind::Network) {
+                    self.invalidate_prometheus_cache();
+                }
+            })?;
         parse_prometheus_response(&body, unit, MetricsSourceKind::PrometheusProxy)
     }
 
@@ -362,7 +458,13 @@ impl MetricsClient {
             .append_pair("step", &step)
             .finish();
         let uri = format!("{base_path}/api/v1/query_range?{encoded}");
-        let body = execute_prom_proxy_get(client, &uri, service.tenant_org_id.as_deref()).await?;
+        let body = execute_prom_proxy_get(client, &uri, service.tenant_org_id.as_deref())
+            .await
+            .inspect_err(|err| {
+                if matches!(err.kind, ErrorKind::NotFound | ErrorKind::Network) {
+                    self.invalidate_prometheus_cache();
+                }
+            })?;
         parse_prometheus_response(&body, unit, MetricsSourceKind::PrometheusProxy)
     }
 
@@ -374,7 +476,13 @@ impl MetricsClient {
     ) -> Result<Vec<PrometheusAlert>, AppError> {
         let base_path = service.validated_api_proxy_base_path()?;
         let uri = format!("{base_path}/api/v1/alerts");
-        let body = execute_prom_proxy_get(client, &uri, service.tenant_org_id.as_deref()).await?;
+        let body = execute_prom_proxy_get(client, &uri, service.tenant_org_id.as_deref())
+            .await
+            .inspect_err(|err| {
+                if matches!(err.kind, ErrorKind::NotFound | ErrorKind::Network) {
+                    self.invalidate_prometheus_cache();
+                }
+            })?;
         parse_prometheus_alerts_response(&body)
     }
 
@@ -412,12 +520,10 @@ impl MetricsClient {
     ) -> Result<CfsAndOomMetrics, AppError> {
         let cfs_query = promql_cpu_cfs_throttling(namespace, pod);
         let oom_query = promql_oom_kills(namespace, pod);
-        let cfs_throttling = self
-            .query_prometheus_instant(client, service, &cfs_query, MetricUnit::Percent)
-            .await?;
-        let oom_kills = self
-            .query_prometheus_instant(client, service, &oom_query, MetricUnit::CountPerSec)
-            .await?;
+        let (cfs_throttling, oom_kills) = tokio::try_join!(
+            self.query_prometheus_instant(client, service, &cfs_query, MetricUnit::Percent),
+            self.query_prometheus_instant(client, service, &oom_query, MetricUnit::CountPerSec),
+        )?;
         Ok(CfsAndOomMetrics {
             cfs_throttling,
             oom_kills,
@@ -435,15 +541,11 @@ impl MetricsClient {
         pod: Option<&str>,
     ) -> Result<DcgmGpuMetrics, AppError> {
         let queries = promql_dcgm_gpu_utilization(node, namespace, pod);
-        let gpu_utilization = self
-            .query_prometheus_instant(client, service, &queries.gpu_util, MetricUnit::Percent)
-            .await?;
-        let fb_used_bytes = self
-            .query_prometheus_instant(client, service, &queries.fb_used, MetricUnit::Bytes)
-            .await?;
-        let fb_free_bytes = self
-            .query_prometheus_instant(client, service, &queries.fb_free, MetricUnit::Bytes)
-            .await?;
+        let (gpu_utilization, fb_used_bytes, fb_free_bytes) = tokio::try_join!(
+            self.query_prometheus_instant(client, service, &queries.gpu_util, MetricUnit::Percent),
+            self.query_prometheus_instant(client, service, &queries.fb_used, MetricUnit::Bytes),
+            self.query_prometheus_instant(client, service, &queries.fb_free, MetricUnit::Bytes),
+        )?;
         Ok(DcgmGpuMetrics {
             gpu_utilization,
             fb_used_bytes,
