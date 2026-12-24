@@ -28,6 +28,9 @@ struct RuleEvalResult {
     policies: BTreeSet<String>,
 }
 
+/// Hard safety cap preventing unbounded `W * W` reachability matrix RAM blowup.
+const MAX_REACHABILITY_WORKLOADS: usize = 512;
+
 /// Evaluates static workload-to-workload reachability inside `namespace`.
 ///
 /// Follows standard Kubernetes isolation semantics:
@@ -35,29 +38,81 @@ struct RuleEvalResult {
 /// - **Isolated** when one or more policies select the workload for that direction: only traffic
 ///   matching at least one allow rule (and no Cilium deny rule) passes.
 /// - Returns `Partial` when L4 port constraints or L7 HTTP rules restrict allowed traffic.
+/// - Caps evaluated workloads deterministically (sorted by name) at [`MAX_REACHABILITY_WORKLOADS`]
+///   (`512`) to bound `W * W` matrix memory on very large namespaces.
 #[must_use]
 pub fn compute_reachability(snapshot: &ClusterSnapshot, namespace: &str) -> ReachabilityMatrix {
     let ns_labels_map = build_namespace_labels(snapshot);
-    let workloads = collect_workloads(snapshot, namespace, &ns_labels_map);
-    let k8s_pols: Vec<&ResourceRecord> = resources_of_kind(snapshot, "NetworkPolicy")
+    let mut workloads = collect_workloads(snapshot, namespace, &ns_labels_map);
+    // `collect_workloads` returns peers sorted by name so truncation is deterministic.
+    workloads.truncate(MAX_REACHABILITY_WORKLOADS);
+    let k8s_pols: Vec<ParsedK8sPolicy> = resources_of_kind(snapshot, "NetworkPolicy")
         .into_iter()
         .filter(|p| p.key.namespace.as_deref() == Some(namespace))
+        .filter_map(parse_k8s_policy)
         .collect();
-    let cilium_pols: Vec<&ResourceRecord> = resources_of_kind(snapshot, "CiliumNetworkPolicy")
+    let cilium_pols: Vec<ParsedCiliumPolicy> = resources_of_kind(snapshot, "CiliumNetworkPolicy")
         .into_iter()
         .filter(|p| p.key.namespace.as_deref() == Some(namespace))
         .chain(resources_of_kind(
             snapshot,
             "CiliumClusterwideNetworkPolicy",
         ))
+        .flat_map(parse_cilium_policy_specs)
         .collect();
 
-    let mut cells = Vec::with_capacity(workloads.len() * workloads.len());
+    // Precompute which policies select each workload in each direction (`O(W * P)`).
+    let w_len = workloads.len();
+    let mut egress_k8s_for: Vec<Vec<usize>> = vec![Vec::new(); w_len];
+    let mut ingress_k8s_for: Vec<Vec<usize>> = vec![Vec::new(); w_len];
+    let mut egress_cil_for: Vec<Vec<usize>> = vec![Vec::new(); w_len];
+    let mut ingress_cil_for: Vec<Vec<usize>> = vec![Vec::new(); w_len];
+
+    for (wi, w) in workloads.iter().enumerate() {
+        for (pi, pol) in k8s_pols.iter().enumerate() {
+            if pol.pod_selector.matches(&w.labels) {
+                if pol.applies_egress {
+                    egress_k8s_for[wi].push(pi);
+                }
+                if pol.applies_ingress {
+                    ingress_k8s_for[wi].push(pi);
+                }
+            }
+        }
+        for (pi, pol) in cilium_pols.iter().enumerate() {
+            if pol.endpoint_selector.matches(&w.labels) {
+                if pol.has_egress_allow || pol.has_egress_deny {
+                    egress_cil_for[wi].push(pi);
+                }
+                if pol.has_ingress_allow || pol.has_ingress_deny {
+                    ingress_cil_for[wi].push(pi);
+                }
+            }
+        }
+    }
+
+    let mut cells = Vec::with_capacity(w_len * w_len);
 
     for (src_idx, src) in workloads.iter().enumerate() {
         for (dst_idx, dst) in workloads.iter().enumerate() {
-            let egress = eval_direction(src, dst, Direction::Egress, &k8s_pols, &cilium_pols);
-            let ingress = eval_direction(dst, src, Direction::Ingress, &k8s_pols, &cilium_pols);
+            let egress = eval_direction_parsed(
+                src,
+                dst,
+                Direction::Egress,
+                &k8s_pols,
+                &egress_k8s_for[src_idx],
+                &cilium_pols,
+                &egress_cil_for[src_idx],
+            );
+            let ingress = eval_direction_parsed(
+                dst,
+                src,
+                Direction::Ingress,
+                &k8s_pols,
+                &ingress_k8s_for[dst_idx],
+                &cilium_pols,
+                &ingress_cil_for[dst_idx],
+            );
 
             let mut policies: BTreeSet<String> = BTreeSet::new();
             policies.extend(egress.policies);
@@ -220,9 +275,10 @@ fn collect_workloads(
                     "ReplicaSet" => {
                         deployment_owned_rs_names.contains(name)
                             || (!uid.is_empty() && deployment_owned_rs_uids.contains(uid))
-                            || deployment_names
-                                .iter()
-                                .any(|dep| name.starts_with(&format!("{dep}-")))
+                            || deployment_names.iter().any(|dep| {
+                                name.strip_prefix(dep.as_str())
+                                    .is_some_and(|rest| rest.starts_with('-'))
+                            })
                     }
                     _ => false,
                 });
@@ -243,12 +299,284 @@ fn collect_workloads(
     peers
 }
 
-fn eval_direction(
+struct ParsedK8sPeer {
+    pod_sel: Option<LabelSelectorSpec>,
+    ns_sel: Option<LabelSelectorSpec>,
+    allow_all_cidr: bool,
+}
+
+struct ParsedK8sRule {
+    peers: Option<Vec<ParsedK8sPeer>>,
+    ports: Vec<String>,
+}
+
+struct ParsedK8sPolicy {
+    name: String,
+    pod_selector: LabelSelectorSpec,
+    applies_ingress: bool,
+    applies_egress: bool,
+    ingress_rules: Vec<ParsedK8sRule>,
+    egress_rules: Vec<ParsedK8sRule>,
+}
+
+struct ParsedCiliumRule {
+    endpoint_selectors: Vec<LabelSelectorSpec>,
+    matches_cluster_or_all: bool,
+    has_peer_constraint: bool,
+    ports: Vec<String>,
+    http_rules: Vec<String>,
+}
+
+struct ParsedCiliumPolicy {
+    prefixed_name: String,
+    endpoint_selector: LabelSelectorSpec,
+    has_ingress_allow: bool,
+    has_egress_allow: bool,
+    has_ingress_deny: bool,
+    has_egress_deny: bool,
+    ingress_allows: Vec<ParsedCiliumRule>,
+    egress_allows: Vec<ParsedCiliumRule>,
+    ingress_denies: Vec<ParsedCiliumRule>,
+    egress_denies: Vec<ParsedCiliumRule>,
+}
+
+fn parse_k8s_policy(pol: &ResourceRecord) -> Option<ParsedK8sPolicy> {
+    let j = pol.summary_json.as_ref()?;
+    let sel_json = json_at(j, &["spec", "podSelector"])?;
+    let pod_selector = LabelSelectorSpec::from_k8s_selector_json(sel_json).unwrap_or_default();
+    let applies_ingress = k8s_policy_applies_to_dir(j, Direction::Ingress);
+    let applies_egress = k8s_policy_applies_to_dir(j, Direction::Egress);
+
+    let parse_rules = |rules_key: &str, peer_key: &str| -> Vec<ParsedK8sRule> {
+        let Some(rules) = json_at(j, &["spec", rules_key]).and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        rules
+            .iter()
+            .map(|rule| {
+                let peers = rule
+                    .get(peer_key)
+                    .and_then(Value::as_array)
+                    .filter(|arr| !arr.is_empty())
+                    .map(|arr| arr.iter().map(parse_k8s_peer).collect());
+                ParsedK8sRule {
+                    peers,
+                    ports: extract_k8s_ports(rule),
+                }
+            })
+            .collect()
+    };
+
+    Some(ParsedK8sPolicy {
+        name: pol.key.name.clone(),
+        pod_selector,
+        applies_ingress,
+        applies_egress,
+        ingress_rules: if applies_ingress {
+            parse_rules("ingress", "from")
+        } else {
+            Vec::new()
+        },
+        egress_rules: if applies_egress {
+            parse_rules("egress", "to")
+        } else {
+            Vec::new()
+        },
+    })
+}
+
+fn parse_k8s_peer(rule_peer: &Value) -> ParsedK8sPeer {
+    let pod_sel = match rule_peer.get("podSelector") {
+        Some(Value::Null) => Some(LabelSelectorSpec::default()),
+        Some(val) => LabelSelectorSpec::from_k8s_selector_json(val),
+        None => None,
+    };
+    let ns_sel = match rule_peer.get("namespaceSelector") {
+        Some(Value::Null) => Some(LabelSelectorSpec::default()),
+        Some(val) => LabelSelectorSpec::from_k8s_selector_json(val),
+        None => None,
+    };
+    let allow_all_cidr = pod_sel.is_none()
+        && ns_sel.is_none()
+        && json_str(rule_peer, &["ipBlock", "cidr"]) == Some("0.0.0.0/0");
+    ParsedK8sPeer {
+        pod_sel,
+        ns_sel,
+        allow_all_cidr,
+    }
+}
+
+fn parse_cilium_policy_specs(pol: &ResourceRecord) -> Vec<ParsedCiliumPolicy> {
+    let Some(j) = pol.summary_json.as_ref() else {
+        return Vec::new();
+    };
+    let specs: Vec<&Value> = if let Some(arr) = json_at(j, &["specs"]).and_then(Value::as_array) {
+        arr.iter().collect()
+    } else if let Some(spec) = json_at(j, &["spec"]) {
+        vec![spec]
+    } else {
+        return Vec::new();
+    };
+
+    let prefixed_name = format!("cilium:{}", pol.key.name);
+    let mut out = Vec::new();
+
+    for spec in specs {
+        // Skip host/node-scoped Cilium specs (`nodeSelector` without `endpointSelector`).
+        if spec.get("endpointSelector").is_none() && spec.get("nodeSelector").is_some() {
+            continue;
+        }
+        let endpoint_selector = spec
+            .get("endpointSelector")
+            .and_then(LabelSelectorSpec::from_k8s_selector_json)
+            .unwrap_or_default();
+        let mut ingress_allows = Vec::new();
+        let mut egress_allows = Vec::new();
+        let mut ingress_denies = Vec::new();
+        let mut egress_denies = Vec::new();
+        let mut has_ingress_allow = false;
+        let mut has_egress_allow = false;
+        let mut has_ingress_deny = false;
+        let mut has_egress_deny = false;
+
+        if let Some(arr) = spec.get("ingressDeny").and_then(Value::as_array) {
+            has_ingress_deny = true;
+            ingress_denies.extend(arr.iter().map(|r| parse_cilium_rule(r, Direction::Ingress)));
+        }
+        if let Some(arr) = spec.get("egressDeny").and_then(Value::as_array) {
+            has_egress_deny = true;
+            egress_denies.extend(arr.iter().map(|r| parse_cilium_rule(r, Direction::Egress)));
+        }
+        if let Some(arr) = spec.get("ingress").and_then(Value::as_array) {
+            has_ingress_allow = true;
+            ingress_allows.extend(arr.iter().map(|r| parse_cilium_rule(r, Direction::Ingress)));
+        }
+        if let Some(arr) = spec.get("egress").and_then(Value::as_array) {
+            has_egress_allow = true;
+            egress_allows.extend(arr.iter().map(|r| parse_cilium_rule(r, Direction::Egress)));
+        }
+
+        out.push(ParsedCiliumPolicy {
+            prefixed_name: prefixed_name.clone(),
+            endpoint_selector,
+            has_ingress_allow,
+            has_egress_allow,
+            has_ingress_deny,
+            has_egress_deny,
+            ingress_allows,
+            egress_allows,
+            ingress_denies,
+            egress_denies,
+        });
+    }
+
+    out
+}
+
+fn parse_cilium_rule(rule: &Value, dir: Direction) -> ParsedCiliumRule {
+    let (ep_key, entity_key, non_ep_keys): (&str, &str, &[&str]) = match dir {
+        Direction::Ingress => (
+            "fromEndpoints",
+            "fromEntities",
+            &["fromCIDR", "fromCIDRSet", "fromGroups", "fromRequires"],
+        ),
+        Direction::Egress => (
+            "toEndpoints",
+            "toEntities",
+            &[
+                "toCIDR",
+                "toCIDRSet",
+                "toFQDNs",
+                "toServices",
+                "toGroups",
+                "toRequires",
+            ],
+        ),
+    };
+
+    let mut has_peer_constraint = false;
+    let mut endpoint_selectors = Vec::new();
+    let mut matches_cluster_or_all = false;
+
+    if let Some(eps) = rule.get(ep_key).and_then(Value::as_array)
+        && !eps.is_empty()
+    {
+        has_peer_constraint = true;
+        endpoint_selectors.extend(
+            eps.iter()
+                .filter_map(LabelSelectorSpec::from_k8s_selector_json),
+        );
+    }
+
+    if let Some(entities) = rule.get(entity_key).and_then(Value::as_array)
+        && !entities.is_empty()
+    {
+        has_peer_constraint = true;
+        matches_cluster_or_all = entities.iter().any(|e| {
+            e.as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("cluster") || s.eq_ignore_ascii_case("all"))
+        });
+    }
+
+    if non_ep_keys.iter().any(|k| {
+        rule.get(*k)
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty())
+    }) {
+        has_peer_constraint = true;
+    }
+
+    let (ports, http_rules) = extract_cilium_l4_l7(rule);
+    ParsedCiliumRule {
+        endpoint_selectors,
+        matches_cluster_or_all,
+        has_peer_constraint,
+        ports,
+        http_rules,
+    }
+}
+
+fn parsed_k8s_peer_matches(
+    peer_spec: &ParsedK8sPeer,
+    subject: &WorkloadPeer,
+    peer: &WorkloadPeer,
+) -> bool {
+    if peer_spec.pod_sel.is_none() && peer_spec.ns_sel.is_none() {
+        return peer_spec.allow_all_cidr;
+    }
+    let ns_ok = match &peer_spec.ns_sel {
+        Some(sel) => sel.matches(&peer.ns_labels),
+        None => peer.namespace == subject.namespace,
+    };
+    let pod_ok = match &peer_spec.pod_sel {
+        Some(sel) => sel.matches(&peer.labels),
+        None => true,
+    };
+    ns_ok && pod_ok
+}
+
+fn parsed_cilium_peer_matches(rule: &ParsedCiliumRule, peer: &WorkloadPeer) -> bool {
+    if rule.matches_cluster_or_all {
+        return true;
+    }
+    if rule
+        .endpoint_selectors
+        .iter()
+        .any(|sel| sel.matches(&peer.labels))
+    {
+        return true;
+    }
+    !rule.has_peer_constraint
+}
+
+fn eval_direction_parsed(
     subject: &WorkloadPeer,
     peer: &WorkloadPeer,
     dir: Direction,
-    k8s_pols: &[&ResourceRecord],
-    cilium_pols: &[&ResourceRecord],
+    k8s_pols: &[ParsedK8sPolicy],
+    k8s_indices: &[usize],
+    cilium_pols: &[ParsedCiliumPolicy],
+    cilium_indices: &[usize],
 ) -> RuleEvalResult {
     let mut isolated = false;
     let mut any_allow = false;
@@ -256,114 +584,69 @@ fn eval_direction(
     let mut explicitly_denied = false;
     let mut result = RuleEvalResult::default();
 
-    // 1. Standard Kubernetes NetworkPolicy
-    for pol in k8s_pols {
-        let Some(j) = pol.summary_json.as_ref() else {
-            continue;
-        };
-        let Some(sel_json) = json_at(j, &["spec", "podSelector"]) else {
-            continue;
-        };
-        let sel = LabelSelectorSpec::from_k8s_selector_json(sel_json).unwrap_or_default();
-        if !sel.matches(&subject.labels) {
-            continue;
-        }
-
-        let applies = k8s_policy_applies_to_dir(j, dir);
-        if !applies {
-            continue;
-        }
+    // 1. Standard Kubernetes NetworkPolicy (pre-parsed)
+    for &pi in k8s_indices {
+        let pol = &k8s_pols[pi];
         isolated = true;
-        result.policies.insert(pol.key.name.clone());
-
-        let rules_key = match dir {
-            Direction::Ingress => "ingress",
-            Direction::Egress => "egress",
+        result.policies.insert(pol.name.clone());
+        let rules = match dir {
+            Direction::Ingress => &pol.ingress_rules,
+            Direction::Egress => &pol.egress_rules,
         };
-        let peer_key = match dir {
-            Direction::Ingress => "from",
-            Direction::Egress => "to",
-        };
-
-        if let Some(rules) = json_at(j, &["spec", rules_key]).and_then(Value::as_array) {
-            for rule in rules {
-                let peers_match = match rule.get(peer_key).and_then(Value::as_array) {
-                    None => true,
-                    Some(arr) if arr.is_empty() => true,
-                    Some(arr) => arr.iter().any(|p| k8s_peer_matches(p, subject, peer)),
-                };
-                if peers_match {
-                    any_allow = true;
-                    let ports = extract_k8s_ports(rule);
-                    if ports.is_empty() {
-                        unrestricted_allow = true;
-                    } else {
-                        result.ports.extend(ports);
-                    }
+        for rule in rules {
+            let peers_match = match &rule.peers {
+                None => true,
+                Some(arr) => arr
+                    .iter()
+                    .any(|p| parsed_k8s_peer_matches(p, subject, peer)),
+            };
+            if peers_match {
+                any_allow = true;
+                if rule.ports.is_empty() {
+                    unrestricted_allow = true;
+                } else {
+                    result.ports.extend(rule.ports.iter().cloned());
                 }
             }
         }
     }
 
-    // 2. CiliumNetworkPolicy / CiliumClusterwideNetworkPolicy
-    for pol in cilium_pols {
-        let Some(j) = pol.summary_json.as_ref() else {
-            continue;
+    // 2. CiliumNetworkPolicy / CiliumClusterwideNetworkPolicy (pre-parsed)
+    for &pi in cilium_indices {
+        let pol = &cilium_pols[pi];
+        let (has_deny, denies, has_allow, allows) = match dir {
+            Direction::Ingress => (
+                pol.has_ingress_deny,
+                &pol.ingress_denies,
+                pol.has_ingress_allow,
+                &pol.ingress_allows,
+            ),
+            Direction::Egress => (
+                pol.has_egress_deny,
+                &pol.egress_denies,
+                pol.has_egress_allow,
+                &pol.egress_allows,
+            ),
         };
-        let specs: Vec<&Value> = if let Some(arr) = json_at(j, &["specs"]).and_then(Value::as_array)
-        {
-            arr.iter().collect()
-        } else if let Some(spec) = json_at(j, &["spec"]) {
-            vec![spec]
-        } else {
-            Vec::new()
-        };
-
-        for spec in specs {
-            // Skip host/node-scoped Cilium specs (`nodeSelector` without `endpointSelector`)
-            // so clusterwide node policies never match internal pod workloads.
-            if spec.get("endpointSelector").is_none() && spec.get("nodeSelector").is_some() {
-                continue;
-            }
-            let sel = spec
-                .get("endpointSelector")
-                .and_then(LabelSelectorSpec::from_k8s_selector_json)
-                .unwrap_or_default();
-            if !sel.matches(&subject.labels) {
-                continue;
-            }
-
-            let allow_key = match dir {
-                Direction::Ingress => "ingress",
-                Direction::Egress => "egress",
-            };
-            let deny_key = match dir {
-                Direction::Ingress => "ingressDeny",
-                Direction::Egress => "egressDeny",
-            };
-
-            if let Some(denies) = spec.get(deny_key).and_then(Value::as_array) {
-                result.policies.insert(format!("cilium:{}", pol.key.name));
-                for d in denies {
-                    if cilium_peer_matches(d, dir, peer) {
-                        explicitly_denied = true;
-                    }
+        if has_deny {
+            result.policies.insert(pol.prefixed_name.clone());
+            for d in denies {
+                if parsed_cilium_peer_matches(d, peer) {
+                    explicitly_denied = true;
                 }
             }
-
-            if let Some(allows) = spec.get(allow_key).and_then(Value::as_array) {
-                isolated = true;
-                result.policies.insert(format!("cilium:{}", pol.key.name));
-                for a in allows {
-                    if cilium_peer_matches(a, dir, peer) {
-                        any_allow = true;
-                        let (ports, http) = extract_cilium_l4_l7(a);
-                        if ports.is_empty() && http.is_empty() {
-                            unrestricted_allow = true;
-                        } else {
-                            result.ports.extend(ports);
-                            result.http_rules.extend(http);
-                        }
+        }
+        if has_allow {
+            isolated = true;
+            result.policies.insert(pol.prefixed_name.clone());
+            for a in allows {
+                if parsed_cilium_peer_matches(a, peer) {
+                    any_allow = true;
+                    if a.ports.is_empty() && a.http_rules.is_empty() {
+                        unrestricted_allow = true;
+                    } else {
+                        result.ports.extend(a.ports.iter().cloned());
+                        result.http_rules.extend(a.http_rules.iter().cloned());
                     }
                 }
             }
@@ -374,7 +657,6 @@ fn eval_direction(
         result.denied = true;
         result.matched = false;
     } else if !isolated {
-        // Default allow when no policy selects this workload for this direction.
         result.matched = true;
         result.restricted_ports = false;
     } else {
@@ -443,34 +725,6 @@ fn intersect_ports(a: &BTreeSet<String>, b: &BTreeSet<String>) -> BTreeSet<Strin
     out
 }
 
-fn k8s_peer_matches(rule_peer: &Value, subject: &WorkloadPeer, peer: &WorkloadPeer) -> bool {
-    let pod_sel = match rule_peer.get("podSelector") {
-        Some(Value::Null) => Some(LabelSelectorSpec::default()),
-        Some(val) => LabelSelectorSpec::from_k8s_selector_json(val),
-        None => None,
-    };
-    let ns_sel = match rule_peer.get("namespaceSelector") {
-        Some(Value::Null) => Some(LabelSelectorSpec::default()),
-        Some(val) => LabelSelectorSpec::from_k8s_selector_json(val),
-        None => None,
-    };
-
-    // ipBlock never matches internal pod identity in this pure static model unless 0.0.0.0/0
-    if pod_sel.is_none() && ns_sel.is_none() {
-        return json_str(rule_peer, &["ipBlock", "cidr"]) == Some("0.0.0.0/0");
-    }
-
-    let ns_ok = match &ns_sel {
-        Some(sel) => sel.matches(&peer.ns_labels),
-        None => peer.namespace == subject.namespace,
-    };
-    let pod_ok = match &pod_sel {
-        Some(sel) => sel.matches(&peer.labels),
-        None => true,
-    };
-    ns_ok && pod_ok
-}
-
 fn extract_k8s_ports(rule: &Value) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(ports) = rule.get("ports").and_then(Value::as_array) {
@@ -485,66 +739,6 @@ fn extract_k8s_ports(rule: &Value) -> Vec<String> {
         }
     }
     out
-}
-
-fn cilium_peer_matches(rule: &Value, dir: Direction, peer: &WorkloadPeer) -> bool {
-    let (ep_key, entity_key, non_ep_keys): (&str, &str, &[&str]) = match dir {
-        Direction::Ingress => (
-            "fromEndpoints",
-            "fromEntities",
-            &["fromCIDR", "fromCIDRSet", "fromGroups", "fromRequires"],
-        ),
-        Direction::Egress => (
-            "toEndpoints",
-            "toEntities",
-            &[
-                "toCIDR",
-                "toCIDRSet",
-                "toFQDNs",
-                "toServices",
-                "toGroups",
-                "toRequires",
-            ],
-        ),
-    };
-
-    let mut has_peer_constraint = false;
-
-    if let Some(eps) = rule.get(ep_key).and_then(Value::as_array)
-        && !eps.is_empty()
-    {
-        has_peer_constraint = true;
-        if eps.iter().any(|ep| {
-            LabelSelectorSpec::from_k8s_selector_json(ep)
-                .is_some_and(|sel| sel.matches(&peer.labels))
-        }) {
-            return true;
-        }
-    }
-
-    if let Some(entities) = rule.get(entity_key).and_then(Value::as_array)
-        && !entities.is_empty()
-    {
-        has_peer_constraint = true;
-        if entities.iter().any(|e| {
-            e.as_str()
-                .is_some_and(|s| s.eq_ignore_ascii_case("cluster") || s.eq_ignore_ascii_case("all"))
-        }) {
-            return true;
-        }
-    }
-
-    if non_ep_keys.iter().any(|k| {
-        rule.get(*k)
-            .and_then(Value::as_array)
-            .is_some_and(|arr| !arr.is_empty())
-    }) {
-        has_peer_constraint = true;
-    }
-
-    // Only treat the rule as matching any internal pod peer when NO peer selector
-    // (endpoints/entities/CIDRs/FQDNs/services) was specified (e.g. a pure L4/L7 rule).
-    !has_peer_constraint
 }
 
 fn extract_cilium_l4_l7(rule: &Value) -> (Vec<String>, Vec<String>) {

@@ -406,7 +406,7 @@ pub fn extract_pod_log_containers(
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
 
-    for source in [raw_json, record.and_then(|r| r.summary_json.as_ref())]
+    for source in [raw_json, record.and_then(|r| r.summary_json.as_deref())]
         .into_iter()
         .flatten()
     {
@@ -500,7 +500,7 @@ pub fn extract_pod_resizable_containers(
         })
     };
 
-    for source in [raw_json, record.and_then(|r| r.summary_json.as_ref())]
+    for source in [raw_json, record.and_then(|r| r.summary_json.as_deref())]
         .into_iter()
         .flatten()
     {
@@ -568,7 +568,7 @@ pub fn extract_pod_containers(
         }
     };
 
-    for source in [raw_json, record.and_then(|r| r.summary_json.as_ref())]
+    for source in [raw_json, record.and_then(|r| r.summary_json.as_deref())]
         .into_iter()
         .flatten()
     {

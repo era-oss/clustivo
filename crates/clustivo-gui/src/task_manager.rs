@@ -3,8 +3,8 @@
 //! coalescing event batcher committing via `AppHandle::update_if`, dedicated per-session
 //! FIFO terminal input queues, and off-UI-thread OS I/O helpers (`CONC-03`, `CONC-07`, `CONC-22`).
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use clustivo_core::CoreBackend;
@@ -13,7 +13,8 @@ use clustivo_platform::{
     write_export_file_atomic,
 };
 use clustivo_types::{
-    ClusterConnectionState, ClusterId, CoreCommand, CoreEvent, TerminalSessionId,
+    ClusterConnectionState, ClusterId, CoreCommand, CoreEvent, ResourceRecord, ResourceUid,
+    TerminalSessionId,
 };
 use rune::AppHandle;
 use tokio::sync::mpsc;
@@ -54,9 +55,59 @@ struct TerminalInputQueue {
     cancel: CancellationToken,
 }
 
+fn merge_resource_batch(
+    dst_is_reset: &mut bool,
+    dst_upserts: &mut Vec<ResourceRecord>,
+    dst_deletes: &mut Vec<ResourceUid>,
+    src_is_reset: bool,
+    src_upserts: Vec<ResourceRecord>,
+    src_deletes: Vec<ResourceUid>,
+) {
+    if src_is_reset {
+        *dst_is_reset = true;
+        *dst_upserts = src_upserts;
+        *dst_deletes = src_deletes;
+        return;
+    }
+    if !src_deletes.is_empty() {
+        let del_set: HashSet<&ResourceUid> = src_deletes.iter().collect();
+        dst_upserts.retain(|r| !del_set.contains(&r.key.uid));
+        let mut existing_del: HashSet<ResourceUid> = dst_deletes.iter().cloned().collect();
+        for uid in src_deletes {
+            if existing_del.insert(uid.clone()) {
+                dst_deletes.push(uid);
+            }
+        }
+    }
+    if !src_upserts.is_empty() {
+        let mut upsert_idx: HashMap<ResourceUid, usize> = dst_upserts
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.key.uid.clone(), i))
+            .collect();
+        let mut incoming_uids: HashSet<ResourceUid> = HashSet::with_capacity(src_upserts.len());
+        for rec in src_upserts {
+            incoming_uids.insert(rec.key.uid.clone());
+            if let Some(&idx) = upsert_idx.get(&rec.key.uid) {
+                dst_upserts[idx] = rec;
+            } else {
+                let idx = dst_upserts.len();
+                upsert_idx.insert(rec.key.uid.clone(), idx);
+                dst_upserts.push(rec);
+            }
+        }
+        if !dst_deletes.is_empty() {
+            dst_deletes.retain(|u| !incoming_uids.contains(u));
+        }
+    }
+}
+
 /// Coalesces high-frequency duplicate frames inside a single 60 ms event batch (`CONC-22`):
-/// keeps only the latest `TerminalFrameUpdated` per `session_id` and the latest `MetricsUpdated`
-/// per `cluster_id` while preserving the relative ordering of all other events.
+/// - Keeps only the latest `TerminalFrameUpdated` per `session_id`, `MetricsUpdated` per
+///   `cluster_id`, `ControlPlaneUpdated` per `cluster_id`, `OtlpTracesUpdated`, and
+///   `UpdateDownloadProgress`.
+/// - Merges consecutive `ResourceBatch` events sharing `(cluster_id, kind)` with exact
+///   upsert/delete ordering semantics (stopping/replacing cleanly on `is_reset: true`).
 #[must_use]
 pub(crate) fn coalesce_event_batch(batch: Vec<CoreEvent>) -> Vec<CoreEvent> {
     if batch.len() <= 1 {
@@ -64,6 +115,9 @@ pub(crate) fn coalesce_event_batch(batch: Vec<CoreEvent>) -> Vec<CoreEvent> {
     }
     let mut last_term_idx: HashMap<TerminalSessionId, usize> = HashMap::new();
     let mut last_metrics_idx: HashMap<ClusterId, usize> = HashMap::new();
+    let mut last_cp_idx: HashMap<ClusterId, usize> = HashMap::new();
+    let mut last_otlp_idx: Option<usize> = None;
+    let mut last_progress_idx: Option<usize> = None;
     for (idx, ev) in batch.iter().enumerate() {
         match ev {
             CoreEvent::TerminalFrameUpdated { session_id, .. } => {
@@ -72,26 +126,130 @@ pub(crate) fn coalesce_event_batch(batch: Vec<CoreEvent>) -> Vec<CoreEvent> {
             CoreEvent::MetricsUpdated { cluster_id, .. } => {
                 last_metrics_idx.insert(cluster_id.clone(), idx);
             }
+            CoreEvent::ControlPlaneUpdated { cluster_id, .. } => {
+                last_cp_idx.insert(cluster_id.clone(), idx);
+            }
+            CoreEvent::OtlpTracesUpdated(_) => {
+                last_otlp_idx = Some(idx);
+            }
+            CoreEvent::UpdateDownloadProgress(_) => {
+                last_progress_idx = Some(idx);
+            }
             _ => {}
         }
-    }
-    if last_term_idx.is_empty() && last_metrics_idx.is_empty() {
-        return batch;
     }
     let mut out = Vec::with_capacity(batch.len());
     for (idx, ev) in batch.into_iter().enumerate() {
         match &ev {
-            CoreEvent::TerminalFrameUpdated { session_id, .. } => {
-                if last_term_idx.get(session_id) == Some(&idx) {
-                    out.push(ev);
-                }
+            CoreEvent::TerminalFrameUpdated { session_id, .. }
+                if last_term_idx.get(session_id) != Some(&idx) =>
+            {
+                continue;
             }
-            CoreEvent::MetricsUpdated { cluster_id, .. } => {
-                if last_metrics_idx.get(cluster_id) == Some(&idx) {
-                    out.push(ev);
-                }
+            CoreEvent::MetricsUpdated { cluster_id, .. }
+                if last_metrics_idx.get(cluster_id) != Some(&idx) =>
+            {
+                continue;
             }
-            _ => out.push(ev),
+            CoreEvent::ControlPlaneUpdated { cluster_id, .. }
+                if last_cp_idx.get(cluster_id) != Some(&idx) =>
+            {
+                continue;
+            }
+            CoreEvent::OtlpTracesUpdated(_) if last_otlp_idx != Some(idx) => {
+                continue;
+            }
+            CoreEvent::UpdateDownloadProgress(_) if last_progress_idx != Some(idx) => {
+                continue;
+            }
+            _ => {}
+        }
+        if let CoreEvent::ResourceBatch {
+            cluster_id,
+            kind,
+            is_reset,
+            upserts,
+            deletes,
+        } = ev
+        {
+            if let Some(CoreEvent::ResourceBatch {
+                cluster_id: prev_cid,
+                kind: prev_kind,
+                is_reset: prev_reset,
+                upserts: prev_upserts,
+                deletes: prev_deletes,
+            }) = out.last_mut()
+                && *prev_cid == cluster_id
+                && *prev_kind == kind
+            {
+                merge_resource_batch(
+                    prev_reset,
+                    prev_upserts,
+                    prev_deletes,
+                    is_reset,
+                    upserts,
+                    deletes,
+                );
+                continue;
+            }
+            out.push(CoreEvent::ResourceBatch {
+                cluster_id,
+                kind,
+                is_reset,
+                upserts,
+                deletes,
+            });
+        } else {
+            out.push(ev);
+        }
+    }
+    out
+}
+
+fn coalesce_daemon_push_batch(
+    batch: Vec<clustivo_core::daemon::DaemonPushPayload>,
+) -> Vec<clustivo_core::daemon::DaemonPushPayload> {
+    use clustivo_core::daemon::DaemonPushPayload;
+    if batch.len() <= 1 {
+        return batch;
+    }
+    let mut last_status: Option<usize> = None;
+    let mut last_catalog: Option<usize> = None;
+    let mut last_pf_snap: Option<usize> = None;
+    let mut last_mcp: Option<usize> = None;
+    let mut last_bg: Option<usize> = None;
+    let mut last_ws: Option<usize> = None;
+    let mut last_cluster_state: HashMap<ClusterId, usize> = HashMap::new();
+    for (idx, p) in batch.iter().enumerate() {
+        match p {
+            DaemonPushPayload::DaemonStatus(_) => last_status = Some(idx),
+            DaemonPushPayload::CatalogUpdated(_) => last_catalog = Some(idx),
+            DaemonPushPayload::PortForwardSnapshot(_) => last_pf_snap = Some(idx),
+            DaemonPushPayload::McpStatus(_) => last_mcp = Some(idx),
+            DaemonPushPayload::BreakGlassState(_) => last_bg = Some(idx),
+            DaemonPushPayload::WebServerStatus(_) => last_ws = Some(idx),
+            DaemonPushPayload::ClusterState { cluster_id, .. } => {
+                last_cluster_state.insert(cluster_id.clone(), idx);
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::with_capacity(batch.len());
+    for (idx, p) in batch.into_iter().enumerate() {
+        let keep = match &p {
+            DaemonPushPayload::DaemonStatus(_) => last_status == Some(idx),
+            DaemonPushPayload::CatalogUpdated(_) => last_catalog == Some(idx),
+            DaemonPushPayload::PortForwardSnapshot(_) => last_pf_snap == Some(idx),
+            DaemonPushPayload::McpStatus(_) => last_mcp == Some(idx),
+            DaemonPushPayload::BreakGlassState(_) => last_bg == Some(idx),
+            DaemonPushPayload::WebServerStatus(_) => last_ws == Some(idx),
+            DaemonPushPayload::ClusterState { cluster_id, .. } => {
+                last_cluster_state.get(cluster_id) == Some(&idx)
+            }
+            _ => true,
+        };
+        if keep {
+            out.push(p);
         }
     }
     out
@@ -133,6 +291,7 @@ pub struct GuiTaskManager {
     slots: HashMap<TaskSlot, ActiveSlot>,
     concurrent_tasks: HashMap<u64, CancellationToken>,
     terminal_input_queues: HashMap<TerminalSessionId, TerminalInputQueue>,
+    observer_cancel: Mutex<Option<CancellationToken>>,
     next_gen: u64,
 }
 
@@ -150,6 +309,7 @@ impl GuiTaskManager {
             slots: HashMap::new(),
             concurrent_tasks: HashMap::new(),
             terminal_input_queues: HashMap::new(),
+            observer_cancel: Mutex::new(None),
             next_gen: 1,
         }
     }
@@ -167,6 +327,7 @@ impl GuiTaskManager {
             slots: HashMap::new(),
             concurrent_tasks: HashMap::new(),
             terminal_input_queues: HashMap::new(),
+            observer_cancel: Mutex::new(None),
             next_gen: 1,
         }
     }
@@ -271,6 +432,11 @@ impl GuiTaskManager {
 
     pub fn cancel_all(&mut self) {
         self.backend.set_background_event_observer(None);
+        if let Ok(mut slot) = self.observer_cancel.lock()
+            && let Some(tok) = slot.take()
+        {
+            tok.cancel();
+        }
         for (_, active) in self.slots.drain() {
             active.cancel.cancel();
         }
@@ -283,8 +449,8 @@ impl GuiTaskManager {
     }
 
     /// Registers a live background [`clustivo_core::BackgroundEventObserver`] on standalone
-    /// (non-daemon) backends so background producers such as the Falco loopback webhook receiver
-    /// push alerts directly into the Rune UI without manual Refresh (`BUG-P5-23`).
+    /// (non-daemon) backends, routing events through a bounded 60 ms coalescing batcher so bursty
+    /// producers (e.g., Falco webhooks) never wake the UI thread per event (`BUG-P5-23`).
     pub fn register_standalone_background_observer(&self) {
         if matches!(
             self.backend.backend_mode(),
@@ -292,19 +458,135 @@ impl GuiTaskManager {
         ) {
             return;
         }
+        let cancel = CancellationToken::new();
+        if let Ok(mut slot) = self.observer_cancel.lock()
+            && let Some(prev) = slot.replace(cancel.clone())
+        {
+            prev.cancel();
+        }
+        let (tx, mut rx) = mpsc::channel::<CoreEvent>(256);
+        let overflow_critical: Arc<Mutex<Vec<CoreEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let dropped_critical = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let overflow_drain = Arc::clone(&overflow_critical);
+        let dropped_drain = Arc::clone(&dropped_critical);
         let handle = self.handle.clone();
+        self.rt.spawn(async move {
+            let mut pending: Vec<CoreEvent> = Vec::with_capacity(32);
+            let mut last_flush = Instant::now();
+            let mut interval = tokio::time::interval(EVENT_BATCH_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+            let flush = |mut batch: Vec<CoreEvent>, h: &TaskStateHandle, c: &CancellationToken| {
+                if let Ok(mut ov) = overflow_drain.lock()
+                    && !ov.is_empty()
+                {
+                    batch.extend(ov.drain(..));
+                }
+                let dropped = dropped_drain.swap(0, std::sync::atomic::Ordering::AcqRel);
+                let coalesced = coalesce_event_batch(batch);
+                let cancel_ui = c.clone();
+                h.update_state(move |state| {
+                    if cancel_ui.is_cancelled() {
+                        return false;
+                    }
+                    let mut changed = false;
+                    let mut metrics_dirty: HashSet<ClusterId> = HashSet::new();
+                    for ev in coalesced {
+                        if state
+                            .gui
+                            .apply_core_event_deferred_metrics(ev, &mut metrics_dirty)
+                        {
+                            changed = true;
+                        }
+                    }
+                    for cid in metrics_dirty {
+                        if let Some(cs) = state.gui.clusters.get_mut(&cid) {
+                            crate::state::GuiState::apply_metrics_to_cluster_resources(cs);
+                        }
+                    }
+                    if dropped > 0 {
+                        state.gui.push_toast(
+                            GuiToastLevel::Warn,
+                            "Event Burst",
+                            format!(
+                                "Dropped {dropped} background events under heavy load; refresh if state looks stale."
+                            ),
+                        );
+                        changed = true;
+                    }
+                    if state.fulfill_pending_ephemeral_copy() {
+                        changed = true;
+                    }
+                    if changed {
+                        state.sync_tray_overlay();
+                    }
+                    changed
+                });
+            };
+
+            loop {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    maybe_ev = rx.recv() => {
+                        match maybe_ev {
+                            Some(ev) => {
+                                pending.push(ev);
+                                if pending.len() >= 128 || last_flush.elapsed() >= EVENT_BATCH_INTERVAL {
+                                    flush(std::mem::take(&mut pending), &handle, &cancel);
+                                    last_flush = Instant::now();
+                                }
+                            }
+                            None => {
+                                if !pending.is_empty() {
+                                    flush(std::mem::take(&mut pending), &handle, &cancel);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    _ = interval.tick() => {
+                        let has_overflow = overflow_drain
+                            .lock()
+                            .is_ok_and(|ov| !ov.is_empty());
+                        if !pending.is_empty() || has_overflow {
+                            flush(std::mem::take(&mut pending), &handle, &cancel);
+                            last_flush = Instant::now();
+                        }
+                    }
+                }
+            }
+        });
+
         let observer: clustivo_core::BackgroundEventObserver = Arc::new(move |ev: &CoreEvent| {
-            let owned = ev.clone();
-            handle.update_state(move |state| {
-                let mut changed = state.gui.apply_core_event(owned);
-                if state.fulfill_pending_ephemeral_copy() {
-                    changed = true;
+            const MAX_CRITICAL_OVERFLOW: usize = 4_096;
+            if let Err(tokio::sync::mpsc::error::TrySendError::Full(returned)) =
+                tx.try_send(ev.clone())
+            {
+                let droppable = matches!(
+                    returned,
+                    CoreEvent::TerminalFrameUpdated { .. }
+                        | CoreEvent::MetricsUpdated { .. }
+                        | CoreEvent::ControlPlaneUpdated { .. }
+                        | CoreEvent::OtlpTracesUpdated { .. }
+                        | CoreEvent::UpdateDownloadProgress(_)
+                );
+                if !droppable {
+                    let mut queued = false;
+                    if let Ok(mut ov) = overflow_critical.lock()
+                        && ov.len() < MAX_CRITICAL_OVERFLOW
+                    {
+                        ov.push(returned);
+                        queued = true;
+                    }
+                    if !queued {
+                        dropped_critical.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        eprintln!(
+                            "clustivo warning: standalone background observer overflowed critical buffer; event dropped"
+                        );
+                    }
                 }
-                if changed {
-                    state.sync_tray_overlay();
-                }
-                changed
-            });
+            }
         });
         self.backend.set_background_event_observer(Some(observer));
     }
@@ -649,6 +931,38 @@ impl GuiTaskManager {
                 }
             };
 
+            let mut pending: Vec<clustivo_core::daemon::DaemonPushPayload> =
+                Vec::with_capacity(32);
+            let mut last_flush = Instant::now();
+            let mut interval = tokio::time::interval(EVENT_BATCH_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+            let flush_daemon_batch = |batch: Vec<clustivo_core::daemon::DaemonPushPayload>| {
+                let coalesced = coalesce_daemon_push_batch(batch);
+                let slot_check = slot_for_task.clone();
+                handle.update_state(move |state| {
+                    if !state.tasks.is_current(&slot_check, gen_id) {
+                        return false;
+                    }
+                    let mut changed = false;
+                    for payload in coalesced {
+                        if state.gui.apply_daemon_push_payload(payload) {
+                            changed = true;
+                        }
+                    }
+                    if state.drain_warm_daemon_hydrations() {
+                        changed = true;
+                    }
+                    if state.fulfill_pending_ephemeral_copy() {
+                        changed = true;
+                    }
+                    if changed {
+                        state.sync_tray_overlay();
+                    }
+                    changed
+                });
+            };
+
             loop {
                 tokio::select! {
                     biased;
@@ -656,30 +970,28 @@ impl GuiTaskManager {
                     recv = rx.recv() => {
                         match recv {
                             Ok(push_ev) => {
-                                let payload = push_ev.payload;
-                                let slot_check = slot_for_task.clone();
-                                handle.update_state(move |state| {
-                                    if !state.tasks.is_current(&slot_check, gen_id) {
-                                        return false;
-                                    }
-                                    let mut changed = state.gui.apply_daemon_push_payload(payload);
-                                    if state.drain_warm_daemon_hydrations() {
-                                        changed = true;
-                                    }
-                                    if state.fulfill_pending_ephemeral_copy() {
-                                        changed = true;
-                                    }
-                                    if changed {
-                                        state.sync_tray_overlay();
-                                    }
-                                    changed
-                                });
+                                pending.push(push_ev.payload);
+                                if pending.len() >= 64 || last_flush.elapsed() >= EVENT_BATCH_INTERVAL {
+                                    flush_daemon_batch(std::mem::take(&mut pending));
+                                    last_flush = Instant::now();
+                                }
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                                 // Drop-oldest backpressure: continue consuming freshest retained state.
                                 continue;
                             }
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                if !pending.is_empty() {
+                                    flush_daemon_batch(std::mem::take(&mut pending));
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    _ = interval.tick() => {
+                        if !pending.is_empty() {
+                            flush_daemon_batch(std::mem::take(&mut pending));
+                            last_flush = Instant::now();
                         }
                     }
                 }
@@ -944,6 +1256,7 @@ fn flush_batch(
         }
         let mut changed = false;
         let mut newly_connected: Vec<ClusterId> = Vec::new();
+        let mut metrics_dirty_clusters: HashSet<ClusterId> = HashSet::new();
         for ev in batch {
             if let CoreEvent::ClusterStateChanged {
                 ref cluster_id,
@@ -971,8 +1284,16 @@ fn flush_batch(
                 cs.entry.connection_state = ClusterConnectionState::Disconnected;
                 changed = true;
             }
-            if state.gui.apply_core_event(ev) {
+            if state
+                .gui
+                .apply_core_event_deferred_metrics(ev, &mut metrics_dirty_clusters)
+            {
                 changed = true;
+            }
+        }
+        for cid in metrics_dirty_clusters {
+            if let Some(cs) = state.gui.clusters.get_mut(&cid) {
+                crate::state::GuiState::apply_metrics_to_cluster_resources(cs);
             }
         }
         if let Some(refetch_key) = state.gui.pending_conflict_refetch.take() {
@@ -1664,6 +1985,272 @@ mod concurrency_regression_tests {
         assert_eq!(helm_calls.load(Ordering::Acquire), 1);
     }
 
+    /// Regression test for v0.3.0 Catalog -> SelectCluster diagnostic bug:
+    /// `LoadFavorites` (`TaskSlot::WorkspaceState`) previously sat in the middle of
+    /// `enqueue_cluster_hydration_cmds`, splitting `TaskSlot::ClusterConnect(cid)` into two
+    /// `ReplacePrevious` batches. The second batch immediately cancelled `ConnectCluster` and
+    /// fired `InspectWebhooks` / `InspectOperators` / `PollMetrics` against the unconnected cluster,
+    /// producing `ERROR cluster <id> is not connected` in the same second as `[NAV] cluster:<id>`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn select_cluster_from_catalog_runs_connect_before_hydration_probes() {
+        struct HydrationOrderBackend {
+            connected: Arc<Mutex<HashSet<ClusterId>>>,
+            premature_errors: Arc<Mutex<Vec<String>>>,
+            seen_tags: Arc<Mutex<HashSet<String>>>,
+            favorites_loaded: Arc<AtomicBool>,
+        }
+
+        impl CoreBackend for HydrationOrderBackend {
+            fn execute<'life0, 'async_trait>(
+                &'life0 self,
+                cmd: CoreCommand,
+                events: mpsc::Sender<CoreEvent>,
+                cancel: CancellationToken,
+            ) -> ExecFuture<'async_trait>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    let check_connected = |cid: &ClusterId, op: &str| {
+                        if !self.connected.lock().unwrap().contains(cid) {
+                            let msg = format!("cluster `{cid}` is not connected during {op}");
+                            self.premature_errors.lock().unwrap().push(msg.clone());
+                            return Err(AppError::new(clustivo_types::ErrorKind::Network, msg));
+                        }
+                        Ok(())
+                    };
+                    match cmd {
+                        CoreCommand::ConnectCluster { cluster_id } => {
+                            // Yield so a split ReplacePrevious batch would have a chance to cancel us.
+                            tokio::task::yield_now().await;
+                            if cancel.is_cancelled() {
+                                return Ok(());
+                            }
+                            self.connected.lock().unwrap().insert(cluster_id.clone());
+                            self.seen_tags
+                                .lock()
+                                .unwrap()
+                                .insert(format!("connect:{cluster_id}"));
+                            drop(
+                                events
+                                    .send(CoreEvent::ClusterStateChanged {
+                                        cluster_id,
+                                        state: ClusterConnectionState::Connected,
+                                        version: Some("v1.34.0".to_owned()),
+                                    })
+                                    .await,
+                            );
+                        }
+                        CoreCommand::DisconnectCluster { cluster_id } => {
+                            self.connected.lock().unwrap().remove(&cluster_id);
+                            drop(
+                                events
+                                    .send(CoreEvent::ClusterStateChanged {
+                                        cluster_id,
+                                        state: ClusterConnectionState::Disconnected,
+                                        version: None,
+                                    })
+                                    .await,
+                            );
+                        }
+                        CoreCommand::ProbeControlPlane { cluster_id } => {
+                            check_connected(&cluster_id, "ProbeControlPlane")?;
+                            self.seen_tags
+                                .lock()
+                                .unwrap()
+                                .insert(format!("probe:{cluster_id}"));
+                        }
+                        CoreCommand::EvaluateRbac { cluster_id, .. } => {
+                            check_connected(&cluster_id, "EvaluateRbac")?;
+                            self.seen_tags
+                                .lock()
+                                .unwrap()
+                                .insert(format!("rbac:{cluster_id}"));
+                        }
+                        CoreCommand::InspectTlsCerts { cluster_id, .. } => {
+                            check_connected(&cluster_id, "InspectTlsCerts")?;
+                            self.seen_tags
+                                .lock()
+                                .unwrap()
+                                .insert(format!("tls:{cluster_id}"));
+                        }
+                        CoreCommand::InspectWebhooks { cluster_id } => {
+                            check_connected(&cluster_id, "InspectWebhooks")?;
+                            self.seen_tags
+                                .lock()
+                                .unwrap()
+                                .insert(format!("webhooks:{cluster_id}"));
+                        }
+                        CoreCommand::InspectOperators { cluster_id } => {
+                            check_connected(&cluster_id, "InspectOperators")?;
+                            self.seen_tags
+                                .lock()
+                                .unwrap()
+                                .insert(format!("operators:{cluster_id}"));
+                        }
+                        CoreCommand::PollMetrics { cluster_id, .. } => {
+                            check_connected(&cluster_id, "PollMetrics")?;
+                            self.seen_tags
+                                .lock()
+                                .unwrap()
+                                .insert(format!("metrics:{cluster_id}"));
+                        }
+                        CoreCommand::LoadFavorites => {
+                            self.favorites_loaded.store(true, Ordering::Release);
+                        }
+                        CoreCommand::WatchResourceKind {
+                            cluster_ids, kind, ..
+                        } => {
+                            for cid in cluster_ids {
+                                check_connected(
+                                    &cid,
+                                    &format!("WatchResourceKind({})", kind.kind),
+                                )?;
+                            }
+                            cancel.cancelled().await;
+                        }
+                        _ => {}
+                    }
+                    Ok(())
+                })
+            }
+            fn profile(&self) -> PlatformProfile {
+                PlatformProfile::default()
+            }
+            fn config(&self) -> AppConfig {
+                AppConfig::default()
+            }
+            fn paths(&self) -> StandardPaths {
+                StandardPaths::for_home(std::env::temp_dir().join("clustivo-gui-test-catalog-nav"))
+            }
+        }
+
+        let connected = Arc::new(Mutex::new(HashSet::new()));
+        let premature_errors = Arc::new(Mutex::new(Vec::new()));
+        let seen_tags = Arc::new(Mutex::new(HashSet::new()));
+        let favorites_loaded = Arc::new(AtomicBool::new(false));
+        let backend: Arc<dyn CoreBackend> = Arc::new(HydrationOrderBackend {
+            connected: Arc::clone(&connected),
+            premature_errors: Arc::clone(&premature_errors),
+            seen_tags: Arc::clone(&seen_tags),
+            favorites_loaded: Arc::clone(&favorites_loaded),
+        });
+        let (mut state, mut ui_rx) = make_test_harness(tokio::runtime::Handle::current(), backend);
+        let mut tx = rune::Tx::default();
+
+        for raw_cid in ["passiontech-k0s-ops", "passiontech-k0s-nonprod"] {
+            let cid = ClusterId::from(raw_cid);
+            state
+                .gui
+                .clusters
+                .entry(cid.clone())
+                .or_default()
+                .entry
+                .connection_state = ClusterConnectionState::Disconnected;
+            dispatch_live(
+                &mut state,
+                &mut tx,
+                GuiAction::EnterGlobalScope(ActiveView::Catalog),
+            );
+            dispatch_live(&mut state, &mut tx, GuiAction::SelectCluster(cid.clone()));
+
+            let required = [
+                format!("connect:{raw_cid}"),
+                format!("probe:{raw_cid}"),
+                format!("rbac:{raw_cid}"),
+                format!("tls:{raw_cid}"),
+                format!("webhooks:{raw_cid}"),
+                format!("operators:{raw_cid}"),
+                format!("metrics:{raw_cid}"),
+            ];
+            let seen_check = Arc::clone(&seen_tags);
+            let fav_check = Arc::clone(&favorites_loaded);
+            pump_until(&mut state, &mut ui_rx, Duration::from_secs(5), |st| {
+                let g = seen_check.lock().unwrap();
+                st.gui.is_cluster_connected(&cid)
+                    && fav_check.load(Ordering::Acquire)
+                    && required.iter().all(|k| g.contains(k))
+            })
+            .await;
+            assert!(
+                premature_errors.lock().unwrap().is_empty(),
+                "unexpected premature cluster commands for {raw_cid}: {:?}",
+                premature_errors.lock().unwrap()
+            );
+        }
+
+        // Reconnect-after-disconnect from Catalog must also execute ConnectCluster first.
+        let ops_cid = ClusterId::from("passiontech-k0s-ops");
+        dispatch_live(
+            &mut state,
+            &mut tx,
+            GuiAction::DisconnectCluster(ops_cid.clone()),
+        );
+        pump_until(&mut state, &mut ui_rx, Duration::from_secs(3), |st| {
+            !st.gui.is_cluster_connected(&ops_cid)
+        })
+        .await;
+        seen_tags.lock().unwrap().clear();
+        dispatch_live(
+            &mut state,
+            &mut tx,
+            GuiAction::EnterGlobalScope(ActiveView::Catalog),
+        );
+        dispatch_live(
+            &mut state,
+            &mut tx,
+            GuiAction::SelectCluster(ops_cid.clone()),
+        );
+        let seen_reconnect = Arc::clone(&seen_tags);
+        pump_until(&mut state, &mut ui_rx, Duration::from_secs(5), |st| {
+            let g = seen_reconnect.lock().unwrap();
+            st.gui.is_cluster_connected(&ops_cid)
+                && g.contains(&format!("connect:{ops_cid}"))
+                && g.contains(&format!("webhooks:{ops_cid}"))
+        })
+        .await;
+        assert!(
+            premature_errors.lock().unwrap().is_empty(),
+            "unexpected premature commands on reconnect: {:?}",
+            premature_errors.lock().unwrap()
+        );
+
+        // OpenClusterView on an unconnected cluster must also connect before firing view probes.
+        let third_cid = ClusterId::from("passiontech-k0s-staging");
+        state
+            .gui
+            .clusters
+            .entry(third_cid.clone())
+            .or_default()
+            .entry
+            .connection_state = ClusterConnectionState::Disconnected;
+        seen_tags.lock().unwrap().clear();
+        dispatch_live(
+            &mut state,
+            &mut tx,
+            GuiAction::OpenClusterView {
+                cluster_id: third_cid.clone(),
+                view: ActiveView::Helm,
+            },
+        );
+        let seen_open = Arc::clone(&seen_tags);
+        pump_until(&mut state, &mut ui_rx, Duration::from_secs(5), |st| {
+            let g = seen_open.lock().unwrap();
+            st.gui.is_cluster_connected(&third_cid)
+                && g.contains(&format!("connect:{third_cid}"))
+                && g.contains(&format!("webhooks:{third_cid}"))
+        })
+        .await;
+        assert!(
+            premature_errors.lock().unwrap().is_empty(),
+            "unexpected premature commands on OpenClusterView: {:?}",
+            premature_errors.lock().unwrap()
+        );
+
+        state.tasks.cancel_all();
+    }
+
     /// CONC-20: Periodic update check schedules ONLY the remaining duration rather than pushing
     /// 12 hours forward on every 5-second `WAKE_AGE_TICK`.
     #[test]
@@ -1855,6 +2442,9 @@ mod concurrency_regression_tests {
             title: "close-me".to_owned(),
             kind_badge: "exec".to_owned(),
             context_label: "dev".to_owned(),
+            cluster_id: Some(ClusterId::from("dev")),
+            namespace: None,
+            closed_reason: None,
         });
         state.gui.terminal.active_session_id = Some(term_sid.clone());
         state.gui.logs.active_stream_id = Some(log_sid.clone());
@@ -1875,7 +2465,7 @@ mod concurrency_regression_tests {
         state.tasks.spawn_commands(
             TaskSlot::LogStream(log_sid.clone()),
             SpawnPolicy::ReplacePrevious,
-            vec![CoreCommand::StartLogStream(LogStreamSpec {
+            vec![CoreCommand::StartLogStream(Box::new(LogStreamSpec {
                 stream_id: log_sid.clone(),
                 cluster_id: ClusterId::from("dev"),
                 namespace: "default".to_owned(),
@@ -1893,7 +2483,7 @@ mod concurrency_regression_tests {
                 watch_rollout: true,
                 additional_namespaces: Vec::new(),
                 additional_cluster_ids: Vec::new(),
-            })],
+            }))],
         );
 
         tokio::time::timeout(Duration::from_secs(3), term_started.notified())

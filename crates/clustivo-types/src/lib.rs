@@ -389,7 +389,7 @@ mod tests {
         let cmd_back: CoreCommand = serde_json::from_str(&cmd_json).expect("deserialize cmd");
         assert_eq!(cmd, cmd_back);
 
-        let evt = CoreEvent::AiEvent(AiEvent::ApprovalRequired(AiActionProposal {
+        let evt = CoreEvent::AiEvent(Box::new(AiEvent::ApprovalRequired(AiActionProposal {
             proposal_id: "prop-1".to_owned(),
             session_id: AiSessionId::new("ai-1"),
             cluster_id: cid,
@@ -399,7 +399,7 @@ mod tests {
             redacted_diff_before: "replicas: 1".to_owned(),
             redacted_diff_after: "replicas: 3".to_owned(),
             risk_tier: "standard".to_owned(),
-        }));
+        })));
         let evt_json = serde_json::to_string(&evt).expect("serialize evt");
         let evt_back: CoreEvent = serde_json::from_str(&evt_json).expect("deserialize evt");
         assert_eq!(evt, evt_back);
@@ -638,7 +638,7 @@ mod tests {
         let prom_secret = "prom-super-secret-token-98765";
         let prom_cmd = CoreCommand::ConfigureExternalPrometheus {
             cluster_id: cid.clone(),
-            config: ExternalPrometheusConfig::default(),
+            config: Box::new(ExternalPrometheusConfig::default()),
             secret_token: Some(RedactedSecret::new(prom_secret)),
         };
         let prom_dbg = format!("{prom_cmd:?}");
@@ -658,7 +658,7 @@ mod tests {
         );
         raw_base64.insert("keystore.p12".to_owned(), "MIIC/wIBADANBg==".to_owned());
         let revealed_evt = CoreEvent::SecretRevealed {
-            key: key.clone(),
+            key: Box::new(key.clone()),
             decoded_keys,
             raw_base64,
             binary_keys: vec!["keystore.p12".to_owned()],
@@ -885,7 +885,7 @@ mod tests {
                 filter: AppErrorLogFilter::default(),
             },
             CoreCommand::RecordAppErrorLog {
-                entry: entry.clone(),
+                entry: Box::new(entry.clone()),
             },
             CoreCommand::ClearAppErrorLogs {
                 cleared_before_epoch_ms: Some(1_750_000_050_000),
@@ -923,7 +923,7 @@ mod tests {
                 total_stored: 1,
                 log_file_path: "/tmp/clustivo.log".to_owned(),
             },
-            CoreEvent::AppErrorLogRecorded(entry),
+            CoreEvent::AppErrorLogRecorded(Box::new(entry)),
             CoreEvent::AppErrorLogsCleared {
                 deleted_rows: 5,
                 cleared_at_epoch_ms: 1_750_000_100_000,
@@ -1219,7 +1219,7 @@ mod tests {
                 active_commands: 0,
                 active_terminals: 1,
             }),
-            CoreEvent::YamlBlameReady(YamlBlameReport {
+            CoreEvent::YamlBlameReady(Box::new(YamlBlameReport {
                 key: pod_key.clone(),
                 canonical_yaml: "apiVersion: v1\nkind: Pod\n".to_owned(),
                 lines: vec![YamlBlameLine {
@@ -1238,7 +1238,7 @@ mod tests {
                     last_updated_epoch_ms: Some(1_750_000_000_000),
                 }],
                 conflict_paths: vec!["spec.containers[name=app].image".to_owned()],
-            }),
+            })),
             CoreEvent::OrphanedResourcesReady(OrphanSweepReport {
                 cluster_id: cid.clone(),
                 entries: vec![OrphanedResourceEntry {
@@ -1304,7 +1304,7 @@ mod tests {
                 tags_by_object,
                 scanned_at_epoch_ms: 1_750_000_000_000,
             }),
-            CoreEvent::PodResizePreviewReady(PodResizePreview {
+            CoreEvent::PodResizePreviewReady(Box::new(PodResizePreview {
                 key: pod_key.clone(),
                 supported: true,
                 unsupported_reason: None,
@@ -1313,14 +1313,14 @@ mod tests {
                 will_restart_containers: vec!["sidecar".to_owned()],
                 no_restart_containers: vec!["app".to_owned()],
                 server_status_resize: Some("Proposed".to_owned()),
-            }),
-            CoreEvent::PodResizeApplied(PodResizeStatus {
+            })),
+            CoreEvent::PodResizeApplied(Box::new(PodResizeStatus {
                 key: pod_key.clone(),
                 status_resize: Some("InProgress".to_owned()),
                 allocated_resources: allocated,
                 conditions: vec!["PodResizeInProgress=True".to_owned()],
-            }),
-            CoreEvent::PodStartupWaterfallReady(PodStartupWaterfall {
+            })),
+            CoreEvent::PodStartupWaterfallReady(Box::new(PodStartupWaterfall {
                 key: pod_key.clone(),
                 total_duration_ms: 14_500,
                 is_ready: true,
@@ -1331,7 +1331,7 @@ mod tests {
                     detail: "Pulled ghcr.io/acme/checkout:v2".to_owned(),
                     bottleneck: true,
                 }],
-            }),
+            })),
             CoreEvent::IncidentsReady(vec![CorrelatedIncident {
                 id: "inc-1".to_owned(),
                 severity: HealthLevel::Error,
@@ -1472,7 +1472,7 @@ mod tests {
         let falco_bearer = "falco-webhook-bearer-secret-012";
 
         let cfg_sync_cmd = CoreCommand::ConfigureTeamSync {
-            config: TeamSyncConfig::default(),
+            config: Box::new(TeamSyncConfig::default()),
             passphrase: Some(RedactedSecret::new(sync_pass)),
             backend_secret: Some(RedactedSecret::new(sync_backend_secret)),
         };
@@ -1481,10 +1481,10 @@ mod tests {
         assert!(!cfg_sync_dbg.contains(sync_backend_secret));
         assert!(cfg_sync_dbg.contains("[REDACTED]"));
 
-        let web_cmd = CoreCommand::StartWebServer(WebServerConfig {
+        let web_cmd = CoreCommand::StartWebServer(Box::new(WebServerConfig {
             auth_token: Some(RedactedSecret::new(web_bearer)),
             ..WebServerConfig::default()
-        });
+        }));
         let web_dbg = format!("{web_cmd:?}");
         assert!(!web_dbg.contains(web_bearer));
         assert!(web_dbg.contains("[REDACTED]"));
@@ -1588,13 +1588,13 @@ mod tests {
                 Some(&cid),
             ),
             (
-                CoreCommand::CreateGitOpsPr(GitOpsPrRequest {
+                CoreCommand::CreateGitOpsPr(Box::new(GitOpsPrRequest {
                     cluster_id: cid.clone(),
                     repo_path: "/tmp/gitops".to_owned(),
                     branch_name: "clustivo/opt-1".to_owned(),
                     base_branch: "main".to_owned(),
                     ..GitOpsPrRequest::default()
-                }),
+                })),
                 false,
                 Some(&cid),
             ),
@@ -1614,14 +1614,14 @@ mod tests {
             ),
             (CoreCommand::ProbeTrafficInterceptTools, false, None),
             (
-                CoreCommand::PreviewTrafficIntercept(intercept_spec.clone()),
+                CoreCommand::PreviewTrafficIntercept(Box::new(intercept_spec.clone())),
                 false,
                 Some(&cid),
             ),
             (
                 CoreCommand::LaunchTrafficIntercept {
                     session_id: TerminalSessionId::new("intercept-1"),
-                    spec: intercept_spec,
+                    spec: Box::new(intercept_spec),
                     size: TerminalSize::default(),
                 },
                 true,
@@ -1774,14 +1774,14 @@ mod tests {
                 idp_cards: vec![IdpDeepLinkCard::default()],
                 scanned_at_epoch_ms: 1_750_000_000_000,
             }),
-            CoreEvent::RuntimeSecurityReady(RuntimeSecurityReport {
+            CoreEvent::RuntimeSecurityReady(Box::new(RuntimeSecurityReport {
                 cluster_id: cid.clone(),
                 detected_sources: vec![RuntimeSecuritySource::FalcoPodLogs],
                 tracing_policies: vec![TetragonPolicySummary::default()],
                 alerts: vec![RuntimeSecurityAlert::default()],
                 webhook_state: FalcoWebhookReceiverState::default(),
                 scanned_at_epoch_ms: 1_750_000_000_000,
-            }),
+            })),
             CoreEvent::RuntimeSecurityAlertsBatch {
                 cluster_id: cid.clone(),
                 alerts: vec![RuntimeSecurityAlert::default()],
@@ -1928,5 +1928,121 @@ mod tests {
             let dbg = format!("{ev:?}");
             assert!(!dbg.contains("tok-secret-999"));
         }
+    }
+
+    #[test]
+    fn compact_layout_sizes_and_vt_roundtrip() {
+        assert_eq!(std::mem::size_of::<VtCell>(), 16);
+        assert_eq!(std::mem::size_of::<LogSpan>(), 16);
+        assert!(
+            std::mem::size_of::<CoreCommand>() <= 352,
+            "CoreCommand grew to {} bytes",
+            std::mem::size_of::<CoreCommand>()
+        );
+        assert!(
+            std::mem::size_of::<CoreEvent>() <= 224,
+            "CoreEvent grew to {} bytes",
+            std::mem::size_of::<CoreEvent>()
+        );
+        eprintln!(
+            "AFTER sizes: VtCell={} LogSpan={} LogLine={} ResourceRecord={} CoreCommand={} CoreEvent={}",
+            std::mem::size_of::<VtCell>(),
+            std::mem::size_of::<LogSpan>(),
+            std::mem::size_of::<LogLine>(),
+            std::mem::size_of::<ResourceRecord>(),
+            std::mem::size_of::<CoreCommand>(),
+            std::mem::size_of::<CoreEvent>(),
+        );
+
+        let flags = VtCellFlags::from_bools(true, false, true, true, false);
+        let flags_json = serde_json::to_string(&flags).expect("ser VtCellFlags");
+        let flags_back: VtCellFlags = serde_json::from_str(&flags_json).expect("de VtCellFlags");
+        assert_eq!(flags, flags_back);
+
+        let span = LogSpan::new(3, 19, Some([12, 34, 56]), Some([78, 90, 123]), true, true);
+        let span_json = serde_json::to_string(&span).expect("ser LogSpan");
+        let span_back: LogSpan = serde_json::from_str(&span_json).expect("de LogSpan");
+        assert_eq!(span, span_back);
+
+        // Verify flat VtGridSnapshot helper methods & roundtrip.
+        let snap = VtGridSnapshot::from_rows(
+            TerminalSize { cols: 2, rows: 2 },
+            vec![
+                vec![
+                    VtCell::default(),
+                    VtCell {
+                        ch: 'A',
+                        ..VtCell::default()
+                    },
+                ],
+                vec![
+                    VtCell {
+                        ch: 'B',
+                        ..VtCell::default()
+                    },
+                    VtCell {
+                        ch: 'C',
+                        ..VtCell::default()
+                    },
+                ],
+            ],
+        );
+        assert_eq!(snap.row_count(), 2);
+        assert_eq!(snap.row(0)[1].ch, 'A');
+        assert_eq!(snap.cell(1, 1).map(|c| c.ch), Some('C'));
+        assert_eq!(snap.cell(1, 2), None);
+        let snap_json = serde_json::to_string(&snap).expect("ser VtGridSnapshot");
+        let snap_back: VtGridSnapshot =
+            serde_json::from_str(&snap_json).expect("de VtGridSnapshot");
+        assert_eq!(snap, snap_back);
+
+        // Ragged rows are padded/truncated to `size.cols`, and `cols == 0` stays consistent.
+        let ragged = VtGridSnapshot::from_rows(
+            TerminalSize { cols: 3, rows: 2 },
+            vec![
+                vec![VtCell {
+                    ch: 'X',
+                    ..VtCell::default()
+                }],
+                vec![
+                    VtCell {
+                        ch: '1',
+                        ..VtCell::default()
+                    },
+                    VtCell {
+                        ch: '2',
+                        ..VtCell::default()
+                    },
+                    VtCell {
+                        ch: '3',
+                        ..VtCell::default()
+                    },
+                    VtCell {
+                        ch: '4',
+                        ..VtCell::default()
+                    },
+                ],
+            ],
+        );
+        assert_eq!(ragged.row_count(), 2);
+        assert_eq!(ragged.cells.len(), 6);
+        assert_eq!(ragged.row(0)[0].ch, 'X');
+        assert_eq!(ragged.row(0)[2].ch, ' ');
+        assert_eq!(ragged.row(1)[2].ch, '3');
+
+        let zero_cols = VtGridSnapshot::from_rows(
+            TerminalSize { cols: 0, rows: 2 },
+            vec![vec![VtCell::default()]],
+        );
+        assert_eq!(zero_cols.row_count(), 0);
+        assert_eq!(zero_cols.rows().count(), 0);
+        assert!(zero_cols.row(0).is_empty());
+
+        let wide_flags = flags.with_wide(true, false);
+        assert!(wide_flags.wide_char());
+        assert!(!wide_flags.wide_char_spacer());
+        let wide_json = serde_json::to_string(&wide_flags).expect("ser wide");
+        let wide_back: VtCellFlags = serde_json::from_str(&wide_json).expect("de wide");
+        assert_eq!(wide_flags, wide_back);
     }
 }

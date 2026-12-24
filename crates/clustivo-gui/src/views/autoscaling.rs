@@ -10,7 +10,7 @@ use clustivo_types::{
     AutoScalingReport, HealthLevel, Language, NodePoolScalingRow, NodePoolStatus,
     ScalingActivityEvent, ScalingAttentionCategory, ScalingAttentionItem,
 };
-use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
+use rune::{El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Progress, ScrollBar, StateColors};
 
 use crate::host::GuiHost;
@@ -189,7 +189,8 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .min_h(0.0)
         .padding(16.0)
         .gap(12.0)
-        .child(header);
+        .child(header)
+        .child(h_divider(k.c.border_weak));
 
     if gui.active_cluster.is_none() {
         return root.child(empty_state(
@@ -302,19 +303,53 @@ fn render_operator_pill(
     lang: Language,
     theme: &ClustivoTheme,
 ) -> El {
+    let k = &theme.kit;
     let (state_label, colors) = operator_state_meta(lang, op.state, theme);
-    let label = if op.pod_count > 0 {
-        format!("{} · {state_label} ({})", op.name, op.pod_count)
-    } else {
-        format!("{} · {state_label}", op.name)
-    };
-    let mut pill = status_pill(&label, colors, theme).key(format!("autoscaling-op-{idx}"));
+    let mut card = col()
+        .key(format!("autoscaling-op-{idx}"))
+        .grow(1.0)
+        .shrink()
+        .min_w(162.0)
+        .px(10.0)
+        .py(8.0)
+        .gap(4.0)
+        .radius(7.0)
+        .fill(k.c.bg_deep)
+        .border(1.0, colors.border)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .child(
+                    el().size(6.5, 6.5)
+                        .radius(3.25)
+                        .fill(colors.fg)
+                        .shrink_by(0.0)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(&op.name)
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(if op.pod_count > 0 {
+                    chip_pill(&format!("{} pod", op.pod_count), theme)
+                } else {
+                    el().a11y_hidden()
+                }),
+        )
+        .child(status_pill(state_label, colors, theme));
     if let Some(detail) = &op.detail
         && !detail.trim().is_empty()
     {
-        pill = pill.label(format!("{label}: {detail}"));
+        card = card.label(format!("{} · {state_label}: {detail}", op.name));
     }
-    pill
+    card
 }
 
 fn render_kpi_strip<S: GuiHost>(report: &AutoScalingReport, ctx: &ViewRenderCtx<'_, S>) -> El {
@@ -448,36 +483,50 @@ fn render_kpi_card(
     theme: &ClustivoTheme,
 ) -> El {
     let k = &theme.kit;
-    card_shell(theme)
+    let mut card = col()
         .key(key)
         .grow(1.0)
         .shrink()
         .min_w(148.0)
-        .gap(4.0)
+        .radius(8.0)
+        .fill(k.c.layer_01)
+        .border(if theme.high_contrast { 1.5 } else { 1.0 }, k.c.border_weak)
+        .child(el().w_full().h(2.5).radius(1.5).fill(accent).a11y_hidden())
         .child(
-            text(title.to_ascii_uppercase())
-                .font(theme.ty_overline)
-                .color(k.c.text_muted)
-                .truncate()
-                .shrink()
-                .min_w(0.0),
-        )
-        .child(
-            text(primary)
-                .font(theme.ty_mono_num)
-                .color(accent)
-                .truncate()
-                .shrink()
-                .min_w(0.0),
-        )
-        .child(
-            text(secondary)
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .truncate()
-                .shrink()
-                .min_w(0.0),
-        )
+            col()
+                .w_full()
+                .min_w(0.0)
+                .padding(11.0)
+                .gap(4.0)
+                .child(
+                    text(title.to_ascii_uppercase())
+                        .font(theme.ty_overline)
+                        .color(k.c.text_muted)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(
+                    text(primary)
+                        .font(theme.ty_page_title)
+                        .color(accent)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(
+                    text(secondary)
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                ),
+        );
+    if !theme.card_shadow.is_empty() {
+        card = k.elevate(card, &theme.card_shadow);
+    }
+    card
 }
 
 fn render_node_pools_section<S: GuiHost>(
@@ -729,14 +778,18 @@ fn render_needs_attention_section<S: GuiHost>(
         .key("autoscaling-attention-filters")
         .shrink()
         .min_w(0.0)
-        .gap(4.0)
+        .gap(2.0)
+        .padding(2.0)
+        .radius(6.0)
+        .fill(k.c.bg_deep)
+        .border(1.0, k.c.border_muted)
         .flex_wrap()
         .center_y();
     for (filter_val, label) in filters {
         let variant = if active_filter == filter_val {
             ButtonVariant::Submit
         } else {
-            ButtonVariant::Outline
+            ButtonVariant::Ghost
         };
         filter_bar = filter_bar.child(
             Button::new(label)
@@ -874,41 +927,54 @@ fn render_attention_row<S: GuiHost>(
             .key(format!("autoscaling-inspect-{idx}")),
     );
 
-    col()
+    row()
         .key(format!("autoscaling-attention-row-{idx}"))
         .w_full()
         .min_w(0.0)
-        .gap(4.0)
+        .gap(8.0)
         .py(4.0)
         .child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .gap(6.0)
-                .flex_wrap()
-                .shrink()
-                .center_y()
-                .child(status_pill(cat_label, cat_colors, theme))
-                .child(chip_pill(&item.kind, theme))
-                .child(
-                    text(obj_display)
-                        .font(k.ty.small_medium)
-                        .color(k.c.text_base)
-                        .truncate()
-                        .shrink()
-                        .min_w(0.0),
-                )
-                .child(chip_pill(&item.reason, theme))
-                .child(spacer())
-                .child(actions),
+            el().w(3.0)
+                .radius(1.5)
+                .fill(cat_colors.fg)
+                .shrink_by(0.0)
+                .a11y_hidden(),
         )
         .child(
-            text(item.message.clone())
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .wrap()
-                .w_full()
-                .min_w(0.0),
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(4.0)
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .flex_wrap()
+                        .shrink()
+                        .center_y()
+                        .child(status_pill(cat_label, cat_colors, theme))
+                        .child(chip_pill(&item.kind, theme))
+                        .child(
+                            text(obj_display)
+                                .font(theme.ty_mono_num)
+                                .color(k.c.text_base)
+                                .truncate()
+                                .shrink()
+                                .min_w(0.0),
+                        )
+                        .child(chip_pill(&item.reason, theme))
+                        .child(spacer())
+                        .child(actions),
+                )
+                .child(
+                    text(item.message.clone())
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                ),
         )
 }
 
@@ -1048,39 +1114,57 @@ fn render_activity_row<S: GuiHost>(
             .min_w(0.0)
     };
 
-    col()
+    row()
         .key(format!("autoscaling-event-row-{idx}"))
         .w_full()
         .min_w(0.0)
-        .gap(3.0)
+        .gap(8.0)
         .py(3.0)
         .child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .gap(6.0)
-                .flex_wrap()
-                .shrink()
-                .center_y()
-                .child(
-                    text(age)
-                        .font(theme.ty_mono_num)
-                        .color(k.c.text_muted)
-                        .shrink_by(0.0),
-                )
-                .child(status_pill(&ev.event_type, type_colors, theme))
-                .child(chip_pill(&ev.reason, theme))
-                .child(chip_pill(&ev.involved_kind, theme))
-                .child(involved_el)
-                .child(spacer())
-                .child(chip_pill(&format!("×{}", ev.count.max(1)), theme)),
+            el().w(2.5)
+                .radius(1.25)
+                .fill(if is_warn {
+                    theme.k8s.pending.fg
+                } else {
+                    k.c.border_weak
+                })
+                .shrink_by(0.0)
+                .a11y_hidden(),
         )
         .child(
-            text(ev.message.clone())
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .wrap()
-                .w_full()
-                .min_w(0.0),
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(3.0)
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .flex_wrap()
+                        .shrink()
+                        .center_y()
+                        .child(
+                            text(age)
+                                .w(44.0)
+                                .font(theme.ty_mono_num)
+                                .color(k.c.text_muted)
+                                .shrink_by(0.0),
+                        )
+                        .child(status_pill(&ev.event_type, type_colors, theme))
+                        .child(chip_pill(&ev.reason, theme))
+                        .child(chip_pill(&ev.involved_kind, theme))
+                        .child(involved_el)
+                        .child(spacer())
+                        .child(chip_pill(&format!("×{}", ev.count.max(1)), theme)),
+                )
+                .child(
+                    text(ev.message.clone())
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                ),
         )
 }

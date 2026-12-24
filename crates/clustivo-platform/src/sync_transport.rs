@@ -650,21 +650,118 @@ pub fn validate_sync_endpoint_url(
     )))
 }
 
-fn build_sync_http_agent() -> Agent {
-    let tls = TlsConfig::builder()
-        .provider(TlsProvider::Rustls)
-        .root_certs(RootCerts::PlatformVerifier)
+fn build_sync_http_agent() -> &'static Agent {
+    static SHARED_AGENT: std::sync::OnceLock<Agent> = std::sync::OnceLock::new();
+    SHARED_AGENT.get_or_init(|| {
+        let tls = TlsConfig::builder()
+            .provider(TlsProvider::Rustls)
+            .root_certs(RootCerts::PlatformVerifier)
+            .build();
+        let config = Config::builder()
+            .tls_config(tls)
+            .timeout_global(Some(HTTP_SYNC_TIMEOUT))
+            .timeout_connect(Some(HTTP_SYNC_CONNECT_TIMEOUT))
+            .max_redirects(0)
+            .redirect_auth_headers(RedirectAuthHeaders::Never)
+            .http_status_as_error(false)
+            .user_agent(concat!("clustivo/", env!("CARGO_PKG_VERSION")))
+            .build();
+        config.new_agent()
+    })
+}
+
+/// Executes a synchronous HTTP/HTTPS request through the shared pooled `ureq::Agent`
+/// (`rustls` + `RootCerts::PlatformVerifier`, zero redirects, no auth-header redirect leak,
+/// strict response byte cap). Supports `GET`, `HEAD`, `DELETE`, `POST`, `PUT`, and `PATCH`.
+///
+/// Intended to be invoked inside `tokio::task::spawn_blocking` from async callers.
+pub fn pooled_http_request(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+    timeout: Duration,
+    max_response_bytes: u64,
+    https_only: bool,
+) -> Result<(u16, Vec<u8>), AppError> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(AppError::validation(
+            "HTTP URL must not be empty or contain whitespace/controls",
+        ));
+    }
+    let uri: Uri = trimmed
+        .parse()
+        .map_err(|e| AppError::validation(format!("invalid HTTP URL `{trimmed}`: {e}")))?;
+    let Some(scheme) = uri.scheme_str() else {
+        return Err(AppError::validation("HTTP URL missing scheme"));
+    };
+    if https_only {
+        if !scheme.eq_ignore_ascii_case("https") {
+            return Err(AppError::validation(format!(
+                "HTTPS is required, got scheme `{scheme}`"
+            )));
+        }
+    } else if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+        return Err(AppError::validation(format!(
+            "unsupported HTTP URL scheme `{scheme}`"
+        )));
+    }
+    let Some(authority) = uri.authority() else {
+        return Err(AppError::validation("HTTP URL missing host"));
+    };
+    if authority.as_str().contains('@') {
+        return Err(AppError::validation(
+            "HTTP URL must not embed credentials in URL userinfo",
+        ));
+    }
+
+    let agent = build_sync_http_agent();
+    let method_upper = method.trim().to_ascii_uppercase();
+    let has_body = matches!(method_upper.as_str(), "POST" | "PUT" | "PATCH");
+    let mut resp = if has_body {
+        let mut req = match method_upper.as_str() {
+            "POST" => agent.post(trimmed),
+            "PUT" => agent.put(trimmed),
+            _ => agent.patch(trimmed),
+        }
+        .config()
+        .timeout_global(Some(timeout))
+        .https_only(https_only)
         .build();
-    let config = Config::builder()
-        .tls_config(tls)
-        .timeout_global(Some(HTTP_SYNC_TIMEOUT))
-        .timeout_connect(Some(HTTP_SYNC_CONNECT_TIMEOUT))
-        .max_redirects(0)
-        .redirect_auth_headers(RedirectAuthHeaders::Never)
-        .http_status_as_error(false)
-        .user_agent(concat!("clustivo/", env!("CARGO_PKG_VERSION")))
+        for (k, v) in headers {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        req.send(body.unwrap_or(&[]))
+    } else {
+        let mut req = match method_upper.as_str() {
+            "GET" => agent.get(trimmed),
+            "HEAD" => agent.head(trimmed),
+            "DELETE" => agent.delete(trimmed),
+            other => {
+                return Err(AppError::validation(format!(
+                    "unsupported HTTP method `{other}`"
+                )));
+            }
+        }
+        .config()
+        .timeout_global(Some(timeout))
+        .https_only(https_only)
         .build();
-    config.new_agent()
+        for (k, v) in headers {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        req.call()
+    }
+    .map_err(|e| AppError::new(ErrorKind::Network, format!("HTTP request failed: {e}")))?;
+
+    let status = resp.status().as_u16();
+    if method_upper == "HEAD" || matches!(status, 204 | 304) {
+        return Ok((status, Vec::new()));
+    }
+    let mut reader = resp.body_mut().as_reader();
+    let bytes = read_bounded_bytes(&mut reader, max_response_bytes)?;
+    Ok((status, bytes))
 }
 
 fn read_bounded_bytes<R: Read>(reader: &mut R, limit: u64) -> Result<Vec<u8>, AppError> {

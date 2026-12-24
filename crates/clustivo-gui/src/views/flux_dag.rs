@@ -5,7 +5,49 @@
 //!   Managed Workloads -> Pods` with `dependsOn` dashed amber edges & failure propagation)
 //! - `FL-08`: Search, status chip matching, and wildcard + `!exclude` / `-exclude` Event filter
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
+
+thread_local! {
+    static FLUX_DAG_LAYOUT_CACHE: RefCell<Option<(u64, Rc<FluxDagLayout>)>> =
+        const { RefCell::new(None) };
+}
+
+fn flux_lineage_fingerprint(lineage: &FluxLineageGraph) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    lineage.nodes.len().hash(&mut h);
+    lineage.edges.len().hash(&mut h);
+    for n in &lineage.nodes {
+        n.id.hash(&mut h);
+        n.name.hash(&mut h);
+        n.namespace.hash(&mut h);
+        n.kind.hash(&mut h);
+        std::mem::discriminant(&n.tier).hash(&mut h);
+    }
+    for e in &lineage.edges {
+        e.from_id.hash(&mut h);
+        e.to_id.hash(&mut h);
+        e.relation.hash(&mut h);
+    }
+    h.finish()
+}
+
+fn cached_flux_dag_layout(lineage: &FluxLineageGraph) -> Rc<FluxDagLayout> {
+    let fp = flux_lineage_fingerprint(lineage);
+    FLUX_DAG_LAYOUT_CACHE.with(|cache| {
+        let mut slot = cache.borrow_mut();
+        if let Some((cached_fp, ref layout)) = *slot
+            && cached_fp == fp
+        {
+            return Rc::clone(layout);
+        }
+        let built = Rc::new(compute_flux_dag_layout(lineage));
+        *slot = Some((fp, Rc::clone(&built)));
+        built
+    })
+}
 
 use clustivo_i18n::{format_bytes, tr};
 use clustivo_types::{
@@ -445,7 +487,7 @@ pub fn render_flux_dag_canvas<S: GuiHost>(
         );
     }
 
-    let layout = compute_flux_dag_layout(lineage);
+    let layout = cached_flux_dag_layout(lineage);
     let pos_by_id: HashMap<&str, &FluxDagNodePos> =
         layout.nodes.iter().map(|p| (p.id.as_str(), p)).collect();
     let node_by_id: BTreeMap<&str, &FluxLineageNode> =
@@ -525,6 +567,16 @@ pub fn render_flux_dag_canvas<S: GuiHost>(
         };
 
         let pts = sample_dag_curve(p0, p1, (from_p.x - to_p.x).abs() < 4.0);
+        // Compute curve tangent at destination BEFORE moving `pts` into `stroke_with`.
+        let tangent = pts
+            .len()
+            .checked_sub(2)
+            .map(|i| {
+                let prev = pts[i];
+                let tip = pts[i + 1];
+                (tip[0] - prev[0], tip[1] - prev[1])
+            })
+            .unwrap_or((p1[0] - p0[0], p1[1] - p0[1]));
         if is_dep {
             // Dashed amber polyline for `dependsOn`
             for seg in pts.chunks(2) {
@@ -533,13 +585,12 @@ pub fn render_flux_dag_canvas<S: GuiHost>(
                 }
             }
         } else {
-            shape = shape.stroke_with(pts.clone(), false, 1.8, LineCap::Round, col);
+            shape = shape.stroke_with(pts, false, 1.8, LineCap::Round, col);
         }
 
-        // Arrowhead at p1
-        if let Some(&prev) = pts.iter().rev().nth(1) {
-            let dx = p1[0] - prev[0];
-            let dy = p1[1] - prev[1];
+        // Arrowhead at p1 aligned to curve tangent
+        let (dx, dy) = tangent;
+        if dx != 0.0 || dy != 0.0 {
             let len = (dx * dx + dy * dy).sqrt().max(1.0);
             let ux = dx / len;
             let uy = dy / len;
@@ -825,22 +876,29 @@ fn sample_dag_curve(p0: [f32; 2], p1: [f32; 2], same_lane: bool) -> Vec<[f32; 2]
 }
 
 fn compute_connected_lineage(lineage: &FluxLineageGraph, anchor: &str) -> BTreeSet<String> {
-    let mut set = BTreeSet::new();
-    set.insert(anchor.to_owned());
-    // Walk both upstream and downstream from anchor
-    let mut q = VecDeque::new();
-    q.push_back(anchor.to_owned());
+    let mut adj: HashMap<&str, Vec<&str>> = HashMap::with_capacity(lineage.nodes.len());
+    for e in &lineage.edges {
+        adj.entry(e.from_id.as_str())
+            .or_default()
+            .push(e.to_id.as_str());
+        adj.entry(e.to_id.as_str())
+            .or_default()
+            .push(e.from_id.as_str());
+    }
+    let mut set: BTreeSet<&str> = BTreeSet::new();
+    set.insert(anchor);
+    let mut q: VecDeque<&str> = VecDeque::new();
+    q.push_back(anchor);
     while let Some(cur) = q.pop_front() {
-        for e in &lineage.edges {
-            if e.from_id == cur && set.insert(e.to_id.clone()) {
-                q.push_back(e.to_id.clone());
-            }
-            if e.to_id == cur && set.insert(e.from_id.clone()) {
-                q.push_back(e.from_id.clone());
+        if let Some(neighbors) = adj.get(cur) {
+            for &next in neighbors {
+                if set.insert(next) {
+                    q.push_back(next);
+                }
             }
         }
     }
-    set
+    set.into_iter().map(str::to_owned).collect()
 }
 
 fn dag_node_colors(node: &FluxLineageNode, theme: &ClustivoTheme) -> StateColors {

@@ -565,7 +565,7 @@ pub fn extract_trivy_operator_reports(
 ) -> Vec<SecurityReportSummary> {
     let mut reports = Vec::new();
     for records in snapshot.resources_by_kind.values() {
-        for rec in records {
+        for rec in records.iter() {
             if let Some(ns_filter) = namespace
                 && rec.key.namespace.as_deref() != Some(ns_filter)
             {

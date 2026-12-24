@@ -512,9 +512,44 @@ fn render_drift_entry_card(entry: &LocalDriftEntry, idx: usize, theme: &Clustivo
     card
 }
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+
+const MAX_DRIFT_DIFF_CACHE_ENTRIES: usize = 128;
+
+thread_local! {
+    static DRIFT_DIFF_CACHE: RefCell<HashMap<u64, Vec<String>>> =
+        RefCell::new(HashMap::new());
+}
+
 /// Computes a minimal line-oriented unified diff (`--- live/...`, `+++ local/...`, `@@`, `-`, `+`)
 /// between live cluster YAML and rendered local template YAML (`BUG-P5-29`).
 fn build_unified_drift_diff(path: &str, live_yaml: &str, local_yaml: &str) -> Vec<String> {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut h);
+    live_yaml.len().hash(&mut h);
+    live_yaml.hash(&mut h);
+    local_yaml.len().hash(&mut h);
+    local_yaml.hash(&mut h);
+    let key = h.finish();
+
+    if let Some(cached) = DRIFT_DIFF_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        return cached;
+    }
+
+    let computed = compute_unified_drift_diff(path, live_yaml, local_yaml);
+    DRIFT_DIFF_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() >= MAX_DRIFT_DIFF_CACHE_ENTRIES {
+            map.clear();
+        }
+        map.insert(key, computed.clone());
+    });
+    computed
+}
+
+fn compute_unified_drift_diff(path: &str, live_yaml: &str, local_yaml: &str) -> Vec<String> {
     let before: Vec<&str> = if live_yaml.is_empty() {
         Vec::new()
     } else {

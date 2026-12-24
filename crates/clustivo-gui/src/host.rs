@@ -2,7 +2,7 @@
 //! and live desktop `RuneAppState` execution, plus global keyboard shortcuts and `App` boot.
 
 #[cfg(feature = "rune-ui")]
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 #[cfg(feature = "rune-ui")]
 use std::path::PathBuf;
 #[cfg(feature = "rune-ui")]
@@ -63,6 +63,8 @@ pub(crate) const WAKE_YAML_VALIDATE: WakeKey = WakeKey::new(4);
 #[cfg(feature = "rune-ui")]
 pub(crate) const WAKE_METRICS_POLL: WakeKey = WakeKey::new(5);
 #[cfg(feature = "rune-ui")]
+const WAKE_TERMINAL_RESIZE: WakeKey = WakeKey::new(6);
+#[cfg(feature = "rune-ui")]
 pub(crate) const UPDATE_CHECK_INTERVAL_SECS: u64 = 12 * 60 * 60;
 #[cfg(feature = "rune-ui")]
 const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(UPDATE_CHECK_INTERVAL_SECS);
@@ -70,6 +72,8 @@ const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(UPDATE_CHECK_INTERVA
 const METRICS_POLL_INTERVAL: Duration = Duration::from_secs(20);
 #[cfg(feature = "rune-ui")]
 const YAML_VALIDATE_DEBOUNCE: Duration = Duration::from_millis(500);
+#[cfg(feature = "rune-ui")]
+const TERMINAL_RESIZE_DEBOUNCE: Duration = Duration::from_millis(40);
 
 /// Computes the remaining delay before the next periodic update check using monotonic [`Instant`]
 /// clocks so 5 s `WAKE_AGE_TICK` polls never push `WAKE_UPDATE_CHECK` forward by a full 12 hours
@@ -279,6 +283,9 @@ pub struct RuneAppState {
     pub(crate) pending_hydration_watches: HashSet<ClusterId>,
     pub(crate) pending_table_watches: HashSet<ClusterId>,
     pub(crate) last_metrics_poll_instant: Option<Instant>,
+    pub(crate) last_tray_fingerprint: std::sync::atomic::AtomicU64,
+    pub(crate) pending_terminal_resizes: HashMap<TerminalSessionId, (u16, u16, Instant)>,
+    pub(crate) last_sent_terminal_dims: HashMap<TerminalSessionId, (u16, u16)>,
     pub(crate) shutdown_done: bool,
 }
 
@@ -303,6 +310,9 @@ impl RuneAppState {
             pending_hydration_watches: HashSet::new(),
             pending_table_watches: HashSet::new(),
             last_metrics_poll_instant: None,
+            last_tray_fingerprint: std::sync::atomic::AtomicU64::new(0),
+            pending_terminal_resizes: HashMap::new(),
+            last_sent_terminal_dims: HashMap::new(),
             shutdown_done: false,
         }
     }
@@ -320,6 +330,9 @@ impl RuneAppState {
             pending_hydration_watches: HashSet::new(),
             pending_table_watches: HashSet::new(),
             last_metrics_poll_instant: None,
+            last_tray_fingerprint: std::sync::atomic::AtomicU64::new(0),
+            pending_terminal_resizes: HashMap::new(),
+            last_sent_terminal_dims: HashMap::new(),
             shutdown_done: false,
         }
     }
@@ -442,19 +455,7 @@ impl RuneAppState {
             {
                 let mut refresh_cmds = Vec::new();
                 enqueue_view_refresh(&self.gui, &mut refresh_cmds);
-                let mut batched: Vec<(TaskSlot, SpawnPolicy, Vec<CoreCommand>)> = Vec::new();
-                for (slot, policy, cmd) in refresh_cmds {
-                    if policy != SpawnPolicy::AlwaysRun
-                        && let Some((last_slot, last_policy, last_cmds)) = batched.last_mut()
-                        && *last_slot == slot
-                        && *last_policy == policy
-                    {
-                        last_cmds.push(cmd);
-                    } else {
-                        batched.push((slot, policy, vec![cmd]));
-                    }
-                }
-                for (slot, policy, group) in batched {
+                for (slot, policy, group) in batch_commands_by_slot(refresh_cmds) {
                     self.tasks.spawn_commands(slot, policy, group);
                 }
             }
@@ -532,68 +533,122 @@ impl RuneAppState {
     }
 
     pub fn sync_tray_overlay(&self) {
-        if let Some(ov) = &self.tray_overlay {
-            let active_cluster = self
-                .gui
-                .active_cluster
-                .as_ref()
-                .map(|c| self.gui.cluster_display_name(c))
-                .unwrap_or_else(|| "None".to_owned());
-            let connected_count = self
-                .gui
-                .clusters
-                .values()
-                .filter(|c| {
+        use std::hash::{Hash as _, Hasher as _};
+        use std::sync::atomic::Ordering;
+
+        let Some(ov) = &self.tray_overlay else {
+            return;
+        };
+        if !self.gui.config.tray_enabled && !self.gui.tray_overlay_visible {
+            self.last_tray_fingerprint.store(0, Ordering::Relaxed);
+            return;
+        }
+        let connected_count = self
+            .gui
+            .clusters
+            .values()
+            .filter(|c| {
+                matches!(
+                    c.entry.connection_state,
+                    clustivo_types::ClusterConnectionState::Connected
+                )
+            })
+            .count();
+        let active_port_forwards = self
+            .gui
+            .port_forwards
+            .values()
+            .filter(|pf| matches!(pf.state, clustivo_types::PortForwardState::Active))
+            .count();
+
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.gui.active_cluster.hash(&mut hasher);
+        if let Some(ref cid) = self.gui.active_cluster {
+            self.gui.cluster_display_name(cid).hash(&mut hasher);
+        }
+        connected_count.hash(&mut hasher);
+        active_port_forwards.hash(&mut hasher);
+        self.gui.status_message.hash(&mut hasher);
+        for cid in self.gui.cluster_order.iter().take(4) {
+            cid.hash(&mut hasher);
+            self.gui.cluster_display_name(cid).hash(&mut hasher);
+            let connected = self.gui.clusters.get(cid).is_some_and(|c| {
+                matches!(
+                    c.entry.connection_state,
+                    clustivo_types::ClusterConnectionState::Connected
+                )
+            });
+            connected.hash(&mut hasher);
+        }
+        let mut active_pfs: Vec<_> = self
+            .gui
+            .port_forwards
+            .values()
+            .filter(|pf| matches!(pf.state, clustivo_types::PortForwardState::Active))
+            .collect();
+        active_pfs.sort_by(|a, b| a.spec.id.0.cmp(&b.spec.id.0));
+        for pf in active_pfs.into_iter().take(2) {
+            pf.spec.id.hash(&mut hasher);
+            pf.spec.namespace.hash(&mut hasher);
+            pf.bound_local_port.hash(&mut hasher);
+            pf.spec.local_host.hash(&mut hasher);
+            pf.spec.friendly_alias.hash(&mut hasher);
+        }
+        let fingerprint = hasher.finish().max(1);
+        if self.last_tray_fingerprint.load(Ordering::Relaxed) == fingerprint {
+            return;
+        }
+        self.last_tray_fingerprint
+            .store(fingerprint, Ordering::Relaxed);
+
+        let active_cluster = self
+            .gui
+            .active_cluster
+            .as_ref()
+            .map(|c| self.gui.cluster_display_name(c))
+            .unwrap_or_else(|| "None".to_owned());
+        let status_summary = self.gui.status_message.clone();
+        let clusters: Vec<(ClusterId, String, bool)> = self
+            .gui
+            .cluster_order
+            .iter()
+            .take(4)
+            .map(|cid| {
+                let connected = self.gui.clusters.get(cid).is_some_and(|c| {
                     matches!(
                         c.entry.connection_state,
                         clustivo_types::ClusterConnectionState::Connected
                     )
-                })
-                .count();
-            let active_port_forwards = self.gui.port_forwards.len();
-            let status_summary = self.gui.status_message.clone();
-            let clusters: Vec<(ClusterId, String, bool)> = self
-                .gui
-                .cluster_order
-                .iter()
-                .take(4)
-                .map(|cid| {
-                    let connected = self.gui.clusters.get(cid).is_some_and(|c| {
-                        matches!(
-                            c.entry.connection_state,
-                            clustivo_types::ClusterConnectionState::Connected
-                        )
-                    });
-                    (cid.clone(), self.gui.cluster_display_name(cid), connected)
-                })
-                .collect();
-            let port_forward_urls: Vec<(String, String)> = self
-                .gui
-                .port_forwards
-                .values()
-                .filter(|pf| matches!(pf.state, clustivo_types::PortForwardState::Active))
-                .take(2)
-                .map(|pf| {
-                    let url = pf.spec.friendly_alias.clone().unwrap_or_else(|| {
-                        format!("http://{}:{}", pf.spec.local_host, pf.bound_local_port)
-                    });
-                    (
-                        format!("{}:{}", pf.spec.namespace, pf.bound_local_port),
-                        url,
-                    )
-                })
-                .collect();
-            if let Ok(mut b) = tray_quick_switcher_bridge().lock() {
-                b.clusters = clusters;
-                b.port_forward_urls = port_forward_urls;
-            }
-            ov.update(move |st, _tx| {
-                st.active_cluster = active_cluster;
-                st.connected_count = connected_count;
-                st.active_port_forwards = active_port_forwards;
-                st.status_summary = status_summary;
-            });
+                });
+                (cid.clone(), self.gui.cluster_display_name(cid), connected)
+            })
+            .collect();
+        let port_forward_urls: Vec<(String, String)> = self
+            .gui
+            .port_forwards
+            .values()
+            .filter(|pf| matches!(pf.state, clustivo_types::PortForwardState::Active))
+            .take(2)
+            .map(|pf| {
+                let url = pf.spec.friendly_alias.clone().unwrap_or_else(|| {
+                    format!("http://{}:{}", pf.spec.local_host, pf.bound_local_port)
+                });
+                (
+                    format!("{}:{}", pf.spec.namespace, pf.bound_local_port),
+                    url,
+                )
+            })
+            .collect();
+        if let Ok(mut b) = tray_quick_switcher_bridge().lock() {
+            b.clusters = clusters;
+            b.port_forward_urls = port_forward_urls;
         }
+        ov.update(move |st, _tx| {
+            st.active_cluster = active_cluster;
+            st.connected_count = connected_count;
+            st.active_port_forwards = active_port_forwards;
+            st.status_summary = status_summary;
+        });
     }
 
     pub fn spawn_initial_hydration(&mut self) {
@@ -627,24 +682,29 @@ impl RuneAppState {
             ],
         );
         self.tasks.spawn_catalog_watcher();
+        let will_hydrate_cluster =
+            self.gui.active_cluster.is_some() || !self.gui.config.hotbar_cluster_ids.is_empty();
+        let mut audit_cmds = vec![CoreCommand::LoadAuditHistory {
+            cluster_id: None,
+            limit: 200,
+        }];
+        if !will_hydrate_cluster {
+            audit_cmds.push(CoreCommand::LoadSavedPortForwards);
+        }
         self.tasks.spawn_commands(
             TaskSlot::AuditLoad,
             SpawnPolicy::ReplacePrevious,
-            vec![
-                CoreCommand::LoadAuditHistory {
-                    cluster_id: None,
-                    limit: 200,
-                },
-                CoreCommand::LoadSavedPortForwards,
-            ],
+            audit_cmds,
         );
-        self.tasks.spawn_commands(
-            TaskSlot::TemplatesLoad,
-            SpawnPolicy::ReplacePrevious,
-            vec![CoreCommand::ListYamlTemplates {
-                cluster_id: self.gui.active_cluster.clone(),
-            }],
-        );
+        if !will_hydrate_cluster {
+            self.tasks.spawn_commands(
+                TaskSlot::TemplatesLoad,
+                SpawnPolicy::ReplacePrevious,
+                vec![CoreCommand::ListYamlTemplates {
+                    cluster_id: self.gui.active_cluster.clone(),
+                }],
+            );
+        }
         self.tasks.spawn_commands(
             TaskSlot::Keymaps,
             SpawnPolicy::ReplacePrevious,
@@ -1183,11 +1243,6 @@ fn enqueue_cluster_hydration_cmds(
         CoreCommand::LoadSavedPortForwards,
     ));
     cmds.push((
-        TaskSlot::WorkspaceState,
-        SpawnPolicy::IgnoreIfRunning,
-        CoreCommand::LoadFavorites,
-    ));
-    cmds.push((
         slot.clone(),
         SpawnPolicy::ReplacePrevious,
         CoreCommand::LoadAuditHistory {
@@ -1230,6 +1285,13 @@ fn enqueue_cluster_hydration_cmds(
             cluster_id: cid.clone(),
             namespace: None,
         },
+    ));
+    // Keep non-ClusterConnect commands outside the contiguous `TaskSlot::ClusterConnect(cid)`
+    // sequence so `ReplacePrevious` batching never splits and cancels `ConnectCluster`.
+    cmds.push((
+        TaskSlot::WorkspaceState,
+        SpawnPolicy::IgnoreIfRunning,
+        CoreCommand::LoadFavorites,
     ));
 }
 
@@ -1878,10 +1940,22 @@ fn apply_action_local_inner(
                 tx.blur();
                 if let CoreCommand::OpenTerminal {
                     ref session_id,
-                    target: TerminalTarget::NodeDebugShell { ref node_name, .. },
+                    target:
+                        TerminalTarget::NodeDebugShell {
+                            ref cluster_id,
+                            ref node_name,
+                            ..
+                        },
                     ..
                 } = cmd
                 {
+                    gui.terminal.register_tab(
+                        session_id.clone(),
+                        format!("node-debug ({node_name})"),
+                        "node".to_owned(),
+                        Some(cluster_id.clone()),
+                        None,
+                    );
                     gui.terminal.active_session_id = Some(session_id.clone());
                     gui.terminal.target_label = format!("node-debug ({node_name})");
                     gui.bottom_dock_open = true;
@@ -2099,6 +2173,13 @@ fn apply_action_local_inner(
                     "exec:{}:{}:{}",
                     key.cluster_id, key.name, container
                 ));
+                gui.terminal.register_tab(
+                    session_id.clone(),
+                    format!("exec {ns}/{}/{container}", key.name),
+                    "exec".to_owned(),
+                    Some(key.cluster_id.clone()),
+                    Some(ns.clone()),
+                );
                 gui.terminal.active_session_id = Some(session_id.clone());
                 gui.terminal.target_label = format!("exec {ns}/{}/{container}", key.name);
                 gui.bottom_dock_open = true;
@@ -2130,6 +2211,14 @@ fn apply_action_local_inner(
                 let seq = gui.next_local_shell_seq;
                 gui.next_local_shell_seq = gui.next_local_shell_seq.saturating_add(1).max(1);
                 let session_id = TerminalSessionId::new(format!("local:{cid}:{seq}"));
+                let ns = gui.selected_single_namespace();
+                gui.terminal.register_tab(
+                    session_id.clone(),
+                    format!("shell #{seq} ({cid})"),
+                    "local".to_owned(),
+                    Some(cid.clone()),
+                    ns.clone(),
+                );
                 gui.terminal.active_session_id = Some(session_id.clone());
                 gui.terminal.target_label = format!("shell #{seq} ({cid})");
                 gui.bottom_dock_open = true;
@@ -2142,7 +2231,7 @@ fn apply_action_local_inner(
                         session_id,
                         target: TerminalTarget::LocalContextShell {
                             cluster_id: cid,
-                            namespace: gui.selected_single_namespace(),
+                            namespace: ns,
                             shell: None,
                         },
                         size: TerminalSize {
@@ -2169,12 +2258,19 @@ fn apply_action_local_inner(
                     gui.push_toast(GuiToastLevel::Warn, "SafetyGuard / RBAC", reason);
                 } else if let Ok(Some(cmd)) =
                     gui.request_mutation(ConfirmActionKind::OpenNodeDebugShell {
-                        cluster_id: cid,
+                        cluster_id: cid.clone(),
                         node_name: node_name.clone(),
                         image,
                     })
                     && let CoreCommand::OpenTerminal { ref session_id, .. } = cmd
                 {
+                    gui.terminal.register_tab(
+                        session_id.clone(),
+                        format!("node-debug ({node_name})"),
+                        "node".to_owned(),
+                        Some(cid),
+                        None,
+                    );
                     gui.terminal.active_session_id = Some(session_id.clone());
                     gui.terminal.target_label = format!("node-debug ({node_name})");
                     gui.bottom_dock_open = true;
@@ -2191,7 +2287,6 @@ fn apply_action_local_inner(
         GuiAction::SelectTerminalTab(session_id) => {
             gui.terminal.active_session_id = Some(session_id.clone());
             gui.terminal.snapshot = gui.terminal.snapshots_by_session.get(&session_id).cloned();
-            gui.terminal.closed_reason = None;
             if let Some(meta) = gui
                 .terminal
                 .sessions
@@ -2199,13 +2294,16 @@ fn apply_action_local_inner(
                 .find(|s| s.session_id == session_id)
             {
                 gui.terminal.target_label = meta.title.clone();
+                gui.terminal.closed_reason = meta.closed_reason.clone();
+            } else {
+                gui.terminal.closed_reason = None;
             }
             gui.bump_revision();
         }
         GuiAction::SendTerminalCommand(line) => {
             if let Some(session_id) = gui.terminal.active_session_id.clone() {
                 let mut bytes = line.into_bytes();
-                bytes.push(b'\n');
+                bytes.push(b'\r');
                 gui.terminal.input_draft.clear();
                 gui.widgets.terminal_input_edit = rune::TextEdit::new("");
                 cmds.push((
@@ -2232,13 +2330,28 @@ fn apply_action_local_inner(
         }
         GuiAction::ClearTerminalView => {
             if let Some(snap) = &mut gui.terminal.snapshot {
-                for row in &mut snap.rows {
-                    for cell in row {
-                        cell.ch = ' ';
-                    }
+                for cell in &mut snap.cells {
+                    cell.ch = ' ';
                 }
                 snap.cursor.row = 0;
                 snap.cursor.col = 0;
+            }
+            if let Some(session_id) = gui.terminal.active_session_id.clone() {
+                if let Some(snap) = gui.terminal.snapshots_by_session.get_mut(&session_id) {
+                    for cell in &mut snap.cells {
+                        cell.ch = ' ';
+                    }
+                    snap.cursor.row = 0;
+                    snap.cursor.col = 0;
+                }
+                cmds.push((
+                    TaskSlot::Mutation,
+                    SpawnPolicy::AlwaysRun,
+                    CoreCommand::TerminalInput {
+                        session_id,
+                        data: vec![0x0c],
+                    },
+                ));
             }
             gui.bump_revision();
         }
@@ -2577,8 +2690,7 @@ fn apply_action_local_inner(
                     diff.from_revision,
                     diff.to_revision
                 );
-                let file_diff = rune_kit::diff::FileDiff::from_texts(label, &left, &right);
-                gui.widgets.helm_diff_state.set_files(vec![file_diff]);
+                gui.set_helm_diff_cached(label, &left, &right);
             }
             gui.bump_revision();
         }
@@ -2878,7 +2990,7 @@ fn apply_action_local_inner(
             cmds.push((
                 TaskSlot::Mutation,
                 SpawnPolicy::AlwaysRun,
-                CoreCommand::SaveConfig(gui.config.clone()),
+                CoreCommand::SaveConfig(Box::new(gui.config.clone())),
             ));
         }
         GuiAction::ToggleClusterReadOnly(cid) => {
@@ -2907,7 +3019,7 @@ fn apply_action_local_inner(
             cmds.push((
                 TaskSlot::Mutation,
                 SpawnPolicy::AlwaysRun,
-                CoreCommand::SaveConfig(gui.config.clone()),
+                CoreCommand::SaveConfig(Box::new(gui.config.clone())),
             ));
         }
         GuiAction::ToggleReducedMotion => {
@@ -2921,7 +3033,7 @@ fn apply_action_local_inner(
             cmds.push((
                 TaskSlot::Mutation,
                 SpawnPolicy::AlwaysRun,
-                CoreCommand::SaveConfig(gui.config.clone()),
+                CoreCommand::SaveConfig(Box::new(gui.config.clone())),
             ));
         }
 
@@ -2975,7 +3087,7 @@ fn apply_action_local_inner(
             cmds.push((
                 TaskSlot::Mutation,
                 SpawnPolicy::AlwaysRun,
-                CoreCommand::SaveConfig(gui.config.clone()),
+                CoreCommand::SaveConfig(Box::new(gui.config.clone())),
             ));
         }
         GuiAction::ToggleNamespacePicker => {
@@ -3038,7 +3150,7 @@ fn apply_action_local_inner(
             cmds.push((
                 TaskSlot::Mutation,
                 SpawnPolicy::AlwaysRun,
-                CoreCommand::SaveConfig(gui.config.clone()),
+                CoreCommand::SaveConfig(Box::new(gui.config.clone())),
             ));
         }
         GuiAction::ToggleTrayEnabled => {
@@ -3048,7 +3160,7 @@ fn apply_action_local_inner(
             cmds.push((
                 TaskSlot::Mutation,
                 SpawnPolicy::AlwaysRun,
-                CoreCommand::SaveConfig(gui.config.clone()),
+                CoreCommand::SaveConfig(Box::new(gui.config.clone())),
             ));
         }
 
@@ -3258,7 +3370,7 @@ fn apply_action_local_inner(
                 cmds.push((
                     TaskSlot::Mutation,
                     SpawnPolicy::AlwaysRun,
-                    CoreCommand::SaveConfig(gui.config.clone()),
+                    CoreCommand::SaveConfig(Box::new(gui.config.clone())),
                 ));
             }
         }
@@ -3271,7 +3383,7 @@ fn apply_action_local_inner(
                 cmds.push((
                     TaskSlot::Mutation,
                     SpawnPolicy::AlwaysRun,
-                    CoreCommand::SaveConfig(gui.config.clone()),
+                    CoreCommand::SaveConfig(Box::new(gui.config.clone())),
                 ));
             }
         }
@@ -3752,8 +3864,8 @@ fn apply_action_local_inner(
                 TaskSlot::ResourceInspect,
                 SpawnPolicy::ReplacePrevious,
                 CoreCommand::DiffResources {
-                    left,
-                    right,
+                    left: Box::new(left),
+                    right: Box::new(right),
                     strip_volatile: true,
                 },
             ));
@@ -3850,8 +3962,7 @@ fn apply_action_local_inner(
         GuiAction::SetLogSinceSeconds(secs) => {
             gui.logs.since_seconds = secs;
             // T4-25: Clear stale buffered log lines when changing `since_seconds` window.
-            gui.logs.lines.clear();
-            gui.logs.total_bytes = 0;
+            gui.logs.reset_buffer();
             gui.bump_revision();
             if let Some(key) = gui.logs.last_stream_key.clone() {
                 let container = gui.logs.selected_container.clone();
@@ -3964,8 +4075,13 @@ fn apply_action_local_inner(
             }
         }
         GuiAction::ResizeTerminal { cols, rows } => {
-            gui.terminal.cols = cols.clamp(40, 320);
-            gui.terminal.rows = rows.clamp(10, 120);
+            let next_cols = cols.clamp(40, 320);
+            let next_rows = rows.clamp(10, 120);
+            if gui.terminal.cols == next_cols && gui.terminal.rows == next_rows {
+                return cmds;
+            }
+            gui.terminal.cols = next_cols;
+            gui.terminal.rows = next_rows;
             gui.bump_revision();
             if let Some(session_id) = gui.terminal.active_session_id.clone() {
                 cmds.push((
@@ -4309,6 +4425,14 @@ fn apply_action_local_inner(
                     .session_resume_ids
                     .get(&resume_key)
                     .cloned();
+                let ns = gui.selected_single_namespace();
+                gui.terminal.register_tab(
+                    session_id.clone(),
+                    format!("AI {chosen_agent} [RO] ({cid})"),
+                    "ai".to_owned(),
+                    Some(cid.clone()),
+                    ns.clone(),
+                );
                 gui.terminal.active_session_id = Some(session_id.clone());
                 gui.terminal.target_label = format!("AI {chosen_agent} [RO] ({cid})");
                 gui.bottom_dock_open = true;
@@ -4321,7 +4445,7 @@ fn apply_action_local_inner(
                         session_id,
                         target: TerminalTarget::AiAgentShell {
                             cluster_id: cid,
-                            namespace: gui.selected_single_namespace(),
+                            namespace: ns,
                             agent_id: chosen_agent,
                             model: gui.config.ai_config.model.clone(),
                             initial_prompt,
@@ -4354,6 +4478,14 @@ fn apply_action_local_inner(
                     .or_else(|| gui.config.ai_config.acp_agent_id.clone())
                     .unwrap_or_else(|| "claude".to_owned());
                 let session_id = TerminalSessionId::new(format!("ai:{chosen_agent}:{cid}:{seq}"));
+                let ns = gui.selected_single_namespace();
+                gui.terminal.register_tab(
+                    session_id.clone(),
+                    format!("AI {chosen_agent} [RO] ({cid})"),
+                    "ai".to_owned(),
+                    Some(cid.clone()),
+                    ns.clone(),
+                );
                 gui.terminal.active_session_id = Some(session_id.clone());
                 gui.terminal.target_label = format!("AI {chosen_agent} [RO] ({cid})");
                 gui.bottom_dock_open = true;
@@ -4365,7 +4497,7 @@ fn apply_action_local_inner(
                         session_id,
                         target: TerminalTarget::AiAgentShell {
                             cluster_id: cid,
-                            namespace: gui.selected_single_namespace(),
+                            namespace: ns,
                             agent_id: chosen_agent,
                             model: gui.config.ai_config.model.clone(),
                             initial_prompt: Some(prompt),
@@ -5178,7 +5310,7 @@ fn apply_action_local_inner(
                     SpawnPolicy::ReplacePrevious,
                     CoreCommand::ConfigureExternalPrometheus {
                         cluster_id: cid,
-                        config: cfg,
+                        config: Box::new(cfg),
                         secret_token: None,
                     },
                 ));
@@ -5241,7 +5373,7 @@ fn apply_action_local_inner(
                 cmds.push((
                     TaskSlot::Mutation,
                     SpawnPolicy::AlwaysRun,
-                    CoreCommand::SaveConfig(gui.config.clone()),
+                    CoreCommand::SaveConfig(Box::new(gui.config.clone())),
                 ));
                 gui.push_toast(
                     GuiToastLevel::Success,
@@ -5282,7 +5414,7 @@ fn apply_action_local_inner(
             cmds.push((
                 TaskSlot::Mutation,
                 SpawnPolicy::AlwaysRun,
-                CoreCommand::SaveConfig(gui.config.clone()),
+                CoreCommand::SaveConfig(Box::new(gui.config.clone())),
             ));
             gui.push_toast(
                 GuiToastLevel::Success,
@@ -5397,7 +5529,7 @@ fn apply_action_local_inner(
                 cmds.push((
                     TaskSlot::Mutation,
                     SpawnPolicy::AlwaysRun,
-                    CoreCommand::SaveConfig(gui.config.clone()),
+                    CoreCommand::SaveConfig(Box::new(gui.config.clone())),
                 ));
                 gui.push_toast(
                     GuiToastLevel::Success,
@@ -5558,7 +5690,7 @@ fn apply_action_local_inner(
                 cmds.push((
                     TaskSlot::Mutation,
                     SpawnPolicy::AlwaysRun,
-                    CoreCommand::SaveConfig(gui.config.clone()),
+                    CoreCommand::SaveConfig(Box::new(gui.config.clone())),
                 ));
             }
         }
@@ -5762,7 +5894,7 @@ fn apply_action_local_inner(
                         .cloned();
                     gui.terminal.active_session_id = Some(next.session_id);
                     gui.terminal.target_label = next.title;
-                    gui.terminal.closed_reason = None;
+                    gui.terminal.closed_reason = next.closed_reason;
                 } else {
                     gui.terminal.active_session_id = None;
                     gui.terminal.target_label.clear();
@@ -6018,12 +6150,7 @@ fn apply_action_local_inner(
                 gui.inspector.diff_right_label = "Local Manifest".to_owned();
                 gui.inspector.diff_left = live.clone();
                 gui.inspector.diff_right = local.clone();
-                let file_diff = rune_kit::diff::FileDiff::from_texts(
-                    format!("drift-{}.yaml", entry.name),
-                    &live,
-                    &local,
-                );
-                gui.widgets.yaml_diff.set_files(vec![file_diff]);
+                gui.set_yaml_diff_cached(format!("drift-{}.yaml", entry.name), &live, &local);
             }
             gui.bump_revision();
         }
@@ -6807,7 +6934,7 @@ fn apply_action_local_inner(
             cmds.push((
                 TaskSlot::Mutation,
                 SpawnPolicy::AlwaysRun,
-                CoreCommand::SaveConfig(gui.config.clone()),
+                CoreCommand::SaveConfig(Box::new(gui.config.clone())),
             ));
         }
         GuiAction::ToggleDaemonKeepAlive => {
@@ -6817,7 +6944,7 @@ fn apply_action_local_inner(
             cmds.push((
                 TaskSlot::Mutation,
                 SpawnPolicy::AlwaysRun,
-                CoreCommand::SaveConfig(gui.config.clone()),
+                CoreCommand::SaveConfig(Box::new(gui.config.clone())),
             ));
         }
 
@@ -7267,7 +7394,7 @@ fn apply_action_local_inner(
                 TaskSlot::TeamSync,
                 SpawnPolicy::ReplacePrevious,
                 CoreCommand::ConfigureTeamSync {
-                    config,
+                    config: Box::new(config),
                     passphrase,
                     backend_secret,
                 },
@@ -7330,7 +7457,7 @@ fn apply_action_local_inner(
             cmds.push((
                 TaskSlot::WebServer,
                 SpawnPolicy::ReplacePrevious,
-                CoreCommand::StartWebServer(cfg),
+                CoreCommand::StartWebServer(Box::new(cfg)),
             ));
             cmds.push((
                 TaskSlot::WebServer,
@@ -7410,7 +7537,7 @@ fn apply_action_local_inner(
             cmds.push((
                 TaskSlot::GitOpsPr,
                 SpawnPolicy::AlwaysRun,
-                CoreCommand::CreateGitOpsPr(req),
+                CoreCommand::CreateGitOpsPr(Box::new(req)),
             ));
         }
         GuiAction::ProbeLocalClusterProviders => {
@@ -7481,7 +7608,7 @@ fn apply_action_local_inner(
                 cmds.push((
                     TaskSlot::TrafficIntercept,
                     SpawnPolicy::ReplacePrevious,
-                    CoreCommand::PreviewTrafficIntercept(spec),
+                    CoreCommand::PreviewTrafficIntercept(Box::new(spec)),
                 ));
             } else {
                 gui.push_toast(
@@ -7548,7 +7675,7 @@ fn apply_action_local_inner(
                         SpawnPolicy::ReplacePrevious,
                         CoreCommand::LaunchTrafficIntercept {
                             session_id,
-                            spec,
+                            spec: Box::new(spec),
                             size: TerminalSize {
                                 cols: gui.terminal.cols,
                                 rows: gui.terminal.rows,
@@ -7944,7 +8071,7 @@ fn apply_action_local_inner(
             cmds.push((
                 TaskSlot::WorkspaceState,
                 SpawnPolicy::AlwaysRun,
-                CoreCommand::ToggleFavorite(fav),
+                CoreCommand::ToggleFavorite(Box::new(fav)),
             ));
             gui.bump_revision();
         }
@@ -8086,13 +8213,15 @@ fn apply_action_local_inner(
                 cmds.push((
                     TaskSlot::WhatIfSimulate,
                     SpawnPolicy::ReplacePrevious,
-                    CoreCommand::RunWhatIfSimulation(clustivo_types::WhatIfSimulationRequest {
-                        cluster_id: cid,
-                        action,
-                        yaml,
-                        target_key: gui.what_if_ui.selected_target.clone(),
-                        namespace: gui.selected_single_namespace(),
-                    }),
+                    CoreCommand::RunWhatIfSimulation(Box::new(
+                        clustivo_types::WhatIfSimulationRequest {
+                            cluster_id: cid,
+                            action,
+                            yaml,
+                            target_key: gui.what_if_ui.selected_target.clone(),
+                            namespace: gui.selected_single_namespace(),
+                        },
+                    )),
                 ));
             }
         }
@@ -8172,7 +8301,7 @@ fn apply_action_local_inner(
             cmds.push((
                 TaskSlot::Mutation,
                 SpawnPolicy::AlwaysRun,
-                CoreCommand::SaveConfig(gui.config.clone()),
+                CoreCommand::SaveConfig(Box::new(gui.config.clone())),
             ));
             gui.bump_revision();
         }
@@ -8385,7 +8514,7 @@ fn apply_action_local_inner(
             cmds.push((
                 TaskSlot::CustomThemes,
                 SpawnPolicy::ReplacePrevious,
-                CoreCommand::SaveCustomTheme(spec),
+                CoreCommand::SaveCustomTheme(Box::new(spec)),
             ));
         }
         GuiAction::InspectAiWorkloads => {
@@ -8959,7 +9088,7 @@ fn apply_action_local_inner(
             cmds.push((
                 TaskSlot::Mutation,
                 SpawnPolicy::AlwaysRun,
-                CoreCommand::SaveConfig(gui.config.clone()),
+                CoreCommand::SaveConfig(Box::new(gui.config.clone())),
             ));
             if enabled && !was_enabled && gui.ai_agents.is_empty() {
                 cmds.push((
@@ -9267,8 +9396,7 @@ fn apply_action_local_inner(
             gui.bump_revision();
         }
         GuiAction::ClearLogBuffer => {
-            gui.logs.lines.clear();
-            gui.logs.total_bytes = 0;
+            gui.logs.reset_buffer();
             gui.logs.selected_json_line = None;
             gui.logs.json_drawer_open = false;
             gui.bump_revision();
@@ -9658,7 +9786,7 @@ fn resolve_pod_file_browser_container(gui: &GuiState, key: &clustivo_types::Obje
         .then_some(gui.inspector.raw_json.as_ref())
         .flatten();
     // BUG-P1-05: Prefer first container currently in `state.running`.
-    for source in [raw_opt, rec.and_then(|r| r.summary_json.as_ref())]
+    for source in [raw_opt, rec.and_then(|r| r.summary_json.as_deref())]
         .into_iter()
         .flatten()
     {
@@ -9737,8 +9865,7 @@ fn start_log_stream_for_key(
     gui.logs.last_stream_key = Some(key.clone());
     gui.logs.follow = true;
     gui.logs.previous = previous;
-    gui.logs.lines.clear();
-    gui.logs.total_bytes = 0;
+    gui.logs.reset_buffer();
     if gui.logs.presentation == LogsPresentationMode::Docked {
         gui.bottom_dock_open = true;
         gui.bottom_dock_tab = BottomDockTab::Logs;
@@ -9747,7 +9874,7 @@ fn start_log_stream_for_key(
     cmds.push((
         TaskSlot::LogStream(stream_id.clone()),
         SpawnPolicy::ReplacePrevious,
-        CoreCommand::StartLogStream(LogStreamSpec {
+        CoreCommand::StartLogStream(Box::new(LogStreamSpec {
             stream_id,
             cluster_id: key.cluster_id,
             namespace: ns,
@@ -9762,7 +9889,7 @@ fn start_log_stream_for_key(
             watch_rollout: gui.logs.watch_rollout,
             additional_namespaces: gui.log_additional_namespaces.clone(),
             additional_cluster_ids: Vec::new(),
-        }),
+        })),
     ));
 }
 
@@ -9857,7 +9984,7 @@ fn resolve_port_forward_target(
     let raw_for_key = (gui.inspector.key.as_ref() == Some(key))
         .then_some(gui.inspector.raw_json.as_ref())
         .flatten();
-    let rec_json = gui.find_record(key).and_then(|r| r.summary_json.as_ref());
+    let rec_json = gui.find_record(key).and_then(|r| r.summary_json.as_deref());
 
     match key.kind.kind.as_str() {
         "Service" => {
@@ -9904,7 +10031,7 @@ fn resolve_port_forward_target(
                 {
                     let port = svc
                         .summary_json
-                        .as_ref()
+                        .as_deref()
                         .map(preferred_tcp_port_from_service)
                         .unwrap_or(0);
                     return Ok((
@@ -9924,8 +10051,10 @@ fn resolve_port_forward_target(
                             if p.key.namespace.as_deref().unwrap_or("default") != ns {
                                 return false;
                             }
-                            let owner =
-                                derive_workload_name_from_raw_json(&p.key, p.summary_json.as_ref());
+                            let owner = derive_workload_name_from_raw_json(
+                                &p.key,
+                                p.summary_json.as_deref(),
+                            );
                             owner == key.name || p.key.name.starts_with(&prefix)
                         })
                         .collect();
@@ -9941,7 +10070,7 @@ fn resolve_port_forward_target(
                     if let Some(pod) = owned_pods.first() {
                         let port = pod
                             .summary_json
-                            .as_ref()
+                            .as_deref()
                             .map(preferred_tcp_port_from_pod)
                             .unwrap_or(0);
                         return Ok((
@@ -10434,13 +10563,15 @@ fn enqueue_view_refresh(gui: &GuiState, cmds: &mut Vec<(TaskSlot, SpawnPolicy, C
             cmds.push((
                 TaskSlot::WhatIfSimulate,
                 SpawnPolicy::ReplacePrevious,
-                CoreCommand::RunWhatIfSimulation(clustivo_types::WhatIfSimulationRequest {
-                    cluster_id: cid,
-                    action,
-                    yaml,
-                    target_key: gui.what_if_ui.selected_target.clone(),
-                    namespace: ns,
-                }),
+                CoreCommand::RunWhatIfSimulation(Box::new(
+                    clustivo_types::WhatIfSimulationRequest {
+                        cluster_id: cid,
+                        action,
+                        yaml,
+                        target_key: gui.what_if_ui.selected_target.clone(),
+                        namespace: ns,
+                    },
+                )),
             ));
         }
         ActiveView::Images => {
@@ -10556,11 +10687,63 @@ pub fn dispatch_headless(gui: &mut GuiState, tx: &mut Tx, action: GuiAction) {
     let _ = apply_action_local(gui, tx, action);
 }
 
+/// Groups commands sharing `(slot, policy)` when `policy != SpawnPolicy::AlwaysRun` into a
+/// single sequential `spawn_commands` batch, even when interleaved with another slot, so a later
+/// command on the same `ReplacePrevious` slot in the same action never cancels an earlier one
+/// (e.g. `ConnectCluster`).
+#[cfg(feature = "rune-ui")]
+fn batch_commands_by_slot(
+    cmds: Vec<(TaskSlot, SpawnPolicy, CoreCommand)>,
+) -> Vec<(TaskSlot, SpawnPolicy, Vec<CoreCommand>)> {
+    let mut batched: Vec<(TaskSlot, SpawnPolicy, Vec<CoreCommand>)> = Vec::new();
+    for (slot, policy, cmd) in cmds {
+        if policy != SpawnPolicy::AlwaysRun
+            && let Some((_, _, existing)) = batched
+                .iter_mut()
+                .find(|(s, p, _)| *s == slot && *p == policy)
+        {
+            existing.push(cmd);
+        } else {
+            batched.push((slot, policy, vec![cmd]));
+        }
+    }
+    batched
+}
+
 /// Live desktop action dispatcher (runs local transitions AND spawns CoreCommands).
 #[cfg(feature = "rune-ui")]
 pub fn dispatch_live(state: &mut RuneAppState, tx: &mut Tx, action: GuiAction) {
     let is_quit_all_stop_daemon = matches!(action, GuiAction::QuitAllAndStopDaemon);
     let is_toggle_tray = matches!(action, GuiAction::ToggleTrayOverlay);
+
+    // Deduplicate and debounce live terminal resize (~40 ms) per session so window drags don't
+    // flood `TIOCSWINSZ`/`SIGWINCH`, and tab switches never drop or skip resizes for another tab.
+    if let GuiAction::ResizeTerminal { cols, rows } = action {
+        let next_cols = cols.clamp(40, 320);
+        let next_rows = rows.clamp(10, 120);
+        let dims_changed =
+            state.gui.terminal.cols != next_cols || state.gui.terminal.rows != next_rows;
+        state.gui.terminal.cols = next_cols;
+        state.gui.terminal.rows = next_rows;
+        if let Some(session_id) = state.gui.terminal.active_session_id.clone() {
+            let already_sent =
+                state.last_sent_terminal_dims.get(&session_id) == Some(&(next_cols, next_rows));
+            let already_pending = state
+                .pending_terminal_resizes
+                .get(&session_id)
+                .is_some_and(|&(c, r, _)| c == next_cols && r == next_rows);
+            if !already_sent && !already_pending {
+                state
+                    .pending_terminal_resizes
+                    .insert(session_id, (next_cols, next_rows, Instant::now()));
+                tx.wake_after_key(WAKE_TERMINAL_RESIZE, TERMINAL_RESIZE_DEBOUNCE);
+            }
+        }
+        if dims_changed {
+            state.gui.bump_revision();
+        }
+        return;
+    }
 
     // Track unconnected SelectCluster targets so full hydration + watches chain cleanly after
     // ConnectCluster completes (`CONC-09`, `GUI-08`).
@@ -10602,7 +10785,7 @@ pub fn dispatch_live(state: &mut RuneAppState, tx: &mut Tx, action: GuiAction) {
     // single sequential `spawn_commands` batch (`CONC-03`, `CONC-04`), route terminal keystrokes
     // via strict per-session FIFO queues (`CONC-03`), and cancel closing stream/tab/cluster slots
     // immediately (`CONC-22`, `GUI-08`).
-    let mut batched: Vec<(TaskSlot, SpawnPolicy, Vec<CoreCommand>)> = Vec::new();
+    let mut pending_batch: Vec<(TaskSlot, SpawnPolicy, CoreCommand)> = Vec::new();
     for (slot, policy, cmd) in cmds {
         match &cmd {
             CoreCommand::ApplyStagedUpdate => {
@@ -10639,6 +10822,8 @@ pub fn dispatch_live(state: &mut RuneAppState, tx: &mut Tx, action: GuiAction) {
                     .cancel_cluster_slots(cluster_id, cancel_active_tables, cancel_metrics);
             }
             CoreCommand::CloseTerminal { session_id } => {
+                state.pending_terminal_resizes.remove(session_id);
+                state.last_sent_terminal_dims.remove(session_id);
                 state
                     .tasks
                     .cancel_slot(&TaskSlot::Terminal(session_id.clone()));
@@ -10663,48 +10848,124 @@ pub fn dispatch_live(state: &mut RuneAppState, tx: &mut Tx, action: GuiAction) {
             _ => {}
         }
 
-        if policy != SpawnPolicy::AlwaysRun
-            && let Some((last_slot, last_policy, last_cmds)) = batched.last_mut()
-            && *last_slot == slot
-            && *last_policy == policy
-        {
-            last_cmds.push(cmd);
-        } else {
-            batched.push((slot, policy, vec![cmd]));
-        }
+        pending_batch.push((slot, policy, cmd));
     }
 
-    for (slot, policy, group) in batched {
+    for (slot, policy, group) in batch_commands_by_slot(pending_batch) {
         state.tasks.spawn_commands(slot, policy, group);
     }
     state.gui.active_task_count = state.tasks.active_count();
     state.sync_tray_overlay();
 }
 
+/// Encodes pasted text with DEC bracketed-paste markers when `bracketed_paste` is active,
+/// stripping embedded `ESC[200~` / `ESC[201~` markers **iteratively** so nested payloads like
+/// `\x1b[20\x1b[201~1~` cannot break out of bracketed paste mode.
+#[cfg(feature = "rune-ui")]
+#[must_use]
+pub fn encode_bracketed_paste_tty(text: &str, bracketed_paste: bool) -> Vec<u8> {
+    if !bracketed_paste {
+        return text.as_bytes().to_vec();
+    }
+    let mut sanitized = text.to_owned();
+    while sanitized.contains("\x1b[201~") || sanitized.contains("\x1b[200~") {
+        sanitized = sanitized.replace("\x1b[201~", "").replace("\x1b[200~", "");
+    }
+    let mut out = Vec::with_capacity(sanitized.len() + 12);
+    out.extend_from_slice(b"\x1b[200~");
+    out.extend_from_slice(sanitized.as_bytes());
+    out.extend_from_slice(b"\x1b[201~");
+    out
+}
+
+#[cfg(feature = "rune-ui")]
+fn xterm_mod_param(mods: rune::Mods) -> u8 {
+    let mut p = 1u8;
+    if mods.shift {
+        p += 1;
+    }
+    if mods.alt {
+        p += 2;
+    }
+    if mods.ctrl {
+        p += 4;
+    }
+    p
+}
+
+#[cfg(feature = "rune-ui")]
+fn encode_cursor_tty(final_ch: char, mod_param: u8, app_cursor: bool) -> Vec<u8> {
+    if mod_param > 1 {
+        format!("\x1b[1;{mod_param}{final_ch}").into_bytes()
+    } else if app_cursor {
+        format!("\x1bO{final_ch}").into_bytes()
+    } else {
+        format!("\x1b[{final_ch}").into_bytes()
+    }
+}
+
+#[cfg(feature = "rune-ui")]
+fn encode_tilde_tty(code: u8, mod_param: u8) -> Vec<u8> {
+    if mod_param > 1 {
+        format!("\x1b[{code};{mod_param}~").into_bytes()
+    } else {
+        format!("\x1b[{code}~").into_bytes()
+    }
+}
+
 /// Encodes a [`KeyEvent`] into VT100/xterm raw TTY bytes honoring `VtGridSnapshot.{bracketed_paste, app_cursor}`
-/// (`DECCKM`, `Shift+Tab`, `Alt+char`, `F1..F12`, and sanitized bracketed paste) (`F-08.1`, `T4-27`).
+/// (`DECCKM`, `Shift+Tab`, `Alt+char`, `Alt+Enter`, `Alt/Ctrl+Backspace`, modified arrows,
+/// `Insert`, `F1..F12`, and raw IME commits without spurious bracketed-paste wrapping).
 #[cfg(feature = "rune-ui")]
 #[must_use]
 pub fn encode_key_event_to_tty_with_modes(
     ev: &KeyEvent,
-    bracketed_paste: bool,
+    _bracketed_paste: bool,
     app_cursor: bool,
 ) -> Option<Vec<u8>> {
+    let mod_param = xterm_mod_param(ev.mods);
     match &ev.key {
+        Key::Enter if ev.mods.alt => Some(b"\x1b\r".to_vec()),
         Key::Enter => Some(vec![b'\r']),
+        Key::Backspace if ev.mods.alt => Some(b"\x1b\x7f".to_vec()),
+        Key::Backspace if ev.mods.ctrl => Some(vec![0x08]),
         Key::Backspace => Some(vec![0x7f]),
         Key::Tab if ev.mods.shift => Some(b"\x1b[Z".to_vec()),
         Key::Tab => Some(vec![b'\t']),
         Key::Escape => Some(vec![0x1b]),
-        Key::Up => Some(if app_cursor { b"\x1bOA" } else { b"\x1b[A" }.to_vec()),
-        Key::Down => Some(if app_cursor { b"\x1bOB" } else { b"\x1b[B" }.to_vec()),
-        Key::Right => Some(if app_cursor { b"\x1bOC" } else { b"\x1b[C" }.to_vec()),
-        Key::Left => Some(if app_cursor { b"\x1bOD" } else { b"\x1b[D" }.to_vec()),
-        Key::Home => Some(if app_cursor { b"\x1bOH" } else { b"\x1b[H" }.to_vec()),
-        Key::End => Some(if app_cursor { b"\x1bOF" } else { b"\x1b[F" }.to_vec()),
-        Key::Delete => Some(b"\x1b[3~".to_vec()),
-        Key::PageUp => Some(b"\x1b[5~".to_vec()),
-        Key::PageDown => Some(b"\x1b[6~".to_vec()),
+        Key::Up => Some(encode_cursor_tty('A', mod_param, app_cursor)),
+        Key::Down => Some(encode_cursor_tty('B', mod_param, app_cursor)),
+        Key::Right => Some(encode_cursor_tty('C', mod_param, app_cursor)),
+        Key::Left => Some(encode_cursor_tty('D', mod_param, app_cursor)),
+        Key::Home => Some(encode_cursor_tty('H', mod_param, app_cursor)),
+        Key::End => Some(encode_cursor_tty('F', mod_param, app_cursor)),
+        Key::Insert => Some(encode_tilde_tty(2, mod_param)),
+        Key::Delete => Some(encode_tilde_tty(3, mod_param)),
+        Key::PageUp => Some(encode_tilde_tty(5, mod_param)),
+        Key::PageDown => Some(encode_tilde_tty(6, mod_param)),
+        Key::Function(n) => {
+            let bytes = match *n {
+                1..=4 => {
+                    let final_ch = match *n {
+                        1 => 'P',
+                        2 => 'Q',
+                        3 => 'R',
+                        _ => 'S',
+                    };
+                    encode_cursor_tty(final_ch, mod_param, true)
+                }
+                5 => encode_tilde_tty(15, mod_param),
+                6 => encode_tilde_tty(17, mod_param),
+                7 => encode_tilde_tty(18, mod_param),
+                8 => encode_tilde_tty(19, mod_param),
+                9 => encode_tilde_tty(20, mod_param),
+                10 => encode_tilde_tty(21, mod_param),
+                11 => encode_tilde_tty(23, mod_param),
+                12 => encode_tilde_tty(24, mod_param),
+                _ => return None,
+            };
+            Some(bytes)
+        }
         Key::Command(ch) if ev.mods.ctrl && ch.is_ascii_alphabetic() => {
             let ctrl_byte = (ch.to_ascii_lowercase() as u8) - b'a' + 1;
             Some(vec![ctrl_byte])
@@ -10729,23 +10990,9 @@ pub fn encode_key_event_to_tty_with_modes(
             out.extend_from_slice(s.as_bytes());
             Some(out)
         }
-        Key::Text(s) if !s.is_empty() && !ev.mods.cmd => {
-            if s.chars().count() > 1 {
-                // Sanitize embedded bracketed-paste terminator escapes (`T4-27`).
-                let sanitized = s.replace("\x1b[201~", "").replace("\x1b[200~", "");
-                if bracketed_paste {
-                    let mut out = Vec::with_capacity(sanitized.len() + 12);
-                    out.extend_from_slice(b"\x1b[200~");
-                    out.extend_from_slice(sanitized.as_bytes());
-                    out.extend_from_slice(b"\x1b[201~");
-                    Some(out)
-                } else {
-                    Some(sanitized.into_bytes())
-                }
-            } else {
-                Some(s.as_bytes().to_vec())
-            }
-        }
+        // Multi-char `Key::Text` arrives from IME commits (Vietnamese/CJK/dead keys); send UTF-8
+        // directly without wrapping in bracketed-paste markers (`ESC[200~`/`ESC[201~`).
+        Key::Text(s) if !s.is_empty() && !ev.mods.cmd => Some(s.as_bytes().to_vec()),
         _ => None,
     }
 }
@@ -10771,6 +11018,7 @@ pub fn dispatch_custom_keymap_action<S: GuiHost>(
         "open_k9s_command" => {
             host.dispatch_action(tx, GuiAction::OpenPalette(PaletteMode::K9sCommand))
         }
+        "open_local_shell" => host.dispatch_action(tx, GuiAction::OpenLocalShell),
         "open_global_search" => host.dispatch_action(tx, GuiAction::OpenGlobalSearch),
         "toggle_sidebar" => host.dispatch_action(tx, GuiAction::ToggleSidebar),
         "toggle_icon_rail" => host.dispatch_action(tx, GuiAction::ToggleSidebarIconRail),
@@ -10964,8 +11212,11 @@ pub fn handle_key_capture<S: GuiHost>(host: &mut S, ev: &KeyEvent, tx: &mut Tx) 
         && host.gui().hotbar_menu_cluster.is_none()
         && host.gui().sidebar_flyout_group.is_none()
         && !Chord::parse("mod+k").is_ok_and(|c| c.matches_tx(ev, tx))
+        && !Chord::parse("mod+p").is_ok_and(|c| c.matches_tx(ev, tx))
         && !Chord::parse("mod+j").is_ok_and(|c| c.matches_tx(ev, tx))
         && !Chord::parse("mod+b").is_ok_and(|c| c.matches_tx(ev, tx))
+        && !Chord::parse("mod+shift+t").is_ok_and(|c| c.matches_tx(ev, tx))
+        && !Chord::parse("mod+shift+f").is_ok_and(|c| c.matches_tx(ev, tx))
     {
         let (bp_mode, app_cursor) = host
             .gui()
@@ -10999,6 +11250,15 @@ pub fn handle_key_capture<S: GuiHost>(host: &mut S, ev: &KeyEvent, tx: &mut Tx) 
         {
             return true;
         }
+    }
+
+    // Cmd/Ctrl+Shift+T: Open built-in cluster terminal (alacritty_terminal + active KUBECONFIG)
+    if Chord::parse("mod+shift+t").is_ok_and(|c| c.matches_tx(ev, tx))
+        && !tx.text_focused()
+        && !host.gui().has_any_modal_open()
+    {
+        host.dispatch_action(tx, GuiAction::OpenLocalShell);
+        return true;
     }
 
     // Cmd/Ctrl+Shift+F: Cross-Cluster Global Search (`:find`, `F-20.8`)
@@ -11325,6 +11585,7 @@ pub fn apply_visibility_transition(
         tx.cancel_wake(WAKE_YAML_VALIDATE);
         tx.cancel_wake(WAKE_UPDATE_CHECK);
         tx.cancel_wake(WAKE_METRICS_POLL);
+        tx.cancel_wake(WAKE_TERMINAL_RESIZE);
     } else {
         tx.wake_after_key(WAKE_AGE_TICK, Duration::from_secs(1));
         tx.wake_after_key(WAKE_METRICS_POLL, Duration::from_secs(2));
@@ -11362,8 +11623,9 @@ pub(crate) fn poll_app_state(state: &mut RuneAppState, _elapsed_secs: f64, tx: &
         return true;
     }
 
-    // Pause all background poll/update/validation wakes while hidden/minimized (`F-01.12`, `XPLAT-11`).
+    // Drop pending stale terminal resize wakes while hidden so a later restore never fires old dims.
     if !state.visible {
+        state.pending_terminal_resizes.clear();
         return false;
     }
 
@@ -11430,6 +11692,43 @@ pub(crate) fn poll_app_state(state: &mut RuneAppState, _elapsed_secs: f64, tx: &
 
     if state.gui.prune_expired_break_glass(now_ms) {
         changed = true;
+    }
+    if !state.pending_terminal_resizes.is_empty() {
+        let mut ready: Vec<(TerminalSessionId, u16, u16)> = Vec::new();
+        let mut min_remaining: Option<Duration> = None;
+        state
+            .pending_terminal_resizes
+            .retain(|sid, &mut (cols, rows, scheduled_at)| {
+                let elapsed = now_instant.saturating_duration_since(scheduled_at);
+                if elapsed >= TERMINAL_RESIZE_DEBOUNCE {
+                    ready.push((sid.clone(), cols, rows));
+                    false
+                } else {
+                    let rem = TERMINAL_RESIZE_DEBOUNCE
+                        .saturating_sub(elapsed)
+                        .max(Duration::from_millis(10));
+                    min_remaining = Some(min_remaining.map_or(rem, |cur| cur.min(rem)));
+                    true
+                }
+            });
+        for (sid, cols, rows) in ready {
+            state
+                .last_sent_terminal_dims
+                .insert(sid.clone(), (cols, rows));
+            state.tasks.spawn_commands(
+                TaskSlot::Mutation,
+                SpawnPolicy::AlwaysRun,
+                vec![CoreCommand::TerminalResize {
+                    session_id: sid,
+                    size: TerminalSize { cols, rows },
+                }],
+            );
+            state.gui.active_task_count = state.tasks.active_count();
+            changed = true;
+        }
+        if let Some(rem) = min_remaining {
+            tx.wake_after_key(WAKE_TERMINAL_RESIZE, rem);
+        }
     }
     if state.gui.drain_global_live_diagnostics() {
         changed = true;
@@ -12025,5 +12324,256 @@ mod diag_bugfix_regression_tests {
                 .contains("sk-ant-secret-999999")
         );
         assert!(gui.widgets.ai_prompt_edit.text.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn batch_commands_by_slot_merges_interleaved_replace_previous_and_keeps_hydration_contiguous() {
+        let cid = ClusterId::from("k0s-ops");
+        let ns = None;
+        let mut hydration_cmds = Vec::new();
+        enqueue_cluster_hydration_cmds(&cid, &ns, true, &mut hydration_cmds);
+
+        // `ConnectCluster` must be first, and all `TaskSlot::ClusterConnect(cid)` entries must
+        // remain contiguous (never split by `TaskSlot::WorkspaceState` / `LoadFavorites`).
+        let connect_slot = TaskSlot::ClusterConnect(cid.clone());
+        assert!(matches!(
+            hydration_cmds.first(),
+            Some((slot, SpawnPolicy::ReplacePrevious, CoreCommand::ConnectCluster { cluster_id }))
+                if *slot == connect_slot && *cluster_id == cid
+        ));
+        let mut left_connect_slot = false;
+        for (slot, _, _) in &hydration_cmds {
+            if *slot == connect_slot {
+                assert!(
+                    !left_connect_slot,
+                    "TaskSlot::ClusterConnect must remain contiguous in enqueue_cluster_hydration_cmds"
+                );
+            } else {
+                left_connect_slot = true;
+            }
+        }
+
+        // Defense-in-depth: even if another slot is manually interleaved between two
+        // `(ClusterConnect(cid), ReplacePrevious)` commands, `batch_commands_by_slot` must merge
+        // them into one sequential batch so the second never cancels `ConnectCluster`.
+        let interleaved = vec![
+            (
+                connect_slot.clone(),
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::ConnectCluster {
+                    cluster_id: cid.clone(),
+                },
+            ),
+            (
+                TaskSlot::WorkspaceState,
+                SpawnPolicy::IgnoreIfRunning,
+                CoreCommand::LoadFavorites,
+            ),
+            (
+                connect_slot.clone(),
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::InspectWebhooks {
+                    cluster_id: cid.clone(),
+                },
+            ),
+            (
+                TaskSlot::Mutation,
+                SpawnPolicy::AlwaysRun,
+                CoreCommand::DeleteAppProject {
+                    project_id: "a".to_owned(),
+                },
+            ),
+            (
+                TaskSlot::Mutation,
+                SpawnPolicy::AlwaysRun,
+                CoreCommand::DeleteAppProject {
+                    project_id: "b".to_owned(),
+                },
+            ),
+        ];
+        let grouped = batch_commands_by_slot(interleaved);
+        assert_eq!(grouped.len(), 4, "AlwaysRun stays separate; Connect merges");
+        assert_eq!(grouped[0].0, connect_slot);
+        assert_eq!(grouped[0].2.len(), 2);
+        assert!(matches!(
+            grouped[0].2[0],
+            CoreCommand::ConnectCluster { .. }
+        ));
+        assert!(matches!(
+            grouped[0].2[1],
+            CoreCommand::InspectWebhooks { .. }
+        ));
+        assert_eq!(grouped[1].0, TaskSlot::WorkspaceState);
+    }
+
+    #[test]
+    fn bracketed_paste_strips_nested_markers_and_ime_commits_stay_unwrapped() {
+        // Nested bypass attempt: outer \x1b[20...\x1b[201~1~ reassembles into \x1b[201~ after 1 pass!
+        let nested = "safe\x1b[20\x1b[201~1~injected";
+        let encoded = encode_bracketed_paste_tty(nested, true);
+        let encoded_str = String::from_utf8(encoded).expect("utf8");
+        assert!(encoded_str.starts_with("\x1b[200~"));
+        assert!(encoded_str.ends_with("\x1b[201~"));
+        let inner = &encoded_str[6..encoded_str.len() - 6];
+        assert!(
+            !inner.contains("\x1b[201~") && !inner.contains("\x1b[200~"),
+            "nested bracketed-paste markers must be stripped iteratively, got: {inner:?}"
+        );
+        assert_eq!(inner, "safeinjected");
+
+        // Multi-char Vietnamese/IME commit via Key::Text must NOT be wrapped in bracketed paste.
+        let ime_ev = KeyEvent::from(Key::Text("tiếng Việt".to_owned()));
+        assert_eq!(
+            encode_key_event_to_tty_with_modes(&ime_ev, true, false),
+            Some("tiếng Việt".as_bytes().to_vec())
+        );
+
+        // Extended keys: F1..F12, Insert, Alt+Enter, Alt/Ctrl+Backspace, modified arrows.
+        assert_eq!(
+            encode_key_event_to_tty_with_modes(&KeyEvent::from(Key::Function(1)), false, false),
+            Some(b"\x1bOP".to_vec())
+        );
+        assert_eq!(
+            encode_key_event_to_tty_with_modes(&KeyEvent::from(Key::Function(5)), false, false),
+            Some(b"\x1b[15~".to_vec())
+        );
+        assert_eq!(
+            encode_key_event_to_tty_with_modes(&KeyEvent::from(Key::Function(12)), false, false),
+            Some(b"\x1b[24~".to_vec())
+        );
+        assert_eq!(
+            encode_key_event_to_tty_with_modes(&KeyEvent::from(Key::Insert), false, false),
+            Some(b"\x1b[2~".to_vec())
+        );
+        let mut alt_enter = KeyEvent::from(Key::Enter);
+        alt_enter.mods.alt = true;
+        assert_eq!(
+            encode_key_event_to_tty_with_modes(&alt_enter, false, false),
+            Some(b"\x1b\r".to_vec())
+        );
+        let mut alt_bs = KeyEvent::from(Key::Backspace);
+        alt_bs.mods.alt = true;
+        assert_eq!(
+            encode_key_event_to_tty_with_modes(&alt_bs, false, false),
+            Some(b"\x1b\x7f".to_vec())
+        );
+        let mut ctrl_bs = KeyEvent::from(Key::Backspace);
+        ctrl_bs.mods.ctrl = true;
+        assert_eq!(
+            encode_key_event_to_tty_with_modes(&ctrl_bs, false, false),
+            Some(vec![0x08])
+        );
+        let mut ctrl_left = KeyEvent::from(Key::Left);
+        ctrl_left.mods.ctrl = true;
+        assert_eq!(
+            encode_key_event_to_tty_with_modes(&ctrl_left, false, false),
+            Some(b"\x1b[1;5D".to_vec())
+        );
+    }
+
+    #[test]
+    fn terminal_tabs_preserve_cluster_ns_and_closed_reason_and_send_cr_and_ff() {
+        let mut gui = gui_with_clusters(&[
+            ("cluster-a", ClusterConnectionState::Connected),
+            ("cluster-b", ClusterConnectionState::Connected),
+        ]);
+        let mut tx = rune::Tx::default();
+        gui.set_namespace_scope(clustivo_types::NamespaceScope::Named("payments".to_owned()));
+        let _ = apply_action_local(&mut gui, &mut tx, GuiAction::OpenLocalShell);
+        let sid_a = gui.terminal.active_session_id.clone().expect("session a");
+
+        // SendTerminalCommand uses `\r`, ClearTerminalView sends `\x0c`.
+        let send_cmds = apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::SendTerminalCommand("ls".to_owned()),
+        );
+        assert!(send_cmds.iter().any(|(_, _, c)| matches!(
+            c,
+            CoreCommand::TerminalInput { data, .. } if data == b"ls\r"
+        )));
+        let clear_cmds = apply_action_local(&mut gui, &mut tx, GuiAction::ClearTerminalView);
+        assert!(clear_cmds.iter().any(|(_, _, c)| matches!(
+            c,
+            CoreCommand::TerminalInput { data, .. } if data == &[0x0c]
+        )));
+
+        // Open second shell in cluster-b/default and close background tab A.
+        gui.select_cluster_local(ClusterId::from("cluster-b"));
+        gui.set_namespace_scope(clustivo_types::NamespaceScope::Named("default".to_owned()));
+        let _ = apply_action_local(&mut gui, &mut tx, GuiAction::OpenLocalShell);
+        let sid_b = gui.terminal.active_session_id.clone().expect("session b");
+        gui.apply_core_event(CoreEvent::TerminalClosed {
+            session_id: sid_a.clone(),
+            exit_reason: "exited (0)".to_owned(),
+        });
+        assert_eq!(gui.terminal.closed_reason, None);
+        let _ = apply_action_local(&mut gui, &mut tx, GuiAction::SelectTerminalTab(sid_a));
+        assert_eq!(gui.terminal.closed_reason.as_deref(), Some("exited (0)"));
+        let meta_b = gui
+            .terminal
+            .sessions
+            .iter()
+            .find(|s| s.session_id == sid_b)
+            .expect("tab b");
+        assert_eq!(
+            meta_b.cluster_id.as_ref().map(|c| c.0.as_str()),
+            Some("cluster-b")
+        );
+        assert_eq!(meta_b.namespace.as_deref(), Some("default"));
+    }
+
+    #[test]
+    fn raw_tty_does_not_swallow_mod_shift_t_and_yaml_diff_cache_invalidates() {
+        struct RecordingHost {
+            gui: GuiState,
+            actions: Vec<GuiAction>,
+        }
+        impl GuiHost for RecordingHost {
+            fn gui(&self) -> &GuiState {
+                &self.gui
+            }
+            fn gui_mut(&mut self) -> &mut GuiState {
+                &mut self.gui
+            }
+            fn dispatch_action(&mut self, _tx: &mut Tx, action: GuiAction) {
+                self.actions.push(action);
+            }
+        }
+        let mut gui = gui_with_clusters(&[("dev", ClusterConnectionState::Connected)]);
+        gui.bottom_dock_open = true;
+        gui.bottom_dock_tab = BottomDockTab::Terminal;
+        gui.terminal.raw_tty_mode = true;
+        gui.terminal.active_session_id = Some(TerminalSessionId::new("local:dev:1"));
+
+        // Verify invalidate_yaml_diff_cache clears cached hash so set_yaml_diff_cached re-writes.
+        gui.set_yaml_diff_cached("a.yaml", "x: 1", "x: 2");
+        gui.widgets
+            .yaml_diff
+            .set_files(vec![rune_kit::diff::FileDiff::from_texts(
+                "b.yaml", "y: 1", "y: 2",
+            )]);
+        gui.invalidate_yaml_diff_cache();
+        gui.set_yaml_diff_cached("a.yaml", "x: 1", "x: 2");
+        assert_eq!(gui.widgets.yaml_diff.files().len(), 1);
+        assert_eq!(gui.widgets.yaml_diff.files()[0].path(), "a.yaml");
+
+        let mut host = RecordingHost {
+            gui,
+            actions: Vec::new(),
+        };
+        let mut tx = rune::Tx::default();
+        let mut ev = KeyEvent::from(Key::Command('t'));
+        ev.mods.shift = true;
+        ev.mods.cmd = cfg!(target_os = "macos");
+        ev.mods.ctrl = !cfg!(target_os = "macos");
+        assert!(handle_key_capture(&mut host, &ev, &mut tx));
+        assert!(
+            host.actions
+                .iter()
+                .any(|a| matches!(a, GuiAction::OpenLocalShell)),
+            "mod+shift+t must open a new shell instead of being swallowed by raw TTY: {:?}",
+            host.actions
+        );
     }
 }

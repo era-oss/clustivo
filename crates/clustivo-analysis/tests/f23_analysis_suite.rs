@@ -103,7 +103,7 @@ fn make_record(
         annotations: BTreeMap::new(),
         owner_uids: Vec::new(),
         extra_columns: BTreeMap::new(),
-        summary_json,
+        summary_json: summary_json.map(std::sync::Arc::new),
     }
 }
 
@@ -142,7 +142,7 @@ fn secret_kind() -> ResourceKindRef {
 
 fn push_record(snap: &mut ClusterSnapshot, rec: ResourceRecord) {
     let key = rec.key.kind.canonical_key();
-    snap.resources_by_kind.entry(key).or_default().push(rec);
+    snap.kind_records_mut(key).push(rec);
 }
 
 // =========================================================================

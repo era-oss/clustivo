@@ -344,7 +344,7 @@ fn parse_tekton_pipeline_run(
         .unwrap_or(pr.key.name.as_str())
         .to_owned();
 
-    let (phase, health) = extract_tekton_condition(j, pr.health);
+    let (phase, health) = extract_tekton_condition(j.map(std::sync::Arc::as_ref), pr.health);
     let started_at_epoch_ms = j
         .and_then(|v| json_str(v, &["status", "startTime"]))
         .and_then(parse_rfc3339_epoch_ms)
@@ -359,7 +359,7 @@ fn parse_tekton_pipeline_run(
         .get("pipelinesascode.tekton.dev/sha")
         .or_else(|| pr.labels.get("pipelinesascode.tekton.dev/sha"))
         .cloned()
-        .or_else(|| extract_tekton_param(j, "revision"));
+        .or_else(|| extract_tekton_param(j.map(std::sync::Arc::as_ref), "revision"));
 
     // Extract task dependencies from `spec.pipelineSpec.tasks[*].runAfter` if inline.
     let mut deps_by_task: HashMap<String, Vec<String>> = HashMap::new();
@@ -396,7 +396,7 @@ fn parse_tekton_pipeline_run(
             .unwrap_or_else(|| tr.key.name.clone());
         let deps = deps_by_task.get(&task_name).cloned().unwrap_or_default();
         collect_tekton_taskrun_steps(
-            tr.summary_json.as_ref(),
+            tr.summary_json.as_deref(),
             &task_name,
             &deps,
             now_ms,
@@ -463,7 +463,7 @@ fn parse_standalone_tekton_task_run(tr: &ResourceRecord, now_ms: i64) -> Pipelin
         .and_then(|v| json_str(v, &["spec", "taskRef", "name"]))
         .unwrap_or(tr.key.name.as_str())
         .to_owned();
-    let (phase, health) = extract_tekton_condition(j, tr.health);
+    let (phase, health) = extract_tekton_condition(j.map(std::sync::Arc::as_ref), tr.health);
     let started_at_epoch_ms = j
         .and_then(|v| json_str(v, &["status", "startTime"]))
         .and_then(parse_rfc3339_epoch_ms)
@@ -474,7 +474,13 @@ fn parse_standalone_tekton_task_run(tr: &ResourceRecord, now_ms: i64) -> Pipelin
     let duration_ms = compute_duration_ms(started_at_epoch_ms, finished_at_epoch_ms, now_ms);
 
     let mut steps = Vec::new();
-    collect_tekton_taskrun_steps(j, &task_name, &[], now_ms, &mut steps);
+    collect_tekton_taskrun_steps(
+        j.map(std::sync::Arc::as_ref),
+        &task_name,
+        &[],
+        now_ms,
+        &mut steps,
+    );
     let completed = steps.iter().filter(|s| s.phase == "Succeeded").count();
     let progress_label = if steps.is_empty() {
         phase.clone()

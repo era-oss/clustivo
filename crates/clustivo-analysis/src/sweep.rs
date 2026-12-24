@@ -284,7 +284,7 @@ pub fn export_jsonpath_json(result: &JsonPathQueryResult) -> String {
 /// Synthesizes a complete Kubernetes JSON view for a [`ResourceRecord`] so standard metadata/status
 /// paths (`.metadata.name`, `.metadata.labels`, `.status.phase`, `.spec.*`) always resolve cleanly.
 pub(crate) fn synthesize_record_json(rec: &ResourceRecord) -> Value {
-    let mut root = match &rec.summary_json {
+    let mut root = match rec.summary_json.as_deref() {
         Some(Value::Object(map)) => map.clone(),
         _ => Map::new(),
     };

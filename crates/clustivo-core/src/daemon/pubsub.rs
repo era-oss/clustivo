@@ -9,7 +9,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use clustivo_types::{ClusterId, CoreEvent, PortForwardId, PortForwardState, PortForwardStatus};
+use clustivo_types::{
+    ClusterConnectionState, ClusterId, CoreEvent, PortForwardId, PortForwardState,
+    PortForwardStatus,
+};
 use tokio::sync::{Notify, broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -87,11 +90,18 @@ impl DaemonEventBus {
         let topic = payload.topic();
 
         match &payload {
-            DaemonPushPayload::ClusterState { cluster_id, .. } => {
+            DaemonPushPayload::ClusterState {
+                cluster_id, state, ..
+            } => {
                 let cid = cluster_id.clone();
+                let is_disconnected = matches!(state, ClusterConnectionState::Disconnected);
                 let envelope = (seq, Arc::new(payload));
                 if let Ok(mut clusters) = self.retained_clusters.lock() {
-                    clusters.insert(cid, envelope.clone());
+                    if is_disconnected {
+                        clusters.remove(&cid);
+                    } else {
+                        clusters.insert(cid, envelope.clone());
+                    }
                 }
                 drop(self.tx.send(envelope));
                 return seq;
@@ -135,6 +145,13 @@ impl DaemonEventBus {
         // `send` returns Err only when there are zero active receivers, which is normal when idle.
         drop(self.tx.send(envelope));
         seq
+    }
+
+    /// Evicts any retained cluster state snapshot for `cluster_id`.
+    pub fn evict_cluster(&self, cluster_id: &ClusterId) {
+        if let Ok(mut clusters) = self.retained_clusters.lock() {
+            clusters.remove(cluster_id);
+        }
     }
 
     /// Creates a raw broadcast receiver positioned after the most recently published event.
@@ -264,7 +281,7 @@ impl DaemonEventBus {
                 1
             }
             CoreEvent::PortForwardUpdated(status) => {
-                self.publish(DaemonPushPayload::PortForwardUpdated(status.clone()));
+                self.publish(DaemonPushPayload::PortForwardUpdated((**status).clone()));
                 1
             }
             CoreEvent::McpServerStatus(state) => {
@@ -272,7 +289,7 @@ impl DaemonEventBus {
                 1
             }
             CoreEvent::AppErrorLogRecorded(entry) => {
-                self.publish(DaemonPushPayload::ErrorLog(entry.clone()));
+                self.publish(DaemonPushPayload::ErrorLog((**entry).clone()));
                 1
             }
             CoreEvent::BreakGlassStateUpdated(states) => {
@@ -415,7 +432,7 @@ pub async fn run_push_forwarder(
                 let frame = ServerFrame::PushEvent {
                     seq,
                     dropped: std::mem::take(&mut dropped),
-                    payload: Box::new((*payload).clone()),
+                    payload: Arc::clone(&payload),
                 };
                 let sent = tokio::select! {
                     biased;

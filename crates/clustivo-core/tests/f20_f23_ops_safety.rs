@@ -159,8 +159,8 @@ fn safety_guard_exhaustive_mutation_invariant_and_apply_yaml_prompt() {
             strip_managed_fields: true,
         },
         CoreCommand::DiffResources {
-            left: pod_key.clone(),
-            right: pod_key.clone(),
+            left: Box::new(pod_key.clone()),
+            right: Box::new(pod_key.clone()),
             strip_volatile: true,
         },
         CoreCommand::SweepAllResources {
@@ -280,7 +280,7 @@ fn safety_guard_exhaustive_mutation_invariant_and_apply_yaml_prompt() {
             node_name: "node-1".to_owned(),
             patch: NodeTaintLabelPatch::default(),
         },
-        CoreCommand::StartLogStream(LogStreamSpec {
+        CoreCommand::StartLogStream(Box::new(LogStreamSpec {
             stream_id: LogStreamId::new("l1"),
             cluster_id: dev.clone(),
             namespace: "default".to_owned(),
@@ -298,7 +298,7 @@ fn safety_guard_exhaustive_mutation_invariant_and_apply_yaml_prompt() {
             watch_rollout: true,
             additional_namespaces: Vec::new(),
             additional_cluster_ids: Vec::new(),
-        }),
+        })),
         CoreCommand::StopLogStream {
             stream_id: LogStreamId::new("l1"),
         },
@@ -613,7 +613,7 @@ fn safety_guard_exhaustive_mutation_invariant_and_apply_yaml_prompt() {
         },
         CoreCommand::ConfigureExternalPrometheus {
             cluster_id: dev.clone(),
-            config: ExternalPrometheusConfig::default(),
+            config: Box::new(ExternalPrometheusConfig::default()),
             secret_token: None,
         },
         CoreCommand::RunUpgradeReadinessScan {
@@ -700,12 +700,20 @@ fn safety_guard_exhaustive_mutation_invariant_and_apply_yaml_prompt() {
         },
         CoreCommand::LaunchTrafficIntercept {
             session_id: TerminalSessionId::new("ic-1"),
-            spec: sample_intercept_spec("dev-cluster", TrafficInterceptMode::Mirror, None),
+            spec: Box::new(sample_intercept_spec(
+                "dev-cluster",
+                TrafficInterceptMode::Mirror,
+                None,
+            )),
             size: TerminalSize::default(),
         },
         CoreCommand::LaunchTrafficIntercept {
             session_id: TerminalSessionId::new("ic-2"),
-            spec: sample_intercept_spec("dev-cluster", TrafficInterceptMode::Steal, None),
+            spec: Box::new(sample_intercept_spec(
+                "dev-cluster",
+                TrafficInterceptMode::Steal,
+                None,
+            )),
             size: TerminalSize::default(),
         },
         CoreCommand::RunLocalClusterAction(LocalClusterActionSpec {
@@ -768,7 +776,7 @@ fn safety_guard_exhaustive_mutation_invariant_and_apply_yaml_prompt() {
             cluster_id: dev.clone(),
         },
         CoreCommand::ConfigureTeamSync {
-            config: TeamSyncConfig::default(),
+            config: Box::new(TeamSyncConfig::default()),
             passphrase: None,
             backend_secret: None,
         },
@@ -788,7 +796,7 @@ fn safety_guard_exhaustive_mutation_invariant_and_apply_yaml_prompt() {
             space_id: "team".to_owned(),
             resolution: SyncConflictResolution::AcceptRemote,
         },
-        CoreCommand::StartWebServer(WebServerConfig::default()),
+        CoreCommand::StartWebServer(Box::default()),
         CoreCommand::StopWebServer,
         CoreCommand::GetWebServerStatus,
         CoreCommand::FetchHubbleL7Flows(HubbleStreamFilter {
@@ -806,18 +814,18 @@ fn safety_guard_exhaustive_mutation_invariant_and_apply_yaml_prompt() {
             cluster_id: dev.clone(),
             namespace: None,
         },
-        CoreCommand::CreateGitOpsPr(GitOpsPrRequest::default()),
+        CoreCommand::CreateGitOpsPr(Box::default()),
         CoreCommand::ProbeLocalClusterProviders,
         CoreCommand::InspectClusterApi {
             cluster_id: dev.clone(),
             namespace: None,
         },
         CoreCommand::ProbeTrafficInterceptTools,
-        CoreCommand::PreviewTrafficIntercept(sample_intercept_spec(
+        CoreCommand::PreviewTrafficIntercept(Box::new(sample_intercept_spec(
             "dev-cluster",
             TrafficInterceptMode::Mirror,
             None,
-        )),
+        ))),
         CoreCommand::InspectPipelines {
             cluster_id: dev.clone(),
             namespace: None,
@@ -861,7 +869,7 @@ fn safety_guard_exhaustive_mutation_invariant_and_apply_yaml_prompt() {
             filter: AppErrorLogFilter::default(),
         },
         CoreCommand::RecordAppErrorLog {
-            entry: AppErrorLogEntry {
+            entry: Box::new(AppErrorLogEntry {
                 id: 0,
                 timestamp_epoch_ms: 0,
                 severity: AppErrorSeverity::Error,
@@ -883,7 +891,7 @@ fn safety_guard_exhaustive_mutation_invariant_and_apply_yaml_prompt() {
                 occurrence_count: 1,
                 first_seen_epoch_ms: None,
                 last_seen_epoch_ms: None,
-            },
+            }),
         },
         CoreCommand::ExportDiagnosticReport {
             filter: AppErrorLogFilter::default(),
@@ -1135,14 +1143,18 @@ fn f23_6_traffic_intercept_read_only_block_steal_warning_and_prod_confirm() {
     // Dev Mirror allowed without confirmation; Dev Steal requires typed target name confirmation!
     let dev_mirror = CoreCommand::LaunchTrafficIntercept {
         session_id: TerminalSessionId::new("ic-dev-mirror"),
-        spec: sample_intercept_spec("dev-cluster", TrafficInterceptMode::Mirror, None),
+        spec: Box::new(sample_intercept_spec(
+            "dev-cluster",
+            TrafficInterceptMode::Mirror,
+            None,
+        )),
         size: TerminalSize::default(),
     };
     assert!(SafetyGuard::check_command(&dev_mirror, &cfg).is_ok());
 
     let dev_steal_unconfirmed = CoreCommand::LaunchTrafficIntercept {
         session_id: TerminalSessionId::new("ic-dev-steal"),
-        spec: steal_spec,
+        spec: Box::new(steal_spec),
         size: TerminalSize::default(),
     };
     let err = SafetyGuard::check_command(&dev_steal_unconfirmed, &cfg)
@@ -1151,11 +1163,11 @@ fn f23_6_traffic_intercept_read_only_block_steal_warning_and_prod_confirm() {
 
     let dev_steal_confirmed = CoreCommand::LaunchTrafficIntercept {
         session_id: TerminalSessionId::new("ic-dev-steal"),
-        spec: sample_intercept_spec(
+        spec: Box::new(sample_intercept_spec(
             "dev-cluster",
             TrafficInterceptMode::Steal,
             Some("payments-api"),
-        ),
+        )),
         size: TerminalSize::default(),
     };
     assert!(SafetyGuard::check_command(&dev_steal_confirmed, &cfg).is_ok());
@@ -1163,7 +1175,11 @@ fn f23_6_traffic_intercept_read_only_block_steal_warning_and_prod_confirm() {
     // Prod Mirror requires typed target confirmation; Read-Only blocks unconditionally.
     let prod_mirror_unconfirmed = CoreCommand::LaunchTrafficIntercept {
         session_id: TerminalSessionId::new("ic-prod-mirror"),
-        spec: sample_intercept_spec("prod-cluster", TrafficInterceptMode::Mirror, None),
+        spec: Box::new(sample_intercept_spec(
+            "prod-cluster",
+            TrafficInterceptMode::Mirror,
+            None,
+        )),
         size: TerminalSize::default(),
     };
     assert_eq!(
@@ -1587,7 +1603,7 @@ async fn mock_core_backend_executes_all_f20_and_f23_commands_offline() {
     let (res, ev) = run_cmd(
         &backend,
         CoreCommand::ConfigureTeamSync {
-            config: TeamSyncConfig {
+            config: Box::new(TeamSyncConfig {
                 enabled: true,
                 space_id: "platform-team".to_owned(),
                 space_name: "Platform Team".to_owned(),
@@ -1595,7 +1611,7 @@ async fn mock_core_backend_executes_all_f20_and_f23_commands_offline() {
                     path: sync_dir.to_string_lossy().into_owned(),
                 },
                 ..TeamSyncConfig::default()
-            },
+            }),
             passphrase: Some(RedactedSecret::new("demo-passphrase-1234567890")),
             backend_secret: None,
         },
@@ -1632,7 +1648,7 @@ async fn mock_core_backend_executes_all_f20_and_f23_commands_offline() {
     // --- F-23.2 Web Server ---
     let (res, ev) = run_cmd(
         &backend,
-        CoreCommand::StartWebServer(WebServerConfig {
+        CoreCommand::StartWebServer(Box::new(WebServerConfig {
             enabled: true,
             bind_address: "127.0.0.1:8787".to_owned(),
             allow_remote: false,
@@ -1640,7 +1656,7 @@ async fn mock_core_backend_executes_all_f20_and_f23_commands_offline() {
             auth_mode: WebAuthMode::BearerToken,
             auth_token: None,
             ..WebServerConfig::default()
-        }),
+        })),
     )
     .await;
     assert!(res.is_ok(), "StartWebServer failed: {res:?}");
@@ -1700,7 +1716,7 @@ async fn mock_core_backend_executes_all_f20_and_f23_commands_offline() {
 
     let (res, ev) = run_cmd(
         &backend,
-        CoreCommand::CreateGitOpsPr(GitOpsPrRequest {
+        CoreCommand::CreateGitOpsPr(Box::new(GitOpsPrRequest {
             cluster_id: dev.clone(),
             repo_path: tmp.path().to_string_lossy().into_owned(),
             branch_name: "chore/clustivo-opt-demo".to_owned(),
@@ -1712,7 +1728,7 @@ async fn mock_core_backend_executes_all_f20_and_f23_commands_offline() {
             forge_cli: GitForgeCliKind::GitLocalOnly,
             draft: true,
             dry_run: true,
-        }),
+        })),
     )
     .await;
     assert!(res.is_ok(), "CreateGitOpsPr failed: {res:?}");
@@ -1771,7 +1787,7 @@ async fn mock_core_backend_executes_all_f20_and_f23_commands_offline() {
     let intercept_spec = sample_intercept_spec(DEV_CLUSTER_ID, TrafficInterceptMode::Mirror, None);
     let (res, ev) = run_cmd(
         &backend,
-        CoreCommand::PreviewTrafficIntercept(intercept_spec.clone()),
+        CoreCommand::PreviewTrafficIntercept(Box::new(intercept_spec.clone())),
     )
     .await;
     assert!(res.is_ok());
@@ -1784,7 +1800,7 @@ async fn mock_core_backend_executes_all_f20_and_f23_commands_offline() {
         &backend,
         CoreCommand::LaunchTrafficIntercept {
             session_id: TerminalSessionId::new("mock-ic-1"),
-            spec: intercept_spec,
+            spec: Box::new(intercept_spec),
             size: TerminalSize::default(),
         },
     )
@@ -2168,7 +2184,7 @@ async fn real_core_backend_f20_f23_live_e2e_with_fakekube() {
     let (res, _) = run_cmd(
         backend.as_ref(),
         CoreCommand::ConfigureTeamSync {
-            config: TeamSyncConfig {
+            config: Box::new(TeamSyncConfig {
                 enabled: true,
                 space_id: "ops-space".to_owned(),
                 space_name: "Ops Space".to_owned(),
@@ -2176,7 +2192,7 @@ async fn real_core_backend_f20_f23_live_e2e_with_fakekube() {
                     path: sync_dir.to_string_lossy().into_owned(),
                 },
                 ..TeamSyncConfig::default()
-            },
+            }),
             passphrase: Some(RedactedSecret::new("super-strong-team-passphrase-2026!")),
             backend_secret: None,
         },
@@ -2207,7 +2223,7 @@ async fn real_core_backend_f20_f23_live_e2e_with_fakekube() {
     // F-23.2 Live WebConsoleServer Start -> Status -> Stop!
     let (res, ev) = run_cmd(
         backend.as_ref(),
-        CoreCommand::StartWebServer(WebServerConfig {
+        CoreCommand::StartWebServer(Box::new(WebServerConfig {
             enabled: true,
             bind_address: "127.0.0.1:0".to_owned(),
             allow_remote: false,
@@ -2215,7 +2231,7 @@ async fn real_core_backend_f20_f23_live_e2e_with_fakekube() {
             auth_mode: WebAuthMode::BearerToken,
             auth_token: None,
             ..WebServerConfig::default()
-        }),
+        })),
     )
     .await;
     assert!(res.is_ok(), "StartWebServer failed: {res:?}");
@@ -2331,7 +2347,7 @@ fn t3_13_compute_used_by_refs_covers_sa_env_projected_pull_secrets_and_ingress_t
             "checkout-0",
         ),
         health: HealthLevel::Healthy,
-        summary_json: Some(json!({
+        summary_json: Some(std::sync::Arc::new(json!({
             "spec": {
                 "serviceAccountName": "checkout-sa",
                 "imagePullSecrets": [{ "name": "regcred" }],
@@ -2353,11 +2369,13 @@ fn t3_13_compute_used_by_refs_covers_sa_env_projected_pull_secrets_and_ingress_t
                     }
                 }]
             }
-        })),
+        }))),
         ..ResourceRecord::default()
     };
-    snap.resources_by_kind
-        .insert(ResourceKindRef::pod().canonical_key(), vec![pod_rec]);
+    snap.resources_by_kind.insert(
+        ResourceKindRef::pod().canonical_key(),
+        std::sync::Arc::new(vec![pod_rec]),
+    );
 
     let ing_kind = ResourceKindRef {
         group: "networking.k8s.io".to_owned(),
@@ -2370,13 +2388,13 @@ fn t3_13_compute_used_by_refs_covers_sa_env_projected_pull_secrets_and_ingress_t
     };
     snap.resources_by_kind.insert(
         ing_kind.canonical_key(),
-        vec![ResourceRecord {
+        std::sync::Arc::new(vec![ResourceRecord {
             key: sample_key("dev", ing_kind, Some("payments"), "checkout-ing"),
-            summary_json: Some(json!({
+            summary_json: Some(std::sync::Arc::new(json!({
                 "spec": { "tls": [{ "secretName": "tls-cert-secret" }] }
-            })),
+            }))),
             ..ResourceRecord::default()
-        }],
+        }]),
     );
 
     let rb_kind = ResourceKindRef {
@@ -2390,13 +2408,13 @@ fn t3_13_compute_used_by_refs_covers_sa_env_projected_pull_secrets_and_ingress_t
     };
     snap.resources_by_kind.insert(
         rb_kind.canonical_key(),
-        vec![ResourceRecord {
+        std::sync::Arc::new(vec![ResourceRecord {
             key: sample_key("dev", rb_kind, Some("payments"), "checkout-rb"),
-            summary_json: Some(json!({
+            summary_json: Some(std::sync::Arc::new(json!({
                 "subjects": [{ "kind": "ServiceAccount", "name": "checkout-sa" }]
-            })),
+            }))),
             ..ResourceRecord::default()
-        }],
+        }]),
     );
 
     let sa_key = sample_key(
@@ -2560,10 +2578,10 @@ async fn delta_review_dr01_dr02_dr10_dr11_dr17_backend_security_regressions() {
 
     // 3. DR-10: StartWebServer IPC serialization preserves auth_token while SaveConfig strips it from config.toml.
     let secret_tok = "super-secret-web-bearer-token-24chars";
-    let start_cmd = CoreCommand::StartWebServer(WebServerConfig {
+    let start_cmd = CoreCommand::StartWebServer(Box::new(WebServerConfig {
         auth_token: Some(RedactedSecret::new(secret_tok)),
         ..WebServerConfig::default()
-    });
+    }));
     let ipc_json = serde_json::to_string(&start_cmd).unwrap();
     let decoded: CoreCommand = serde_json::from_str(&ipc_json).unwrap();
     match decoded {
@@ -2597,7 +2615,11 @@ async fn delta_review_dr01_dr02_dr10_dr11_dr17_backend_security_regressions() {
     let backend =
         RealCoreBackend::new_with_paths(paths.clone(), Arc::new(MockKeychainBackend::new()))
             .unwrap();
-    let (res, _) = run_cmd(&backend, CoreCommand::SaveConfig(initial_cfg.clone())).await;
+    let (res, _) = run_cmd(
+        &backend,
+        CoreCommand::SaveConfig(Box::new(initial_cfg.clone())),
+    )
+    .await;
     assert!(res.is_ok());
     assert!(backend.config().web_server.auth_token.is_none());
     let disk_after_save = std::fs::read_to_string(paths.config_toml_path()).unwrap();

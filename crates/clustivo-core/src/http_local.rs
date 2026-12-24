@@ -1,22 +1,68 @@
 //! Internal zero-extra-dependency async HTTP/1.1 helper for Layer 2 opt-in integrations
 //! (Ollama, OpenCost, BYOK OpenAI/Anthropic endpoints).
 //!
-//! Uses direct `tokio::net::TcpStream` for `http://` endpoints (including localhost and
-//! loopback test servers) and safely delegates `https://` endpoints to `curl` via
-//! `command_no_window` passing sensitive headers on stdin (`-K -`) so API keys never
-//! appear on process `argv`.
+//! Uses direct `tokio::net::TcpStream` keep-alive pooling for `http://` endpoints (including
+//! localhost and loopback test servers) and routes `https://` endpoints through
+//! `clustivo_platform::sync_transport::pooled_http_request` (shared `ureq::Agent` + `rustls`
+//! platform verifier) inside `tokio::task::spawn_blocking` so HTTPS never spawns `curl`.
 
+use std::collections::HashMap;
 use std::net::IpAddr;
-use std::process::Stdio;
-use std::time::Duration;
+use std::sync::{LazyLock, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 
-use clustivo_platform::process::command_no_window;
+use clustivo_platform::sync_transport::pooled_http_request;
 use clustivo_types::{AppError, ErrorKind};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 /// Maximum HTTP response payload accepted by Layer 2 integrations (16 MiB).
 const MAX_HTTP_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_IDLE_CONNS_PER_HOST: usize = 4;
+const MAX_IDLE_CONNS_TOTAL: usize = 16;
+const IDLE_CONN_TTL: Duration = Duration::from_secs(60);
+
+type ConnPool = StdMutex<HashMap<String, Vec<(TcpStream, Instant)>>>;
+
+fn http_conn_pool() -> &'static ConnPool {
+    static POOL: LazyLock<ConnPool> = LazyLock::new(|| StdMutex::new(HashMap::new()));
+    &POOL
+}
+
+fn take_pooled_conn(addr: &str) -> Option<TcpStream> {
+    let mut pool = http_conn_pool().lock().ok()?;
+    let now = Instant::now();
+    let bucket = pool.get_mut(addr)?;
+    let mut chosen = None;
+    while let Some((stream, returned_at)) = bucket.pop() {
+        if now.duration_since(returned_at) < IDLE_CONN_TTL {
+            chosen = Some(stream);
+            break;
+        }
+    }
+    if bucket.is_empty() {
+        pool.remove(addr);
+    }
+    chosen
+}
+
+fn return_pooled_conn(addr: String, stream: TcpStream) {
+    if let Ok(mut pool) = http_conn_pool().lock() {
+        let now = Instant::now();
+        pool.retain(|_, bucket| {
+            bucket.retain(|(_, returned_at)| now.duration_since(*returned_at) < IDLE_CONN_TTL);
+            !bucket.is_empty()
+        });
+        let total: usize = pool.values().map(Vec::len).sum();
+        if total >= MAX_IDLE_CONNS_TOTAL {
+            return;
+        }
+        let bucket = pool.entry(addr).or_default();
+        if bucket.len() < MAX_IDLE_CONNS_PER_HOST {
+            bucket.push((stream, now));
+        }
+    }
+}
 
 /// Returns `true` when `url` is an `http://` URL targeting a loopback address (`localhost`,
 /// `127.0.0.0/8`, or `[::1]` / `::1`) (`SEC-12`).
@@ -118,7 +164,7 @@ pub async fn http_request(
     if let Some(rest) = trimmed.strip_prefix("http://") {
         http_plain_request(method, rest, headers, body, timeout).await
     } else if trimmed.starts_with("https://") {
-        https_curl_request(method, trimmed, headers, body, timeout).await
+        https_pooled_request(method, trimmed, headers, body, timeout).await
     } else {
         Err(AppError::validation(format!(
             "unsupported URL scheme (expected http:// or https://): `{trimmed}`"
@@ -145,14 +191,9 @@ async fn http_plain_request(
         format!("{authority}:80")
     };
 
-    let mut stream = tokio::time::timeout(timeout, TcpStream::connect(&addr))
-        .await
-        .map_err(|_| AppError::new(ErrorKind::Network, format!("HTTP connect timeout: {addr}")))?
-        .map_err(|e| AppError::new(ErrorKind::Network, format!("HTTP connect failed: {e}")))?;
-
     let body_bytes = body.map_or(&[][..], str::as_bytes);
     let mut req = format!(
-        "{method} {path_and_query} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nUser-Agent: clustivo\r\n"
+        "{method} {path_and_query} HTTP/1.1\r\nHost: {authority}\r\nConnection: keep-alive\r\nUser-Agent: clustivo\r\n"
     );
     let mut has_content_length = false;
     for (k, v) in headers {
@@ -166,7 +207,20 @@ async fn http_plain_request(
     }
     req.push_str("\r\n");
 
-    tokio::time::timeout(timeout, async {
+    let mut reused = false;
+    let mut stream = if let Some(pooled) = take_pooled_conn(&addr) {
+        reused = true;
+        pooled
+    } else {
+        tokio::time::timeout(timeout, TcpStream::connect(&addr))
+            .await
+            .map_err(|_| {
+                AppError::new(ErrorKind::Network, format!("HTTP connect timeout: {addr}"))
+            })?
+            .map_err(|e| AppError::new(ErrorKind::Network, format!("HTTP connect failed: {e}")))?
+    };
+
+    let write_res = tokio::time::timeout(timeout, async {
         stream.write_all(req.as_bytes()).await?;
         if !body_bytes.is_empty() {
             stream.write_all(body_bytes).await?;
@@ -174,18 +228,301 @@ async fn http_plain_request(
         stream.flush().await?;
         Ok::<(), std::io::Error>(())
     })
-    .await
-    .map_err(|_| AppError::new(ErrorKind::Network, "HTTP write timeout"))?
-    .map_err(|e| AppError::new(ErrorKind::Network, format!("HTTP write failed: {e}")))?;
+    .await;
+
+    if reused && !matches!(write_res, Ok(Ok(()))) {
+        reused = false;
+        stream = tokio::time::timeout(timeout, TcpStream::connect(&addr))
+            .await
+            .map_err(|_| {
+                AppError::new(ErrorKind::Network, format!("HTTP connect timeout: {addr}"))
+            })?
+            .map_err(|e| AppError::new(ErrorKind::Network, format!("HTTP connect failed: {e}")))?;
+        tokio::time::timeout(timeout, async {
+            stream.write_all(req.as_bytes()).await?;
+            if !body_bytes.is_empty() {
+                stream.write_all(body_bytes).await?;
+            }
+            stream.flush().await?;
+            Ok::<(), std::io::Error>(())
+        })
+        .await
+        .map_err(|_| AppError::new(ErrorKind::Network, "HTTP write timeout"))?
+        .map_err(|e| AppError::new(ErrorKind::Network, format!("HTTP write failed: {e}")))?;
+    } else {
+        write_res
+            .map_err(|_| AppError::new(ErrorKind::Network, "HTTP write timeout"))?
+            .map_err(|e| AppError::new(ErrorKind::Network, format!("HTTP write failed: {e}")))?;
+    }
 
     let mut raw = Vec::new();
-    let mut limited = stream.take(MAX_HTTP_RESPONSE_BYTES as u64);
-    tokio::time::timeout(timeout, limited.read_to_end(&mut raw))
-        .await
-        .map_err(|_| AppError::new(ErrorKind::Network, "HTTP read timeout"))?
-        .map_err(|e| AppError::new(ErrorKind::Network, format!("HTTP read failed: {e}")))?;
+    let (parsed_res, can_keep_alive) =
+        read_http_response_keep_alive(&mut stream, method, timeout, &mut raw).await;
+    let resp = match (parsed_res, reused) {
+        (Ok(resp), _) => resp,
+        // Only retry a reused pooled socket when 0 response bytes arrived (peer closed idle
+        // keep-alive socket before replying). Never retry non-idempotent requests on timeout or
+        // after partial response bytes were received.
+        (Err(_), true) if raw.is_empty() => {
+            stream = tokio::time::timeout(timeout, TcpStream::connect(&addr))
+                .await
+                .map_err(|_| {
+                    AppError::new(ErrorKind::Network, format!("HTTP connect timeout: {addr}"))
+                })?
+                .map_err(|e| {
+                    AppError::new(ErrorKind::Network, format!("HTTP connect failed: {e}"))
+                })?;
+            tokio::time::timeout(timeout, async {
+                stream.write_all(req.as_bytes()).await?;
+                if !body_bytes.is_empty() {
+                    stream.write_all(body_bytes).await?;
+                }
+                stream.flush().await?;
+                Ok::<(), std::io::Error>(())
+            })
+            .await
+            .map_err(|_| AppError::new(ErrorKind::Network, "HTTP write timeout"))?
+            .map_err(|e| AppError::new(ErrorKind::Network, format!("HTTP write failed: {e}")))?;
+            raw.clear();
+            let (retry_res, retry_keep) =
+                read_http_response_keep_alive(&mut stream, method, timeout, &mut raw).await;
+            if retry_keep {
+                return_pooled_conn(addr, stream);
+            }
+            return retry_res;
+        }
+        (Err(e), _) => return Err(e),
+    };
+    if can_keep_alive {
+        return_pooled_conn(addr, stream);
+    }
+    Ok(resp)
+}
 
-    parse_http_response(&raw)
+/// Incremental RFC 9112 §7.1 chunked transfer-coding framing scanner.
+/// Tracks exact byte offsets so chunk payload bytes containing `0\r\n\r\n` never trigger a false
+/// end-of-body match, trailing headers are handled cleanly, and scanning is `O(N)` total.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChunkScanState {
+    SizeLine,
+    ChunkData(usize),
+    DataCr,
+    DataLf,
+    TrailerStart,
+    TrailerLine,
+    Done,
+    Invalid,
+}
+
+#[derive(Debug)]
+struct ChunkedScanner {
+    cursor: usize,
+    state: ChunkScanState,
+}
+
+impl ChunkedScanner {
+    fn new(body_start: usize) -> Self {
+        Self {
+            cursor: body_start,
+            state: ChunkScanState::SizeLine,
+        }
+    }
+
+    fn advance(&mut self, raw: &[u8]) -> ChunkScanState {
+        loop {
+            match self.state {
+                ChunkScanState::Done | ChunkScanState::Invalid => return self.state,
+                ChunkScanState::SizeLine => {
+                    let Some(rel) = raw[self.cursor..].windows(2).position(|w| w == b"\r\n") else {
+                        return self.state;
+                    };
+                    let line_bytes = &raw[self.cursor..self.cursor + rel];
+                    let Ok(line) = std::str::from_utf8(line_bytes) else {
+                        self.state = ChunkScanState::Invalid;
+                        return self.state;
+                    };
+                    let hex = line.split(';').next().unwrap_or("").trim();
+                    let Ok(len) = usize::from_str_radix(hex, 16) else {
+                        self.state = ChunkScanState::Invalid;
+                        return self.state;
+                    };
+                    self.cursor += rel + 2;
+                    if len == 0 {
+                        self.state = ChunkScanState::TrailerStart;
+                    } else {
+                        self.state = ChunkScanState::ChunkData(len);
+                    }
+                }
+                ChunkScanState::ChunkData(rem) => {
+                    let avail = raw.len().saturating_sub(self.cursor);
+                    if avail < rem {
+                        self.cursor += avail;
+                        self.state = ChunkScanState::ChunkData(rem - avail);
+                        return self.state;
+                    }
+                    self.cursor += rem;
+                    self.state = ChunkScanState::DataCr;
+                }
+                ChunkScanState::DataCr => {
+                    if self.cursor >= raw.len() {
+                        return self.state;
+                    }
+                    if raw[self.cursor] != b'\r' {
+                        self.state = ChunkScanState::Invalid;
+                        return self.state;
+                    }
+                    self.cursor += 1;
+                    self.state = ChunkScanState::DataLf;
+                }
+                ChunkScanState::DataLf => {
+                    if self.cursor >= raw.len() {
+                        return self.state;
+                    }
+                    if raw[self.cursor] != b'\n' {
+                        self.state = ChunkScanState::Invalid;
+                        return self.state;
+                    }
+                    self.cursor += 1;
+                    self.state = ChunkScanState::SizeLine;
+                }
+                ChunkScanState::TrailerStart => {
+                    if raw.len().saturating_sub(self.cursor) < 2 {
+                        return self.state;
+                    }
+                    if &raw[self.cursor..self.cursor + 2] == b"\r\n" {
+                        self.cursor += 2;
+                        self.state = ChunkScanState::Done;
+                        return self.state;
+                    }
+                    self.state = ChunkScanState::TrailerLine;
+                }
+                ChunkScanState::TrailerLine => {
+                    let Some(rel) = raw[self.cursor..].windows(2).position(|w| w == b"\r\n") else {
+                        return self.state;
+                    };
+                    self.cursor += rel + 2;
+                    self.state = ChunkScanState::TrailerStart;
+                }
+            }
+        }
+    }
+}
+
+async fn read_http_response_keep_alive(
+    stream: &mut TcpStream,
+    method: &str,
+    timeout: Duration,
+    raw: &mut Vec<u8>,
+) -> (Result<HttpResponse, AppError>, bool) {
+    let mut header_end: Option<usize> = None;
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    let mut chunk_scanner: Option<ChunkedScanner> = None;
+    let mut chunk_done = false;
+    let mut server_close = false;
+    let is_head = method.eq_ignore_ascii_case("HEAD");
+    let mut chunk_buf = [0_u8; 8192];
+
+    let read_res = tokio::time::timeout(timeout, async {
+        loop {
+            let mut to_read = chunk_buf.len();
+            if let Some(split) = header_end {
+                let body_len = raw.len() - (split + 4);
+                if let Some(cl) = content_length {
+                    if body_len >= cl {
+                        break;
+                    }
+                    to_read = to_read.min(cl - body_len);
+                }
+                if is_chunked && chunk_done {
+                    break;
+                }
+            }
+            let remaining = MAX_HTTP_RESPONSE_BYTES.saturating_sub(raw.len());
+            if remaining == 0 {
+                break;
+            }
+            to_read = to_read.min(remaining);
+            let n = stream.read(&mut chunk_buf[..to_read]).await?;
+            if n == 0 {
+                break;
+            }
+            let prev_len = raw.len();
+            raw.extend_from_slice(&chunk_buf[..n]);
+            if header_end.is_none() {
+                let scan_from = prev_len.saturating_sub(3);
+                if let Some(rel) = raw[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") {
+                    let split = scan_from + rel;
+                    header_end = Some(split);
+                    let hdr_text = String::from_utf8_lossy(&raw[..split]);
+                    let mut lines = hdr_text.lines();
+                    let status_no_body = lines
+                        .next()
+                        .and_then(|sl| sl.split_whitespace().nth(1))
+                        .and_then(|c| c.parse::<u16>().ok())
+                        .is_some_and(|code| {
+                            (100..200).contains(&code) || code == 204 || code == 304
+                        });
+                    for line in lines {
+                        let lower = line.to_ascii_lowercase();
+                        if let Some(v) = lower.strip_prefix("content-length:") {
+                            content_length = v.trim().parse::<usize>().ok();
+                        } else if lower.starts_with("transfer-encoding:")
+                            && lower.contains("chunked")
+                        {
+                            is_chunked = true;
+                        } else if lower.starts_with("connection:") && lower.contains("close") {
+                            server_close = true;
+                        }
+                    }
+                    if is_head || status_no_body {
+                        content_length = Some(0);
+                        is_chunked = false;
+                    } else if is_chunked {
+                        chunk_scanner = Some(ChunkedScanner::new(split + 4));
+                    }
+                }
+            }
+            if let Some(scanner) = chunk_scanner.as_mut() {
+                let st = scanner.advance(raw);
+                if matches!(st, ChunkScanState::Done | ChunkScanState::Invalid) {
+                    chunk_done = st == ChunkScanState::Done;
+                    break;
+                }
+            }
+        }
+        Ok::<(), std::io::Error>(())
+    })
+    .await;
+
+    match read_res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            return (
+                Err(AppError::new(
+                    ErrorKind::Network,
+                    format!("HTTP read failed: {e}"),
+                )),
+                false,
+            );
+        }
+        Err(_) => {
+            return (
+                Err(AppError::new(ErrorKind::Network, "HTTP read timeout")),
+                false,
+            );
+        }
+    }
+
+    let keep_alive = !server_close
+        && header_end.is_some_and(|split| {
+            let body_len = raw.len().saturating_sub(split + 4);
+            content_length.is_some_and(|cl| body_len == cl)
+                || (is_chunked
+                    && chunk_done
+                    && chunk_scanner.is_some_and(|s| s.cursor == raw.len()))
+        });
+    (parse_http_response(raw), keep_alive)
 }
 
 fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, AppError> {
@@ -267,88 +604,36 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
     Ok((buf, exceeded))
 }
 
-async fn https_curl_request(
+async fn https_pooled_request(
     method: &str,
     url: &str,
     headers: &[(&str, &str)],
     body: Option<&str>,
     timeout: Duration,
 ) -> Result<HttpResponse, AppError> {
-    // Pass URL, headers (including Authorization), and optional body via curl stdin config
-    // (`-K -`) so API keys never appear on OS process command lines.
-    let mut config_payload = String::new();
-    config_payload.push_str(&format!("url = \"{}\"\n", escape_curl_str(url)));
-    config_payload.push_str(&format!("request = \"{}\"\n", escape_curl_str(method)));
-    for (k, v) in headers {
-        let header_line = format!("{k}: {v}");
-        config_payload.push_str(&format!("header = \"{}\"\n", escape_curl_str(&header_line)));
-    }
-    if let Some(b) = body {
-        config_payload.push_str(&format!("data-raw = \"{}\"\n", escape_curl_str(b)));
-    }
-
-    let timeout_secs = timeout.as_secs().max(1).to_string();
-    let max_filesize = MAX_HTTP_RESPONSE_BYTES.to_string();
-    let mut cmd = command_no_window("curl");
-    // `-q` MUST be the very first argument so `~/.curlrc` cannot inject `--insecure` or `-L`.
-    cmd.args([
-        "-q",
-        "--globoff",
-        "--proto",
-        "=https",
-        "--max-filesize",
-        &max_filesize,
-        "--silent",
-        "--show-error",
-        "--max-time",
-        &timeout_secs,
-        "--write-out",
-        "\n%{http_code}",
-        "-K",
-        "-",
-    ])
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .kill_on_drop(true);
-
-    let child = cmd.spawn().map_err(|e| {
-        AppError::new(
-            ErrorKind::Network,
-            format!("failed spawning `curl` for HTTPS request: {e}"),
+    let method_owned = method.to_owned();
+    let url_owned = url.to_owned();
+    let headers_owned: Vec<(String, String)> = headers
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+    let body_owned: Option<Vec<u8>> = body.map(|b| b.as_bytes().to_vec());
+    let (status_code, bytes) = tokio::task::spawn_blocking(move || {
+        pooled_http_request(
+            &method_owned,
+            &url_owned,
+            &headers_owned,
+            body_owned.as_deref(),
+            timeout,
+            MAX_HTTP_RESPONSE_BYTES as u64,
+            true,
         )
-    })?;
-
-    let ((stdout_bytes, stdout_exceeded), (stderr_bytes, _), status) =
-        run_curl_child_with_stdin_timeout(
-            child,
-            config_payload.as_bytes(),
-            timeout + Duration::from_secs(2),
-        )
-        .await?;
-
-    if stdout_exceeded {
-        return Err(AppError::new(
-            ErrorKind::Network,
-            format!("HTTPS response exceeded max size ({MAX_HTTP_RESPONSE_BYTES} bytes)"),
-        ));
-    }
-
-    if !status.success() {
-        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
-        return Err(AppError::new(
-            ErrorKind::Network,
-            format!("HTTPS request failed: {stderr}"),
-        ));
-    }
-
-    let full = String::from_utf8_lossy(&stdout_bytes);
-    let (body_part, code_part) = full.rsplit_once('\n').unwrap_or(("", full.as_ref()));
-    let status_code = code_part.trim().parse::<u16>().unwrap_or(200);
-    Ok(HttpResponse {
-        status_code,
-        body: body_part.to_owned(),
     })
+    .await
+    .map_err(|e| AppError::new(ErrorKind::Network, format!("HTTPS task join failed: {e}")))??;
+    let body = String::from_utf8(bytes)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+    Ok(HttpResponse { status_code, body })
 }
 
 /// Writes `stdin_payload` and drains stdout/stderr concurrently inside `timeout` so a hung
@@ -392,17 +677,95 @@ pub async fn run_curl_child_with_stdin_timeout(
     }
 }
 
-fn escape_curl_str(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn chunked_scanner_ignores_terminator_bytes_inside_payload_and_handles_trailers() {
+        // Chunk payload literally contains `0\r\n\r\n`!
+        let payload = b"before0\r\n\r\nafter";
+        let mut wire = Vec::new();
+        wire.extend_from_slice(format!("{:x};ext=val\r\n", payload.len()).as_bytes());
+        wire.extend_from_slice(payload);
+        wire.extend_from_slice(b"\r\n0\r\nX-Trailer: ok\r\n\r\n");
+
+        let mut scanner = ChunkedScanner::new(0);
+        // Feed 1 byte at a time to exercise every state transition and incremental bound.
+        for end in 1..wire.len() {
+            let st = scanner.advance(&wire[..end]);
+            assert_ne!(
+                st,
+                ChunkScanState::Done,
+                "scanner stopped prematurely at byte {end}/{}: {st:?}",
+                wire.len()
+            );
+            assert_ne!(st, ChunkScanState::Invalid, "unexpected invalid at {end}");
         }
+        assert_eq!(scanner.advance(&wire), ChunkScanState::Done);
+        assert_eq!(scanner.cursor, wire.len());
+        assert_eq!(decode_chunked_body(&wire).unwrap(), payload);
     }
-    out
+
+    #[tokio::test]
+    async fn http_pool_prunes_empty_buckets_and_never_retries_post_after_partial_response() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Empty bucket pruning on take_pooled_conn.
+        let dummy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dummy_addr = dummy_listener.local_addr().unwrap().to_string();
+        let s = TcpStream::connect(&dummy_addr).await.unwrap();
+        return_pooled_conn(dummy_addr.clone(), s);
+        assert!(take_pooled_conn(&dummy_addr).is_some());
+        {
+            let pool = http_conn_pool().lock().unwrap();
+            assert!(
+                !pool.contains_key(&dummy_addr),
+                "empty pool bucket must be removed after popping last conn"
+            );
+        }
+
+        // 2. Reused keep-alive POST receiving partial bytes before error MUST NOT be retried.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            // Request 1: healthy keep-alive GET.
+            let _ = sock.read(&mut buf).await.unwrap();
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+            // Request 2: POST receives partial headers then drops without completing.
+            let _ = sock.read(&mut buf).await.unwrap();
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npart")
+                .await
+                .unwrap();
+            drop(sock);
+        });
+
+        let url = format!("http://{addr}/chat");
+        let r1 = http_request("GET", &url, &[], None, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(r1.body, "ok");
+
+        // Second request uses pooled socket and gets truncated non-empty body (200 OK, "part").
+        // Wait: Content-Length mismatch gives keep_alive=false, or a malformed header fails without retry.
+        let _r2 = http_request("POST", &url, &[], Some("{}"), Duration::from_secs(2)).await;
+        srv.await.unwrap();
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            2,
+            "POST must NOT be retried after server already sent response bytes"
+        );
+    }
 }

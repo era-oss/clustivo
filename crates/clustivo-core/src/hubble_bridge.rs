@@ -27,7 +27,10 @@ use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
 /// Batching cadence for streaming Hubble L7 flow records into UI/core subscribers (`F-23.3`).
-pub const HUBBLE_BATCH_INTERVAL: Duration = Duration::from_millis(200);
+/// Coalescing interval between emitted [`HubbleFlowBatch`] snapshots (500ms).
+pub const HUBBLE_BATCH_INTERVAL: Duration = Duration::from_millis(500);
+/// Minimum backoff between full-ring re-aggregations under continuous high-rate flow traffic.
+const HUBBLE_FULL_REAGG_MIN_INTERVAL: Duration = Duration::from_millis(1_000);
 
 const MAX_HUBBLE_LINE_BYTES: usize = 1024 * 1024;
 const MAX_HUBBLE_STDERR_BYTES: usize = 16 * 1024;
@@ -269,6 +272,8 @@ pub async fn spawn_hubble_flow_bridge(
         let mut line_oversized = false;
         let mut ring: VecDeque<HubbleFlowRecord> = VecDeque::new();
         let mut dirty = false;
+        let mut new_since_emit: usize = 0;
+        let mut last_full_emit: Option<std::time::Instant> = None;
         let mut ticker = tokio::time::interval(HUBBLE_BATCH_INTERVAL);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -301,6 +306,7 @@ pub async fn spawn_hubble_flow_bridge(
                             }
                             ring.push_back(rec);
                             dirty = true;
+                            new_since_emit = new_since_emit.saturating_add(1);
                         }
                         Ok(BoundedLineRead::SkippedOversized) => {
                             continue;
@@ -318,14 +324,25 @@ pub async fn spawn_hubble_flow_bridge(
                 }
                 _ = ticker.tick() => {
                     if dirty {
-                        let batch = build_hubble_batch_from_records(
-                            filter.cluster_id.clone(),
-                            ring.iter().cloned().collect(),
-                        );
-                        dirty = false;
-                        if !send_batch_cancellable(&batch_tx, batch, &cancel).await {
-                            cancelled = true;
-                            break;
+                        let ring_is_large = ring.len() >= 1_000;
+                        let throttled = ring_is_large
+                            && new_since_emit < 50
+                            && last_full_emit
+                                .is_some_and(|t| t.elapsed() < HUBBLE_FULL_REAGG_MIN_INTERVAL);
+                        if !throttled {
+                            let mut snapshot_vec = Vec::with_capacity(ring.len());
+                            snapshot_vec.extend(ring.iter().cloned());
+                            let batch = build_hubble_batch_from_records(
+                                filter.cluster_id.clone(),
+                                snapshot_vec,
+                            );
+                            dirty = false;
+                            new_since_emit = 0;
+                            last_full_emit = Some(std::time::Instant::now());
+                            if !send_batch_cancellable(&batch_tx, batch, &cancel).await {
+                                cancelled = true;
+                                break;
+                            }
                         }
                     }
                 }

@@ -808,8 +808,26 @@ where
             streamed_combined.push('\n');
         }
         streamed_combined.push_str(&safe_line);
-        if let Some(hint) = parse_device_code_hint(&streamed_combined) {
-            last_hint = Some(hint);
+        // Only scan the recent tail window when a line looks relevant to avoid O(L^2) re-scans.
+        let lower_line = safe_line.to_ascii_lowercase();
+        if lower_line.contains("http")
+            || lower_line.contains("code")
+            || lower_line.contains("login")
+            || lower_line.contains("auth")
+        {
+            const HINT_TAIL_BYTES: usize = 4096;
+            let tail_start = if streamed_combined.len() > HINT_TAIL_BYTES {
+                let mut idx = streamed_combined.len() - HINT_TAIL_BYTES;
+                while idx < streamed_combined.len() && !streamed_combined.is_char_boundary(idx) {
+                    idx += 1;
+                }
+                idx
+            } else {
+                0
+            };
+            if let Some(hint) = parse_device_code_hint(&streamed_combined[tail_start..]) {
+                last_hint = Some(hint);
+            }
         }
         on_progress(InteractiveExecProgress {
             provider: command.to_owned(),
@@ -1135,6 +1153,17 @@ pub async fn build_kube_config_with_options(
     tls_override: Option<&TlsOverrideOptions>,
 ) -> Result<(kube::Config, Option<ResolvedNetworkEndpoint>), AppError> {
     ensure_rustls_provider();
+    if let Ok(meta) = std::fs::metadata(&ctx.kubeconfig_path)
+        && meta.len() > MAX_KUBECONFIG_FILE_BYTES
+    {
+        return Err(AppError::new(
+            ErrorKind::Kubeconfig,
+            format!(
+                "kubeconfig `{}` exceeds maximum size limit of {MAX_KUBECONFIG_FILE_BYTES} bytes",
+                ctx.kubeconfig_path.display()
+            ),
+        ));
+    }
     let kc = Kubeconfig::read_from(&ctx.kubeconfig_path).map_err(|err| {
         AppError::new(
             ErrorKind::Kubeconfig,
@@ -1184,7 +1213,9 @@ pub async fn build_kube_config_with_options(
 
     // Disable kube's automatic 429 retry layer so PDB eviction 429s surface immediately
     // and WatchManager controls its own bounded exponential backoff.
+    // Set a bounded connect_timeout without capping read_timeout (watches/logs/exec are long-lived).
     cfg.default_retry = false;
+    cfg.connect_timeout = Some(Duration::from_secs(10));
     Ok((cfg, resolved_net))
 }
 

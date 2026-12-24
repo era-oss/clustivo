@@ -114,7 +114,7 @@ async fn t3_01_t3_02_mcp_rejects_raw_tcp_auth_bypass_and_denies_cluster_scoped_b
     };
     snap.resources_by_kind.insert(
         ResourceKindRef::node().canonical_key(),
-        vec![ResourceRecord {
+        std::sync::Arc::new(vec![ResourceRecord {
             key: ObjectKey {
                 cluster_id: cid.clone(),
                 kind: ResourceKindRef::node(),
@@ -123,11 +123,11 @@ async fn t3_01_t3_02_mcp_rejects_raw_tcp_auth_bypass_and_denies_cluster_scoped_b
                 uid: ResourceUid::from("node-cp-1"),
             },
             ..ResourceRecord::default()
-        }],
+        }]),
     );
     snap.resources_by_kind.insert(
         ResourceKindRef::pod().canonical_key(),
-        vec![ResourceRecord {
+        std::sync::Arc::new(vec![ResourceRecord {
             key: ObjectKey {
                 cluster_id: cid.clone(),
                 kind: ResourceKindRef::pod(),
@@ -136,7 +136,7 @@ async fn t3_01_t3_02_mcp_rejects_raw_tcp_auth_bypass_and_denies_cluster_scoped_b
                 uid: ResourceUid::from("pod-api-0"),
             },
             ..ResourceRecord::default()
-        }],
+        }]),
     );
 
     let mut ds = StaticMcpDataSource::default();

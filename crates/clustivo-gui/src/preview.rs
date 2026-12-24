@@ -464,8 +464,8 @@ pub fn hydrate_gui_from_mock(backend: &MockCoreBackend) -> GuiState {
                 cluster_id: prod.clone(),
                 namespace: None,
             },
-            CoreCommand::RunWhatIfSimulation(clustivo_core::default_what_if_preview_request(
-                prod.clone(),
+            CoreCommand::RunWhatIfSimulation(Box::new(
+                clustivo_core::default_what_if_preview_request(prod.clone()),
             )),
             CoreCommand::GetOtlpTracesReport,
             CoreCommand::RunDnsProbeStatic {
@@ -575,40 +575,26 @@ pub fn hydrate_gui_from_mock(backend: &MockCoreBackend) -> GuiState {
     state.logs.lines.push_back(LogLine {
         seq: 1,
         timestamp_rfc3339: Some("2026-12-20T01:12:04Z".to_owned()),
-        pod_name: "checkout-api-7f9d4".to_owned(),
-        container_name: "app".to_owned(),
+        pod_name: "checkout-api-7f9d4".into(),
+        container_name: "app".into(),
         pod_color_index: 0,
-        raw_text: "INFO listening on :8080 (tls=enabled)".to_owned(),
+        raw_text: None,
         plain_text: "INFO listening on :8080 (tls=enabled)".to_owned(),
         severity: LogSeverity::Info,
         is_json: false,
         pod_terminated: false,
         spans: vec![
-            LogSpan {
-                start: 0,
-                end: 4,
-                fg_rgb: Some([56, 189, 248]),
-                bg_rgb: None,
-                bold: true,
-                dim: false,
-            },
-            LogSpan {
-                start: 4,
-                end: 37,
-                fg_rgb: None,
-                bg_rgb: None,
-                bold: false,
-                dim: false,
-            },
+            LogSpan::new(0, 4, Some([56, 189, 248]), None, true, false),
+            LogSpan::new(4, 37, None, None, false, false),
         ],
     });
     state.logs.lines.push_back(LogLine {
         seq: 2,
         timestamp_rfc3339: Some("2026-12-20T01:12:06Z".to_owned()),
-        pod_name: "checkout-api-b2c18".to_owned(),
-        container_name: "app".to_owned(),
+        pod_name: "checkout-api-b2c18".into(),
+        container_name: "app".into(),
         pod_color_index: 1,
-        raw_text: "WARN upstream latency 412ms (budget 250ms)".to_owned(),
+        raw_text: None,
         plain_text: "WARN upstream latency 412ms (budget 250ms)".to_owned(),
         severity: LogSeverity::Warn,
         is_json: false,
@@ -618,10 +604,10 @@ pub fn hydrate_gui_from_mock(backend: &MockCoreBackend) -> GuiState {
     state.logs.lines.push_back(LogLine {
         seq: 3,
         timestamp_rfc3339: Some("2026-12-20T01:12:09Z".to_owned()),
-        pod_name: "checkout-api-b2c18".to_owned(),
-        container_name: "app".to_owned(),
+        pod_name: "checkout-api-b2c18".into(),
+        container_name: "app".into(),
         pod_color_index: 1,
-        raw_text: "ERROR payment-db connection refused (retry 3/5)".to_owned(),
+        raw_text: None,
         plain_text: "ERROR payment-db connection refused (retry 3/5)".to_owned(),
         severity: LogSeverity::Error,
         is_json: false,
@@ -757,9 +743,7 @@ pub fn hydrate_gui_from_mock(backend: &MockCoreBackend) -> GuiState {
         state.inspector.diff_right_label = "Edited".to_owned();
         state.inspector.diff_left = left_yaml.clone();
         state.inspector.diff_right = right_yaml.clone();
-        let file_diff =
-            rune_kit::diff::FileDiff::from_texts("deployment.yaml", &left_yaml, &right_yaml);
-        state.widgets.yaml_diff.set_files(vec![file_diff]);
+        state.set_yaml_diff_cached("deployment.yaml", &left_yaml, &right_yaml);
     }
 
     // Seed sample AI Ask First proposal so AI panel preview showcases the human Diff Approval gate

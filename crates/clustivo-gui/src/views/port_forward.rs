@@ -8,7 +8,7 @@ use clustivo_i18n::{format_bytes, tr};
 use clustivo_types::{
     HealthLevel, PortForwardId, PortForwardSpec, PortForwardState, PortForwardTarget,
 };
-use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
+use rune::{El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{BarChart, Button, ButtonVariant, ControlSize, ScrollBar, TextInput};
 
 use crate::host::GuiHost;
@@ -97,12 +97,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .count();
     let active_count = gui.port_forwards.len().saturating_sub(stopped_or_err_count);
 
-    let mut quick_bar = row()
+    let mut header_row = row()
         .w_full()
         .min_w(0.0)
-        .px(10.0)
+        .px(12.0)
         .py(6.0)
-        .gap(6.0)
+        .gap(8.0)
         .flex_wrap()
         .shrink()
         .center_y()
@@ -113,6 +113,40 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .color(k.c.text_base)
                 .shrink_by(0.0),
         )
+        .child(status_pill(
+            &format!("{active_count} active"),
+            if active_count > 0 {
+                theme.k8s.running
+            } else {
+                theme.k8s.neutral
+            },
+            theme,
+        ))
+        .child(spacer());
+
+    if stopped_or_err_count > 0 {
+        header_row = header_row.child(
+            Button::new(tr(lang, "pf.clear_stopped"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ClearStoppedPortForwards);
+                })
+                .build(k)
+                .key("pf-clear-stopped-btn"),
+        );
+    }
+
+    let builder_row = row()
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .py(5.0)
+        .gap(6.0)
+        .flex_wrap()
+        .shrink()
+        .center_y()
+        .fill(k.c.bg_deep)
         .child(
             Button::new(if gui.pf_draft_is_service {
                 "Service"
@@ -130,6 +164,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .child(text(":").font(theme.ty_mono_num).color(k.c.text_muted))
         .child(remote_input)
         .child(
+            text("→")
+                .font(theme.ty_mono_num)
+                .color(k.c.text_faint)
+                .shrink_by(0.0),
+        )
+        .child(
             Button::new(if ipv6_bind { "[::1] ●" } else { "[::1]" })
                 .variant(if ipv6_bind {
                     ButtonVariant::Submit
@@ -146,17 +186,14 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .key("pf-ipv6-bind-toggle"),
         )
         .child(
-            text(if ipv6_bind {
-                "→ [::1]:"
-            } else {
-                "→ 127.0.0.1:"
-            })
-            .font(k.ty.small)
-            .color(k.c.text_muted),
+            text(if ipv6_bind { "[::1]:" } else { "127.0.0.1:" })
+                .font(theme.ty_mono_num)
+                .color(k.c.text_muted),
         )
         .child(local_input)
+        .child(spacer())
         .child(
-            Button::new(tr(lang, "action.port_forward"))
+            Button::new(format!("+ {}", tr(lang, "action.port_forward")))
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
                 .disabled(pf_gate.is_some())
@@ -222,22 +259,14 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     dispatch(s, tx, GuiAction::StartQuickPortForward);
                 })
                 .build(k),
-        )
-        .child(spacer());
-
-    if stopped_or_err_count > 0 {
-        quick_bar = quick_bar.child(
-            Button::new(tr(lang, "pf.clear_stopped"))
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::ClearStoppedPortForwards);
-                })
-                .build(k)
-                .key("pf-clear-stopped-btn"),
         );
-    }
-    quick_bar = quick_bar.child(chip_pill(&format!("{active_count} active"), theme));
+
+    let quick_bar = col()
+        .w_full()
+        .min_w(0.0)
+        .child(header_row)
+        .child(h_divider(k.c.border_muted))
+        .child(builder_row);
 
     // Saved SQLite Port-Forward Presets strip
     let presets_bar = if gui.saved_port_forwards.is_empty() {
@@ -453,13 +482,20 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             let stop_id = status.spec.id.clone();
             let remove_id = status.spec.id.clone();
 
-            let mut pf_row = row()
+            let top_row = row()
                 .w_full()
                 .min_w(0.0)
-                .gap(6.0)
+                .gap(8.0)
                 .flex_wrap()
                 .shrink()
                 .center_y()
+                .child(
+                    el().size(7.0, 7.0)
+                        .radius(3.5)
+                        .fill(colors.fg)
+                        .shrink_by(0.0)
+                        .a11y_hidden(),
+                )
                 .child(
                     text(primary_url)
                         .font(theme.ty_mono_num)
@@ -490,7 +526,15 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         format_bytes(lang, status.bytes_out)
                     ),
                     theme,
-                ))
+                ));
+
+            let mut action_row = row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
                 .child(
                     Button::new(tr(lang, "action.open_browser"))
                         .variant(ButtonVariant::Outline)
@@ -512,7 +556,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .build(k),
                 );
             if has_alias {
-                pf_row = pf_row.child(
+                action_row = action_row.child(
                     Button::new(format!("Copy {alias_url}"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
@@ -522,7 +566,14 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .build(k),
                 );
             }
-            pf_row = pf_row
+            action_row = action_row
+                .child(
+                    el().w(1.0)
+                        .h(16.0)
+                        .fill(k.c.border_muted)
+                        .shrink_by(0.0)
+                        .a11y_hidden(),
+                )
                 .child(
                     Button::new("Restart")
                         .variant(ButtonVariant::Outline)
@@ -557,6 +608,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .build(k)
                         .key(format!("pf-bench-{}", status.spec.id.0)),
                 )
+                .child(spacer())
                 .child(
                     Button::new("Stop")
                         .variant(ButtonVariant::Danger)
@@ -570,7 +622,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 );
 
             if is_stopped_or_err {
-                pf_row = pf_row.child(
+                action_row = action_row.child(
                     Button::new(format!("× {}", tr(lang, "pf.remove")))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
@@ -583,9 +635,16 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 );
             }
 
-            let mut card = card_shell(theme).gap(6.0).child(pf_row);
+            let mut card_inner = col()
+                .grow(1.0)
+                .min_w(0.0)
+                .padding(10.0)
+                .gap(7.0)
+                .child(top_row)
+                .child(h_divider(k.c.border_muted))
+                .child(action_row);
             if let Some(err_msg) = error_detail {
-                card = card.child(
+                card_inner = card_inner.child(
                     row()
                         .key(format!("pf-error-detail-{}", status.spec.id.0))
                         .w_full()
@@ -605,6 +664,23 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                                 .min_w(0.0),
                         ),
                 );
+            }
+            let mut card = row()
+                .w_full()
+                .min_w(0.0)
+                .radius(8.0)
+                .fill(k.c.layer_01)
+                .border(if theme.high_contrast { 1.5 } else { 1.0 }, k.c.border_weak)
+                .child(
+                    el().w(3.0)
+                        .fill(colors.fg)
+                        .radius(2.0)
+                        .shrink_by(0.0)
+                        .a11y_hidden(),
+                )
+                .child(card_inner);
+            if !theme.card_shadow.is_empty() {
+                card = k.elevate(card, &theme.card_shadow);
             }
             list = list.child(card);
         }

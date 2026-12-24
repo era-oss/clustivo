@@ -80,7 +80,7 @@ pub fn analyze_dns_and_connectivity(
         let Some(svc) = svc_name else {
             continue;
         };
-        let (ready, not_ready) = count_endpoint_slice_addresses(slice.summary_json.as_ref());
+        let (ready, not_ready) = count_endpoint_slice_addresses(slice.summary_json.as_deref());
         let entry = eps_counts_by_svc.entry((ns, svc)).or_insert((0, 0));
         entry.0 += ready;
         entry.1 += not_ready;
@@ -94,7 +94,7 @@ pub fn analyze_dns_and_connectivity(
             .namespace
             .clone()
             .unwrap_or_else(|| "default".to_owned());
-        let counts = count_legacy_endpoints(ep.summary_json.as_ref());
+        let counts = count_legacy_endpoints(ep.summary_json.as_deref());
         legacy_ep_counts.insert((ns, ep.key.name.clone()), counts);
     }
 
@@ -374,7 +374,7 @@ fn analyze_coredns_health(
                     .map(String::as_str)
                     == Some(svc.key.name.as_str())
             {
-                from_slices += count_endpoint_slice_addresses(slice.summary_json.as_ref()).0;
+                from_slices += count_endpoint_slice_addresses(slice.summary_json.as_deref()).0;
             }
         }
         if from_slices > 0 {
@@ -382,7 +382,7 @@ fn analyze_coredns_health(
         } else if let Some(ep) = all_endpoints.iter().copied().find(|e| {
             e.key.namespace.as_deref() == Some("kube-system") && e.key.name == svc.key.name
         }) {
-            service_endpoints_ready = count_legacy_endpoints(ep.summary_json.as_ref()).0;
+            service_endpoints_ready = count_legacy_endpoints(ep.summary_json.as_deref()).0;
         } else {
             service_endpoints_ready = ready_pods;
         }
@@ -1078,7 +1078,7 @@ mod tests {
             status_phase: "Running".to_owned(),
             health: HealthLevel::Healthy,
             ready_ratio,
-            summary_json: Some(summary_json),
+            summary_json: Some(std::sync::Arc::new(summary_json)),
             ..ResourceRecord::default()
         }
     }
@@ -1192,19 +1192,21 @@ mod tests {
             }),
         );
 
-        snap.resources_by_kind
-            .insert("/v1/Pod".to_owned(), vec![coredns_pod, api_pod]);
+        snap.resources_by_kind.insert(
+            "/v1/Pod".to_owned(),
+            std::sync::Arc::new(vec![coredns_pod, api_pod]),
+        );
         snap.resources_by_kind.insert(
             "/v1/Service".to_owned(),
-            vec![coredns_svc, api_svc, broken_svc],
+            std::sync::Arc::new(vec![coredns_svc, api_svc, broken_svc]),
         );
         snap.resources_by_kind.insert(
             "discovery.k8s.io/v1/EndpointSlice".to_owned(),
-            vec![api_eps],
+            std::sync::Arc::new(vec![api_eps]),
         );
         snap.resources_by_kind.insert(
             "networking.k8s.io/v1/NetworkPolicy".to_owned(),
-            vec![deny_np],
+            std::sync::Arc::new(vec![deny_np]),
         );
 
         let report = analyze_dns_and_connectivity(&snap, Some("payments"), 1_735_000_000_000);

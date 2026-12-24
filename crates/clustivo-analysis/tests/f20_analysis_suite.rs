@@ -60,14 +60,14 @@ fn make_record(
         created_at_epoch_ms: NOW_MS - 3_600_000,
         status_phase: "Running".to_owned(),
         health: HealthLevel::Healthy,
-        summary_json,
+        summary_json: summary_json.map(std::sync::Arc::new),
         ..ResourceRecord::default()
     }
 }
 
 fn push_record(snap: &mut ClusterSnapshot, rec: ResourceRecord) {
     let key = rec.key.kind.canonical_key();
-    snap.resources_by_kind.entry(key).or_default().push(rec);
+    snap.kind_records_mut(key).push(rec);
 }
 
 fn empty_snapshot(cluster: &str) -> ClusterSnapshot {

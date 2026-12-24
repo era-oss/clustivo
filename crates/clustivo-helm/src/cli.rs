@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
-use crate::diff::{diff_text, format_unified_diff};
+use crate::diff::diff_text_and_unified;
 
 /// Maximum cumulative bytes read when rendering a plain YAML directory locally (`16 MiB`).
 const MAX_LOCAL_YAML_DIR_BYTES: u64 = 16 * 1024 * 1024;
@@ -483,8 +483,7 @@ impl HelmCli {
         let result = self
             .template_dry_run_result(scope, release, chart, opts)
             .await?;
-        let (diff_lines, added, removed) = diff_text(baseline_manifest_yaml, &result.rendered_yaml);
-        let unified_diff = format_unified_diff(
+        let (diff_lines, added, removed, unified_diff) = diff_text_and_unified(
             "current",
             "rendered",
             baseline_manifest_yaml,
@@ -657,9 +656,13 @@ impl HelmCli {
         if let Some(ver) = version {
             validate_helm_arg("version", ver)?;
         }
-        let readme_markdown = self.show_readme(chart, version).await.unwrap_or_default();
-        let default_values_yaml = self.show_values(chart, version).await?;
-        let values_schema_json = self.show_schema(chart, version).await.unwrap_or(None);
+        let (readme_markdown, default_values_yaml, values_schema_json) =
+            join_chart_readme_short_circuit(
+                self.show_readme(chart, version),
+                self.show_values(chart, version),
+                self.show_schema(chart, version),
+            )
+            .await?;
         Ok(HelmChartReadme {
             chart_ref: chart.to_owned(),
             version: version.map(str::to_owned),
@@ -933,6 +936,55 @@ impl HelmCli {
 
         Ok(HelmCommandOutput { stdout, stderr })
     }
+}
+
+/// Polls README, values, and schema futures concurrently without `tokio/macros`, short-circuiting
+/// immediately if the required `values_fut` returns an error.
+async fn join_chart_readme_short_circuit<F1, F2, F3>(
+    readme_fut: F1,
+    values_fut: F2,
+    schema_fut: F3,
+) -> Result<(String, String, Option<serde_json::Value>), HelmCliError>
+where
+    F1: Future<Output = Result<String, HelmCliError>>,
+    F2: Future<Output = Result<String, HelmCliError>>,
+    F3: Future<Output = Result<Option<serde_json::Value>, HelmCliError>>,
+{
+    let mut f1 = pin!(readme_fut);
+    let mut f2 = pin!(values_fut);
+    let mut f3 = pin!(schema_fut);
+    let mut o1 = None;
+    let mut o2 = None;
+    let mut o3 = None;
+    poll_fn(|cx| {
+        if o2.is_none()
+            && let Poll::Ready(v) = f2.as_mut().poll(cx)
+        {
+            match v {
+                Ok(values) => o2 = Some(values),
+                Err(err) => return Poll::Ready(Err(err)),
+            }
+        }
+        if o1.is_none()
+            && let Poll::Ready(v) = f1.as_mut().poll(cx)
+        {
+            o1 = Some(v.unwrap_or_default());
+        }
+        if o3.is_none()
+            && let Poll::Ready(v) = f3.as_mut().poll(cx)
+        {
+            o3 = Some(v.unwrap_or(None));
+        }
+        if o1.is_some()
+            && o2.is_some()
+            && o3.is_some()
+            && let (Some(v1), Some(v2), Some(v3)) = (o1.take(), o2.take(), o3.take())
+        {
+            return Poll::Ready(Ok((v1, v2, v3)));
+        }
+        Poll::Pending
+    })
+    .await
 }
 
 /// RAII guard that aborts a spawned pipe-reader task on timeout or future cancellation (`CONC-16`).

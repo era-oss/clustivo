@@ -344,15 +344,20 @@ impl ClusterSession {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("application/json")
             .to_owned();
-        let raw_bytes = resp.into_body().collect_bytes().await.map_err(|e| {
-            AppError::new(ErrorKind::Network, format!("K8s proxy read failed: {e}"))
-        })?;
         let cap = max_response_bytes.max(1024);
-        let body = if raw_bytes.len() > cap {
-            raw_bytes[..cap].to_vec()
-        } else {
-            raw_bytes.to_vec()
-        };
+        if let Some(content_len) = resp
+            .headers()
+            .get(http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<usize>().ok())
+            && content_len > cap
+        {
+            return Err(AppError::new(
+                ErrorKind::Network,
+                format!("K8s proxy response exceeds maximum size ({content_len} > {cap} bytes)"),
+            ));
+        }
+        let body = collect_body_bounded(resp.into_body(), cap, "K8s proxy read failed").await?;
         Ok((status, content_type, body))
     }
 }
@@ -1843,11 +1848,24 @@ impl ClusterPool {
             .map_err(|err| {
                 AppError::validation(format!("invalid Kubernetes proxy request URI: {err}"))
             })?;
-        session
+        let reader = session
             .client
-            .request_text(req)
+            .request_stream(req)
             .await
-            .map_err(|err| map_kube_error(&format!("proxy GET {validated}"), &err))
+            .map_err(|err| map_kube_error(&format!("proxy GET {validated}"), &err))?;
+        const MAX_PROXY_HTTP_GET_BYTES: usize = 16 * 1024 * 1024;
+        let bytes = read_stream_bounded(
+            reader,
+            MAX_PROXY_HTTP_GET_BYTES,
+            &format!("proxy GET {validated} read failed"),
+        )
+        .await?;
+        String::from_utf8(bytes).map_err(|err| {
+            AppError::new(
+                ErrorKind::Network,
+                format!("proxy GET {validated}: invalid UTF-8 response: {err}"),
+            )
+        })
     }
 
     /// Streams single- or multi-pod logs matching `spec` onto `tx`.
@@ -2010,6 +2028,66 @@ impl ClusterPool {
             .query_hubble_istio_edges(&session.client, &svc, namespace)
             .await
     }
+}
+
+async fn collect_body_bounded(
+    body: kube::client::Body,
+    max_bytes: usize,
+    err_context: &str,
+) -> Result<Vec<u8>, AppError> {
+    use futures_util::StreamExt;
+    use http_body_util::BodyExt;
+    let mut stream = body.into_data_stream();
+    let mut out = Vec::new();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res
+            .map_err(|e| AppError::new(ErrorKind::Network, format!("{err_context}: {e}")))?;
+        if chunk.is_empty() {
+            continue;
+        }
+        let next_len = out.len().saturating_add(chunk.len());
+        if next_len > max_bytes {
+            return Err(AppError::new(
+                ErrorKind::Network,
+                format!("{err_context}: response exceeds maximum size ({max_bytes} bytes)"),
+            ));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+async fn read_stream_bounded<R>(
+    mut reader: R,
+    max_bytes: usize,
+    err_context: &str,
+) -> Result<Vec<u8>, AppError>
+where
+    R: futures_util::AsyncRead + Unpin,
+{
+    use futures_util::AsyncReadExt;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let remaining = max_bytes.saturating_sub(out.len());
+        // Read up to `remaining + 1` bytes so exact `max_bytes` succeeds while overflow errors.
+        let to_read = buf.len().min(remaining.saturating_add(1));
+        let n = reader
+            .read(&mut buf[..to_read])
+            .await
+            .map_err(|e| AppError::new(ErrorKind::Network, format!("{err_context}: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        if out.len().saturating_add(n) > max_bytes {
+            return Err(AppError::new(
+                ErrorKind::Network,
+                format!("{err_context}: response exceeds maximum size ({max_bytes} bytes)"),
+            ));
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    Ok(out)
 }
 
 fn validate_service_proxy_path(proxy_path: &str) -> Result<&str, AppError> {
@@ -2199,5 +2277,36 @@ mod tests {
             .expect("unwatch on unconnected cluster must be a no-op, not a network error");
         pool.unwatch_resource_kind(&cid, &ResourceKindRef::deployment(), Some("default"))
             .expect("namespaced unwatch on unconnected cluster must also succeed cleanly");
+    }
+
+    #[tokio::test]
+    async fn collect_body_bounded_and_read_stream_bounded_error_on_overflow() {
+        let exact = kube::client::Body::from(vec![b'a'; 16]);
+        let ok_bytes = collect_body_bounded(exact, 16, "test body")
+            .await
+            .expect("exact cap must succeed");
+        assert_eq!(ok_bytes.len(), 16);
+
+        let too_big = kube::client::Body::from(vec![b'b'; 17]);
+        let err = collect_body_bounded(too_big, 16, "test body")
+            .await
+            .expect_err("body exceeding cap must return error instead of truncating");
+        assert_eq!(err.kind, ErrorKind::Network);
+        assert!(err.message.contains("exceeds maximum size"));
+
+        let reader_ok = futures_util::io::Cursor::new(vec![b'c'; 16]);
+        assert_eq!(
+            read_stream_bounded(reader_ok, 16, "test stream")
+                .await
+                .unwrap()
+                .len(),
+            16
+        );
+        let reader_big = futures_util::io::Cursor::new(vec![b'd'; 17]);
+        let err_s = read_stream_bounded(reader_big, 16, "test stream")
+            .await
+            .expect_err("stream exceeding cap must return error");
+        assert_eq!(err_s.kind, ErrorKind::Network);
+        assert!(err_s.message.contains("exceeds maximum size"));
     }
 }

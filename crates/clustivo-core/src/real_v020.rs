@@ -146,7 +146,7 @@ fn push_raw_json_into_snapshot(
         short_names: Vec::new(),
     };
     let canon = kind_ref.canonical_key();
-    let bucket = snap.resources_by_kind.entry(canon).or_default();
+    let bucket = snap.kind_records_mut(canon);
     let existing_uids: BTreeSet<String> = bucket.iter().map(|r| r.key.uid.0.clone()).collect();
     for val in items {
         let meta = val.get("metadata");
@@ -181,7 +181,7 @@ fn push_raw_json_into_snapshot(
             },
             status_phase: String::new(),
             health: HealthLevel::Unknown,
-            summary_json: Some(val),
+            summary_json: Some(std::sync::Arc::new(val)),
             ..ResourceRecord::default()
         });
     }
@@ -323,7 +323,7 @@ impl RealCoreBackend {
                 Box::pin(async move { self.handle_list_custom_themes(&events).await })
             }
             CoreCommand::SaveCustomTheme(theme) => {
-                Box::pin(async move { self.handle_save_custom_theme(theme, &events).await })
+                Box::pin(async move { self.handle_save_custom_theme(*theme, &events).await })
             }
             CoreCommand::InspectAiWorkloads {
                 cluster_id,
@@ -452,7 +452,11 @@ impl RealCoreBackend {
             }
         }
 
-        drop(events.send(CoreEvent::ImageInventoryReady(report)).await);
+        drop(
+            events
+                .send(CoreEvent::ImageInventoryReady(Box::new(report)))
+                .await,
+        );
         Ok(())
     }
 
@@ -612,7 +616,7 @@ impl RealCoreBackend {
                 item = chunk_rx.recv() => item,
             } {
                 if events_fwd
-                    .send(CoreEvent::ContainerTailChunkReceived(chunk))
+                    .send(CoreEvent::ContainerTailChunkReceived(Box::new(chunk)))
                     .await
                     .is_err()
                 {
@@ -677,7 +681,7 @@ impl RealCoreBackend {
         drop(
             events
                 .send(CoreEvent::ContainerTarExported {
-                    key,
+                    key: Box::new(key),
                     output_path,
                     bytes_written,
                 })
@@ -735,14 +739,14 @@ impl RealCoreBackend {
         let snap = self.snapshot_or_empty(&cluster_id);
         let mut combined = String::new();
         for records in snap.resources_by_kind.values() {
-            for rec in records {
+            for rec in records.iter() {
                 if let Some(ns_filter) = namespace.as_deref()
                     && rec.key.namespace.as_deref() != Some(ns_filter)
                 {
                     continue;
                 }
                 if let Some(json_val) = &rec.summary_json {
-                    let mut obj = json_val.clone();
+                    let mut obj = (**json_val).clone();
                     if let Some(map) = obj.as_object_mut() {
                         map.entry("apiVersion".to_owned())
                             .or_insert_with(|| Value::String(rec.key.kind.api_version()));
@@ -900,7 +904,7 @@ impl RealCoreBackend {
                 ))
             })?;
 
-        let mut raw_json = rec.summary_json.clone().unwrap_or(Value::Null);
+        let mut raw_json = rec.summary_json.as_deref().cloned().unwrap_or(Value::Null);
         if raw_json.is_null()
             && let Ok(session) = self.pool.session(&target.cluster_id)
             && let Ok(yaml) = clustivo_k8s::fetch_resource_yaml(
@@ -938,7 +942,11 @@ impl RealCoreBackend {
                 target.display_qualified()
             ))
         })?;
-        drop(events.send(CoreEvent::AutoFixPatchReady(proposal)).await);
+        drop(
+            events
+                .send(CoreEvent::AutoFixPatchReady(Box::new(proposal)))
+                .await,
+        );
         Ok(())
     }
 

@@ -86,17 +86,31 @@ pub fn project_dynamic_object(
         mem_request_bytes: None,
         mem_limit_bytes: None,
         extra_columns: BTreeMap::new(),
-        summary_json: Some(build_thin_summary_json(kind, obj)),
+        summary_json: Some(std::sync::Arc::new(build_thin_summary_json(kind, obj))),
     };
 
     populate_kind_specific_fields(kind, obj, &mut record);
 
-    // Evaluate CRD additionalPrinterColumns against the full object JSON.
+    // Evaluate CRD additionalPrinterColumns, avoiding full DynamicObject serialization when
+    // paths only touch `obj.data`.
     if !printer_columns.is_empty() && !is_secret {
-        let full_value = serde_json::to_value(obj).unwrap_or(Value::Null);
+        let needs_metadata = printer_columns.iter().any(|c| {
+            let p = c
+                .json_path
+                .trim()
+                .trim_start_matches('$')
+                .trim_start_matches('.');
+            p == "apiVersion" || p == "kind" || p.contains("metadata")
+        });
+        let full_value = if needs_metadata {
+            Some(serde_json::to_value(obj).unwrap_or(Value::Null))
+        } else {
+            None
+        };
+        let target_value = full_value.as_ref().unwrap_or(&obj.data);
         let now_ms = current_epoch_ms();
         for col in printer_columns {
-            if let Some(rendered) = eval_simple_jsonpath(&full_value, &col.json_path) {
+            if let Some(rendered) = eval_simple_jsonpath(target_value, &col.json_path) {
                 let formatted = if col.column_type.eq_ignore_ascii_case("date") {
                     parse_rfc3339_to_epoch_ms(&rendered)
                         .map(|ts| format_relative_age(ts, now_ms))
@@ -237,6 +251,18 @@ fn eval_simple_jsonpath_depth(root: &Value, json_path: &str, depth: usize) -> Op
     }
     if path.is_empty() {
         return value_to_column_string(root);
+    }
+
+    // Zero-allocation fast path for simple dotted paths (e.g. `.status.phase`, `.spec.replicas`).
+    if depth == 0 && !path.contains(['[', ']', '\\', '\'', '"']) {
+        let mut cursor = root;
+        for seg in path.split('.') {
+            if seg.is_empty() {
+                continue;
+            }
+            cursor = cursor.get(seg)?;
+        }
+        return value_to_column_string(cursor);
     }
 
     let mut current: Vec<&Value> = vec![root];
@@ -643,57 +669,89 @@ fn extract_public_cert_payload(key: &str, raw_val: &str, is_base64: bool) -> Opt
 }
 
 fn build_thin_summary_json(kind: &ResourceKindRef, obj: &DynamicObject) -> Value {
-    let mut data = obj.data.clone();
-    if let Some(root) = data.as_object_mut() {
-        root.remove("managedFields");
-        if let Some(meta) = root.get_mut("metadata").and_then(Value::as_object_mut) {
-            meta.remove("managedFields");
+    let is_secret = kind.group.is_empty() && kind.kind == "Secret";
+    let mut data = if let Some(root) = obj.data.as_object() {
+        let mut out = serde_json::Map::with_capacity(root.len());
+        for (k, v) in root {
+            if k == "managedFields" {
+                continue;
+            }
+            if is_secret && (k == "data" || k == "stringData") {
+                continue;
+            }
+            if k == "metadata"
+                && let Some(meta) = v.as_object()
+            {
+                let mut clean_meta = serde_json::Map::with_capacity(meta.len());
+                for (mk, mv) in meta {
+                    if mk == "managedFields" {
+                        continue;
+                    }
+                    if is_secret
+                        && mk == "annotations"
+                        && let Some(anns) = mv.as_object()
+                    {
+                        let mut clean_anns = serde_json::Map::with_capacity(anns.len());
+                        for (ak, av) in anns {
+                            if is_sensitive_secret_annotation_key(ak) {
+                                clean_anns.insert(
+                                    ak.clone(),
+                                    Value::String(REDACTED_ANNOTATION_VALUE.to_owned()),
+                                );
+                            } else {
+                                clean_anns.insert(ak.clone(), av.clone());
+                            }
+                        }
+                        clean_meta.insert(mk.clone(), Value::Object(clean_anns));
+                    } else {
+                        clean_meta.insert(mk.clone(), mv.clone());
+                    }
+                }
+                out.insert(k.clone(), Value::Object(clean_meta));
+            } else {
+                out.insert(k.clone(), v.clone());
+            }
         }
-    }
-    if kind.group.is_empty() && kind.kind == "Secret" {
+        Value::Object(out)
+    } else {
+        obj.data.clone()
+    };
+
+    if is_secret {
         // Never keep decoded/raw Secret payload values, private keys, or sensitive annotations
         // inside cache. Preserve key names (`dataKeys`) and strictly public X.509 certificates
         // (`publicCerts`) so TLS expiry inspection works on live clusters without caching `tls.key`.
-        if let Some(map) = data.as_object_mut() {
+        if let (Some(src), Some(dst)) = (obj.data.as_object(), data.as_object_mut()) {
             let mut key_names = BTreeSet::new();
             let mut public_certs = serde_json::Map::new();
 
-            if let Some(Value::Object(secret_data)) = map.remove("data") {
+            if let Some(Value::Object(secret_data)) = src.get("data") {
                 for (k, v) in secret_data {
                     if let Some(s) = v.as_str()
-                        && let Some(cert_payload) = extract_public_cert_payload(&k, s, true)
+                        && let Some(cert_payload) = extract_public_cert_payload(k, s, true)
                     {
                         public_certs.insert(k.clone(), Value::String(cert_payload));
                     }
-                    key_names.insert(k);
+                    key_names.insert(k.clone());
                 }
             }
-            if let Some(Value::Object(string_data)) = map.remove("stringData") {
+            if let Some(Value::Object(string_data)) = src.get("stringData") {
                 for (k, v) in string_data {
-                    if !public_certs.contains_key(&k)
+                    if !public_certs.contains_key(k)
                         && let Some(s) = v.as_str()
-                        && let Some(cert_payload) = extract_public_cert_payload(&k, s, false)
+                        && let Some(cert_payload) = extract_public_cert_payload(k, s, false)
                     {
                         public_certs.insert(k.clone(), Value::String(cert_payload));
                     }
-                    key_names.insert(k);
+                    key_names.insert(k.clone());
                 }
             }
             if !key_names.is_empty() {
                 let keys: Vec<Value> = key_names.into_iter().map(Value::String).collect();
-                map.insert("dataKeys".to_owned(), Value::Array(keys));
+                dst.insert("dataKeys".to_owned(), Value::Array(keys));
             }
             if !public_certs.is_empty() {
-                map.insert("publicCerts".to_owned(), Value::Object(public_certs));
-            }
-            if let Some(Value::Object(meta)) = map.get_mut("metadata")
-                && let Some(Value::Object(anns)) = meta.get_mut("annotations")
-            {
-                for (k, v) in anns.iter_mut() {
-                    if is_sensitive_secret_annotation_key(k) {
-                        *v = Value::String(REDACTED_ANNOTATION_VALUE.to_owned());
-                    }
-                }
+                dst.insert("publicCerts".to_owned(), Value::Object(public_certs));
             }
         }
     }

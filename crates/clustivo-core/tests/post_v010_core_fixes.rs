@@ -450,7 +450,7 @@ async fn bug_19_and_bug_20_ai_prod_confirm_peek_and_agent_routing() {
             ..ClusterUserSettings::default()
         },
     );
-    let (res, _) = run_cmd(&backend, CoreCommand::SaveConfig(cfg)).await;
+    let (res, _) = run_cmd(&backend, CoreCommand::SaveConfig(Box::new(cfg))).await;
     assert!(res.is_ok());
 
     let (_, watch_evs) = run_cmd(
@@ -485,9 +485,10 @@ async fn bug_19_and_bug_20_ai_prod_confirm_peek_and_agent_routing() {
     let proposal_id = send_evs
         .iter()
         .find_map(|e| match e {
-            CoreEvent::AiEvent(clustivo_types::AiEvent::ApprovalRequired(p)) => {
-                Some(p.proposal_id.clone())
-            }
+            CoreEvent::AiEvent(ev) => match ev.as_ref() {
+                clustivo_types::AiEvent::ApprovalRequired(p) => Some(p.proposal_id.clone()),
+                _ => None,
+            },
             _ => None,
         })
         .expect("expected ApprovalRequired for delete prompt");
@@ -518,8 +519,7 @@ async fn bug_19_and_bug_20_ai_prod_confirm_peek_and_agent_routing() {
     );
     assert!(evs.iter().any(|e| matches!(
         e,
-        CoreEvent::AiEvent(clustivo_types::AiEvent::ActionApproved { proposal_id: id, .. })
-            if id == &proposal_id
+        CoreEvent::AiEvent(ai) if matches!(ai.as_ref(), clustivo_types::AiEvent::ActionApproved { proposal_id: id, .. } if id == &proposal_id)
     )));
 }
 
@@ -538,7 +538,7 @@ async fn bug_21_p5_05_p5_24_ephemeral_auth_tokens_and_mcp_get() {
     let mut cfg = backend.config();
     cfg.mcp_config.port = 0;
     cfg.mcp_config.auth_token = None;
-    let (res, _) = run_cmd(backend.as_ref(), CoreCommand::SaveConfig(cfg)).await;
+    let (res, _) = run_cmd(backend.as_ref(), CoreCommand::SaveConfig(Box::new(cfg))).await;
     assert!(res.is_ok());
 
     // Start MCP, Web Server, and Falco Webhook with auto-generated ephemeral tokens.
@@ -546,11 +546,11 @@ async fn bug_21_p5_05_p5_24_ephemeral_auth_tokens_and_mcp_get() {
     assert!(res.is_ok(), "StartMcpServer failed: {res:?}");
     let (res, _) = run_cmd(
         backend.as_ref(),
-        CoreCommand::StartWebServer(WebServerConfig {
+        CoreCommand::StartWebServer(Box::new(WebServerConfig {
             bind_address: "127.0.0.1:0".to_owned(),
             auth_token: None,
             ..WebServerConfig::default()
-        }),
+        })),
     )
     .await;
     assert!(res.is_ok(), "StartWebServer failed: {res:?}");
@@ -867,7 +867,7 @@ async fn bug_p5_01_p5_28_config_loaded_and_keychain_preservation() {
     let (res, evs) = run_cmd(
         &backend,
         CoreCommand::ConfigureTeamSync {
-            config: base_sync.clone(),
+            config: Box::new(base_sync.clone()),
             passphrase: Some(RedactedSecret::new("team-passphrase-super-secret")),
             backend_secret: None,
         },
@@ -893,7 +893,7 @@ async fn bug_p5_01_p5_28_config_loaded_and_keychain_preservation() {
     let (res, evs) = run_cmd(
         &backend,
         CoreCommand::ConfigureTeamSync {
-            config: toggled,
+            config: Box::new(toggled),
             passphrase: None,
             backend_secret: None,
         },
@@ -1216,7 +1216,7 @@ async fn bug_08_part4_update_check_unavailable_not_persisted_to_sqlite() {
         no_proxy: Vec::new(),
         keychain_secret_ref: None,
     });
-    let (res, _) = run_cmd(&backend, CoreCommand::SaveConfig(cfg)).await;
+    let (res, _) = run_cmd(&backend, CoreCommand::SaveConfig(Box::new(cfg))).await;
     assert!(res.is_ok());
 
     drop(run_cmd(&backend, CoreCommand::CheckForUpdates { force: true }).await);

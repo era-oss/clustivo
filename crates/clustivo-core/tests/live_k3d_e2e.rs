@@ -172,7 +172,7 @@ async fn watch_initial_batch(
 
 fn render_vt_text(snapshot: &VtGridSnapshot) -> String {
     let mut out = String::new();
-    for row in &snapshot.rows {
+    for row in snapshot.rows() {
         let line: String = row.iter().map(|c| c.ch).collect();
         let trimmed = line.trim_end();
         if !trimmed.is_empty() {
@@ -331,7 +331,7 @@ async fn run_live_k3d_full_stack_e2e() {
             ..ClusterUserSettings::default()
         },
     );
-    exec_collect(&backend, CoreCommand::SaveConfig(cfg.clone()))
+    exec_collect(&backend, CoreCommand::SaveConfig(Box::new(cfg.clone())))
         .await
         .expect("SaveConfig writable dev");
 
@@ -764,8 +764,8 @@ async fn run_live_k3d_full_stack_e2e() {
     let diff_events = exec_collect(
         &backend,
         CoreCommand::DiffResources {
-            left: left_cm.clone(),
-            right: right_cm.clone(),
+            left: Box::new(left_cm.clone()),
+            right: Box::new(right_cm.clone()),
             strip_volatile: true,
         },
     )
@@ -825,7 +825,7 @@ async fn run_live_k3d_full_stack_e2e() {
     // 4. SafetyGuard Live Read-Only Lock Verification
     // -------------------------------------------------------------------------
     cfg.cluster_overrides.get_mut(&cid).unwrap().read_only = true;
-    exec_collect(&backend, CoreCommand::SaveConfig(cfg.clone()))
+    exec_collect(&backend, CoreCommand::SaveConfig(Box::new(cfg.clone())))
         .await
         .expect("SaveConfig read_only=true");
 
@@ -887,7 +887,7 @@ async fn run_live_k3d_full_stack_e2e() {
 
     // Unlock read-only
     cfg.cluster_overrides.get_mut(&cid).unwrap().read_only = false;
-    exec_collect(&backend, CoreCommand::SaveConfig(cfg.clone()))
+    exec_collect(&backend, CoreCommand::SaveConfig(Box::new(cfg.clone())))
         .await
         .expect("SaveConfig read_only=false");
     eprintln!("[4] Verified SafetyGuard per-cluster read-only lock blocks all 4 live mutations");
@@ -984,7 +984,7 @@ async fn run_live_k3d_full_stack_e2e() {
     let http_log_id = LogStreamId::new("k3d-http-logs");
     let http_log_events = exec_collect(
         &backend,
-        CoreCommand::StartLogStream(LogStreamSpec {
+        CoreCommand::StartLogStream(Box::new(LogStreamSpec {
             stream_id: http_log_id.clone(),
             cluster_id: cid.clone(),
             namespace: TEST_NS.to_owned(),
@@ -1002,7 +1002,7 @@ async fn run_live_k3d_full_stack_e2e() {
             watch_rollout: true,
             additional_namespaces: Vec::new(),
             additional_cluster_ids: Vec::new(),
-        }),
+        })),
     )
     .await
     .expect("StartLogStream e2e-http");
@@ -1013,7 +1013,7 @@ async fn run_live_k3d_full_stack_e2e() {
                 chunk
                     .lines
                     .iter()
-                    .map(|l| l.raw_text.as_str())
+                    .map(|l| l.raw_or_plain())
                     .collect::<Vec<_>>()
                     .join("\n"),
             ),
@@ -1030,7 +1030,7 @@ async fn run_live_k3d_full_stack_e2e() {
     let crash_log_id = LogStreamId::new("k3d-crash-logs");
     let crash_log_events = exec_collect(
         &backend,
-        CoreCommand::StartLogStream(LogStreamSpec {
+        CoreCommand::StartLogStream(Box::new(LogStreamSpec {
             stream_id: crash_log_id,
             cluster_id: cid.clone(),
             namespace: TEST_NS.to_owned(),
@@ -1048,7 +1048,7 @@ async fn run_live_k3d_full_stack_e2e() {
             watch_rollout: true,
             additional_namespaces: Vec::new(),
             additional_cluster_ids: Vec::new(),
-        }),
+        })),
     )
     .await
     .expect("StartLogStream e2e-crashloop");
@@ -1059,7 +1059,7 @@ async fn run_live_k3d_full_stack_e2e() {
                 chunk
                     .lines
                     .iter()
-                    .map(|l| l.raw_text.as_str())
+                    .map(|l| l.raw_or_plain())
                     .collect::<Vec<_>>()
                     .join("\n"),
             ),
@@ -1075,7 +1075,7 @@ async fn run_live_k3d_full_stack_e2e() {
     // Also exercise previous=true log stream path cleanly
     let prev_log_res = exec_collect(
         &backend,
-        CoreCommand::StartLogStream(LogStreamSpec {
+        CoreCommand::StartLogStream(Box::new(LogStreamSpec {
             stream_id: LogStreamId::new("k3d-crash-prev-logs"),
             cluster_id: cid.clone(),
             namespace: TEST_NS.to_owned(),
@@ -1093,7 +1093,7 @@ async fn run_live_k3d_full_stack_e2e() {
             watch_rollout: true,
             additional_namespaces: Vec::new(),
             additional_cluster_ids: Vec::new(),
-        }),
+        })),
     )
     .await;
     assert!(
@@ -2012,7 +2012,7 @@ async fn run_live_k3d_f18_f19_f20_f23_e2e() {
             ..ClusterUserSettings::default()
         },
     );
-    exec_collect(&backend, CoreCommand::SaveConfig(cfg.clone()))
+    exec_collect(&backend, CoreCommand::SaveConfig(Box::new(cfg.clone())))
         .await
         .expect("SaveConfig writable dev");
 
@@ -2828,7 +2828,7 @@ async fn verify_f20_search_and_break_glass(
 
     cfg.global_read_only = false;
     cfg.cluster_overrides.get_mut(cid).unwrap().read_only = true;
-    exec_collect(backend, CoreCommand::SaveConfig(cfg.clone()))
+    exec_collect(backend, CoreCommand::SaveConfig(Box::new(cfg.clone())))
         .await
         .expect("SaveConfig per-cluster read_only=true");
 
@@ -2920,7 +2920,7 @@ async fn verify_f20_search_and_break_glass(
     );
 
     cfg.global_read_only = true;
-    exec_collect(backend, CoreCommand::SaveConfig(cfg.clone()))
+    exec_collect(backend, CoreCommand::SaveConfig(Box::new(cfg.clone())))
         .await
         .expect("SaveConfig global_read_only=true");
     let global_ro_err = exec_collect(
@@ -2938,7 +2938,7 @@ async fn verify_f20_search_and_break_glass(
 
     cfg.global_read_only = false;
     cfg.cluster_overrides.get_mut(cid).unwrap().read_only = false;
-    exec_collect(backend, CoreCommand::SaveConfig(cfg.clone()))
+    exec_collect(backend, CoreCommand::SaveConfig(Box::new(cfg.clone())))
         .await
         .expect("restore writable dev config");
     drop(
@@ -3222,7 +3222,7 @@ async fn live_k3d_v013_and_v020_smoke() {
         RealCoreBackend::new_with_paths(paths, Arc::new(MockKeychainBackend::new()))
             .expect("RealCoreBackend init"),
     );
-    let _ = exec_collect(&backend, CoreCommand::SaveConfig(cfg))
+    let _ = exec_collect(&backend, CoreCommand::SaveConfig(Box::new(cfg)))
         .await
         .expect("SaveConfig");
 
@@ -3484,7 +3484,7 @@ async fn live_k3d_v013_and_v020_smoke() {
         // Multi-namespace live log streaming (F-07.1; requires real kubelet)
         let log_evs = exec_collect(
             &backend,
-            CoreCommand::StartLogStream(LogStreamSpec {
+            CoreCommand::StartLogStream(Box::new(LogStreamSpec {
                 stream_id: LogStreamId::new("k3d-multi-ns"),
                 cluster_id: cid,
                 namespace: "clustivo-e2e-a".to_owned(),
@@ -3499,7 +3499,7 @@ async fn live_k3d_v013_and_v020_smoke() {
                 watch_rollout: false,
                 additional_namespaces: vec!["clustivo-e2e-b".to_owned()],
                 additional_cluster_ids: Vec::new(),
-            }),
+            })),
         )
         .await
         .expect("multi-ns StartLogStream");

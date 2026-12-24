@@ -3,6 +3,9 @@
 //! - Include search + mode + collapsible Exclude + live Severity count pills + Wrap/Copy/Export/Clear on Row 2
 //! - Color-coded pod/container badges, ANSI SGR spans, rollout-watching toggle, click-to-inspect JSON Side Drawer
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use clustivo_i18n::{tr, tr_fmt};
 use clustivo_types::{LogLine, LogSeverity};
 use regex::{Regex, RegexBuilder};
@@ -14,6 +17,111 @@ use crate::state::{
     GuiAction, LogSearchMode, LogsPresentationMode, format_utc_hms, parse_log_timestamp_epoch_ms,
 };
 use crate::views::{ViewRenderCtx, chip_pill, empty_state, h_divider, status_pill};
+
+/// Maximum number of log rows materialized into Rune widgets per render frame.
+const MAX_RENDERED_LOG_ROWS: usize = 300;
+const MAX_LOG_FILTER_CACHE_ENTRIES: usize = 16;
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct LogFilterCacheKey {
+    raw: String,
+    mode: u8,
+    case_insensitive: bool,
+}
+
+#[derive(Hash, PartialEq, Eq)]
+struct LogLinesCacheKey {
+    stream_id: Option<String>,
+    buffer_generation: u64,
+    lines_len: usize,
+    first_seq: u64,
+    last_seq: u64,
+    search_query: String,
+    search_mode: u8,
+    exclude_query: String,
+    severity_filter: Option<u8>,
+    container_filter: Option<String>,
+    cursor_ms: Option<i64>,
+    time_cursor_filter_active: bool,
+    timestamps: bool,
+}
+
+struct CachedLogMatch {
+    key: LogLinesCacheKey,
+    err_count: usize,
+    warn_count: usize,
+    cursor_matched: usize,
+    matched: Vec<(usize, Option<i64>, bool)>,
+}
+
+thread_local! {
+    static COMPILED_FILTER_CACHE: RefCell<HashMap<LogFilterCacheKey, Result<CompiledLogFilter, String>>> =
+        RefCell::new(HashMap::new());
+    static LOG_MATCH_CACHE: RefCell<Option<CachedLogMatch>> = const { RefCell::new(None) };
+}
+
+fn mode_tag(mode: LogSearchMode) -> u8 {
+    match mode {
+        LogSearchMode::Substring => 0,
+        LogSearchMode::Regex => 1,
+        LogSearchMode::Fuzzy => 2,
+    }
+}
+
+fn severity_tag(sev: LogSeverity) -> u8 {
+    match sev {
+        LogSeverity::Trace => 0,
+        LogSeverity::Debug => 1,
+        LogSeverity::Info => 2,
+        LogSeverity::Warn => 3,
+        LogSeverity::Error => 4,
+        LogSeverity::Fatal => 5,
+    }
+}
+
+fn get_compiled_filter(
+    raw: &str,
+    mode: LogSearchMode,
+    case_insensitive: bool,
+) -> Result<CompiledLogFilter, String> {
+    let key = LogFilterCacheKey {
+        raw: raw.trim().to_owned(),
+        mode: mode_tag(mode),
+        case_insensitive,
+    };
+    COMPILED_FILTER_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if let Some(existing) = map.get(&key) {
+            return existing.clone();
+        }
+        if map.len() >= MAX_LOG_FILTER_CACHE_ENTRIES {
+            map.clear();
+        }
+        let compiled = CompiledLogFilter::compile(&key.raw, mode, case_insensitive);
+        map.insert(key, compiled.clone());
+        compiled
+    })
+}
+
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    let h = haystack.as_bytes();
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len())
+        .any(|w| w.iter().zip(n).all(|(&a, &b)| a.to_ascii_lowercase() == b))
+}
+
+fn line_fingerprint(lines: &std::collections::VecDeque<LogLine>) -> (usize, u64, u64) {
+    let len = lines.len();
+    let first_seq = lines.front().map_or(0, |l| l.seq);
+    let last_seq = lines.back().map_or(0, |l| l.seq);
+    (len, first_seq, last_seq)
+}
 
 /// Rendering context for the shared multi-mode Log Viewer (`inspector-and-logs-ux-redesign.md` §3.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,16 +201,31 @@ pub fn render_with_mode<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, mode: LogsRender
         .is_some_and(|k_ref| k_ref.kind.kind != "Pod");
     let active_tail_limit = logs.tail_limit.clamp(50, 5_000);
 
-    // Precompute live severity counts across buffered lines for Row 2 pills
-    let mut err_count = 0usize;
-    let mut warn_count = 0usize;
-    for line in &logs.lines {
-        match line.severity {
-            LogSeverity::Error | LogSeverity::Fatal => err_count += 1,
-            LogSeverity::Warn => warn_count += 1,
-            _ => {}
+    // Severity counts reuse LOG_MATCH_CACHE when stream ID, generation, and buffer fingerprint match.
+    let active_stream_key = logs.active_stream_id.as_ref().map(|id| id.0.clone());
+    let buffer_generation = logs.buffer_generation;
+    let (fp_len, first_seq, last_seq) = line_fingerprint(&logs.lines);
+    let (err_count, warn_count) = LOG_MATCH_CACHE.with(|cache| {
+        if let Some(cached) = cache.borrow().as_ref()
+            && cached.key.stream_id == active_stream_key
+            && cached.key.buffer_generation == buffer_generation
+            && cached.key.lines_len == fp_len
+            && cached.key.first_seq == first_seq
+            && cached.key.last_seq == last_seq
+        {
+            return (cached.err_count, cached.warn_count);
         }
-    }
+        let mut errs = 0usize;
+        let mut warns = 0usize;
+        for line in &logs.lines {
+            match line.severity {
+                LogSeverity::Error | LogSeverity::Fatal => errs += 1,
+                LogSeverity::Warn => warns += 1,
+                _ => {}
+            }
+        }
+        (errs, warns)
+    });
 
     // =========================================================================
     // Row 1: Target Badge + Container Picker + Init Containers + Stream Controls + Mode Switch
@@ -266,11 +389,27 @@ pub fn render_with_mode<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, mode: LogsRender
                 .build(k),
         );
 
-    // Tail window selector (`Tail: 200 / 1k / 5k`) backed by `LogDockState::tail_limit` (`BUG-P2-12`)
-    let tail_opts: &[(usize, &str)] = &[(200, "Tail:200"), (1_000, "1k"), (5_000, "5k")];
+    // Tail window selector (`Tail: 200 / 1k / 5k`) inside a compact segmented tray
+    let mut tail_tray = row()
+        .shrink()
+        .min_w(0.0)
+        .gap(2.0)
+        .padding(2.0)
+        .radius(6.0)
+        .fill(k.c.bg_deep)
+        .border(1.0, k.c.border_muted)
+        .center_y();
+    let tail_opts: &[(usize, &str)] = &[(200, "200"), (1_000, "1k"), (5_000, "5k")];
+    tail_tray = tail_tray.child(
+        text("Tail")
+            .px(4.0)
+            .font(theme.ty_overline)
+            .color(k.c.text_faint)
+            .shrink_by(0.0),
+    );
     for &(limit, label) in tail_opts {
         let active = active_tail_limit == limit;
-        row1 = row1.child(
+        tail_tray = tail_tray.child(
             Button::new(label)
                 .variant(if active {
                     ButtonVariant::Submit
@@ -285,6 +424,7 @@ pub fn render_with_mode<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, mode: LogsRender
                 .key(format!("logs-tail-{limit}")),
         );
     }
+    row1 = row1.child(tail_tray);
 
     // Compact `Since` cycle (`Since:All`, `5m`, `15m`, `1h`, `24h`)
     let since_opts: &[(Option<i64>, &str)] = &[
@@ -515,7 +655,7 @@ pub fn render_with_mode<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, mode: LogsRender
         row2 = row2.child(exclude);
     }
 
-    // Severity filter pills with live counts
+    // Segmented severity filter tray with live counts
     let err_label = if err_count > 0 {
         format!("ERROR ({err_count})")
     } else {
@@ -526,6 +666,15 @@ pub fn render_with_mode<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, mode: LogsRender
     } else {
         "WARN".to_owned()
     };
+    let mut sev_tray = row()
+        .shrink()
+        .min_w(0.0)
+        .gap(2.0)
+        .padding(2.0)
+        .radius(6.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_muted)
+        .center_y();
     let sev_buttons: [(Option<LogSeverity>, String); 4] = [
         (None, "All".to_owned()),
         (Some(LogSeverity::Error), err_label),
@@ -534,7 +683,7 @@ pub fn render_with_mode<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, mode: LogsRender
     ];
     for (sev, label) in sev_buttons {
         let active = logs.severity_filter == sev;
-        row2 = row2.child(
+        sev_tray = sev_tray.child(
             Button::new(label)
                 .variant(if active {
                     if sev == Some(LogSeverity::Error) {
@@ -552,10 +701,10 @@ pub fn render_with_mode<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, mode: LogsRender
                 .build(k),
         );
     }
+    row2 = row2.child(sev_tray);
 
-    let include_matcher = CompiledLogFilter::compile(&logs.search_query, logs.search_mode, true);
-    let exclude_matcher =
-        CompiledLogFilter::compile(&logs.exclude_query, LogSearchMode::Regex, true);
+    let include_matcher = get_compiled_filter(&logs.search_query, logs.search_mode, true);
+    let exclude_matcher = get_compiled_filter(&logs.exclude_query, LogSearchMode::Regex, true);
     let mut regex_errors: Vec<String> = Vec::new();
     if let Err(err) = &include_matcher {
         regex_errors.push(format!("Include regex: {err}"));
@@ -737,67 +886,147 @@ pub fn render_with_mode<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, mode: LogsRender
     let mut lines_col = col().w_full().min_w(0.0).padding(8.0).gap(2.0);
     let total_lines = logs.lines.len();
 
-    // Filter across ALL buffered lines (up to 5,000) BEFORE tail windowing (`T4-25`).
-    let mut cursor_matched = 0usize;
-    let mut matched_lines: Vec<(&LogLine, Option<i64>, bool)> = Vec::new();
-    for line in &logs.lines {
-        let line_ts_ms = line
-            .timestamp_rfc3339
-            .as_deref()
-            .and_then(parse_log_timestamp_epoch_ms);
-        let near_cursor = match (cursor_ms, line_ts_ms) {
-            (Some(c), Some(t)) => (t - c).abs() <= 60_000,
-            _ => false,
-        };
-        if near_cursor {
-            cursor_matched += 1;
-        }
-        if logs.time_cursor_filter_active && cursor_ms.is_some() && !near_cursor {
-            continue;
-        }
-        if let Some(sev_filter) = logs.severity_filter {
-            let matches_sev = match sev_filter {
-                LogSeverity::Error => {
-                    matches!(line.severity, LogSeverity::Error | LogSeverity::Fatal)
+    // Cache severity counts + filtered match indices across buffered lines (up to 5,000).
+    let match_cache_key = LogLinesCacheKey {
+        stream_id: active_stream_key.clone(),
+        buffer_generation,
+        lines_len: fp_len,
+        first_seq,
+        last_seq,
+        search_query: logs.search_query.trim().to_owned(),
+        search_mode: mode_tag(logs.search_mode),
+        exclude_query: logs.exclude_query.trim().to_owned(),
+        severity_filter: logs.severity_filter.map(severity_tag),
+        container_filter: gui.log_container_filter.clone(),
+        cursor_ms,
+        time_cursor_filter_active: logs.time_cursor_filter_active,
+        timestamps: logs.timestamps,
+    };
+
+    let (cursor_matched, matched_total, visible_entries) = LOG_MATCH_CACHE.with(|cache| {
+        let mut slot = cache.borrow_mut();
+        let needs_rebuild = slot.as_ref().is_none_or(|c| c.key != match_cache_key);
+        if needs_rebuild {
+            let mut c_matched = 0usize;
+            let mut sev_err = 0usize;
+            let mut sev_warn = 0usize;
+            let mut matched: Vec<(usize, Option<i64>, bool)> = Vec::new();
+            for (idx, line) in logs.lines.iter().enumerate() {
+                match line.severity {
+                    LogSeverity::Error | LogSeverity::Fatal => sev_err += 1,
+                    LogSeverity::Warn => sev_warn += 1,
+                    _ => {}
                 }
-                LogSeverity::Warn => line.severity == LogSeverity::Warn,
-                LogSeverity::Info => matches!(
-                    line.severity,
-                    LogSeverity::Info | LogSeverity::Debug | LogSeverity::Trace
-                ),
-                other => line.severity == other,
-            };
-            if !matches_sev {
-                continue;
+                let line_ts_ms = if cursor_ms.is_some() || logs.timestamps {
+                    line.timestamp_rfc3339
+                        .as_deref()
+                        .and_then(parse_log_timestamp_epoch_ms)
+                } else {
+                    None
+                };
+                let near_cursor = match (cursor_ms, line_ts_ms) {
+                    (Some(c), Some(t)) => (t - c).abs() <= 60_000,
+                    _ => false,
+                };
+                if near_cursor {
+                    c_matched += 1;
+                }
+                if logs.time_cursor_filter_active && cursor_ms.is_some() && !near_cursor {
+                    continue;
+                }
+                if let Some(sev_filter) = logs.severity_filter {
+                    let matches_sev = match sev_filter {
+                        LogSeverity::Error => {
+                            matches!(line.severity, LogSeverity::Error | LogSeverity::Fatal)
+                        }
+                        LogSeverity::Warn => line.severity == LogSeverity::Warn,
+                        LogSeverity::Info => matches!(
+                            line.severity,
+                            LogSeverity::Info | LogSeverity::Debug | LogSeverity::Trace
+                        ),
+                        other => line.severity == other,
+                    };
+                    if !matches_sev {
+                        continue;
+                    }
+                }
+                if let Some(ref c_filter) = gui.log_container_filter
+                    && !c_filter.is_empty()
+                    && line.container_name.as_ref() != c_filter.as_str()
+                {
+                    continue;
+                }
+                if let Ok(ref inc) = include_matcher
+                    && !inc.is_empty()
+                    && !inc.matches_line(line)
+                {
+                    continue;
+                }
+                if let Ok(ref exc) = exclude_matcher
+                    && !exc.is_empty()
+                    && exc.matches_line(line)
+                {
+                    continue;
+                }
+                matched.push((idx, line_ts_ms, near_cursor));
             }
+            *slot = Some(CachedLogMatch {
+                key: match_cache_key,
+                err_count: sev_err,
+                warn_count: sev_warn,
+                cursor_matched: c_matched,
+                matched,
+            });
         }
-        if let Some(ref c_filter) = gui.log_container_filter
-            && !c_filter.is_empty()
-            && line.container_name != *c_filter
-        {
-            continue;
-        }
-        if let Ok(ref inc) = include_matcher
-            && !inc.is_empty()
-            && !inc.matches_line(line)
-        {
-            continue;
-        }
-        if let Ok(ref exc) = exclude_matcher
-            && !exc.is_empty()
-            && exc.matches_line(line)
-        {
-            continue;
-        }
-        matched_lines.push((line, line_ts_ms, near_cursor));
+        let Some(cached) = slot.as_ref() else {
+            return (0, 0, Vec::new());
+        };
+        let _ = (cached.err_count, cached.warn_count);
+        let m_total = cached.matched.len();
+        let tail_start = m_total.saturating_sub(active_tail_limit.min(MAX_RENDERED_LOG_ROWS));
+        (
+            cached.cursor_matched,
+            m_total,
+            cached.matched[tail_start..].to_vec(),
+        )
+    });
+
+    let shown = visible_entries.len();
+    let tail_window_capped = matched_total > shown;
+    if tail_window_capped {
+        let banner_msg = if active_tail_limit > MAX_RENDERED_LOG_ROWS {
+            format!(
+                "Showing latest {shown} of {matched_total} matched lines (tail {active_tail_limit} buffered & filtered; Copy/Export include all matched lines; UI render cap {MAX_RENDERED_LOG_ROWS})"
+            )
+        } else {
+            format!(
+                "Showing latest {shown} of {matched_total} matched lines — raise Tail or narrow filters to inspect earlier lines"
+            )
+        };
+        lines_col = lines_col.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .px(8.0)
+                .py(4.0)
+                .radius(5.0)
+                .fill(k.c.info.bg)
+                .border(1.0, k.c.info.border)
+                .child(
+                    text(banner_msg)
+                        .font(theme.ty_overline)
+                        .color(k.c.info.fg)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                ),
+        );
     }
 
-    let matched_total = matched_lines.len();
-    let tail_start = matched_total.saturating_sub(active_tail_limit);
-    let visible_slice = &matched_lines[tail_start..];
-    let shown = visible_slice.len();
-
-    for &(line, line_ts_ms, near_cursor) in visible_slice {
+    for (line_idx, line_ts_ms, near_cursor) in visible_entries {
+        let Some(line) = logs.lines.get(line_idx) else {
+            continue;
+        };
         let pod_color = theme.pod_colors[(line.pod_color_index as usize) % theme.pod_colors.len()];
         let badge_colors = rune_kit::StateColors {
             bg: pod_color.alpha(0.14),
@@ -805,20 +1034,38 @@ pub fn render_with_mode<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, mode: LogsRender
             border: pod_color.alpha(0.38),
             icon: pod_color,
         };
+        let sev_accent = match line.severity {
+            LogSeverity::Error | LogSeverity::Fatal => Some(theme.k8s.failed.fg),
+            LogSeverity::Warn => Some(theme.k8s.pending.fg),
+            _ => None,
+        };
 
         let mut r = row()
             .w_full()
             .min_w(0.0)
             .gap(6.0)
+            .py(1.0)
+            .pr(4.0)
             .center_y()
-            .radius(4.0)
+            .radius(3.0)
             .opacity(if line.pod_terminated { 0.55 } else { 1.0 });
         if near_cursor {
             r = r
                 .px(4.0)
-                .py(1.0)
+                .py(2.0)
                 .fill(k.c.info.bg)
                 .border(1.0, k.c.info.border);
+        } else if let Some(accent) = sev_accent {
+            r = r.child(
+                el().w(2.5)
+                    .h(14.0)
+                    .radius(1.5)
+                    .fill(accent)
+                    .shrink_by(0.0)
+                    .a11y_hidden(),
+            );
+        } else {
+            r = r.child(el().w(2.5).h(1.0).shrink_by(0.0).a11y_hidden());
         }
 
         if logs.timestamps
@@ -862,15 +1109,39 @@ pub fn render_with_mode<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, mode: LogsRender
             || (line.plain_text.trim_start().starts_with('{')
                 && line.plain_text.trim_end().ends_with('}'));
         if looks_json {
-            let raw_json_text = line.plain_text.clone();
+            let line_seq = line.seq;
+            let expected_gen = buffer_generation;
+            let expected_stream = active_stream_key.clone();
+            let expected_pod = line.pod_name.clone();
             r = r.child(
                 Button::new("JSON")
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        let pretty = serde_json::from_str::<serde_json::Value>(&raw_json_text)
+                        let cur_stream = s
+                            .gui()
+                            .logs
+                            .active_stream_id
+                            .as_ref()
+                            .map(|id| id.0.as_str());
+                        if s.gui().logs.buffer_generation != expected_gen
+                            || cur_stream != expected_stream.as_deref()
+                        {
+                            return;
+                        }
+                        let Some(raw_json_text) = s
+                            .gui()
+                            .logs
+                            .lines
+                            .iter()
+                            .find(|l| l.seq == line_seq && l.pod_name == expected_pod)
+                            .map(|l| l.plain_text.as_str())
+                        else {
+                            return;
+                        };
+                        let pretty = serde_json::from_str::<serde_json::Value>(raw_json_text)
                             .and_then(|v| serde_json::to_string_pretty(&v))
-                            .unwrap_or_else(|_| raw_json_text.clone());
+                            .unwrap_or_else(|_| raw_json_text.to_owned());
                         dispatch(s, tx, GuiAction::SelectLogJsonLine(Some(pretty)));
                     })
                     .build(k),
@@ -1150,20 +1421,20 @@ fn render_ansi_line(line: &LogLine, wrap: bool, theme: &crate::theme::ClustivoTh
     }
     let bytes_len = line.plain_text.len();
     for sp in &line.spans {
-        let start = sp.start.min(bytes_len);
-        let end = sp.end.min(bytes_len);
+        let start = sp.start_usize().min(bytes_len);
+        let end = sp.end_usize().min(bytes_len);
         if start >= end {
             continue;
         }
         let Some(slice) = line.plain_text.get(start..end) else {
             continue;
         };
-        let fg = sp.fg_rgb.map(sgr_rgb).unwrap_or(default_color);
+        let fg = sp.fg_rgb().map(sgr_rgb).unwrap_or(default_color);
         let mut t = text(slice.to_owned())
             .font(theme.ty_mono_code)
             .color(fg)
             .selectable(true);
-        if sp.dim {
+        if sp.dim() {
             t = t.opacity(0.65);
         }
         span_row = span_row.child(t);
@@ -1171,7 +1442,7 @@ fn render_ansi_line(line: &LogLine, wrap: bool, theme: &crate::theme::ClustivoTh
     span_row
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum CompiledLogFilter {
     Empty,
     Substring(String),
@@ -1206,20 +1477,44 @@ impl CompiledLogFilter {
     }
 
     fn matches_line(&self, line: &LogLine) -> bool {
-        let haystack = format!(
-            "{} {} {}",
-            line.pod_name, line.container_name, line.plain_text
-        );
         match self {
             Self::Empty => true,
-            Self::Substring(needle_lower) => haystack.to_ascii_lowercase().contains(needle_lower),
-            Self::Regex(re) => re.is_match(&haystack),
+            Self::Substring(needle_lower) => {
+                contains_ascii_ci(&line.pod_name, needle_lower)
+                    || contains_ascii_ci(&line.container_name, needle_lower)
+                    || contains_ascii_ci(&line.plain_text, needle_lower)
+            }
+            Self::Regex(re) => {
+                re.is_match(&line.pod_name)
+                    || re.is_match(&line.container_name)
+                    || re.is_match(&line.plain_text)
+                    || {
+                        let combined = format!(
+                            "{} {} {}",
+                            line.pod_name, line.container_name, line.plain_text
+                        );
+                        re.is_match(&combined)
+                    }
+            }
             Self::Fuzzy(needle_lower) => {
-                let lower = haystack.to_ascii_lowercase();
-                let mut chars = lower.chars();
-                needle_lower
-                    .chars()
-                    .all(|needle| chars.any(|c| c == needle))
+                let mut needle_iter = needle_lower.bytes().peekable();
+                for field in [
+                    line.pod_name.as_ref(),
+                    line.container_name.as_ref(),
+                    line.plain_text.as_str(),
+                ] {
+                    for b in field.bytes() {
+                        if let Some(&want) = needle_iter.peek()
+                            && b.to_ascii_lowercase() == want
+                        {
+                            needle_iter.next();
+                            if needle_iter.peek().is_none() {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                needle_iter.peek().is_none()
             }
         }
     }
@@ -1232,9 +1527,9 @@ mod tests {
     fn sample_line(pod: &str, text: &str) -> LogLine {
         LogLine {
             seq: 1,
-            pod_name: pod.to_owned(),
-            container_name: "app".to_owned(),
-            raw_text: text.to_owned(),
+            pod_name: std::sync::Arc::from(pod),
+            container_name: std::sync::Arc::from("app"),
+            raw_text: None,
             plain_text: text.to_owned(),
             severity: LogSeverity::Info,
             timestamp_rfc3339: None,

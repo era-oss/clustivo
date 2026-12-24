@@ -273,7 +273,7 @@ async fn mock_backend_round_trips_v020_commands() {
     };
     backend
         .execute(
-            CoreCommand::SaveCustomTheme(theme),
+            CoreCommand::SaveCustomTheme(Box::new(theme)),
             tx.clone(),
             cancel.clone(),
         )

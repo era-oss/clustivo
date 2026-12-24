@@ -53,7 +53,7 @@ async fn real_backend_auto_records_errors_skips_cancelled_merges_exports_and_cle
     let (tx, mut rx) = mpsc::channel(64);
     backend
         .execute(
-            CoreCommand::SaveConfig(ro_cfg),
+            CoreCommand::SaveConfig(Box::new(ro_cfg)),
             tx.clone(),
             CancellationToken::new(),
         )
@@ -127,7 +127,7 @@ async fn real_backend_auto_records_errors_skips_cancelled_merges_exports_and_cle
     backend
         .execute(
             CoreCommand::RecordAppErrorLog {
-                entry: secret_entry,
+                entry: Box::new(secret_entry),
             },
             tx.clone(),
             CancellationToken::new(),
@@ -526,7 +526,7 @@ async fn real_backend_unwatch_disconnected_cluster_is_clean_and_ai_config_persis
     next_cfg.ai_config.enabled = true;
     backend
         .execute(
-            CoreCommand::SaveConfig(next_cfg),
+            CoreCommand::SaveConfig(Box::new(next_cfg)),
             tx.clone(),
             CancellationToken::new(),
         )
@@ -540,5 +540,135 @@ async fn real_backend_unwatch_disconnected_cluster_is_clean_and_ai_config_persis
     assert!(
         reloaded.ai_config.enabled,
         "config.toml must persist ai_config.enabled=true"
+    );
+}
+
+#[tokio::test]
+async fn real_backend_suppresses_unconnected_navigation_races_but_records_real_connect_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+    paths.ensure_private_dirs().unwrap();
+    let backend =
+        RealCoreBackend::new_with_paths(paths.clone(), Arc::new(MockKeychainBackend::new()))
+            .unwrap();
+    let (tx, mut rx) = mpsc::channel(32);
+    let cid = ClusterId::from("never-connected-prod");
+
+    // 1. Cluster-scoped queries against an unconnected cluster MUST still return Err(Network)
+    //    to the caller, while emitting ZERO AppErrorLogRecorded events and persisting 0 rows.
+    for (label, cmd) in [
+        (
+            "InspectWebhooks",
+            CoreCommand::InspectWebhooks {
+                cluster_id: cid.clone(),
+            },
+        ),
+        (
+            "ProbeControlPlane",
+            CoreCommand::ProbeControlPlane {
+                cluster_id: cid.clone(),
+            },
+        ),
+        (
+            "FetchResourceFull",
+            CoreCommand::FetchResourceFull {
+                key: clustivo_types::ObjectKey {
+                    cluster_id: cid.clone(),
+                    kind: ResourceKindRef::pod(),
+                    namespace: Some("default".to_owned()),
+                    name: "ephemeral-pod".to_owned(),
+                    uid: clustivo_types::ResourceUid::default(),
+                },
+                strip_managed_fields: true,
+            },
+        ),
+        (
+            "EvaluateRbac",
+            CoreCommand::EvaluateRbac {
+                cluster_id: cid.clone(),
+                namespace: Some("default".to_owned()),
+            },
+        ),
+    ] {
+        let err = backend
+            .execute(cmd, tx.clone(), CancellationToken::new())
+            .await
+            .expect_err("unconnected cluster query must return Err");
+        assert_eq!(err.kind, ErrorKind::Network, "{label} wrong error kind");
+        assert!(
+            err.message.contains("is not connected"),
+            "{label} unexpected error message: {}",
+            err.message
+        );
+    }
+
+    let race_events = drain_events(&mut rx);
+    assert!(
+        !race_events
+            .iter()
+            .any(|e| matches!(e, CoreEvent::AppErrorLogRecorded(_))),
+        "unconnected cluster navigation races must NOT spam AppErrorLogRecorded"
+    );
+
+    // Confirm SQLite app_error_logs stayed completely empty.
+    backend
+        .execute(
+            CoreCommand::ListAppErrorLogs {
+                filter: AppErrorLogFilter::default(),
+            },
+            tx.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let list_events = drain_events(&mut rx);
+    let sqlite_rows = list_events
+        .iter()
+        .find_map(|e| match e {
+            CoreEvent::AppErrorLogsLoaded { entries, .. } => Some(
+                entries
+                    .iter()
+                    .filter(|en| en.origin == AppErrorLogOrigin::Live)
+                    .count(),
+            ),
+            _ => None,
+        })
+        .expect("expected AppErrorLogsLoaded");
+    assert_eq!(
+        sqlite_rows, 0,
+        "unconnected cluster navigation races must NOT persist to SQLite"
+    );
+
+    // 2. Real explicit ConnectCluster failure MUST emit ClusterStateChanged AND record in SQLite.
+    let connect_err = backend
+        .execute(
+            CoreCommand::ConnectCluster {
+                cluster_id: cid.clone(),
+            },
+            tx.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("ConnectCluster on unknown cluster must fail");
+    assert_ne!(connect_err.kind, ErrorKind::Cancelled);
+    let connect_events = drain_events(&mut rx);
+    assert!(
+        connect_events.iter().any(|e| matches!(
+            e,
+            CoreEvent::ClusterStateChanged { cluster_id, state, .. }
+                if cluster_id == &cid
+                    && matches!(
+                        state,
+                        clustivo_types::ClusterConnectionState::Error(_)
+                            | clustivo_types::ClusterConnectionState::SignInNeeded(_)
+                    )
+        )),
+        "ConnectCluster failure must emit ClusterStateChanged::Error or SignInNeeded"
+    );
+    assert!(
+        connect_events
+            .iter()
+            .any(|e| matches!(e, CoreEvent::AppErrorLogRecorded(_))),
+        "real ConnectCluster failure must ALWAYS emit AppErrorLogRecorded"
     );
 }

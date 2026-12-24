@@ -186,12 +186,12 @@ pub fn inspect_cluster_api(snapshot: &ClusterSnapshot, now_ms: i64) -> CapiInven
         let cp_info = cp_by_cluster.get(&pair);
         let control_plane_ready = j
             .and_then(|v| json_bool(v, &["status", "controlPlaneReady"]))
-            .or_else(|| condition_is_true(j, "ControlPlaneReady"))
+            .or_else(|| condition_is_true(j.map(std::sync::Arc::as_ref), "ControlPlaneReady"))
             .or_else(|| cp_info.map(|c| c.3))
             .unwrap_or(false);
         let infrastructure_ready = j
             .and_then(|v| json_bool(v, &["status", "infrastructureReady"]))
-            .or_else(|| condition_is_true(j, "InfrastructureReady"))
+            .or_else(|| condition_is_true(j.map(std::sync::Arc::as_ref), "InfrastructureReady"))
             .unwrap_or(false);
 
         let mut cl_machines = machines_by_cluster.remove(&pair).unwrap_or_default();

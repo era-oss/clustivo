@@ -246,7 +246,7 @@ pub fn estimate_local_allocations(
         .resources_by_kind
         .get(&ResourceKindRef::pod().canonical_key())
     {
-        for pod in pods {
+        for pod in pods.iter() {
             let ns = pod
                 .key
                 .namespace
@@ -260,7 +260,7 @@ pub fn estimate_local_allocations(
                 .mem_request_bytes
                 .or(pod.mem_usage_bytes)
                 .map_or(0.125, |b| (b as f64) / (1024.0 * 1024.0 * 1024.0));
-            let gpus = pod_accelerator_count(pod.summary_json.as_ref());
+            let gpus = pod_accelerator_count(pod.summary_json.as_deref());
             let entry = by_ns.entry(ns).or_insert((0.0, 0.0, 0.0));
             entry.0 += cpu_cores;
             entry.1 += mem_gib;
@@ -391,7 +391,7 @@ mod tests {
         };
         snap.resources_by_kind.insert(
             ResourceKindRef::pod().canonical_key(),
-            vec![ResourceRecord {
+            std::sync::Arc::new(vec![ResourceRecord {
                 key: ObjectKey {
                     cluster_id: cid.clone(),
                     kind: ResourceKindRef::pod(),
@@ -401,16 +401,16 @@ mod tests {
                 },
                 cpu_request_m: Some(2000),
                 mem_request_bytes: Some(4 * 1024 * 1024 * 1024),
-                summary_json: Some(json!({
+                summary_json: Some(std::sync::Arc::new(json!({
                     "spec": {
                         "containers": [
                             { "name": "train", "resources": { "limits": { "nvidia.com/gpu": "2" } } },
                             { "name": "tpu-sidecar", "resources": { "requests": { "google.com/tpu": "1" } } }
                         ]
                     }
-                })),
+                }))),
                 ..ResourceRecord::default()
-            }],
+            }]),
         );
         let pricing = LocalPricingConfig {
             gpu_per_hour_usd: 1.5,

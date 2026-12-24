@@ -52,7 +52,7 @@ pub fn trace_gitops_provenance(
 
     if let Some(rec) = target_rec {
         visited_uids.insert(record_identity_key(rec));
-        ownership_chain.push((rec, target_raw_json.or(rec.summary_json.as_ref())));
+        ownership_chain.push((rec, target_raw_json.or(rec.summary_json.as_deref())));
 
         let mut curr = rec;
         for _ in 0..MAX_OWNER_WALK_DEPTH {
@@ -63,7 +63,7 @@ pub fn trace_gitops_provenance(
             if !visited_uids.insert(record_identity_key(parent_rec)) {
                 break;
             }
-            ownership_chain.push((parent_rec, parent_rec.summary_json.as_ref()));
+            ownership_chain.push((parent_rec, parent_rec.summary_json.as_deref()));
             curr = parent_rec;
         }
     }
@@ -728,7 +728,7 @@ mod tests {
             owner_uids: owners.iter().map(|u| ResourceUid::from(*u)).collect(),
             status_phase: "Running".to_owned(),
             health: HealthLevel::Healthy,
-            summary_json: Some(raw),
+            summary_json: Some(std::sync::Arc::new(raw)),
             ..ResourceRecord::default()
         }
     }
@@ -828,15 +828,19 @@ mod tests {
             ..ClusterSnapshot::default()
         };
         snap.resources_by_kind
-            .insert(git_kind.canonical_key(), vec![git]);
+            .insert(git_kind.canonical_key(), std::sync::Arc::new(vec![git]));
         snap.resources_by_kind
-            .insert(ks_kind.canonical_key(), vec![ks]);
+            .insert(ks_kind.canonical_key(), std::sync::Arc::new(vec![ks]));
+        snap.resources_by_kind.insert(
+            ResourceKindRef::deployment().canonical_key(),
+            std::sync::Arc::new(vec![deploy]),
+        );
         snap.resources_by_kind
-            .insert(ResourceKindRef::deployment().canonical_key(), vec![deploy]);
-        snap.resources_by_kind
-            .insert(rs_kind.canonical_key(), vec![rs]);
-        snap.resources_by_kind
-            .insert(ResourceKindRef::pod().canonical_key(), vec![pod.clone()]);
+            .insert(rs_kind.canonical_key(), std::sync::Arc::new(vec![rs]));
+        snap.resources_by_kind.insert(
+            ResourceKindRef::pod().canonical_key(),
+            std::sync::Arc::new(vec![pod.clone()]),
+        );
 
         let chain = trace_gitops_provenance(&snap, &pod.key, None);
         assert_eq!(chain.tool, GitOpsProvenanceTool::FluxCd);
@@ -920,14 +924,14 @@ mod tests {
             ..ClusterSnapshot::default()
         };
         snap.resources_by_kind
-            .insert(app_kind.canonical_key(), vec![app]);
+            .insert(app_kind.canonical_key(), std::sync::Arc::new(vec![app]));
         snap.resources_by_kind.insert(
             ResourceKindRef::deployment().canonical_key(),
-            vec![argo_dep.clone(), helm_dep.clone()],
+            std::sync::Arc::new(vec![argo_dep.clone(), helm_dep.clone()]),
         );
         snap.resources_by_kind.insert(
             ResourceKindRef::pod().canonical_key(),
-            vec![raw_pod.clone()],
+            std::sync::Arc::new(vec![raw_pod.clone()]),
         );
 
         let argo_chain = trace_gitops_provenance(&snap, &argo_dep.key, None);

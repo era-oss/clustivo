@@ -74,16 +74,14 @@ fn make_record(
         created_at_epoch_ms: NOW_MS - 3_600_000,
         status_phase: status.to_owned(),
         health,
-        summary_json: summary,
+        summary_json: summary.map(std::sync::Arc::new),
         ..ResourceRecord::default()
     }
 }
 
 fn insert_record(snap: &mut ClusterSnapshot, rec: ResourceRecord) {
-    snap.resources_by_kind
-        .entry(rec.key.kind.canonical_key())
-        .or_default()
-        .push(rec);
+    let key = rec.key.kind.canonical_key();
+    snap.kind_records_mut(key).push(rec);
 }
 
 fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {

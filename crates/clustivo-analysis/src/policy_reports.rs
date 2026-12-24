@@ -66,7 +66,7 @@ pub fn parse_policy_reports_in_namespace(
                     .group
                     .eq_ignore_ascii_case("constraints.gatekeeper.sh")
             })
-            .filter_map(|r| r.summary_json.clone())
+            .filter_map(|r| r.summary_json.as_deref().cloned())
             .collect()
     } else {
         Vec::new()

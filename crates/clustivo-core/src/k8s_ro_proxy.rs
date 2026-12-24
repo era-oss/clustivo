@@ -145,6 +145,7 @@ impl K8sReadOnlyProxyHandle {
             client_cert_data_b64: None,
             client_key_data_b64: None,
             token: Some(token_str),
+            ..EphemeralKubeconfigSpec::default()
         };
         let kubeconfig_guard = tokio::task::spawn_blocking(move || {
             EphemeralKubeconfigGuard::for_context(&kc_spec).map(Arc::new)

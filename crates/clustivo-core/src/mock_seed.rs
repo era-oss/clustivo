@@ -644,7 +644,7 @@ fn make_node(
         mem_request_bytes: Some(mem_alloc / 2),
         mem_limit_bytes: Some(mem_alloc),
         extra_columns: extras,
-        summary_json: Some(json!({
+        summary_json: Some(std::sync::Arc::new(json!({
             "apiVersion": "v1",
             "kind": "Node",
             "metadata": { "name": name, "uid": uid },
@@ -670,7 +670,7 @@ fn make_node(
                     "nvidia.com/gpu": gpu.to_string()
                 }
             }
-        })),
+        }))),
     }
 }
 
@@ -728,7 +728,7 @@ fn make_pod(
         mem_request_bytes: Some(mem_req),
         mem_limit_bytes: Some(mem_lim),
         extra_columns: extra(&[("APP", app), ("CONTAINER", app)]),
-        summary_json: Some(json!({
+        summary_json: Some(std::sync::Arc::new(json!({
             "apiVersion": "v1",
             "kind": "Pod",
             "metadata": {
@@ -764,7 +764,7 @@ fn make_pod(
                 "phase": if matches!(phase, "CrashLoopBackOff" | "OOMKilled" | "ImagePullBackOff") { "Running" } else { phase },
                 "podIP": ip
             }
-        })),
+        }))),
     }
 }
 
@@ -1060,7 +1060,7 @@ fn build_prod_cluster(now: i64) -> MockClusterState {
                     ("REPLICAS", &format!("{}/{}", ratio.0, ratio.1)),
                     ("STRATEGY", "RollingUpdate"),
                 ]),
-                summary_json: Some(json!({
+                summary_json: Some(std::sync::Arc::new(json!({
                     "apiVersion": "apps/v1",
                     "kind": "Deployment",
                     "metadata": { "name": name, "namespace": ns, "uid": uid },
@@ -1079,7 +1079,7 @@ fn build_prod_cluster(now: i64) -> MockClusterState {
                         }
                     },
                     "status": { "readyReplicas": ratio.0, "replicas": ratio.1 }
-                })),
+                }))),
                 ..ResourceRecord::default()
             },
         );
@@ -2036,7 +2036,7 @@ fn build_prod_cluster(now: i64) -> MockClusterState {
                     ("PORTS", port),
                     ("ENDPOINTS", endpoints),
                 ]),
-                summary_json: Some(json!({
+                summary_json: Some(std::sync::Arc::new(json!({
                     "apiVersion": "v1",
                     "kind": "Service",
                     "metadata": { "name": name, "namespace": ns, "uid": uid, "labels": { "app": name } },
@@ -2046,7 +2046,7 @@ fn build_prod_cluster(now: i64) -> MockClusterState {
                             "app": if name == "checkout-svc" { "checkout-api" } else { name }
                         }
                     }
-                })),
+                }))),
                 ..ResourceRecord::default()
             },
         );
@@ -2090,7 +2090,7 @@ fn build_prod_cluster(now: i64) -> MockClusterState {
                 status_phase: "Ready".to_owned(),
                 health: HealthLevel::Healthy,
                 extra_columns: extra(&[("HOSTS", host), ("CLASS", "nginx")]),
-                summary_json: Some(json!({
+                summary_json: Some(std::sync::Arc::new(json!({
                     "apiVersion": "networking.k8s.io/v1",
                     "kind": "Ingress",
                     "metadata": { "name": name, "namespace": ns, "uid": uid },
@@ -2112,7 +2112,7 @@ fn build_prod_cluster(now: i64) -> MockClusterState {
                             }
                         }]
                     }
-                })),
+                }))),
                 ..ResourceRecord::default()
             },
         );
@@ -2267,7 +2267,7 @@ fn build_prod_cluster(now: i64) -> MockClusterState {
                 status_phase: "Active".to_owned(),
                 health: HealthLevel::Healthy,
                 extra_columns: extra(&[("DATA", "3")]),
-                summary_json: Some(json!({
+                summary_json: Some(std::sync::Arc::new(json!({
                     "apiVersion": "v1",
                     "kind": "ConfigMap",
                     "metadata": {
@@ -2277,7 +2277,7 @@ fn build_prod_cluster(now: i64) -> MockClusterState {
                         "annotations": annos
                     },
                     "data": { "LOG_LEVEL": "info", "ENVIRONMENT": "production", "TIMEOUT_MS": "2500" }
-                })),
+                }))),
                 ..ResourceRecord::default()
             },
         );
@@ -2359,13 +2359,13 @@ fn build_prod_cluster(now: i64) -> MockClusterState {
                     ("TYPE", sec_type),
                     ("KEYS", &redacted_map.len().to_string()),
                 ]),
-                summary_json: Some(json!({
+                summary_json: Some(std::sync::Arc::new(json!({
                     "apiVersion": "v1",
                     "kind": "Secret",
                     "type": sec_type,
                     "metadata": { "name": name, "namespace": ns, "uid": uid },
                     "data": redacted_map
-                })),
+                }))),
                 ..ResourceRecord::default()
             },
         );
@@ -2447,7 +2447,7 @@ fn build_prod_cluster(now: i64) -> MockClusterState {
                 status_phase: phase.to_owned(),
                 health,
                 extra_columns: extra(&[("CAPACITY", cap), ("STORAGECLASS", sc), ("ACCESS", "RWO")]),
-                summary_json: Some(json!({
+                summary_json: Some(std::sync::Arc::new(json!({
                     "apiVersion": "v1",
                     "kind": "PersistentVolumeClaim",
                     "metadata": { "name": name, "namespace": ns, "uid": uid },
@@ -2456,7 +2456,7 @@ fn build_prod_cluster(now: i64) -> MockClusterState {
                         "phase": phase,
                         "capacity": { "storage": cap }
                     }
-                })),
+                }))),
                 ..ResourceRecord::default()
             },
         );
@@ -2492,13 +2492,13 @@ fn build_prod_cluster(now: i64) -> MockClusterState {
                 },
                 health: HealthLevel::Healthy,
                 extra_columns: extra(&[("PROVISIONER", "ebs.csi.aws.com"), ("EXPAND", "true")]),
-                summary_json: Some(json!({
+                summary_json: Some(std::sync::Arc::new(json!({
                     "apiVersion": "storage.k8s.io/v1",
                     "kind": "StorageClass",
                     "metadata": { "name": name, "uid": uid },
                     "provisioner": "ebs.csi.aws.com",
                     "allowVolumeExpansion": true
-                })),
+                }))),
                 ..ResourceRecord::default()
             },
         );
@@ -3023,13 +3023,13 @@ fn build_prod_cluster(now: i64) -> MockClusterState {
                     binding_namespace: None,
                     role_kind: "ClusterRole".to_owned(),
                     role_name: "cluster-admin".to_owned(),
-                    rules: vec![RbacRuleEntry {
+                    rules: std::sync::Arc::from([RbacRuleEntry {
                         api_groups: vec!["*".to_owned()],
                         resources: vec!["*".to_owned()],
                         verbs: vec!["*".to_owned()],
                         resource_names: Vec::new(),
                         is_wildcard: true,
-                    }],
+                    }]),
                 }],
             },
             RbacSubjectNode {
@@ -3042,13 +3042,13 @@ fn build_prod_cluster(now: i64) -> MockClusterState {
                     binding_namespace: Some("payments".to_owned()),
                     role_kind: "Role".to_owned(),
                     role_name: "payments-reader".to_owned(),
-                    rules: vec![RbacRuleEntry {
+                    rules: std::sync::Arc::from([RbacRuleEntry {
                         api_groups: vec!["".to_owned()],
                         resources: vec!["configmaps".to_owned(), "secrets".to_owned()],
                         verbs: vec!["get".to_owned(), "list".to_owned()],
                         resource_names: Vec::new(),
                         is_wildcard: false,
-                    }],
+                    }]),
                 }],
             },
         ],
@@ -3675,9 +3675,9 @@ fn build_staging_cluster(now: i64) -> MockClusterState {
             created_at_epoch_ms: now - 14 * DAY,
             status_phase: "Opaque".to_owned(),
             health: HealthLevel::Healthy,
-            summary_json: Some(
+            summary_json: Some(std::sync::Arc::new(
                 json!({ "apiVersion": "v1", "kind": "Secret", "metadata": { "name": "stripe-credentials", "namespace": "payments" }, "data": { "STRIPE_API_KEY": "[REDACTED]" } }),
-            ),
+            )),
             ..ResourceRecord::default()
         },
     );
@@ -3728,12 +3728,12 @@ fn build_staging_cluster(now: i64) -> MockClusterState {
             created_at_epoch_ms: now - 12 * DAY,
             status_phase: "Active".to_owned(),
             health: HealthLevel::Healthy,
-            summary_json: Some(json!({
+            summary_json: Some(std::sync::Arc::new(json!({
                 "apiVersion": "v1",
                 "kind": "ConfigMap",
                 "metadata": { "name": "legacy-feature-flags", "namespace": "default", "uid": "stg-cm-orphan-1" },
                 "data": { "ENABLE_V1": "false" }
-            })),
+            }))),
             ..ResourceRecord::default()
         },
     );
@@ -3760,7 +3760,7 @@ fn build_staging_cluster(now: i64) -> MockClusterState {
             annotations: labels(&[("kor/used", "true")]),
             status_phase: "Active".to_owned(),
             health: HealthLevel::Healthy,
-            summary_json: Some(json!({
+            summary_json: Some(std::sync::Arc::new(json!({
                 "apiVersion": "v1",
                 "kind": "ConfigMap",
                 "metadata": {
@@ -3770,7 +3770,7 @@ fn build_staging_cluster(now: i64) -> MockClusterState {
                     "annotations": { "kor/used": "true" }
                 },
                 "data": { "KEEP": "true" }
-            })),
+            }))),
             ..ResourceRecord::default()
         },
     );
@@ -3801,7 +3801,7 @@ fn build_staging_cluster(now: i64) -> MockClusterState {
                 ("STORAGECLASS", "standard-rwo"),
                 ("ACCESS", "RWO"),
             ]),
-            summary_json: Some(json!({
+            summary_json: Some(std::sync::Arc::new(json!({
                 "apiVersion": "v1",
                 "kind": "PersistentVolumeClaim",
                 "metadata": { "name": "stale-cache-pvc", "namespace": "payments", "uid": "stg-pvc-orphan-1" },
@@ -3814,7 +3814,7 @@ fn build_staging_cluster(now: i64) -> MockClusterState {
                     "phase": "Bound",
                     "capacity": { "storage": "20Gi" }
                 }
-            })),
+            }))),
             ..ResourceRecord::default()
         },
     );
@@ -3840,13 +3840,13 @@ fn build_staging_cluster(now: i64) -> MockClusterState {
             created_at_epoch_ms: now - 40 * DAY,
             status_phase: "Default".to_owned(),
             health: HealthLevel::Healthy,
-            summary_json: Some(json!({
+            summary_json: Some(std::sync::Arc::new(json!({
                 "apiVersion": "storage.k8s.io/v1",
                 "kind": "StorageClass",
                 "metadata": { "name": "standard-rwo", "uid": "stg-sc-std" },
                 "provisioner": "pd.csi.storage.gke.io",
                 "allowVolumeExpansion": true
-            })),
+            }))),
             ..ResourceRecord::default()
         },
     );
@@ -4220,9 +4220,9 @@ fn build_dev_cluster(now: i64) -> MockClusterState {
             created_at_epoch_ms: now - 3 * DAY,
             status_phase: "Opaque".to_owned(),
             health: HealthLevel::Healthy,
-            summary_json: Some(
+            summary_json: Some(std::sync::Arc::new(
                 json!({ "apiVersion": "v1", "kind": "Secret", "metadata": { "name": "demo-secret", "namespace": "default" }, "data": { "DEV_TOKEN": "[REDACTED]" } }),
-            ),
+            )),
             ..ResourceRecord::default()
         },
     );
@@ -4250,12 +4250,12 @@ fn build_dev_cluster(now: i64) -> MockClusterState {
             created_at_epoch_ms: now - 2 * DAY,
             status_phase: "Active".to_owned(),
             health: HealthLevel::Healthy,
-            summary_json: Some(json!({
+            summary_json: Some(std::sync::Arc::new(json!({
                 "apiVersion": "v1",
                 "kind": "ConfigMap",
                 "metadata": { "name": "unused-sandbox-config", "namespace": "sandbox", "uid": "dev-cm-orphan-1" },
                 "data": { "DEBUG": "true" }
-            })),
+            }))),
             ..ResourceRecord::default()
         },
     );
@@ -4282,7 +4282,7 @@ fn build_dev_cluster(now: i64) -> MockClusterState {
             annotations: labels(&[("kor/used", "true")]),
             status_phase: "Active".to_owned(),
             health: HealthLevel::Healthy,
-            summary_json: Some(json!({
+            summary_json: Some(std::sync::Arc::new(json!({
                 "apiVersion": "v1",
                 "kind": "ConfigMap",
                 "metadata": {
@@ -4292,7 +4292,7 @@ fn build_dev_cluster(now: i64) -> MockClusterState {
                     "annotations": { "kor/used": "true" }
                 },
                 "data": { "KEEP": "true" }
-            })),
+            }))),
             ..ResourceRecord::default()
         },
     );
@@ -4323,7 +4323,7 @@ fn build_dev_cluster(now: i64) -> MockClusterState {
                 ("STORAGECLASS", "local-path"),
                 ("ACCESS", "RWO"),
             ]),
-            summary_json: Some(json!({
+            summary_json: Some(std::sync::Arc::new(json!({
                 "apiVersion": "v1",
                 "kind": "PersistentVolumeClaim",
                 "metadata": { "name": "dev-scratch-pvc", "namespace": "sandbox", "uid": "dev-pvc-orphan-1" },
@@ -4336,7 +4336,7 @@ fn build_dev_cluster(now: i64) -> MockClusterState {
                     "phase": "Bound",
                     "capacity": { "storage": "10Gi" }
                 }
-            })),
+            }))),
             ..ResourceRecord::default()
         },
     );
@@ -4362,13 +4362,13 @@ fn build_dev_cluster(now: i64) -> MockClusterState {
             created_at_epoch_ms: now - 7 * DAY,
             status_phase: "Default".to_owned(),
             health: HealthLevel::Healthy,
-            summary_json: Some(json!({
+            summary_json: Some(std::sync::Arc::new(json!({
                 "apiVersion": "storage.k8s.io/v1",
                 "kind": "StorageClass",
                 "metadata": { "name": "local-path", "uid": "dev-sc-local" },
                 "provisioner": "rancher.io/local-path",
                 "allowVolumeExpansion": true
-            })),
+            }))),
             ..ResourceRecord::default()
         },
     );
@@ -5659,7 +5659,7 @@ fn push_json_rec(
             annotations,
             status_phase: status_phase.to_owned(),
             health,
-            summary_json: Some(raw),
+            summary_json: Some(std::sync::Arc::new(raw)),
             ..ResourceRecord::default()
         },
     );
@@ -6490,7 +6490,7 @@ fn seed_lens_2026_ecosystem(
                 );
                 n4.labels
                     .insert("nvidia.com/gpu.memory".to_owned(), "81920".to_owned());
-                n4.summary_json = Some(json!({
+                n4.summary_json = Some(std::sync::Arc::new(json!({
                     "apiVersion": "v1",
                     "kind": "Node",
                     "metadata": {
@@ -6507,7 +6507,7 @@ fn seed_lens_2026_ecosystem(
                         "capacity": { "cpu": "64", "memory": "512Gi", "nvidia.com/gpu": "8" },
                         "allocatable": { "cpu": "62", "memory": "496Gi", "nvidia.com/gpu": "8" }
                     }
-                }));
+                })));
             }
             if let Some(n3) = node_recs
                 .iter_mut()
@@ -6517,7 +6517,7 @@ fn seed_lens_2026_ecosystem(
                     "amd.com/gpu.product-name".to_owned(),
                     "AMD-Instinct-MI300X".to_owned(),
                 );
-                n3.summary_json = Some(json!({
+                n3.summary_json = Some(std::sync::Arc::new(json!({
                     "apiVersion": "v1",
                     "kind": "Node",
                     "metadata": {
@@ -6533,7 +6533,7 @@ fn seed_lens_2026_ecosystem(
                         "capacity": { "cpu": "48", "memory": "384Gi", "amd.com/gpu": "4" },
                         "allocatable": { "cpu": "46", "memory": "368Gi", "amd.com/gpu": "4" }
                     }
-                }));
+                })));
             }
         }
         push_json_rec(

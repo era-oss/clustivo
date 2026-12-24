@@ -47,48 +47,96 @@ impl RealCoreBackend {
         Box::pin(async move {
             match cmd {
                 CoreCommand::StartOtlpReceiver { config } => {
+                    self.stop_otlp_forwarder();
                     let (ntx, mut nrx) = mpsc::channel::<()>(16);
                     let receiver = Arc::clone(self.otlp_receiver());
                     let _status = receiver.start(config, Some(ntx)).await?;
                     let initial = receiver.snapshot_report();
-                    drop(events.send(CoreEvent::OtlpTracesUpdated(initial)).await);
+                    drop(
+                        events
+                            .send(CoreEvent::OtlpTracesUpdated(Box::new(initial)))
+                            .await,
+                    );
 
                     // Background push forwarder coalescing live OTLP span batches into UI updates.
+                    // In daemon mode, never retain the per-request `events` sender so
+                    // `DaemonServer` does not stall 2s awaiting drain before `CommandDone`.
                     let bg_receiver = Arc::clone(&receiver);
                     let bg_observer = self.event_observer_arc();
-                    let bg_events = events.clone();
-                    tokio::spawn(async move {
-                        while nrx.recv().await.is_some() {
+                    let bg_events = (!self.is_daemon_mode()).then(|| events.clone());
+                    let fwd_cancel = CancellationToken::new();
+                    let fwd_cancel_task = fwd_cancel.clone();
+                    let handle = tokio::spawn(async move {
+                        let mut last_gen = bg_receiver.ring().generation();
+                        loop {
+                            let got = tokio::select! {
+                                biased;
+                                () = fwd_cancel_task.cancelled() => None,
+                                item = nrx.recv() => item,
+                            };
+                            if got.is_none() {
+                                break;
+                            }
                             // Coalesce bursts cleanly (100ms window).
-                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            tokio::select! {
+                                biased;
+                                () = fwd_cancel_task.cancelled() => break,
+                                () = tokio::time::sleep(Duration::from_millis(100)) => {}
+                            }
                             while nrx.try_recv().is_ok() {}
+                            let cur_gen = bg_receiver.ring().generation();
+                            if cur_gen == last_gen {
+                                continue;
+                            }
+                            last_gen = cur_gen;
                             let report = bg_receiver.snapshot_report();
-                            let evt = CoreEvent::OtlpTracesUpdated(report);
+                            let evt = CoreEvent::OtlpTracesUpdated(Box::new(report));
                             if let Ok(guard) = bg_observer.read()
                                 && let Some(obs) = guard.as_ref()
                             {
                                 obs(&evt);
                             }
-                            drop(bg_events.try_send(evt));
+                            if let Some(ref tx) = bg_events
+                                && matches!(
+                                    tx.try_send(evt),
+                                    Err(mpsc::error::TrySendError::Closed(_))
+                                )
+                            {
+                                break;
+                            }
                         }
                     });
+                    self.set_otlp_forwarder(fwd_cancel, handle);
                     Ok(())
                 }
                 CoreCommand::StopOtlpReceiver => {
+                    self.stop_otlp_forwarder();
                     let receiver = self.otlp_receiver();
                     drop(receiver.stop().await);
                     let report = receiver.snapshot_report();
-                    drop(events.send(CoreEvent::OtlpTracesUpdated(report)).await);
+                    drop(
+                        events
+                            .send(CoreEvent::OtlpTracesUpdated(Box::new(report)))
+                            .await,
+                    );
                     Ok(())
                 }
                 CoreCommand::ClearOtlpTraces => {
                     let report = self.otlp_receiver().clear_traces();
-                    drop(events.send(CoreEvent::OtlpTracesUpdated(report)).await);
+                    drop(
+                        events
+                            .send(CoreEvent::OtlpTracesUpdated(Box::new(report)))
+                            .await,
+                    );
                     Ok(())
                 }
                 CoreCommand::GetOtlpTracesReport => {
                     let report = self.otlp_receiver().snapshot_report();
-                    drop(events.send(CoreEvent::OtlpTracesUpdated(report)).await);
+                    drop(
+                        events
+                            .send(CoreEvent::OtlpTracesUpdated(Box::new(report)))
+                            .await,
+                    );
                     Ok(())
                 }
                 CoreCommand::ExportOtlpTracesJson { output_path } => {
@@ -117,7 +165,11 @@ impl RealCoreBackend {
                     .await
                     .map_err(|e| AppError::internal(format!("DNS probe analysis failed: {e}")))?;
                     report.cluster_id = cluster_id;
-                    drop(events.send(CoreEvent::DnsProbeReportReady(report)).await);
+                    drop(
+                        events
+                            .send(CoreEvent::DnsProbeReportReady(Box::new(report)))
+                            .await,
+                    );
                     Ok(())
                 }
                 ref cmd_ref @ CoreCommand::RunDnsProbeActive(ref spec) => {
@@ -207,7 +259,11 @@ impl RealCoreBackend {
         report.cluster_id = spec.cluster_id.clone();
         attach_active_probe_result(&mut report, active_result);
 
-        drop(events.send(CoreEvent::DnsProbeReportReady(report)).await);
+        drop(
+            events
+                .send(CoreEvent::DnsProbeReportReady(Box::new(report)))
+                .await,
+        );
         Ok(())
     }
 }
@@ -252,7 +308,11 @@ impl MockCoreBackend {
                         st.last_error = None;
                     }
                     let report = self.build_mock_traces_report();
-                    drop(events.send(CoreEvent::OtlpTracesUpdated(report)).await);
+                    drop(
+                        events
+                            .send(CoreEvent::OtlpTracesUpdated(Box::new(report)))
+                            .await,
+                    );
                     Ok(())
                 }
                 CoreCommand::StopOtlpReceiver => {
@@ -260,7 +320,11 @@ impl MockCoreBackend {
                         st.running = false;
                     }
                     let report = self.build_mock_traces_report();
-                    drop(events.send(CoreEvent::OtlpTracesUpdated(report)).await);
+                    drop(
+                        events
+                            .send(CoreEvent::OtlpTracesUpdated(Box::new(report)))
+                            .await,
+                    );
                     Ok(())
                 }
                 CoreCommand::ClearOtlpTraces => {
@@ -268,12 +332,20 @@ impl MockCoreBackend {
                         spans.clear();
                     }
                     let report = self.build_mock_traces_report();
-                    drop(events.send(CoreEvent::OtlpTracesUpdated(report)).await);
+                    drop(
+                        events
+                            .send(CoreEvent::OtlpTracesUpdated(Box::new(report)))
+                            .await,
+                    );
                     Ok(())
                 }
                 CoreCommand::GetOtlpTracesReport => {
                     let report = self.build_mock_traces_report();
-                    drop(events.send(CoreEvent::OtlpTracesUpdated(report)).await);
+                    drop(
+                        events
+                            .send(CoreEvent::OtlpTracesUpdated(Box::new(report)))
+                            .await,
+                    );
                     Ok(())
                 }
                 CoreCommand::ExportOtlpTracesJson { output_path } => {
@@ -297,7 +369,11 @@ impl MockCoreBackend {
                     namespace,
                 } => {
                     let report = self.build_mock_dns_report(&cluster_id, namespace.as_deref());
-                    drop(events.send(CoreEvent::DnsProbeReportReady(report)).await);
+                    drop(
+                        events
+                            .send(CoreEvent::DnsProbeReportReady(Box::new(report)))
+                            .await,
+                    );
                     Ok(())
                 }
                 ref cmd_ref @ CoreCommand::RunDnsProbeActive(ref spec) => {
@@ -342,7 +418,11 @@ impl MockCoreBackend {
                     let mut report =
                         self.build_mock_dns_report(&spec.cluster_id, Some(&spec.namespace));
                     attach_active_probe_result(&mut report, active_result);
-                    drop(events.send(CoreEvent::DnsProbeReportReady(report)).await);
+                    drop(
+                        events
+                            .send(CoreEvent::DnsProbeReportReady(Box::new(report)))
+                            .await,
+                    );
                     Ok(())
                 }
                 CoreCommand::InspectAuthHealth { kubeconfig_paths } => {

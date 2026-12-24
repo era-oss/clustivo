@@ -216,19 +216,129 @@ pub fn build_topology(snapshot: &ClusterSnapshot, opts: &TopologyOptions) -> Top
     }
 }
 
+/// Hard BFS cap for [`compute_blast_radius`] so large clusters never stall while still
+/// traversing cross-namespace routing and GitOps ownership chains.
+const MAX_BLAST_RADIUS_NODES: usize = 10_000;
+
+fn is_cross_namespace_bridge_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "Gateway"
+            | "HTTPRoute"
+            | "GRPCRoute"
+            | "TCPRoute"
+            | "TLSRoute"
+            | "UDPRoute"
+            | "Ingress"
+            | "Application"
+            | "Kustomization"
+            | "HelmRelease"
+            | "RoleBinding"
+            | "ClusterRoleBinding"
+            | "ServiceAccount"
+            | "HorizontalPodAutoscaler"
+    )
+}
+
 /// Computes the blast-radius node IDs impacted by changes/failures at `center`.
 #[must_use]
 pub fn compute_blast_radius(snapshot: &ClusterSnapshot, center: &ObjectKey) -> HashSet<String> {
-    let records = all_resources(snapshot);
+    let center_ns = center.namespace.as_deref();
+    let records: Vec<&ResourceRecord> = all_resources(snapshot)
+        .into_iter()
+        .filter(|rec| match center_ns {
+            Some(ns) => {
+                rec.key.namespace.as_deref() == Some(ns)
+                    || rec.key.namespace.is_none()
+                    || is_cross_namespace_bridge_kind(rec.key.kind.kind.as_str())
+            }
+            None => true,
+        })
+        .collect();
     let (graph, id_to_idx) = build_petgraph(&records);
     let cid = object_node_id(center);
     let Some(center_idx) = find_node_idx(&graph, &cid, &id_to_idx) else {
         return HashSet::new();
     };
-    compute_blast_radius_indices(&graph, center_idx)
+    let mut impacted = HashSet::new();
+    let mut queue = VecDeque::new();
+    impacted.insert(center_idx);
+    queue.push_back(center_idx);
+
+    while let Some(cur) = queue.pop_front() {
+        if impacted.len() >= MAX_BLAST_RADIUS_NODES {
+            break;
+        }
+        for edge in graph.edges_directed(cur, Direction::Outgoing) {
+            let nxt = edge.target();
+            if impacted.insert(nxt) {
+                queue.push_back(nxt);
+                if impacted.len() >= MAX_BLAST_RADIUS_NODES {
+                    break;
+                }
+            }
+        }
+    }
+    // Also mark direct upstream routes/services that would lose their backend.
+    for edge in graph.edges_directed(center_idx, Direction::Incoming) {
+        if matches!(
+            edge.weight().relation,
+            TopologyRelationKind::Route | TopologyRelationKind::Selector
+        ) {
+            impacted.insert(edge.source());
+        }
+    }
+    impacted
         .into_iter()
         .map(|idx| graph[idx].id.clone())
         .collect()
+}
+
+/// Computes blast radius directly over an already-built [`TopologyGraph`] in `O(V + E)` without
+/// re-parsing snapshot resources.
+pub(crate) fn compute_blast_radius_in_graph(
+    graph: &TopologyGraph,
+    center: &ObjectKey,
+) -> HashSet<String> {
+    let cid = object_node_id(center);
+    let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut rev_route_sel: HashMap<&str, Vec<&str>> = HashMap::new();
+    for edge in &graph.edges {
+        adj.entry(edge.from.as_str())
+            .or_default()
+            .push(edge.to.as_str());
+        if matches!(
+            edge.relation,
+            TopologyRelationKind::Route | TopologyRelationKind::Selector
+        ) {
+            rev_route_sel
+                .entry(edge.to.as_str())
+                .or_default()
+                .push(edge.from.as_str());
+        }
+    }
+    let mut impacted: HashSet<String> = HashSet::new();
+    if !graph.nodes.iter().any(|n| n.id == cid) {
+        return impacted;
+    }
+    let mut queue: VecDeque<&str> = VecDeque::new();
+    impacted.insert(cid.clone());
+    queue.push_back(cid.as_str());
+    while let Some(cur) = queue.pop_front() {
+        if let Some(nexts) = adj.get(cur) {
+            for &nxt in nexts {
+                if impacted.insert(nxt.to_owned()) {
+                    queue.push_back(nxt);
+                }
+            }
+        }
+    }
+    if let Some(upstream) = rev_route_sel.get(cid.as_str()) {
+        for &src in upstream {
+            impacted.insert(src.to_owned());
+        }
+    }
+    impacted
 }
 
 fn find_node_idx(
@@ -305,6 +415,7 @@ fn build_petgraph(
     let mut id_to_idx: HashMap<String, NodeIndex> = HashMap::new();
     let mut uid_to_idx: HashMap<String, NodeIndex> = HashMap::new();
     let mut by_ns_kind_name: HashMap<(Option<String>, String, String), NodeIndex> = HashMap::new();
+    let mut apps_by_name: HashMap<String, NodeIndex> = HashMap::new();
     let mut pods_by_ns: HashMap<Option<String>, Vec<(NodeIndex, &ResourceRecord)>> = HashMap::new();
 
     for rec in records {
@@ -376,12 +487,12 @@ fn build_petgraph(
         if !rec.key.uid.as_str().is_empty() {
             uid_to_idx.insert(rec.key.uid.as_str().to_owned(), idx);
         }
+        let kind_lower = rec.key.kind.kind.to_ascii_lowercase();
+        if kind_lower == "application" {
+            apps_by_name.entry(rec.key.name.clone()).or_insert(idx);
+        }
         by_ns_kind_name.insert(
-            (
-                rec.key.namespace.clone(),
-                rec.key.kind.kind.to_ascii_lowercase(),
-                rec.key.name.clone(),
-            ),
+            (rec.key.namespace.clone(), kind_lower, rec.key.name.clone()),
             idx,
         );
         if rec.key.kind.kind.eq_ignore_ascii_case("Pod") {
@@ -392,17 +503,13 @@ fn build_petgraph(
         }
     }
 
+    let mut edge_seen: HashSet<(NodeIndex, NodeIndex, u8)> = HashSet::new();
     let mut add_edge =
         |from: NodeIndex, to: NodeIndex, relation: TopologyRelationKind, label: Option<&str>| {
             if from == to {
                 return;
             }
-            let exists = graph.edges_connecting(from, to).any(
-                |e: petgraph::stable_graph::EdgeReference<'_, EdgeData>| {
-                    e.weight().relation == relation
-                },
-            );
-            if !exists {
+            if edge_seen.insert((from, to, relation as u8)) {
                 graph.add_edge(
                     from,
                     to,
@@ -449,9 +556,7 @@ fn build_petgraph(
                     .get("argocd.argoproj.io/tracking-id")
                     .and_then(|s| s.split(':').next())
             })
-            && let Some(((_, _, _), &app_idx)) = by_ns_kind_name
-                .iter()
-                .find(|((_, k, n), _)| k == "application" && n == argo_name)
+            && let Some(&app_idx) = apps_by_name.get(argo_name)
         {
             add_edge(
                 app_idx,
@@ -825,6 +930,9 @@ fn build_petgraph(
     (graph, id_to_idx)
 }
 
+/// Hard ceiling on synthetic edges added when bridging hidden intermediate kinds.
+const MAX_BRIDGED_EDGES: usize = 10_000;
+
 /// Collapses nodes whose kind is in `hidden_kinds`, creating transitive `Bridged` edges.
 fn bridge_hidden_kinds(
     graph: &mut StableDiGraph<NodeData, EdgeData>,
@@ -835,7 +943,18 @@ fn bridge_hidden_kinds(
         .filter(|&idx| hidden_kinds.contains(&graph[idx].key.kind.kind.to_ascii_lowercase()))
         .collect();
 
+    let mut existing_pairs: HashSet<(NodeIndex, NodeIndex)> = graph
+        .edge_references()
+        .map(|e| (e.source(), e.target()))
+        .collect();
+    let mut bridged_added = 0usize;
+
     for hidden in to_remove {
+        if bridged_added >= MAX_BRIDGED_EDGES {
+            // Stop removing hidden nodes once the bridged-edge cap is hit so transitive links
+            // are not silently severed.
+            break;
+        }
         let incoming: Vec<NodeIndex> = graph
             .edges_directed(hidden, Direction::Incoming)
             .map(|e| e.source())
@@ -845,13 +964,13 @@ fn bridge_hidden_kinds(
             .map(|e| e.target())
             .collect();
 
-        for &src in &incoming {
+        let mut hit_cap = false;
+        'outer: for &src in &incoming {
             for &dst in &outgoing {
                 if src == dst {
                     continue;
                 }
-                let exists = graph.edges_connecting(src, dst).next().is_some();
-                if !exists {
+                if existing_pairs.insert((src, dst)) {
                     graph.add_edge(
                         src,
                         dst,
@@ -860,10 +979,17 @@ fn bridge_hidden_kinds(
                             label: Some("bridged".to_owned()),
                         },
                     );
+                    bridged_added += 1;
+                    if bridged_added >= MAX_BRIDGED_EDGES {
+                        hit_cap = true;
+                        break 'outer;
+                    }
                 }
             }
         }
-        graph.remove_node(hidden);
+        if !hit_cap {
+            graph.remove_node(hidden);
+        }
     }
 }
 
@@ -1338,4 +1464,103 @@ pub fn graph_namespaces(graph: &TopologyGraph) -> BTreeSet<String> {
         .iter()
         .filter_map(|n| n.key.namespace.clone())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    use clustivo_types::{ClusterId, ResourceCategory, ResourceKindRef, ResourceUid};
+    use serde_json::json;
+
+    fn make_kind(group: &str, version: &str, kind: &str, plural: &str) -> ResourceKindRef {
+        ResourceKindRef {
+            group: group.to_owned(),
+            version: version.to_owned(),
+            kind: kind.to_owned(),
+            plural: plural.to_owned(),
+            namespaced: true,
+            category: ResourceCategory::Custom,
+            short_names: Vec::new(),
+        }
+    }
+
+    fn make_rec(
+        cluster_id: &ClusterId,
+        kind: ResourceKindRef,
+        ns: Option<&str>,
+        name: &str,
+        summary_json: Option<Value>,
+    ) -> ResourceRecord {
+        let kind_name = kind.kind.clone();
+        ResourceRecord {
+            key: ObjectKey {
+                cluster_id: cluster_id.clone(),
+                kind,
+                namespace: ns.map(str::to_owned),
+                name: name.to_owned(),
+                uid: ResourceUid::new(format!("{kind_name}/{}/{name}", ns.unwrap_or("_"))),
+            },
+            summary_json: summary_json.map(Arc::new),
+            ..ResourceRecord::default()
+        }
+    }
+
+    #[test]
+    fn blast_radius_includes_cross_namespace_route_above_old_early_exit() {
+        let cluster_id = ClusterId::new("c1");
+        let mut snap = ClusterSnapshot {
+            cluster_id: cluster_id.clone(),
+            ..ClusterSnapshot::default()
+        };
+
+        let svc = make_rec(
+            &cluster_id,
+            make_kind("", "v1", "Service", "services"),
+            Some("app"),
+            "api",
+            Some(json!({ "spec": { "selector": { "app": "api" } } })),
+        );
+        let svc_key = svc.key.clone();
+        let route = make_rec(
+            &cluster_id,
+            make_kind("gateway.networking.k8s.io", "v1", "HTTPRoute", "httproutes"),
+            Some("edge"),
+            "api-route",
+            Some(json!({
+                "spec": {
+                    "rules": [{
+                        "backendRefs": [{ "kind": "Service", "name": "api", "namespace": "app" }]
+                    }]
+                }
+            })),
+        );
+        let route_id = object_node_id(&route.key);
+
+        let cm_kind = make_kind("", "v1", "ConfigMap", "configmaps");
+        let mut cms = Vec::with_capacity(MAX_TOPOLOGY_NODES * 4 + 1);
+        for i in 0..=(MAX_TOPOLOGY_NODES * 4) {
+            cms.push(make_rec(
+                &cluster_id,
+                cm_kind.clone(),
+                Some("app"),
+                &format!("cm-{i}"),
+                None,
+            ));
+        }
+
+        snap.kind_records_mut(svc.key.kind.canonical_key())
+            .push(svc);
+        snap.kind_records_mut(route.key.kind.canonical_key())
+            .push(route);
+        snap.kind_records_mut(cm_kind.canonical_key()).extend(cms);
+
+        let impacted = compute_blast_radius(&snap, &svc_key);
+        assert!(impacted.contains(&object_node_id(&svc_key)));
+        assert!(
+            impacted.contains(&route_id),
+            "cross-namespace HTTPRoute should be included in blast radius"
+        );
+    }
 }

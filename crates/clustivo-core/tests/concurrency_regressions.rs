@@ -92,7 +92,7 @@ async fn setup_connected_fakekube(
     let (save_tx, _save_rx) = mpsc::channel(8);
     backend
         .execute(
-            CoreCommand::SaveConfig(next_cfg),
+            CoreCommand::SaveConfig(Box::new(next_cfg)),
             save_tx,
             CancellationToken::new(),
         )
@@ -372,7 +372,7 @@ async fn real_backend_shutdown_cleans_up_ssh_tunnels_ptys_ephemeral_kubeconfigs_
     let (cfg_tx, _) = mpsc::channel(8);
     backend
         .execute(
-            CoreCommand::SaveConfig(cfg),
+            CoreCommand::SaveConfig(Box::new(cfg)),
             cfg_tx,
             CancellationToken::new(),
         )
@@ -527,7 +527,7 @@ async fn disconnect_cluster_cancels_terminals_logs_port_forwards_and_deletes_deb
     let log_task = tokio::spawn(async move {
         backend_log
             .execute(
-                CoreCommand::StartLogStream(LogStreamSpec {
+                CoreCommand::StartLogStream(Box::new(LogStreamSpec {
                     stream_id: log_sid_t,
                     cluster_id: cid_log,
                     namespace: "default".to_owned(),
@@ -545,7 +545,7 @@ async fn disconnect_cluster_cancels_terminals_logs_port_forwards_and_deletes_deb
                     watch_rollout: true,
                     additional_namespaces: Vec::new(),
                     additional_cluster_ids: Vec::new(),
-                }),
+                })),
                 log_tx,
                 CancellationToken::new(),
             )
@@ -966,7 +966,7 @@ async fn restart_log_stream_same_id_keeps_new_cancel_token_and_stop_frees_log_en
     let s1 = make_spec();
     let t1 = tokio::spawn(async move {
         b1.execute(
-            CoreCommand::StartLogStream(s1),
+            CoreCommand::StartLogStream(Box::new(s1)),
             tx1,
             CancellationToken::new(),
         )
@@ -985,7 +985,7 @@ async fn restart_log_stream_same_id_keeps_new_cancel_token_and_stop_frees_log_en
     let s2 = make_spec();
     let t2 = tokio::spawn(async move {
         b2.execute(
-            CoreCommand::StartLogStream(s2),
+            CoreCommand::StartLogStream(Box::new(s2)),
             tx2,
             CancellationToken::new(),
         )
@@ -1604,7 +1604,7 @@ async fn reload_kubeconfigs_closes_event_channel_when_complete_and_live_watch_re
     let (save_tx, _save_rx) = mpsc::channel(8);
     backend
         .execute(
-            CoreCommand::SaveConfig(ro_cfg),
+            CoreCommand::SaveConfig(Box::new(ro_cfg)),
             save_tx,
             CancellationToken::new(),
         )

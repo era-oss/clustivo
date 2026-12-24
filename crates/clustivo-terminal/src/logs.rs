@@ -11,7 +11,7 @@ use dashmap::DashMap;
 use memchr::memmem;
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config as NucleoConfig, Matcher, Utf32Str};
-use regex::RegexBuilder;
+use regex::{Regex, RegexBuilder};
 
 /// Default maximum buffered lines per log stream.
 pub const DEFAULT_MAX_LOG_LINES: usize = 100_000;
@@ -136,7 +136,9 @@ struct StreamBuffer {
     total_bytes: usize,
     options: LogViewOptions,
     include_pattern: Option<String>,
+    include_regex: Option<Regex>,
     exclude_pattern: Option<String>,
+    exclude_regex: Option<Regex>,
     since_seconds: Option<u64>,
 }
 
@@ -158,7 +160,7 @@ impl StreamBuffer {
 }
 
 fn line_byte_size(line: &LogLine) -> usize {
-    line.raw_text.len()
+    line.raw_text.as_ref().map_or(0, |r| r.len())
         + line.plain_text.len()
         + line.pod_name.len()
         + line.container_name.len()
@@ -230,13 +232,14 @@ impl LogEngine {
         let is_json = looks_like_json(&plain_text);
         let severity = detect_severity(&plain_text, is_json);
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        let raw_opt = (raw_text != plain_text).then(|| raw_text.to_owned().into_boxed_str());
         let line = LogLine {
             seq,
             timestamp_rfc3339,
-            pod_name: pod_name.to_owned(),
-            container_name: container_name.to_owned(),
+            pod_name: std::sync::Arc::from(pod_name),
+            container_name: std::sync::Arc::from(container_name),
             pod_color_index: color_index_for_pod(pod_name, container_name),
-            raw_text: raw_text.to_owned(),
+            raw_text: raw_opt,
             plain_text,
             severity,
             is_json,
@@ -259,6 +262,69 @@ impl LogEngine {
         self.streams.get(stream_id).map_or(0, |b| b.total_bytes)
     }
 
+    /// Returns up to the `limit` most-recent buffered lines in chronological timestamp order.
+    ///
+    /// Selects the top `limit` entries by `(timestamp_ns, raw_ts, seq)` under the read lock
+    /// so merged multi-pod streams with out-of-order arrivals stay strictly accurate while
+    /// cloning only `<= limit` `LogLine` records.
+    #[must_use]
+    pub fn recent_lines(&self, stream_id: &LogStreamId, limit: usize) -> Vec<LogLine> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut keyed: Vec<(Option<i128>, LogLine)> = {
+            let Some(buf) = self.streams.get(stream_id) else {
+                return Vec::new();
+            };
+            if buf.lines.len() <= limit {
+                buf.lines
+                    .iter()
+                    .cloned()
+                    .map(|line| {
+                        let ns = line
+                            .timestamp_rfc3339
+                            .as_deref()
+                            .and_then(parse_rfc3339_epoch_ns);
+                        (ns, line)
+                    })
+                    .collect()
+            } else {
+                let mut indices: Vec<(Option<i128>, Option<&str>, u64, usize)> = buf
+                    .lines
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, line)| {
+                        let raw_ts = line.timestamp_rfc3339.as_deref();
+                        let ns = raw_ts.and_then(parse_rfc3339_epoch_ns);
+                        (ns, raw_ts, line.seq, idx)
+                    })
+                    .collect();
+                let cmp_desc =
+                    |a: &(Option<i128>, Option<&str>, u64, usize),
+                     b: &(Option<i128>, Option<&str>, u64, usize)| {
+                        b.0.cmp(&a.0)
+                            .then_with(|| {
+                                if a.0.is_none() {
+                                    b.1.cmp(&a.1)
+                                } else {
+                                    std::cmp::Ordering::Equal
+                                }
+                            })
+                            .then_with(|| b.2.cmp(&a.2))
+                    };
+                indices.select_nth_unstable_by(limit, cmp_desc);
+                indices[..limit]
+                    .iter()
+                    .filter_map(|&(ns, _, _, idx)| {
+                        buf.lines.get(idx).cloned().map(|line| (ns, line))
+                    })
+                    .collect()
+            }
+        };
+        sort_keyed_lines(&mut keyed);
+        keyed.into_iter().map(|(_, line)| line).collect()
+    }
+
     /// Returns all buffered lines merged chronologically by parsed RFC3339Nano timestamp
     /// (falling back to raw timestamp string and `seq`).
     ///
@@ -268,6 +334,13 @@ impl LogEngine {
     /// offsets sort in exact chronological order (`DOM-30`).
     #[must_use]
     pub fn merged_lines(&self, stream_id: &LogStreamId) -> Vec<LogLine> {
+        self.merged_lines_with_ts(stream_id)
+            .into_iter()
+            .map(|(_, line)| line)
+            .collect()
+    }
+
+    fn merged_lines_with_ts(&self, stream_id: &LogStreamId) -> Vec<(Option<i128>, LogLine)> {
         let mut keyed: Vec<(Option<i128>, LogLine)> = {
             let Some(buf) = self.streams.get(stream_id) else {
                 return Vec::new();
@@ -284,20 +357,8 @@ impl LogEngine {
                 })
                 .collect()
         };
-        keyed.sort_by(|(ns_a, a), (ns_b, b)| {
-            ns_a.cmp(ns_b)
-                .then_with(|| {
-                    if ns_a.is_none() {
-                        a.timestamp_rfc3339
-                            .as_deref()
-                            .cmp(&b.timestamp_rfc3339.as_deref())
-                    } else {
-                        std::cmp::Ordering::Equal
-                    }
-                })
-                .then_with(|| a.seq.cmp(&b.seq))
-        });
-        keyed.into_iter().map(|(_, line)| line).collect()
+        sort_keyed_lines(&mut keyed);
+        keyed
     }
 
     /// Fast default substring search over plain log lines (case-insensitive).
@@ -316,24 +377,49 @@ impl LogEngine {
     /// include/exclude regex, severity floor, pod/container selectors) over `stream_id`.
     #[must_use]
     pub fn filter(&self, stream_id: &LogStreamId, filter: &LogFilter) -> Vec<LogLine> {
-        let lines = self.merged_lines(stream_id);
+        let lines = self.merged_lines_with_ts(stream_id);
         if lines.is_empty() {
             return Vec::new();
         }
 
-        let include_re = filter.include_regex.as_deref().and_then(|p| {
-            RegexBuilder::new(p)
-                .case_insensitive(!filter.case_sensitive)
-                .size_limit(MAX_LOG_REGEX_SIZE_BYTES)
-                .build()
-                .ok()
+        let (cached_include, cached_exclude) = if !filter.case_sensitive {
+            self.streams
+                .get(stream_id)
+                .map(|b| {
+                    let inc = filter
+                        .include_regex
+                        .as_deref()
+                        .filter(|p| b.include_pattern.as_deref() == Some(*p))
+                        .and_then(|_| b.include_regex.clone());
+                    let exc = filter
+                        .exclude_regex
+                        .as_deref()
+                        .filter(|p| b.exclude_pattern.as_deref() == Some(*p))
+                        .and_then(|_| b.exclude_regex.clone());
+                    (inc, exc)
+                })
+                .unwrap_or((None, None))
+        } else {
+            (None, None)
+        };
+
+        let include_re = cached_include.or_else(|| {
+            filter.include_regex.as_deref().and_then(|p| {
+                RegexBuilder::new(p)
+                    .case_insensitive(!filter.case_sensitive)
+                    .size_limit(MAX_LOG_REGEX_SIZE_BYTES)
+                    .build()
+                    .ok()
+            })
         });
-        let exclude_re = filter.exclude_regex.as_deref().and_then(|p| {
-            RegexBuilder::new(p)
-                .case_insensitive(!filter.case_sensitive)
-                .size_limit(MAX_LOG_REGEX_SIZE_BYTES)
-                .build()
-                .ok()
+        let exclude_re = cached_exclude.or_else(|| {
+            filter.exclude_regex.as_deref().and_then(|p| {
+                RegexBuilder::new(p)
+                    .case_insensitive(!filter.case_sensitive)
+                    .size_limit(MAX_LOG_REGEX_SIZE_BYTES)
+                    .build()
+                    .ok()
+            })
         });
         let query_re = if filter.mode == LogFilterMode::Regex && !filter.query.is_empty() {
             match RegexBuilder::new(&filter.query)
@@ -357,7 +443,11 @@ impl LogEngine {
         } else {
             None
         };
-        let finder = query_needle.as_deref().map(memmem::Finder::new);
+        let finder = if filter.case_sensitive {
+            query_needle.as_deref().map(memmem::Finder::new)
+        } else {
+            None
+        };
 
         let mut fuzzy_matcher = if filter.mode == LogFilterMode::Fuzzy && !filter.query.is_empty() {
             Some((
@@ -377,56 +467,52 @@ impl LogEngine {
         };
         let mut fuzzy_buf = Vec::new();
 
-        let cutoff_epoch_ms = filter.since_seconds.map(|secs| {
+        let cutoff_epoch_ns = filter.since_seconds.map(|secs| {
             let now_ms = filter.now_epoch_ms.unwrap_or_else(current_epoch_ms);
             let window_ms = i64::try_from(secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
-            now_ms.saturating_sub(window_ms)
+            i128::from(now_ms.saturating_sub(window_ms)) * 1_000_000
         });
 
         lines
             .into_iter()
-            .filter(|line| {
-                if let Some(cutoff) = cutoff_epoch_ms
-                    && let Some(ts) = line.timestamp_rfc3339.as_deref()
-                    && let Some(line_ms) = parse_rfc3339_epoch_ms(ts)
-                    && line_ms < cutoff
+            .filter_map(|(line_ns, line)| {
+                if let Some(cutoff) = cutoff_epoch_ns
+                    && let Some(ns) = line_ns
+                    && ns < cutoff
                 {
-                    return false;
+                    return None;
                 }
                 if let Some(pod) = &filter.pod_filter
                     && !line.pod_name.contains(pod.as_str())
                 {
-                    return false;
+                    return None;
                 }
                 if let Some(container) = &filter.container_filter
                     && !line.container_name.contains(container.as_str())
                 {
-                    return false;
+                    return None;
                 }
                 if let Some(min_sev) = filter.min_severity
                     && severity_rank(line.severity) < severity_rank(min_sev)
                 {
-                    return false;
+                    return None;
                 }
                 if let Some(re) = &include_re
                     && !re.is_match(&line.plain_text)
                 {
-                    return false;
+                    return None;
                 }
                 if let Some(re) = &exclude_re
                     && re.is_match(&line.plain_text)
                 {
-                    return false;
+                    return None;
                 }
-                match filter.mode {
+                let matched = match filter.mode {
                     LogFilterMode::Substring => {
                         if let Some(f) = &finder {
-                            if filter.case_sensitive {
-                                f.find(line.plain_text.as_bytes()).is_some()
-                            } else {
-                                let lower = line.plain_text.to_ascii_lowercase();
-                                f.find(lower.as_bytes()).is_some()
-                            }
+                            f.find(line.plain_text.as_bytes()).is_some()
+                        } else if let Some(needle) = query_needle.as_deref() {
+                            contains_ascii_ci(line.plain_text.as_bytes(), needle)
                         } else {
                             true
                         }
@@ -442,7 +528,8 @@ impl LogEngine {
                             true
                         }
                     }
-                }
+                };
+                matched.then_some(line)
             })
             .collect()
     }
@@ -472,7 +559,13 @@ impl LogEngine {
     ) -> Result<(), String> {
         let normalized = normalize_optional_pattern(pattern)?;
         let mut entry = self.streams.entry(stream_id.clone()).or_default();
-        entry.include_pattern = normalized;
+        if let Some((pat, re)) = normalized {
+            entry.include_pattern = Some(pat);
+            entry.include_regex = Some(re);
+        } else {
+            entry.include_pattern = None;
+            entry.include_regex = None;
+        }
         Ok(())
     }
 
@@ -494,7 +587,13 @@ impl LogEngine {
     ) -> Result<(), String> {
         let normalized = normalize_optional_pattern(pattern)?;
         let mut entry = self.streams.entry(stream_id.clone()).or_default();
-        entry.exclude_pattern = normalized;
+        if let Some((pat, re)) = normalized {
+            entry.exclude_pattern = Some(pat);
+            entry.exclude_regex = Some(re);
+        } else {
+            entry.exclude_pattern = None;
+            entry.exclude_regex = None;
+        }
         Ok(())
     }
 
@@ -581,10 +680,11 @@ impl LogEngine {
         build_raw_lines_clipboard(&lines)
     }
 
-    /// Clears all buffered lines for `stream_id`.
+    /// Clears all buffered lines for `stream_id` and releases retained ring-buffer capacity.
     pub fn clear_stream(&self, stream_id: &LogStreamId) {
         if let Some(mut entry) = self.streams.get_mut(stream_id) {
             entry.lines.clear();
+            entry.lines.shrink_to_fit();
             entry.total_bytes = 0;
         }
     }
@@ -609,19 +709,103 @@ pub fn build_raw_lines_clipboard(lines: &[LogLine]) -> String {
     out
 }
 
-fn normalize_optional_pattern(pattern: Option<String>) -> Result<Option<String>, String> {
+fn sort_keyed_lines(keyed: &mut [(Option<i128>, LogLine)]) {
+    keyed.sort_by(|(ns_a, a), (ns_b, b)| {
+        ns_a.cmp(ns_b)
+            .then_with(|| {
+                if ns_a.is_none() {
+                    a.timestamp_rfc3339
+                        .as_deref()
+                        .cmp(&b.timestamp_rfc3339.as_deref())
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .then_with(|| a.seq.cmp(&b.seq))
+    });
+}
+
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let Some(&first_lower) = needle_lower.first() else {
+        return true;
+    };
+    if needle_lower.len() > haystack.len() {
+        return false;
+    }
+    let first_upper = first_lower.to_ascii_uppercase();
+    let max_start = haystack.len() - needle_lower.len();
+    let mut pos = 0usize;
+    while pos <= max_start {
+        let rel = if first_lower == first_upper {
+            memchr::memchr(first_lower, &haystack[pos..=max_start])
+        } else {
+            memchr::memchr2(first_lower, first_upper, &haystack[pos..=max_start])
+        };
+        let Some(offset) = rel else {
+            return false;
+        };
+        let start = pos + offset;
+        let tail_ok = haystack[start + 1..start + needle_lower.len()]
+            .iter()
+            .zip(&needle_lower[1..])
+            .all(|(&h, &n)| h.to_ascii_lowercase() == n);
+        if tail_ok {
+            return true;
+        }
+        pos = start + 1;
+    }
+    false
+}
+
+fn find_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
+    let Some(&first_lower) = needle_lower.first() else {
+        return Some(0);
+    };
+    if needle_lower.len() > haystack.len() {
+        return None;
+    }
+    let first_upper = first_lower.to_ascii_uppercase();
+    let max_start = haystack.len() - needle_lower.len();
+    let mut pos = 0usize;
+    while pos <= max_start {
+        let rel = if first_lower == first_upper {
+            memchr::memchr(first_lower, &haystack[pos..=max_start])
+        } else {
+            memchr::memchr2(first_lower, first_upper, &haystack[pos..=max_start])
+        };
+        let offset = rel?;
+        let start = pos + offset;
+        let tail_ok = haystack[start + 1..start + needle_lower.len()]
+            .iter()
+            .zip(&needle_lower[1..])
+            .all(|(&h, &n)| h.to_ascii_lowercase() == n);
+        if tail_ok {
+            return Some(start);
+        }
+        pos = start + 1;
+    }
+    None
+}
+
+fn starts_with_ascii_ci(haystack: &[u8], prefix_lower: &[u8]) -> bool {
+    haystack
+        .get(..prefix_lower.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix_lower))
+}
+
+fn normalize_optional_pattern(pattern: Option<String>) -> Result<Option<(String, Regex)>, String> {
     let Some(raw) = pattern else {
         return Ok(None);
     };
     if raw.is_empty() {
         return Ok(None);
     }
-    RegexBuilder::new(&raw)
+    let re = RegexBuilder::new(&raw)
         .case_insensitive(true)
         .size_limit(MAX_LOG_REGEX_SIZE_BYTES)
         .build()
         .map_err(|err| format!("invalid regex `{raw}`: {err}"))?;
-    Ok(Some(raw))
+    Ok(Some((raw, re)))
 }
 
 fn format_export(lines: &[LogLine], format: LogExportFormat, show_timestamps: bool) -> String {
@@ -649,29 +833,43 @@ fn format_export(lines: &[LogLine], format: LogExportFormat, show_timestamps: bo
         }
         LogExportFormat::Ndjson => {
             for line in lines {
-                let mut record = String::new();
-                record.push('{');
-                record.push_str("\"seq\":");
-                record.push_str(&line.seq.to_string());
+                out.push_str("{\"seq\":");
+                push_u64_decimal(&mut out, line.seq);
                 if let Some(ts) = &line.timestamp_rfc3339 {
-                    record.push_str(",\"timestamp\":\"");
-                    push_json_escaped(&mut record, ts);
-                    record.push('"');
+                    out.push_str(",\"timestamp\":\"");
+                    push_json_escaped(&mut out, ts);
+                    out.push('"');
                 }
-                record.push_str(",\"pod\":\"");
-                push_json_escaped(&mut record, &line.pod_name);
-                record.push_str("\",\"container\":\"");
-                push_json_escaped(&mut record, &line.container_name);
-                record.push_str("\",\"severity\":\"");
-                record.push_str(severity_label(line.severity));
-                record.push_str("\",\"message\":\"");
-                push_json_escaped(&mut record, &line.plain_text);
-                record.push_str("\"}\n");
-                out.push_str(&record);
+                out.push_str(",\"pod\":\"");
+                push_json_escaped(&mut out, &line.pod_name);
+                out.push_str("\",\"container\":\"");
+                push_json_escaped(&mut out, &line.container_name);
+                out.push_str("\",\"severity\":\"");
+                out.push_str(severity_label(line.severity));
+                out.push_str("\",\"message\":\"");
+                push_json_escaped(&mut out, &line.plain_text);
+                out.push_str("\"}\n");
             }
         }
     }
     out
+}
+
+fn push_u64_decimal(out: &mut String, mut value: u64) {
+    if value == 0 {
+        out.push('0');
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    while value > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    for &b in &buf[pos..] {
+        out.push(b as char);
+    }
 }
 
 fn push_json_escaped(out: &mut String, s: &str) {
@@ -1196,11 +1394,6 @@ fn parse_rfc3339_epoch_ns(input: &str) -> Option<i128> {
     total_secs.checked_mul(1_000_000_000)?.checked_add(nanos)
 }
 
-fn parse_rfc3339_epoch_ms(input: &str) -> Option<i64> {
-    let ns = parse_rfc3339_epoch_ns(input)?;
-    i64::try_from(ns.div_euclid(1_000_000)).ok()
-}
-
 fn parse_tz_offset_secs(off: &str) -> Option<i64> {
     if off.len() != 5 || off.as_bytes().get(2) != Some(&b':') {
         return None;
@@ -1225,63 +1418,70 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// Heuristically detects log severity from plain-text or JSON log lines.
+/// Heuristically detects log severity from plain-text or JSON log lines without heap allocation.
 #[must_use]
 pub fn detect_severity(plain_text: &str, is_json: bool) -> LogSeverity {
-    let lower = plain_text.to_ascii_lowercase();
+    let bytes = plain_text.as_bytes();
     if is_json {
-        for key in ["\"level\":", "\"severity\":", "\"lvl\":"] {
-            if let Some(pos) = lower.find(key) {
-                let slice = &lower[pos + key.len()..];
-                let head = slice.trim_start().trim_start_matches('"');
-                if head.starts_with("fatal")
-                    || head.starts_with("panic")
-                    || head.starts_with("critical")
+        for key in [b"\"level\":" as &[u8], b"\"severity\":", b"\"lvl\":"] {
+            if let Some(pos) = find_ascii_ci(bytes, key) {
+                let mut idx = pos + key.len();
+                while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+                    idx += 1;
+                }
+                while idx < bytes.len() && bytes[idx] == b'"' {
+                    idx += 1;
+                }
+                let head = &bytes[idx..];
+                if starts_with_ascii_ci(head, b"fatal")
+                    || starts_with_ascii_ci(head, b"panic")
+                    || starts_with_ascii_ci(head, b"critical")
                 {
                     return LogSeverity::Fatal;
                 }
-                if head.starts_with("err") {
+                if starts_with_ascii_ci(head, b"err") {
                     return LogSeverity::Error;
                 }
-                if head.starts_with("warn") {
+                if starts_with_ascii_ci(head, b"warn") {
                     return LogSeverity::Warn;
                 }
-                if head.starts_with("debug") {
+                if starts_with_ascii_ci(head, b"debug") {
                     return LogSeverity::Debug;
                 }
-                if head.starts_with("trace") {
+                if starts_with_ascii_ci(head, b"trace") {
                     return LogSeverity::Trace;
                 }
-                if head.starts_with("info") {
+                if starts_with_ascii_ci(head, b"info") {
                     return LogSeverity::Info;
                 }
             }
         }
     }
 
-    if lower.contains("fatal") || lower.contains("panic") || lower.contains("critical") {
+    if contains_ascii_ci(bytes, b"fatal")
+        || contains_ascii_ci(bytes, b"panic")
+        || contains_ascii_ci(bytes, b"critical")
+    {
         LogSeverity::Fatal
-    } else if contains_token(&lower, "error") || contains_token(&lower, "err") {
+    } else if contains_token_ci(bytes, b"error") || contains_token_ci(bytes, b"err") {
         LogSeverity::Error
-    } else if contains_token(&lower, "warn") || contains_token(&lower, "warning") {
+    } else if contains_token_ci(bytes, b"warn") || contains_token_ci(bytes, b"warning") {
         LogSeverity::Warn
-    } else if contains_token(&lower, "debug") || contains_token(&lower, "dbg") {
+    } else if contains_token_ci(bytes, b"debug") || contains_token_ci(bytes, b"dbg") {
         LogSeverity::Debug
-    } else if contains_token(&lower, "trace") {
+    } else if contains_token_ci(bytes, b"trace") {
         LogSeverity::Trace
     } else {
         LogSeverity::Info
     }
 }
 
-fn contains_token(haystack: &str, token: &str) -> bool {
-    let bytes = haystack.as_bytes();
-    let needle = token.as_bytes();
+fn contains_token_ci(bytes: &[u8], needle_lower: &[u8]) -> bool {
     let mut start = 0usize;
-    while let Some(rel) = memmem::find(&bytes[start..], needle) {
+    while let Some(rel) = find_ascii_ci(&bytes[start..], needle_lower) {
         let pos = start + rel;
         let before_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
-        let after_idx = pos + needle.len();
+        let after_idx = pos + needle_lower.len();
         let after_ok = after_idx >= bytes.len() || !bytes[after_idx].is_ascii_alphanumeric();
         if before_ok && after_ok {
             return true;
@@ -1305,9 +1505,18 @@ pub fn strip_and_parse_ansi(raw: &str) -> (String, Vec<AnsiSpan>) {
 /// and styled [`LogSpan`] byte ranges within that plain text.
 #[must_use]
 pub fn parse_ansi_spans(raw: &str) -> (String, Vec<LogSpan>) {
+    let bytes = raw.as_bytes();
+    // Fast path for plain lines with no ESC (`0x1b`) or stripped C0/DEL control bytes.
+    if memchr::memchr(b'\x1b', bytes).is_none()
+        && bytes
+            .iter()
+            .all(|&b| (b >= 0x20 && b != 0x7f) || matches!(b, b'\t' | b'\n' | b'\r'))
+    {
+        return (raw.to_owned(), Vec::new());
+    }
     let mut parser = Parser::<anstyle_parse::Utf8Parser>::new();
     let mut collector = SpanCollector::default();
-    for byte in raw.bytes() {
+    for &byte in bytes {
         parser.advance(&mut collector, byte);
     }
     collector.finish()
@@ -1333,14 +1542,14 @@ impl SpanCollector {
         if let Some(start) = self.current_start.take() {
             let end = self.plain.len();
             if end > start && self.has_style() {
-                self.spans.push(LogSpan {
-                    start,
-                    end,
-                    fg_rgb: self.fg_rgb,
-                    bg_rgb: self.bg_rgb,
-                    bold: self.bold,
-                    dim: self.dim,
-                });
+                self.spans.push(LogSpan::new(
+                    u32::try_from(start).unwrap_or(u32::MAX),
+                    u32::try_from(end).unwrap_or(u32::MAX),
+                    self.fg_rgb,
+                    self.bg_rgb,
+                    self.bold,
+                    self.dim,
+                ));
             }
         }
     }

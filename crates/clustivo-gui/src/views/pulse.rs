@@ -971,15 +971,15 @@ fn compute_overview_allocation(
     let mut any_pod_mem_use = false;
 
     for pod in pods {
-        let phase_l = pod.status_phase.to_ascii_lowercase();
-        if phase_l == "succeeded" || phase_l == "completed" {
+        let phase = pod.status_phase.as_str();
+        if phase.eq_ignore_ascii_case("succeeded") || phase.eq_ignore_ascii_case("completed") {
             pods_succeeded = pods_succeeded.saturating_add(1);
-        } else if phase_l == "failed" || pod.health == HealthLevel::Error {
+        } else if phase.eq_ignore_ascii_case("failed") || pod.health == HealthLevel::Error {
             pods_failed = pods_failed.saturating_add(1);
-            if !is_terminal_pod_phase(&pod.status_phase) {
+            if !is_terminal_pod_phase(phase) {
                 pods_active = pods_active.saturating_add(1);
             }
-        } else if phase_l == "pending" || pod.health == HealthLevel::Pending {
+        } else if phase.eq_ignore_ascii_case("pending") || pod.health == HealthLevel::Pending {
             pods_pending = pods_pending.saturating_add(1);
             pods_active = pods_active.saturating_add(1);
         } else {
@@ -2663,6 +2663,7 @@ fn collect_overview_events(
                 .then_with(|| a.key.name.cmp(&b.key.name))
         });
 
+        let lookup_idx = EventLookupIndex::build(cs);
         return k8s_events
             .into_iter()
             .take(limit)
@@ -2704,12 +2705,8 @@ fn collect_overview_events(
                     .or_else(|| ev.extra_columns.get("involvedUid"))
                     .or_else(|| ev.extra_columns.get("regardingUid"))
                     .map(String::as_str);
-                let involved_key = resolve_event_involved_key(
-                    cs,
-                    ev.key.namespace.as_deref(),
-                    raw_obj,
-                    involved_uid,
-                );
+                let involved_key =
+                    lookup_idx.resolve(cs, ev.key.namespace.as_deref(), raw_obj, involved_uid);
                 let involved_display = match (raw_obj, ev.key.namespace.as_deref()) {
                     (Some(obj), Some(ns)) if !ns.is_empty() => {
                         if let Some((kind_part, name_part)) = obj.split_once('/') {
@@ -2745,6 +2742,7 @@ fn collect_overview_events(
         })
         .collect();
     entries.sort_by_key(|a| std::cmp::Reverse(a.timestamp_epoch_ms));
+    let lookup_idx = EventLookupIndex::build(cs);
     entries
         .into_iter()
         .take(limit)
@@ -2760,12 +2758,8 @@ fn collect_overview_events(
                 Some(ns) if !ns.is_empty() => format!("{ns}/{}", ev.target_name),
                 _ => ev.target_name.clone(),
             };
-            let involved_key = resolve_event_involved_key(
-                cs,
-                ev.namespace.as_deref(),
-                Some(&ev.target_name),
-                None,
-            );
+            let involved_key =
+                lookup_idx.resolve(cs, ev.namespace.as_deref(), Some(&ev.target_name), None);
             OverviewEventRow {
                 reason,
                 involved_display,
@@ -2779,55 +2773,76 @@ fn collect_overview_events(
         .collect()
 }
 
-fn resolve_event_involved_key(
-    cs: &ClusterRuntimeState,
-    event_ns: Option<&str>,
-    raw_obj: Option<&str>,
-    involved_uid: Option<&str>,
-) -> Option<ObjectKey> {
-    if let Some(uid) = involved_uid.filter(|u| !u.is_empty()) {
+/// One-shot per-render lookup index avoiding `O(limit * total_resources)` full map scans.
+struct EventLookupIndex<'a> {
+    by_uid: std::collections::HashMap<&'a str, &'a ObjectKey>,
+    by_name: std::collections::HashMap<&'a str, Vec<&'a ObjectKey>>,
+}
+
+impl<'a> EventLookupIndex<'a> {
+    fn build(cs: &'a ClusterRuntimeState) -> Self {
+        let mut by_uid = std::collections::HashMap::new();
+        let mut by_name: std::collections::HashMap<&'a str, Vec<&'a ObjectKey>> =
+            std::collections::HashMap::new();
         for recs in cs.resources_by_kind.values() {
-            if let Some(found) = recs.iter().find(|r| r.key.uid.0 == uid) {
-                return Some(found.key.clone());
+            for r in recs {
+                if !r.key.uid.0.is_empty() {
+                    by_uid.entry(r.key.uid.0.as_str()).or_insert(&r.key);
+                }
+                by_name.entry(r.key.name.as_str()).or_default().push(&r.key);
             }
         }
-    }
-    let raw = raw_obj?.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    let (kind_hint, name_hint) = match raw.split_once('/') {
-        Some((k, n)) => (Some(k.trim()), n.trim()),
-        None => (None, raw),
-    };
-    if name_hint.is_empty() {
-        return None;
-    }
-    for recs in cs.resources_by_kind.values() {
-        if let Some(found) = recs.iter().find(|r| {
-            r.key.name == name_hint
-                && kind_hint.is_none_or(|kh| r.key.kind.kind.eq_ignore_ascii_case(kh))
-                && (r.key.namespace.as_deref() == event_ns || r.key.namespace.is_none())
-        }) {
-            return Some(found.key.clone());
-        }
+        Self { by_uid, by_name }
     }
 
-    // Synthesize a resolvable ObjectKey so `FetchResourceFull` loads it on demand.
-    let kind_name = kind_hint?;
-    let kind_ref = synth_kind_ref(kind_name);
-    let ns = if kind_ref.namespaced {
-        event_ns.map(str::to_owned)
-    } else {
-        None
-    };
-    Some(ObjectKey {
-        cluster_id: cs.entry.cluster_id.clone(),
-        kind: kind_ref,
-        namespace: ns,
-        name: name_hint.to_owned(),
-        uid: ResourceUid::new(involved_uid.unwrap_or_default().to_owned()),
-    })
+    fn resolve(
+        &self,
+        cs: &ClusterRuntimeState,
+        event_ns: Option<&str>,
+        raw_obj: Option<&str>,
+        involved_uid: Option<&str>,
+    ) -> Option<ObjectKey> {
+        if let Some(uid) = involved_uid.filter(|u| !u.is_empty())
+            && let Some(&found) = self.by_uid.get(uid)
+        {
+            return Some(found.clone());
+        }
+        let raw = raw_obj?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let (kind_hint, name_hint) = match raw.split_once('/') {
+            Some((k, n)) => (Some(k.trim()), n.trim()),
+            None => (None, raw),
+        };
+        if name_hint.is_empty() {
+            return None;
+        }
+        if let Some(cands) = self.by_name.get(name_hint)
+            && let Some(&found) = cands.iter().find(|k| {
+                kind_hint.is_none_or(|kh| k.kind.kind.eq_ignore_ascii_case(kh))
+                    && (k.namespace.as_deref() == event_ns || k.namespace.is_none())
+            })
+        {
+            return Some(found.clone());
+        }
+
+        // Synthesize a resolvable ObjectKey so `FetchResourceFull` loads it on demand.
+        let kind_name = kind_hint?;
+        let kind_ref = synth_kind_ref(kind_name);
+        let ns = if kind_ref.namespaced {
+            event_ns.map(str::to_owned)
+        } else {
+            None
+        };
+        Some(ObjectKey {
+            cluster_id: cs.entry.cluster_id.clone(),
+            kind: kind_ref,
+            namespace: ns,
+            name: name_hint.to_owned(),
+            uid: ResourceUid::new(involved_uid.unwrap_or_default().to_owned()),
+        })
+    }
 }
 
 fn synth_kind_ref(kind: &str) -> ResourceKindRef {

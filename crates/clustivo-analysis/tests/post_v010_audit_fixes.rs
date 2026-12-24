@@ -92,15 +92,13 @@ fn make_record(
         annotations: BTreeMap::new(),
         owner_uids: Vec::new(),
         extra_columns: BTreeMap::new(),
-        summary_json,
+        summary_json: summary_json.map(std::sync::Arc::new),
     }
 }
 
 fn push_record(snap: &mut ClusterSnapshot, rec: ResourceRecord) {
-    snap.resources_by_kind
-        .entry(rec.key.kind.kind.clone())
-        .or_default()
-        .push(rec);
+    let key = rec.key.kind.kind.clone();
+    snap.kind_records_mut(key).push(rec);
 }
 
 // =========================================================================

@@ -745,7 +745,7 @@ fn flux_full_report_wires_inventory_controllers_deep_dive_and_downstream_impact(
     };
     snap.resources_by_kind.insert(
         ResourceKindRef::deployment().canonical_key(),
-        vec![dep_rec, ctrl_dep],
+        std::sync::Arc::new(vec![dep_rec, ctrl_dep]),
     );
 
     let sources = vec![json!({

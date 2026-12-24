@@ -37,7 +37,7 @@ use clustivo_k8s::{
     ArgoCdRawSnapshot, AutoScalingRawSnapshot, DraRawSnapshot, EsoRawSnapshot, FluxRawSnapshot,
     RuntimeSecurityPodKind, apply_pod_resize, fetch_argocd_resources, fetch_autoscaling_resources,
     fetch_capi_resources, fetch_dra_resources, fetch_eso_resources, fetch_federation_resources,
-    fetch_flux_resources, fetch_pipeline_resources, fetch_policy_reports,
+    fetch_flux_resources_with_discovery, fetch_pipeline_resources, fetch_policy_reports,
     fetch_prometheus_volume_stats, fetch_runtime_security_resources, find_runtime_security_pods,
     preview_pod_resize, query_hubble_l7_metrics, update_pvc_volume_attributes_class,
 };
@@ -360,7 +360,7 @@ impl RealCoreBackend {
         drop(
             events
                 .send(CoreEvent::SecretRevealed {
-                    key: key.clone(),
+                    key: Box::new(key.clone()),
                     decoded_keys,
                     raw_base64,
                     binary_keys,
@@ -564,7 +564,7 @@ impl RealCoreBackend {
         drop(
             events
                 .send(CoreEvent::ContainerFilesListed {
-                    key,
+                    key: Box::new(key),
                     container,
                     path,
                     entries,
@@ -589,7 +589,7 @@ impl RealCoreBackend {
         drop(
             events
                 .send(CoreEvent::ContainerFileLoaded {
-                    key,
+                    key: Box::new(key),
                     container,
                     content,
                 })
@@ -763,7 +763,7 @@ impl RealCoreBackend {
         let store = Arc::clone(self.store());
         let meta = tokio::task::spawn_blocking(move || {
             let snap = redact_snapshot_for_storage(&raw_snap);
-            let resource_count: usize = snap.resources_by_kind.values().map(Vec::len).sum();
+            let resource_count: usize = snap.resources_by_kind.values().map(|v| v.len()).sum();
             let now_ms = current_epoch_ms();
             let id = format!("snap-{}-{now_ms}", cluster_id.0);
             let meta = ConfigSnapshotMeta {
@@ -837,7 +837,11 @@ impl RealCoreBackend {
         })
         .await
         .map_err(|e| AppError::internal(format!("diff_config_snapshots task failed: {e}")))??;
-        drop(events.send(CoreEvent::ConfigSnapshotDiffReady(diff)).await);
+        drop(
+            events
+                .send(CoreEvent::ConfigSnapshotDiffReady(Box::new(diff)))
+                .await,
+        );
         Ok(())
     }
 
@@ -1488,7 +1492,7 @@ impl RealCoreBackend {
                 };
                 drop(
                     events
-                        .send(CoreEvent::KubeletNodeStatsReady(fallback))
+                        .send(CoreEvent::KubeletNodeStatsReady(Box::new(fallback)))
                         .await,
                 );
                 return Ok(());
@@ -1558,7 +1562,11 @@ impl RealCoreBackend {
             }
         }
 
-        drop(events.send(CoreEvent::KubeletNodeStatsReady(stats)).await);
+        drop(
+            events
+                .send(CoreEvent::KubeletNodeStatsReady(Box::new(stats)))
+                .await,
+        );
 
         if !extra_series.is_empty() {
             let merged = self.merge_and_store_metrics(&cluster_id, extra_series);
@@ -1618,7 +1626,11 @@ impl RealCoreBackend {
         let (net_prof, proxy_secret) = self.resolve_network_profile_and_secret(&cluster_id).await;
         // Parse optional mTLS client certificate + key PEM when `auth_kind == ClientCert` (`T3-17`).
         let client_cert = if prom_config.auth_kind == PrometheusAuthKind::ClientCert {
-            parse_external_prom_client_cert(effective_token.as_deref())
+            let tok_bg = effective_token.clone();
+            tokio::task::spawn_blocking(move || parse_external_prom_client_cert(tok_bg.as_deref()))
+                .await
+                .ok()
+                .flatten()
         } else {
             None
         };
@@ -2331,10 +2343,17 @@ impl RealCoreBackend {
                 }
             }
             if ro_proxy_guard.is_none() {
+                if cfg.ai_config.use_ro_proxy {
+                    return Err(AppError::internal(
+                        "refusing to run AI prompt without read-only K8s proxy",
+                    ));
+                }
                 // Hydrate full cluster auth (`token`, client certs, `exec` plugin) instead of
-                // empty default auth (`G1`).
-                let (ephemeral, _) = self.build_scoped_ephemeral_kubeconfig(cid, target_ns).await;
-                fallback_ephemeral_kc = ephemeral;
+                // empty default auth (`G1`). Fails closed on error.
+                fallback_ephemeral_kc = Some(
+                    self.build_scoped_ephemeral_kubeconfig(cid, target_ns)
+                        .await?,
+                );
             }
         }
         let scoped_kc_ref = ro_proxy_guard
@@ -2400,17 +2419,17 @@ impl RealCoreBackend {
         match res {
             Ok(outcome) => {
                 for ev in outcome_to_events(&session_id, outcome, self.ai_approvals()) {
-                    drop(events.send(CoreEvent::AiEvent(ev)).await);
+                    drop(events.send(CoreEvent::AiEvent(Box::new(ev))).await);
                 }
                 Ok(())
             }
             Err(err) => {
                 drop(
                     events
-                        .send(CoreEvent::AiEvent(AiEvent::Error {
+                        .send(CoreEvent::AiEvent(Box::new(AiEvent::Error {
                             session_id,
                             message: err.message.clone(),
-                        }))
+                        })))
                         .await,
                 );
                 Err(err)
@@ -2458,10 +2477,10 @@ impl RealCoreBackend {
         };
         drop(
             events
-                .send(CoreEvent::AiEvent(AiEvent::ActionApproved {
+                .send(CoreEvent::AiEvent(Box::new(AiEvent::ActionApproved {
                     proposal_id,
                     result_summary: summary,
-                }))
+                })))
                 .await,
         );
         Ok(())
@@ -2475,7 +2494,9 @@ impl RealCoreBackend {
         let _ = self.ai_approvals().take(&proposal_id);
         drop(
             events
-                .send(CoreEvent::AiEvent(AiEvent::ActionDenied { proposal_id }))
+                .send(CoreEvent::AiEvent(Box::new(AiEvent::ActionDenied {
+                    proposal_id,
+                })))
                 .await,
         );
         Ok(())
@@ -2999,7 +3020,7 @@ impl RealCoreBackend {
                         && let Some(val) = rec.summary_json
                     {
                         known_ep_targets.insert((ns, svc_name));
-                        endpoint_slices.push(val);
+                        endpoint_slices.push((*val).clone());
                     }
                 }
             }
@@ -3157,10 +3178,10 @@ impl RealCoreBackend {
                         uid: ResourceUid::from(uid),
                     },
                     resource_version: rv,
-                    summary_json: Some(val),
+                    summary_json: Some(Arc::new(val)),
                     ..ResourceRecord::default()
                 };
-                let bucket = snap.resources_by_kind.entry(gvk_key).or_default();
+                let bucket = snap.kind_records_mut(gvk_key);
                 if !bucket
                     .iter()
                     .any(|r| r.key.name == rec.key.name && r.key.namespace == rec.key.namespace)
@@ -3307,7 +3328,20 @@ impl RealCoreBackend {
             | CoreCommand::RunDnsProbeStatic { .. }
             | CoreCommand::RunDnsProbeActive(_)
             | CoreCommand::InspectAuthHealth { .. }
-            | CoreCommand::InspectFederation { .. } => (AppErrorSource::K8s, "clustivo_k8s"),
+            | CoreCommand::InspectFederation { .. }
+            | CoreCommand::InspectWebhooks { .. }
+            | CoreCommand::InspectOperators { .. }
+            | CoreCommand::InspectAutoScaling { .. }
+            | CoreCommand::InspectDeviceResources { .. }
+            | CoreCommand::InspectExternalSecrets { .. }
+            | CoreCommand::InspectCrossplane { .. }
+            | CoreCommand::InspectAiWorkloads { .. }
+            | CoreCommand::BuildImageInventory { .. }
+            | CoreCommand::CheckOutdatedImagesAndCharts { .. }
+            | CoreCommand::RunComplianceScorecard { .. }
+            | CoreCommand::AnalyzeStrandedCapacity { .. }
+            | CoreCommand::InspectVClusterLineage { .. }
+            | CoreCommand::TailContainerFile { .. } => (AppErrorSource::K8s, "clustivo_k8s"),
             CoreCommand::ReloadKubeconfigs
             | CoreCommand::ConnectCluster { .. }
             | CoreCommand::DisconnectCluster { .. }
@@ -3369,6 +3403,35 @@ impl RealCoreBackend {
         (source, target, cluster_id)
     }
 
+    /// Returns `true` when `err` is an expected transient watch transport failure (e.g. HTTP/2
+    /// `SendRequest`, reset, timeout, or unconnected cluster) that the watcher will reconnect.
+    pub(crate) fn is_transient_watch_transport_error(err: &AppError) -> bool {
+        if err.kind != ErrorKind::Network {
+            return false;
+        }
+        let lower = err.message.to_ascii_lowercase();
+        lower.contains("sendrequest")
+            || lower.contains("is not connected")
+            || lower.contains("connection closed")
+            || lower.contains("connection reset")
+            || lower.contains("broken pipe")
+            || lower.contains("h2 protocol error")
+            || lower.contains("goaway")
+            || lower.contains("unexpected eof")
+            || lower.contains("unexpectedeof")
+            || lower.contains("eof in poll")
+            || lower.contains("incomplete message")
+            || lower.contains("timed out")
+    }
+
+    /// Returns `true` when `err` is the transient `cluster ... is not connected` navigation race
+    /// (never matches unrelated errors like `"daemon client is not connected"`).
+    pub(crate) fn is_unconnected_cluster_error(err: &AppError) -> bool {
+        err.kind == ErrorKind::Network
+            && err.message.contains("cluster ")
+            && err.message.contains(" is not connected")
+    }
+
     /// Redacts and persists `err` into SQLite `app_error_logs` and emits
     /// `CoreEvent::AppErrorLogRecorded`, skipping `ErrorKind::Cancelled` and
     /// `ErrorKind::UpdateCheckUnavailable` (`BUG-08` Part 4).
@@ -3380,10 +3443,47 @@ impl RealCoreBackend {
         cluster_id: Option<ClusterId>,
         err: &AppError,
     ) {
+        self.record_app_error_with_policy(events, source, target, cluster_id, err, true)
+            .await;
+    }
+
+    /// Variant of [`Self::record_app_error`] allowing explicit connection attempts
+    /// (`ConnectCluster`, `ReauthCluster`) to disable transient suppression so real connect
+    /// failures are always persisted and surfaced in diagnostics.
+    pub(crate) async fn record_app_error_with_policy(
+        &self,
+        events: &mpsc::Sender<CoreEvent>,
+        source: AppErrorSource,
+        target: &str,
+        cluster_id: Option<ClusterId>,
+        err: &AppError,
+        suppress_transient: bool,
+    ) {
         if matches!(
             err.kind,
             ErrorKind::Cancelled | ErrorKind::UpdateCheckUnavailable
         ) {
+            return;
+        }
+        // Skip persisting expected transient navigation races (`cluster ... is not connected`)
+        // and ephemeral K8s `NotFound` (404) lookups (e.g. a deleted pod clicked/polled) as
+        // `ERROR` entries; callers still receive the `Err` directly.
+        if suppress_transient && Self::is_unconnected_cluster_error(err) {
+            tracing::debug!(
+                target,
+                cluster = ?cluster_id,
+                message = %err.message,
+                "suppressing error-log persistence for unconnected cluster command"
+            );
+            return;
+        }
+        if suppress_transient && source == AppErrorSource::K8s && err.kind == ErrorKind::NotFound {
+            tracing::debug!(
+                target,
+                cluster = ?cluster_id,
+                message = %err.message,
+                "suppressing error-log persistence for ephemeral K8s NotFound (404)"
+            );
             return;
         }
         let severity = AppErrorSeverity::Error;
@@ -3422,7 +3522,11 @@ impl RealCoreBackend {
             tokio::task::spawn_blocking(move || store.insert_or_collapse_app_error_log(&entry))
                 .await;
         if let Ok(Ok(persisted)) = saved {
-            drop(events.send(CoreEvent::AppErrorLogRecorded(persisted)).await);
+            drop(
+                events
+                    .send(CoreEvent::AppErrorLogRecorded(Box::new(persisted)))
+                    .await,
+            );
         }
     }
 
@@ -3523,7 +3627,11 @@ impl RealCoreBackend {
                     AppError::internal(format!("record_app_error_log task failed: {e}"))
                 })??;
 
-        drop(events.send(CoreEvent::AppErrorLogRecorded(saved)).await);
+        drop(
+            events
+                .send(CoreEvent::AppErrorLogRecorded(Box::new(saved)))
+                .await,
+        );
         Ok(())
     }
 
@@ -3791,7 +3899,11 @@ impl RealCoreBackend {
         let report = tokio::task::spawn_blocking(move || compute_yaml_blame(&key, &raw_json))
             .await
             .map_err(|e| AppError::internal(format!("yaml blame task failed: {e}")))?;
-        drop(events.send(CoreEvent::YamlBlameReady(report)).await);
+        drop(
+            events
+                .send(CoreEvent::YamlBlameReady(Box::new(report)))
+                .await,
+        );
         Ok(())
     }
 
@@ -4022,7 +4134,11 @@ impl RealCoreBackend {
     ) -> Result<(), AppError> {
         let session = self.pool.session(&key.cluster_id)?;
         let preview = preview_pod_resize(&session.client, &key, &container_resizes).await?;
-        drop(events.send(CoreEvent::PodResizePreviewReady(preview)).await);
+        drop(
+            events
+                .send(CoreEvent::PodResizePreviewReady(Box::new(preview)))
+                .await,
+        );
         Ok(())
     }
 
@@ -4060,7 +4176,11 @@ impl RealCoreBackend {
             Some(&preview.after_yaml),
             current_epoch_ms(),
         ));
-        drop(events.send(CoreEvent::PodResizeApplied(status)).await);
+        drop(
+            events
+                .send(CoreEvent::PodResizeApplied(Box::new(status)))
+                .await,
+        );
         drop(
             events
                 .send(CoreEvent::MutationCompleted {
@@ -4118,7 +4238,7 @@ impl RealCoreBackend {
                     rows.iter()
                         .find(|r| r.key.name == key.name && r.key.namespace == key.namespace)
                 })
-                .and_then(|r| r.summary_json.clone())
+                .and_then(|r| r.summary_json.as_deref().cloned())
                 .ok_or_else(|| {
                     AppError::not_found(format!(
                         "Pod {} not found in cluster or snapshot",
@@ -4134,7 +4254,7 @@ impl RealCoreBackend {
         .map_err(|e| AppError::internal(format!("pod startup waterfall task failed: {e}")))?;
         drop(
             events
-                .send(CoreEvent::PodStartupWaterfallReady(waterfall))
+                .send(CoreEvent::PodStartupWaterfallReady(Box::new(waterfall)))
                 .await,
         );
         Ok(())
@@ -4948,25 +5068,11 @@ impl RealCoreBackend {
                 let host_cid = spec.host_cluster_id.as_ref().ok_or_else(|| {
                     AppError::validation("vcluster actions require an explicit host_cluster_id")
                 })?;
-                let (ephemeral, fallback_kc) = self
+                let guard = self
                     .build_scoped_ephemeral_kubeconfig(host_cid, spec.host_namespace.clone())
-                    .await;
-                if let Some(guard) = ephemeral {
-                    let path = guard.path().to_path_buf();
-                    (Some(guard), Some(path), None)
-                } else if let Some(fb) = fallback_kc {
-                    let ctx_name = self
-                        .cached_catalog_entries()
-                        .into_iter()
-                        .find(|e| &e.cluster_id == host_cid)
-                        .map(|e| e.context_name)
-                        .unwrap_or_else(|| host_cid.0.clone());
-                    (None, Some(fb), Some(ctx_name))
-                } else {
-                    return Err(AppError::validation(format!(
-                        "unable to resolve scoped kubeconfig for vcluster host cluster `{host_cid}`"
-                    )));
-                }
+                    .await?;
+                let path = guard.path().to_path_buf();
+                (Some(guard), Some(path), None::<String>)
             } else {
                 (None, None, None)
             };
@@ -5075,7 +5181,13 @@ impl RealCoreBackend {
         impl Drop for TempInterceptCfgGuard {
             fn drop(&mut self) {
                 if let Some(path) = self.0.take() {
-                    drop(std::fs::remove_file(path));
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        drop(handle.spawn_blocking(move || {
+                            drop(std::fs::remove_file(path));
+                        }));
+                    } else {
+                        drop(std::fs::remove_file(path));
+                    }
                 }
             }
         }
@@ -5127,19 +5239,19 @@ impl RealCoreBackend {
             cfg.kube_binary_overrides.get(&spec.target.cluster_id),
             login_path,
         );
-        let (ephemeral_kubeconfig, kubeconfig_path) = self
+        let ephemeral_kubeconfig = self
             .build_scoped_ephemeral_kubeconfig(
                 &spec.target.cluster_id,
                 spec.target.namespace.clone(),
             )
-            .await;
+            .await?;
 
         let pty_cfg = LocalPtyConfig {
             shell: Some(binary.clone()),
             args: args.to_vec(),
             size,
-            kubeconfig_path,
-            ephemeral_kubeconfig,
+            kubeconfig_path: None,
+            ephemeral_kubeconfig: Some(ephemeral_kubeconfig),
             login_path: effective_login_path,
             context_name: Some(spec.target.cluster_id.0.clone()),
             namespace: spec.target.namespace.clone(),
@@ -5255,7 +5367,11 @@ impl RealCoreBackend {
                 report.detected_sources.push(src);
             }
         }
-        drop(events.send(CoreEvent::RuntimeSecurityReady(report)).await);
+        drop(
+            events
+                .send(CoreEvent::RuntimeSecurityReady(Box::new(report)))
+                .await,
+        );
         Ok(())
     }
 
@@ -5345,12 +5461,8 @@ impl RealCoreBackend {
                         item = log_rx.recv() => item,
                     } {
                         for line in chunk.lines {
-                            let raw_line = if !line.raw_text.is_empty() {
-                                line.raw_text
-                            } else {
-                                line.plain_text
-                            };
-                            let (clean_line, _) = strip_and_parse_ansi(&raw_line);
+                            let raw_line = line.raw_or_plain();
+                            let (clean_line, _) = strip_and_parse_ansi(raw_line);
                             let parsed = match pod_kind {
                                 RuntimeSecurityPodKind::Falco => parse_falco_event_json(
                                     &parser_cid,
@@ -5463,23 +5575,43 @@ impl RealCoreBackend {
             )
             .await?;
 
+        self.stop_falco_forwarder();
         let observer_arc = self.event_observer_arc();
         let webhook_arc = Arc::clone(self.falco_webhook());
-        tokio::spawn(async move {
-            while let Some((cid, alerts)) = notify_rx.recv().await {
+        let fwd_cancel = CancellationToken::new();
+        let fwd_cancel_task = fwd_cancel.clone();
+        let handle = tokio::spawn(async move {
+            let mut last_status_emit: Option<std::time::Instant> = None;
+            loop {
+                let item = tokio::select! {
+                    biased;
+                    () = fwd_cancel_task.cancelled() => None,
+                    item = notify_rx.recv() => item,
+                };
+                let Some((cid, alerts)) = item else { break };
                 let ev = CoreEvent::RuntimeSecurityAlertsBatch {
                     cluster_id: cid,
                     alerts,
                 };
-                let status_ev = CoreEvent::FalcoWebhookStatusUpdated(webhook_arc.status());
+                let should_emit_status =
+                    last_status_emit.is_none_or(|t| t.elapsed() >= Duration::from_millis(500));
+                let status_ev = if should_emit_status {
+                    last_status_emit = Some(std::time::Instant::now());
+                    Some(CoreEvent::FalcoWebhookStatusUpdated(webhook_arc.status()))
+                } else {
+                    None
+                };
                 if let Ok(obs_guard) = observer_arc.read()
                     && let Some(obs) = obs_guard.as_ref()
                 {
                     obs(&ev);
-                    obs(&status_ev);
+                    if let Some(ref s_ev) = status_ev {
+                        obs(s_ev);
+                    }
                 }
             }
         });
+        self.set_falco_forwarder(fwd_cancel, handle);
 
         drop(
             events
@@ -5493,6 +5625,7 @@ impl RealCoreBackend {
         &self,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
+        self.stop_falco_forwarder();
         let state = self.falco_webhook().stop_async().await;
         drop(
             events
@@ -5965,10 +6098,10 @@ fn merge_raw_json_objects_into_snapshot(
             },
             labels,
             annotations,
-            summary_json: Some(obj),
+            summary_json: Some(Arc::new(obj)),
             ..ResourceRecord::default()
         };
-        let list = snapshot.resources_by_kind.entry(canonical).or_default();
+        let list = snapshot.kind_records_mut(canonical);
         if let Some(existing) = list
             .iter_mut()
             .find(|r| r.key.name == rec.key.name && r.key.namespace == rec.key.namespace)
@@ -6124,7 +6257,11 @@ impl RealCoreBackend {
         })
         .await
         .map_err(|e| AppError::internal(format!("autoscaling analysis task failed: {e}")))?;
-        drop(events.send(CoreEvent::AutoScalingReportReady(report)).await);
+        drop(
+            events
+                .send(CoreEvent::AutoScalingReportReady(Box::new(report)))
+                .await,
+        );
         Ok(())
     }
 
@@ -6195,7 +6332,7 @@ impl RealCoreBackend {
         .map_err(|e| AppError::internal(format!("device resources analysis task failed: {e}")))?;
         drop(
             events
-                .send(CoreEvent::DeviceResourcesReportReady(report))
+                .send(CoreEvent::DeviceResourcesReportReady(Box::new(report)))
                 .await,
         );
         Ok(())
@@ -6246,7 +6383,11 @@ impl RealCoreBackend {
         })
         .await
         .map_err(|e| AppError::internal(format!("Argo CD dashboard task failed: {e}")))?;
-        drop(events.send(CoreEvent::ArgoCdDashboardReady(report)).await);
+        drop(
+            events
+                .send(CoreEvent::ArgoCdDashboardReady(Box::new(report)))
+                .await,
+        );
         Ok(())
     }
 
@@ -6339,7 +6480,12 @@ impl RealCoreBackend {
         let snap = self.snapshot_or_empty(&cluster_id);
         let events_raw = extract_snapshot_objects_of_kind(&snap, "Event");
         let raw = if let Ok(session) = self.pool.session(&cluster_id) {
-            fetch_flux_resources(&session.client, namespace.as_deref()).await?
+            fetch_flux_resources_with_discovery(
+                &session.client,
+                namespace.as_deref(),
+                Some(&session.discovery),
+            )
+            .await?
         } else {
             FluxRawSnapshot::default()
         };
@@ -6396,7 +6542,11 @@ impl RealCoreBackend {
         })
         .await
         .map_err(|e| AppError::internal(format!("Flux CD dashboard task failed: {e}")))?;
-        drop(events.send(CoreEvent::FluxCdDashboardReady(report)).await);
+        drop(
+            events
+                .send(CoreEvent::FluxCdDashboardReady(Box::new(report)))
+                .await,
+        );
         Ok(())
     }
 
@@ -6422,16 +6572,16 @@ impl RealCoreBackend {
             let reconciler_json: Option<Value> =
                 match self.pool.fetch_resource_yaml(key, false).await {
                     Ok((_yaml, json_val)) => Some(json_val),
-                    Err(_) => self
-                        .snapshot_or_empty(&key.cluster_id)
-                        .resources_by_kind
-                        .get(&key.kind.canonical_key())
-                        .and_then(|list| {
-                            list.iter().find(|r| {
-                                r.key.namespace == key.namespace && r.key.name == key.name
+                    Err(_) => self.with_snapshot(&key.cluster_id, |snap| {
+                        snap.resources_by_kind
+                            .get(&key.kind.canonical_key())
+                            .and_then(|list| {
+                                list.iter().find(|r| {
+                                    r.key.namespace == key.namespace && r.key.name == key.name
+                                })
                             })
-                        })
-                        .and_then(|r| r.summary_json.clone()),
+                            .and_then(|r| r.summary_json.as_deref().cloned())
+                    }),
                 };
             let Some(ref obj) = reconciler_json else {
                 return Err(AppError::not_found(format!(
@@ -6515,15 +6665,15 @@ impl RealCoreBackend {
         let now_rfc3339 = format_rfc3339_utc(current_epoch_ms());
         let reconciler_json: Option<Value> = match self.pool.fetch_resource_yaml(key, false).await {
             Ok((_yaml, json_val)) => Some(json_val),
-            Err(_) => self
-                .snapshot_or_empty(&key.cluster_id)
-                .resources_by_kind
-                .get(&key.kind.canonical_key())
-                .and_then(|list| {
-                    list.iter()
-                        .find(|r| r.key.namespace == key.namespace && r.key.name == key.name)
-                })
-                .and_then(|r| r.summary_json.clone()),
+            Err(_) => self.with_snapshot(&key.cluster_id, |snap| {
+                snap.resources_by_kind
+                    .get(&key.kind.canonical_key())
+                    .and_then(|list| {
+                        list.iter()
+                            .find(|r| r.key.namespace == key.namespace && r.key.name == key.name)
+                    })
+                    .and_then(|r| r.summary_json.as_deref().cloned())
+            }),
         };
 
         let mut source_patched_label: Option<String> = None;
@@ -6605,7 +6755,7 @@ impl RealCoreBackend {
         .map_err(|e| AppError::internal(format!("External Secrets analysis task failed: {e}")))?;
         drop(
             events
-                .send(CoreEvent::ExternalSecretsDashboardReady(report))
+                .send(CoreEvent::ExternalSecretsDashboardReady(Box::new(report)))
                 .await,
         );
         Ok(())
@@ -6641,5 +6791,289 @@ impl RealCoreBackend {
                 .await,
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod error_log_suppression_tests {
+    use super::*;
+
+    #[test]
+    fn unconnected_cluster_matcher_ignores_daemon_disconnect() {
+        let cluster_err = AppError::new(ErrorKind::Network, "cluster `prod-eu` is not connected");
+        assert!(RealCoreBackend::is_unconnected_cluster_error(&cluster_err));
+
+        let prefixed = AppError::new(
+            ErrorKind::Network,
+            "poll metrics failed: cluster `prod-eu` is not connected",
+        );
+        assert!(RealCoreBackend::is_unconnected_cluster_error(&prefixed));
+
+        let daemon_err = AppError::new(ErrorKind::Network, "daemon client is not connected");
+        assert!(!RealCoreBackend::is_unconnected_cluster_error(&daemon_err));
+
+        let forbidden = AppError::new(ErrorKind::Forbidden, "cluster `prod-eu` is not connected");
+        assert!(!RealCoreBackend::is_unconnected_cluster_error(&forbidden));
+    }
+
+    #[test]
+    fn transient_watch_transport_error_classifies_accurately() {
+        for msg in [
+            "watch deployments: client error (SendRequest)",
+            "cluster `dev` is not connected",
+            "connection closed before message completed",
+            "connection reset by peer",
+            "Broken pipe (os error 32)",
+            "H2 protocol error: GOAWAY",
+            "UnexpectedEof while reading stream",
+            "request timed out",
+        ] {
+            let err = AppError::new(ErrorKind::Network, msg);
+            assert!(
+                RealCoreBackend::is_transient_watch_transport_error(&err),
+                "expected transient watch error for: {msg}"
+            );
+        }
+
+        for non_transient in [
+            AppError::new(ErrorKind::Forbidden, "pods is forbidden: RBAC denied"),
+            AppError::new(ErrorKind::Auth, "Unauthorized"),
+            AppError::new(ErrorKind::NotFound, "pods \"x\" not found"),
+            AppError::new(ErrorKind::Network, "tls handshake certificate expired"),
+        ] {
+            assert!(
+                !RealCoreBackend::is_transient_watch_transport_error(&non_transient),
+                "must NOT suppress non-transient watch error: {non_transient:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_command_attributes_cluster_queries_to_k8s() {
+        let cid = ClusterId::from("prod-test");
+        for cmd in [
+            CoreCommand::InspectWebhooks {
+                cluster_id: cid.clone(),
+            },
+            CoreCommand::InspectOperators {
+                cluster_id: cid.clone(),
+            },
+            CoreCommand::InspectAutoScaling {
+                cluster_id: cid.clone(),
+                namespace: None,
+            },
+            CoreCommand::InspectDeviceResources {
+                cluster_id: cid.clone(),
+                namespace: None,
+            },
+            CoreCommand::InspectExternalSecrets {
+                cluster_id: cid.clone(),
+                namespace: None,
+            },
+            CoreCommand::InspectCrossplane {
+                cluster_id: cid.clone(),
+                namespace: None,
+            },
+            CoreCommand::InspectAiWorkloads {
+                cluster_id: cid.clone(),
+                namespace: None,
+            },
+            CoreCommand::BuildImageInventory {
+                cluster_id: cid.clone(),
+                namespace: None,
+            },
+            CoreCommand::CheckOutdatedImagesAndCharts {
+                cluster_id: cid.clone(),
+                namespace: None,
+            },
+            CoreCommand::RunComplianceScorecard {
+                cluster_id: cid.clone(),
+                framework: clustivo_types::ComplianceFramework::default(),
+                namespace: None,
+            },
+            CoreCommand::AnalyzeStrandedCapacity {
+                cluster_id: cid.clone(),
+                namespace: None,
+            },
+            CoreCommand::InspectVClusterLineage {
+                host_cluster_id: cid.clone(),
+            },
+            CoreCommand::TailContainerFile {
+                key: ObjectKey {
+                    cluster_id: cid.clone(),
+                    kind: ResourceKindRef::pod(),
+                    namespace: Some("default".to_owned()),
+                    name: "app-0".to_owned(),
+                    uid: ResourceUid::default(),
+                },
+                container: "app".to_owned(),
+                path: "/var/log/app.log".to_owned(),
+            },
+        ] {
+            let (source, target, cluster) = RealCoreBackend::classify_command_for_error_log(&cmd);
+            assert_eq!(source, AppErrorSource::K8s, "wrong source for {cmd:?}");
+            assert_eq!(target, "clustivo_k8s", "wrong target for {cmd:?}");
+            assert_eq!(cluster, Some(cid.clone()));
+        }
+    }
+
+    #[tokio::test]
+    async fn record_app_error_policy_suppresses_transient_only_when_allowed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = clustivo_platform::StandardPaths::for_home(tmp.path().to_path_buf());
+        paths.ensure_private_dirs().unwrap();
+        let backend = RealCoreBackend::new_with_paths(
+            paths,
+            Arc::new(clustivo_platform::MockKeychainBackend::new()),
+        )
+        .unwrap();
+        let (tx, mut rx) = mpsc::channel(16);
+        let cid = Some(ClusterId::from("prod-a"));
+
+        // 1. K8s NotFound (404) suppressed when suppress_transient=true.
+        let not_found = AppError::new(
+            ErrorKind::NotFound,
+            "get kuberhealthy/daemonset-e2a6c: pods \"daemonset-e2a6c\" not found",
+        );
+        backend
+            .record_app_error(
+                &tx,
+                AppErrorSource::K8s,
+                "clustivo_k8s",
+                cid.clone(),
+                &not_found,
+            )
+            .await;
+        assert!(rx.try_recv().is_err(), "K8s 404 must not emit error event");
+
+        // 2. Non-K8s NotFound MUST still persist.
+        backend
+            .record_app_error(
+                &tx,
+                AppErrorSource::Core,
+                "clustivo_core::real",
+                None,
+                &not_found,
+            )
+            .await;
+        assert!(
+            matches!(rx.try_recv(), Ok(CoreEvent::AppErrorLogRecorded(_))),
+            "non-K8s NotFound must still record"
+        );
+
+        // 3. `daemon client is not connected` MUST still persist.
+        let daemon_disc = AppError::new(ErrorKind::Network, "daemon client is not connected");
+        backend
+            .record_app_error(
+                &tx,
+                AppErrorSource::Core,
+                "clustivo_core::daemon",
+                None,
+                &daemon_disc,
+            )
+            .await;
+        assert!(
+            matches!(rx.try_recv(), Ok(CoreEvent::AppErrorLogRecorded(_))),
+            "daemon disconnect must still record"
+        );
+
+        // 4. `cluster ... is not connected` suppressed for normal commands...
+        let cluster_disc = AppError::new(ErrorKind::Network, "cluster `prod-a` is not connected");
+        backend
+            .record_app_error_with_policy(
+                &tx,
+                AppErrorSource::K8s,
+                "clustivo_k8s",
+                cid.clone(),
+                &cluster_disc,
+                true,
+            )
+            .await;
+        assert!(
+            rx.try_recv().is_err(),
+            "transient unconnected cluster race must not emit error event"
+        );
+
+        // 5. ...but NEVER suppressed when suppress_transient=false (ConnectCluster/ReauthCluster).
+        backend
+            .record_app_error_with_policy(
+                &tx,
+                AppErrorSource::K8s,
+                "clustivo_k8s",
+                cid,
+                &cluster_disc,
+                false,
+            )
+            .await;
+        assert!(
+            matches!(rx.try_recv(), Ok(CoreEvent::AppErrorLogRecorded(_))),
+            "explicit connect error must always record even if message says is not connected"
+        );
+    }
+
+    #[tokio::test]
+    async fn ai_agent_shell_fails_closed_when_ro_proxy_unavailable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = clustivo_platform::StandardPaths::for_home(tmp.path().to_path_buf());
+        paths.ensure_private_dirs().unwrap();
+        let backend = RealCoreBackend::new_with_paths(
+            paths,
+            Arc::new(clustivo_platform::MockKeychainBackend::new()),
+        )
+        .unwrap();
+        let mut cfg = backend.config();
+        cfg.ai_config.use_ro_proxy = true;
+        let (tx, _rx) = mpsc::channel(8);
+        backend
+            .execute(
+                CoreCommand::SaveConfig(Box::new(cfg)),
+                tx.clone(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        let err = backend
+            .execute(
+                CoreCommand::OpenTerminal {
+                    session_id: clustivo_types::TerminalSessionId::new("ai-fail-closed"),
+                    target: clustivo_types::TerminalTarget::AiAgentShell {
+                        cluster_id: ClusterId::from("unconnected-cluster"),
+                        namespace: Some("default".to_owned()),
+                        agent_id: "claude".to_owned(),
+                        model: None,
+                        initial_prompt: None,
+                        session_resume_id: None,
+                    },
+                    size: clustivo_types::TerminalSize::default(),
+                },
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("AiAgentShell must fail closed when RO proxy cannot start");
+        assert!(
+            err.message.contains("read-only proxy"),
+            "unexpected fail-closed message: {}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn build_scoped_ephemeral_kubeconfig_errors_instead_of_falling_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = clustivo_platform::StandardPaths::for_home(tmp.path().to_path_buf());
+        paths.ensure_private_dirs().unwrap();
+        let backend = RealCoreBackend::new_with_paths(
+            paths,
+            Arc::new(clustivo_platform::MockKeychainBackend::new()),
+        )
+        .unwrap();
+        let err = backend
+            .build_scoped_ephemeral_kubeconfig(&ClusterId::from("missing-server"), None)
+            .await
+            .expect_err("missing API server must return Err instead of unscoped fallback");
+        assert_eq!(err.kind, ErrorKind::Validation);
     }
 }

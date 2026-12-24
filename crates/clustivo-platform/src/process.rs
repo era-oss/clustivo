@@ -53,33 +53,39 @@ pub fn std_command_no_window<S: AsRef<OsStr>>(program: S) -> std::process::Comma
     cmd
 }
 
-/// Resolves the user's login-shell `PATH` asynchronously on macOS (2 s bounded timeout) so
-/// Finder-launched GUI builds can discover Homebrew `aws`, `gcloud`, `kubelogin`, `helm`, and
-/// `kubectl`. On Linux and Windows this returns the current process `PATH`.
+/// Resolves the user's login-shell `PATH` asynchronously on macOS (2 s bounded timeout, cached
+/// process-wide) so Finder-launched GUI builds can discover Homebrew `aws`, `gcloud`, `kubelogin`,
+/// `helm`, and `kubectl`. On Linux and Windows this returns the current process `PATH`.
 pub async fn resolve_login_shell_path() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
         use std::process::Stdio;
         use std::time::Duration;
+        static CACHED_LOGIN_PATH: tokio::sync::OnceCell<Option<String>> =
+            tokio::sync::OnceCell::const_new();
         if tokio::runtime::Handle::try_current().is_err() {
             return std::env::var("PATH").ok();
         }
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_owned());
-        let mut cmd = command_no_window(&shell);
-        cmd.args(["-lc", "printf '%s' \"$PATH\""])
-            .stdin(Stdio::null())
-            .kill_on_drop(true);
-        let output = tokio::time::timeout(Duration::from_secs(2), cmd.output())
+        CACHED_LOGIN_PATH
+            .get_or_init(|| async {
+                let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_owned());
+                let mut cmd = command_no_window(&shell);
+                cmd.args(["-lc", "printf '%s' \"$PATH\""])
+                    .stdin(Stdio::null())
+                    .kill_on_drop(true);
+                if let Ok(Ok(output)) =
+                    tokio::time::timeout(Duration::from_secs(2), cmd.output()).await
+                    && output.status.success()
+                {
+                    let resolved = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                    if !resolved.is_empty() {
+                        return Some(resolved);
+                    }
+                }
+                std::env::var("PATH").ok()
+            })
             .await
-            .ok()?
-            .ok()?;
-        if output.status.success() {
-            let resolved = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-            if !resolved.is_empty() {
-                return Some(resolved);
-            }
-        }
-        std::env::var("PATH").ok()
+            .clone()
     }
     #[cfg(not(target_os = "macos"))]
     {

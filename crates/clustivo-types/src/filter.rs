@@ -8,6 +8,7 @@
 //! - Boolean composition: implicit AND, `&&` / `and`, `||` / `or`, parentheses `(...)`
 //! - Hidden-column match reporting so tables can render match chips beside Name without truncating.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -162,8 +163,7 @@ impl ColumnFilterExpr {
                 matched
             }
             Self::FreeText { pattern, negated } => {
-                let needle = pattern.to_ascii_lowercase();
-                let found = find_free_text_match(record, &needle, visible_cols);
+                let found = find_free_text_match(record, pattern, visible_cols);
                 match (*negated, found) {
                     (false, Some(hit)) => {
                         if let Some((col, val)) = hit {
@@ -251,25 +251,145 @@ fn is_col_visible(col: &str, visible_cols: &[&str]) -> bool {
         .any(|v| normalize_column_name(v) == norm)
 }
 
-fn normalize_column_name(col: &str) -> String {
-    match col.trim().to_ascii_lowercase().as_str() {
-        "ns" | "namespace" => "namespace".to_owned(),
-        "phase" | "status" | "state" => "status".to_owned(),
-        "restart" | "restarts" => "restarts".to_owned(),
-        "node" | "nodename" | "node_name" => "node".to_owned(),
-        "ip" | "podip" | "pod_ip" => "ip".to_owned(),
-        "cpu" | "cpu_usage" => "cpu".to_owned(),
-        "mem" | "memory" | "mem_usage" => "memory".to_owned(),
-        "age" | "created" => "age".to_owned(),
-        "kind" => "kind".to_owned(),
-        "cluster" => "cluster".to_owned(),
-        "health" => "health".to_owned(),
-        "label" | "labels" => "labels".to_owned(),
-        "annotation" | "annotations" => "annotations".to_owned(),
-        "image" | "images" => "image".to_owned(),
-        "sa" | "serviceaccount" | "service_account" => "serviceaccount".to_owned(),
-        other => other.to_owned(),
+fn normalize_column_name(col: &str) -> Cow<'_, str> {
+    let trimmed = col.trim();
+    if trimmed.eq_ignore_ascii_case("ns") || trimmed.eq_ignore_ascii_case("namespace") {
+        Cow::Borrowed("namespace")
+    } else if trimmed.eq_ignore_ascii_case("phase")
+        || trimmed.eq_ignore_ascii_case("status")
+        || trimmed.eq_ignore_ascii_case("state")
+    {
+        Cow::Borrowed("status")
+    } else if trimmed.eq_ignore_ascii_case("restart") || trimmed.eq_ignore_ascii_case("restarts") {
+        Cow::Borrowed("restarts")
+    } else if trimmed.eq_ignore_ascii_case("node")
+        || trimmed.eq_ignore_ascii_case("nodename")
+        || trimmed.eq_ignore_ascii_case("node_name")
+    {
+        Cow::Borrowed("node")
+    } else if trimmed.eq_ignore_ascii_case("ip")
+        || trimmed.eq_ignore_ascii_case("podip")
+        || trimmed.eq_ignore_ascii_case("pod_ip")
+    {
+        Cow::Borrowed("ip")
+    } else if trimmed.eq_ignore_ascii_case("cpu") || trimmed.eq_ignore_ascii_case("cpu_usage") {
+        Cow::Borrowed("cpu")
+    } else if trimmed.eq_ignore_ascii_case("mem")
+        || trimmed.eq_ignore_ascii_case("memory")
+        || trimmed.eq_ignore_ascii_case("mem_usage")
+    {
+        Cow::Borrowed("memory")
+    } else if trimmed.eq_ignore_ascii_case("age") || trimmed.eq_ignore_ascii_case("created") {
+        Cow::Borrowed("age")
+    } else if trimmed.eq_ignore_ascii_case("kind") {
+        Cow::Borrowed("kind")
+    } else if trimmed.eq_ignore_ascii_case("cluster") {
+        Cow::Borrowed("cluster")
+    } else if trimmed.eq_ignore_ascii_case("health") {
+        Cow::Borrowed("health")
+    } else if trimmed.eq_ignore_ascii_case("label") || trimmed.eq_ignore_ascii_case("labels") {
+        Cow::Borrowed("labels")
+    } else if trimmed.eq_ignore_ascii_case("annotation")
+        || trimmed.eq_ignore_ascii_case("annotations")
+    {
+        Cow::Borrowed("annotations")
+    } else if trimmed.eq_ignore_ascii_case("image") || trimmed.eq_ignore_ascii_case("images") {
+        Cow::Borrowed("image")
+    } else if trimmed.eq_ignore_ascii_case("sa")
+        || trimmed.eq_ignore_ascii_case("serviceaccount")
+        || trimmed.eq_ignore_ascii_case("service_account")
+    {
+        Cow::Borrowed("serviceaccount")
+    } else if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(trimmed.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(trimmed)
     }
+}
+
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    let first = n[0];
+    let max_start = h.len() - n.len();
+    for start in 0..=max_start {
+        if h[start].eq_ignore_ascii_case(&first)
+            && h[start + 1..start + n.len()]
+                .iter()
+                .zip(&n[1..])
+                .all(|(&hb, &nb)| hb.eq_ignore_ascii_case(&nb))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn cmp_ascii_ci(a: &str, b: &str) -> std::cmp::Ordering {
+    for (ab, bb) in a.bytes().zip(b.bytes()) {
+        let ord = ab.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+fn eq_concat_ascii_ci(k: &str, sep: u8, v: &str, target: &str) -> bool {
+    let kb = k.as_bytes();
+    let vb = v.as_bytes();
+    let tb = target.as_bytes();
+    if kb.len() + 1 + vb.len() != tb.len() {
+        return false;
+    }
+    tb[kb.len()] == sep
+        && tb[..kb.len()].eq_ignore_ascii_case(kb)
+        && tb[kb.len() + 1..].eq_ignore_ascii_case(vb)
+}
+
+fn contains_concat_ascii_ci(k: &str, sep: u8, v: &str, needle: &str) -> bool {
+    let kb = k.as_bytes();
+    let vb = v.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    let total = kb.len() + 1 + vb.len();
+    if nb.len() > total {
+        return false;
+    }
+    let byte_at = |idx: usize| -> u8 {
+        if idx < kb.len() {
+            kb[idx]
+        } else if idx == kb.len() {
+            sep
+        } else {
+            vb[idx - kb.len() - 1]
+        }
+    };
+    let first = nb[0];
+    let max_start = total - nb.len();
+    for start in 0..=max_start {
+        if byte_at(start).eq_ignore_ascii_case(&first) {
+            let mut ok = true;
+            for (offset, &nbyte) in nb[1..].iter().enumerate() {
+                if !byte_at(start + 1 + offset).eq_ignore_ascii_case(&nbyte) {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn build_case_insensitive_regex(pattern: &str) -> Result<Regex, regex::Error> {
@@ -388,21 +508,10 @@ fn eval_label_selector(selector: &str, record: &ResourceRecord) -> bool {
 /// a hidden column, or `None` if no column matched.
 fn find_free_text_match(
     record: &ResourceRecord,
-    needle_lower: &str,
+    needle: &str,
     visible_cols: &[&str],
 ) -> Option<Option<(String, String)>> {
-    let mut hidden_hit: Option<(String, String)> = None;
-    for (col, val) in searchable_columns(record) {
-        if val.to_ascii_lowercase().contains(needle_lower) {
-            if is_col_visible(&col, visible_cols) {
-                return Some(None);
-            }
-            if hidden_hit.is_none() {
-                hidden_hit = Some((col, val));
-            }
-        }
-    }
-    hidden_hit.map(Some)
+    find_matching_column(record, visible_cols, |val| contains_ascii_ci(val, needle))
 }
 
 fn find_free_regex_match(
@@ -410,42 +519,81 @@ fn find_free_regex_match(
     re: &Regex,
     visible_cols: &[&str],
 ) -> Option<Option<(String, String)>> {
+    find_matching_column(record, visible_cols, |val| re.is_match(val))
+}
+
+fn find_matching_column(
+    record: &ResourceRecord,
+    visible_cols: &[&str],
+    predicate: impl Fn(&str) -> bool,
+) -> Option<Option<(String, String)>> {
     let mut hidden_hit: Option<(String, String)> = None;
-    for (col, val) in searchable_columns(record) {
-        if re.is_match(&val) {
-            if is_col_visible(&col, visible_cols) {
-                return Some(None);
-            }
-            if hidden_hit.is_none() {
-                hidden_hit = Some((col, val));
-            }
+    let mut check = |col: &str, is_label: bool, val: &str| -> bool {
+        if !predicate(val) {
+            return false;
+        }
+        let visible = if is_label {
+            visible_cols.iter().any(|v| {
+                let tv = v.trim();
+                tv.get(..6)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("label."))
+                    && tv[6..].eq_ignore_ascii_case(col)
+            })
+        } else {
+            is_col_visible(col, visible_cols)
+        };
+        if visible {
+            return true;
+        }
+        if hidden_hit.is_none() {
+            let owned_col = if is_label {
+                format!("label.{col}")
+            } else {
+                col.to_owned()
+            };
+            hidden_hit = Some((owned_col, val.to_owned()));
+        }
+        false
+    };
+
+    if check("name", false, &record.key.name) {
+        return Some(None);
+    }
+    if let Some(ns) = &record.key.namespace
+        && check("namespace", false, ns)
+    {
+        return Some(None);
+    }
+    if check("status", false, effective_status(record)) {
+        return Some(None);
+    }
+    if check("kind", false, &record.key.kind.kind) {
+        return Some(None);
+    }
+    if check("cluster", false, &record.key.cluster_id.0) {
+        return Some(None);
+    }
+    if let Some(node) = &record.node_name
+        && check("node", false, node)
+    {
+        return Some(None);
+    }
+    if let Some(ip) = &record.pod_ip
+        && check("ip", false, ip)
+    {
+        return Some(None);
+    }
+    for (k, v) in &record.extra_columns {
+        if check(k, false, v) {
+            return Some(None);
+        }
+    }
+    for (k, v) in &record.labels {
+        if check(k, true, v) {
+            return Some(None);
         }
     }
     hidden_hit.map(Some)
-}
-
-fn searchable_columns(record: &ResourceRecord) -> Vec<(String, String)> {
-    let mut out = Vec::with_capacity(8 + record.extra_columns.len() + record.labels.len());
-    out.push(("name".to_owned(), record.key.name.clone()));
-    if let Some(ns) = &record.key.namespace {
-        out.push(("namespace".to_owned(), ns.clone()));
-    }
-    out.push(("status".to_owned(), effective_status(record).to_owned()));
-    out.push(("kind".to_owned(), record.key.kind.kind.clone()));
-    out.push(("cluster".to_owned(), record.key.cluster_id.0.clone()));
-    if let Some(node) = &record.node_name {
-        out.push(("node".to_owned(), node.clone()));
-    }
-    if let Some(ip) = &record.pod_ip {
-        out.push(("ip".to_owned(), ip.clone()));
-    }
-    for (k, v) in &record.extra_columns {
-        out.push((k.clone(), v.clone()));
-    }
-    for (k, v) in &record.labels {
-        out.push((format!("label.{k}"), v.clone()));
-    }
-    out
 }
 
 fn effective_status(record: &ResourceRecord) -> &str {
@@ -458,7 +606,7 @@ fn effective_status(record: &ResourceRecord) -> &str {
 }
 
 fn extract_pod_spec_from_summary(record: &ResourceRecord) -> Option<&serde_json::Value> {
-    let json = record.summary_json.as_ref()?;
+    let json = record.summary_json.as_deref()?;
     match record.key.kind.kind.as_str() {
         "Pod" => json.get("spec"),
         "Deployment"
@@ -542,7 +690,7 @@ fn extract_column_text(record: &ResourceRecord, column: &str, now_epoch_ms: i64)
     {
         return record.annotations.get(ann_key).cloned();
     }
-    match normalize_column_name(column).as_str() {
+    match normalize_column_name(column).as_ref() {
         "name" => Some(record.key.name.clone()),
         "namespace" => record.key.namespace.clone(),
         "status" => Some(effective_status(record).to_owned()),
@@ -597,12 +745,8 @@ fn eval_str_predicate(actual: &str, op: FilterOp, value: &str) -> bool {
     match op {
         FilterOp::Eq => actual.eq_ignore_ascii_case(value),
         FilterOp::Neq => !actual.eq_ignore_ascii_case(value),
-        FilterOp::Contains => actual
-            .to_ascii_lowercase()
-            .contains(&value.to_ascii_lowercase()),
-        FilterOp::NotContains => !actual
-            .to_ascii_lowercase()
-            .contains(&value.to_ascii_lowercase()),
+        FilterOp::Contains => contains_ascii_ci(actual, value),
+        FilterOp::NotContains => !contains_ascii_ci(actual, value),
         FilterOp::Regex => get_or_compile_case_insensitive_regex(value)
             .map(|re| re.is_match(actual))
             .unwrap_or(false),
@@ -619,7 +763,14 @@ fn eval_str_predicate(actual: &str, op: FilterOp, value: &str) -> bool {
                     _ => false,
                 }
             } else {
-                compare_ord(actual.to_ascii_lowercase(), value.to_ascii_lowercase(), op)
+                let ord = cmp_ascii_ci(actual, value);
+                match op {
+                    FilterOp::Gt => ord == std::cmp::Ordering::Greater,
+                    FilterOp::Ge => ord != std::cmp::Ordering::Less,
+                    FilterOp::Lt => ord == std::cmp::Ordering::Less,
+                    FilterOp::Le => ord != std::cmp::Ordering::Greater,
+                    _ => false,
+                }
             }
         }
     }
@@ -636,10 +787,22 @@ fn eval_map_predicate(
             FilterOp::Neq | FilterOp::NotContains | FilterOp::NotRegex
         );
     }
-    let entry_matches = |k: &str, v: &str, pos_op: FilterOp| {
-        eval_str_predicate(k, pos_op, value)
-            || eval_str_predicate(v, pos_op, value)
-            || eval_str_predicate(&format!("{k}={v}"), pos_op, value)
+    let entry_matches = |k: &str, v: &str, pos_op: FilterOp| match pos_op {
+        FilterOp::Eq => {
+            k.eq_ignore_ascii_case(value)
+                || v.eq_ignore_ascii_case(value)
+                || eq_concat_ascii_ci(k, b'=', v, value)
+        }
+        FilterOp::Contains => {
+            contains_ascii_ci(k, value)
+                || contains_ascii_ci(v, value)
+                || contains_concat_ascii_ci(k, b'=', v, value)
+        }
+        other => {
+            eval_str_predicate(k, other, value)
+                || eval_str_predicate(v, other, value)
+                || eval_str_predicate(&format!("{k}={v}"), other, value)
+        }
     };
     match op {
         FilterOp::Neq => !map.iter().any(|(k, v)| entry_matches(k, v, FilterOp::Eq)),
@@ -668,7 +831,7 @@ fn eval_predicate(
         op,
         FilterOp::Gt | FilterOp::Ge | FilterOp::Lt | FilterOp::Le | FilterOp::Eq | FilterOp::Neq
     ) {
-        match norm.as_str() {
+        match norm.as_ref() {
             "restarts" => {
                 let Ok(target) = value.parse::<u32>() else {
                     return false;
@@ -716,7 +879,7 @@ fn eval_predicate(
         || column.starts_with("annotation.")
         || column.starts_with("annotations.");
     if !is_prefixed_meta {
-        match norm.as_str() {
+        match norm.as_ref() {
             "image" => {
                 let imgs = extract_record_images(record);
                 if imgs.is_empty() {
@@ -1253,7 +1416,7 @@ impl<'a> Parser<'a> {
                             | FilterOp::Eq
                             | FilterOp::Neq
                     ) {
-                        match normalize_column_name(&col).as_str() {
+                        match normalize_column_name(&col).as_ref() {
                             "age" if parse_duration_secs(&value).is_none() => {
                                 return Err(FilterParseError::UnexpectedToken(format!(
                                     "invalid duration `{value}` for `{col}`"
@@ -1531,7 +1694,7 @@ mod tests {
             .insert("prometheus.io/scrape".to_owned(), "true".to_owned());
         pod.annotations
             .insert("owner".to_owned(), "platform-team".to_owned());
-        pod.summary_json = Some(serde_json::json!({
+        pod.summary_json = Some(std::sync::Arc::new(serde_json::json!({
             "spec": {
                 "initContainers": [
                     { "name": "migrate", "image": "ghcr.io/acme/db-migrate:v2" }
@@ -1544,7 +1707,7 @@ mod tests {
                     { "name": "dbg", "image": "busybox:latest" }
                 ]
             }
-        }));
+        })));
         let vis = ["name", "status"];
 
         // Matches main, init, and ephemeral containers.
@@ -1584,7 +1747,7 @@ mod tests {
         let mut deploy = sample_pod(now);
         deploy.key.kind = crate::identity::ResourceKindRef::deployment();
         deploy.extra_columns.clear();
-        deploy.summary_json = Some(serde_json::json!({
+        deploy.summary_json = Some(std::sync::Arc::new(serde_json::json!({
             "spec": {
                 "template": {
                     "spec": {
@@ -1592,7 +1755,7 @@ mod tests {
                     }
                 }
             }
-        }));
+        })));
         assert!(
             ColumnFilterExpr::parse("image : acme/api:v3")
                 .unwrap()
@@ -1642,6 +1805,34 @@ mod tests {
                 .unwrap()
                 .evaluate(&pod, &vis, now)
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn label_visibility_check_is_case_insensitive_and_trimmed() {
+        let now = 1_750_000_000_000;
+        let pod = sample_pod(now);
+        // `app=api` matches free text; when visible as trimmed mixed-case `" Label.App "`,
+        // it must NOT emit a hidden-column chip.
+        let vis = ["name", " Label.App "];
+        let chips = ColumnFilterExpr::parse("api")
+            .unwrap()
+            .evaluate(&pod, &vis, now)
+            .expect("should match");
+        assert!(
+            chips.iter().all(|(c, _)| c != "label.app"),
+            "expected label.app to be recognized as visible, got: {chips:?}"
+        );
+
+        let hidden_vis = ["name"];
+        let hidden_chips = ColumnFilterExpr::parse("backend")
+            .unwrap()
+            .evaluate(&pod, &hidden_vis, now)
+            .expect("should match label.tier");
+        assert!(
+            hidden_chips
+                .iter()
+                .any(|(c, v)| c == "label.tier" && v == "backend")
         );
     }
 }

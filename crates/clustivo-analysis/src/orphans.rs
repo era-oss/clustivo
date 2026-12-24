@@ -837,6 +837,7 @@ struct UsageIndex<'a> {
     existing_cluster_roles: HashSet<String>,
     existing_workloads: HashSet<(String, String, String)>,
     active_statefulsets: HashMap<(String, String), Vec<String>>,
+    active_sts_prefixes_by_ns: HashMap<String, Vec<String>>,
     active_job_uids: HashSet<String>,
     pod_owner_uids: HashSet<String>,
     services_with_ready_endpoints: HashSet<(String, String)>,
@@ -868,6 +869,7 @@ impl<'a> UsageIndex<'a> {
             existing_cluster_roles: HashSet::new(),
             existing_workloads: HashSet::new(),
             active_statefulsets: HashMap::new(),
+            active_sts_prefixes_by_ns: HashMap::new(),
             active_job_uids: HashSet::new(),
             pod_owner_uids: HashSet::new(),
             services_with_ready_endpoints: HashSet::new(),
@@ -881,19 +883,19 @@ impl<'a> UsageIndex<'a> {
             if let Some(kind_name) = kind_key.rsplit('/').next().filter(|s| !s.is_empty()) {
                 idx.loaded_kinds.insert(kind_name.to_ascii_lowercase());
             }
-            for rec in records {
-                let kind_lower = rec.key.kind.kind.to_ascii_lowercase();
+            if let Some(first) = records.first() {
+                let kind_lower = first.key.kind.kind.to_ascii_lowercase();
                 if !kind_lower.is_empty() {
                     idx.loaded_kinds.insert(kind_lower.clone());
                 }
-                if !rec
+                if !first
                     .key
                     .kind
                     .kind
                     .eq_ignore_ascii_case("CustomResourceDefinition")
                 {
                     idx.present_resource_group_kinds
-                        .insert((rec.key.kind.group.to_ascii_lowercase(), kind_lower));
+                        .insert((first.key.kind.group.to_ascii_lowercase(), kind_lower));
                 }
             }
         }
@@ -1121,6 +1123,10 @@ impl<'a> UsageIndex<'a> {
                                     .collect()
                             })
                             .unwrap_or_default();
+                        let prefixes = idx.active_sts_prefixes_by_ns.entry(ns.clone()).or_default();
+                        for vct in &vct_names {
+                            prefixes.push(format!("{vct}-{}-", rec.key.name));
+                        }
                         idx.active_statefulsets
                             .insert((ns.clone(), rec.key.name.clone()), vct_names);
                     }
@@ -1456,13 +1462,9 @@ fn is_owned_by_active_statefulset(pvc: &ResourceRecord, ctx: &UsageIndex<'_>) ->
             return true;
         }
     }
-    for ((sts_ns, sts_name), vcts) in &ctx.active_statefulsets {
-        if sts_ns != &ns {
-            continue;
-        }
-        for vct in vcts {
-            let prefix = format!("{vct}-{sts_name}-");
-            if pvc.key.name.starts_with(&prefix) {
+    if let Some(prefixes) = ctx.active_sts_prefixes_by_ns.get(&ns) {
+        for prefix in prefixes {
+            if pvc.key.name.starts_with(prefix) {
                 return true;
             }
         }

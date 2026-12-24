@@ -196,7 +196,7 @@ fn extract_ai_workload_row(rec: &ResourceRecord) -> AiWorkloadRow {
                 HealthLevel::Pending
             };
             let gpus = json
-                .map(sum_json_gpu_requests)
+                .map(|j| sum_json_gpu_requests(j))
                 .unwrap_or(0)
                 .saturating_mul(u32::try_from(desired).unwrap_or(1));
             (
@@ -229,7 +229,7 @@ fn extract_ai_workload_row(rec: &ResourceRecord) -> AiWorkloadRow {
                 "suspended" | "pending" => HealthLevel::Pending,
                 _ => rec.health,
             };
-            let gpus = json.map(sum_json_gpu_requests).unwrap_or(0);
+            let gpus = json.map(|j| sum_json_gpu_requests(j)).unwrap_or(0);
             if gpus > 0 {
                 details.push(("GPUs".to_owned(), gpus.to_string()));
             }
@@ -279,7 +279,16 @@ fn extract_dcgm_utilization_pct(rec: &ResourceRecord) -> Option<f64> {
     None
 }
 
+const MAX_GPU_JSON_DEPTH: usize = 64;
+
 fn sum_json_gpu_requests(value: &Value) -> u32 {
+    sum_json_gpu_requests_bounded(value, 0)
+}
+
+fn sum_json_gpu_requests_bounded(value: &Value, depth: usize) -> u32 {
+    if depth >= MAX_GPU_JSON_DEPTH {
+        return 0;
+    }
     match value {
         Value::Object(map) => {
             let mut sum = 0u32;
@@ -291,14 +300,14 @@ fn sum_json_gpu_requests(value: &Value) -> u32 {
                         .unwrap_or(0);
                     sum = sum.saturating_add(u32::try_from(count).unwrap_or(u32::MAX));
                 } else {
-                    sum = sum.saturating_add(sum_json_gpu_requests(v));
+                    sum = sum.saturating_add(sum_json_gpu_requests_bounded(v, depth + 1));
                 }
             }
             sum
         }
-        Value::Array(arr) => arr
-            .iter()
-            .fold(0u32, |acc, v| acc.saturating_add(sum_json_gpu_requests(v))),
+        Value::Array(arr) => arr.iter().fold(0u32, |acc, v| {
+            acc.saturating_add(sum_json_gpu_requests_bounded(v, depth + 1))
+        }),
         _ => 0,
     }
 }

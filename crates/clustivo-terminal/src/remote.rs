@@ -16,6 +16,39 @@ use crate::emulator::TerminalSession;
 use crate::transport::{TerminalOutputSignal, TerminalTransport};
 
 const REMOTE_CHANNEL_CAPACITY: usize = 256;
+const REMOTE_MAX_COALESCED_WRITES: usize = 16;
+
+/// Small-buffer write payload avoiding heap allocation for interactive keystrokes and DSR replies.
+enum RemoteWriteChunk {
+    Inline { len: u8, buf: [u8; 32] },
+    Heap(Vec<u8>),
+}
+
+impl RemoteWriteChunk {
+    fn from_slice(data: &[u8]) -> Self {
+        if data.len() <= 32 {
+            let mut buf = [0u8; 32];
+            buf[..data.len()].copy_from_slice(data);
+            Self::Inline {
+                len: data.len() as u8,
+                buf,
+            }
+        } else {
+            Self::Heap(data.to_vec())
+        }
+    }
+
+    fn from_vec(data: Vec<u8>) -> Self {
+        Self::Heap(data)
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Inline { len, buf } => &buf[..usize::from(*len)],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
 
 type CleanupCallback = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 
@@ -42,7 +75,7 @@ async fn race_cancel<F: Future>(cancel: &CancellationToken, fut: F) -> Option<F:
 /// Adapter bridging arbitrary async byte streams (`AsyncRead` + `AsyncWrite`) and a resize
 /// channel into a thread-safe [`TerminalSession`].
 pub struct RemoteStreamTransport {
-    input_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
+    input_tx: Arc<Mutex<Option<mpsc::Sender<RemoteWriteChunk>>>>,
     resize_tx: Mutex<Option<mpsc::Sender<TerminalSize>>>,
     cancel: CancellationToken,
     closed: Arc<AtomicBool>,
@@ -145,7 +178,7 @@ impl RemoteStreamTransport {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(REMOTE_CHANNEL_CAPACITY);
+        let (input_tx, mut input_rx) = mpsc::channel::<RemoteWriteChunk>(REMOTE_CHANNEL_CAPACITY);
         let input_tx_slot = Arc::new(Mutex::new(Some(input_tx)));
         let closed = Arc::new(AtomicBool::new(false));
         let on_close_arc: CleanupCallback = Arc::new(Mutex::new(on_close));
@@ -209,7 +242,7 @@ impl RemoteStreamTransport {
         let write_cleanup = Arc::clone(&on_close_arc);
         tokio::spawn(async move {
             while let Some(Some(data)) = race_cancel(&write_cancel, input_rx.recv()).await {
-                match race_cancel(&write_cancel, writer.write_all(&data)).await {
+                match race_cancel(&write_cancel, writer.write_all(data.as_bytes())).await {
                     Some(Ok(())) => {}
                     Some(Err(err)) => {
                         tracing::debug!(error = %err, "remote terminal writer error");
@@ -217,6 +250,29 @@ impl RemoteStreamTransport {
                         break;
                     }
                     None => break,
+                }
+                let mut batched = 1usize;
+                let mut failed = false;
+                while batched < REMOTE_MAX_COALESCED_WRITES
+                    && !write_cancel.is_cancelled()
+                    && let Ok(next) = input_rx.try_recv()
+                {
+                    match race_cancel(&write_cancel, writer.write_all(next.as_bytes())).await {
+                        Some(Ok(())) => batched += 1,
+                        Some(Err(err)) => {
+                            tracing::debug!(error = %err, "remote terminal writer error");
+                            write_cancel.cancel();
+                            failed = true;
+                            break;
+                        }
+                        None => {
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+                if failed {
+                    break;
                 }
                 match race_cancel(&write_cancel, writer.flush()).await {
                     Some(Ok(())) => {}
@@ -268,12 +324,14 @@ impl TerminalTransport for RemoteStreamTransport {
                 AppError::new(ErrorKind::Terminal, "remote terminal stream is closed")
             })?
         };
-        sender.try_send(data.to_vec()).map_err(|err| {
-            AppError::new(
-                ErrorKind::Terminal,
-                format!("remote terminal input channel failed: {err}"),
-            )
-        })
+        sender
+            .try_send(RemoteWriteChunk::from_slice(data))
+            .map_err(|err| {
+                AppError::new(
+                    ErrorKind::Terminal,
+                    format!("remote terminal input channel failed: {err}"),
+                )
+            })
     }
 
     fn resize(&self, size: TerminalSize) -> Result<(), AppError> {
@@ -320,7 +378,7 @@ impl Drop for RemoteStreamTransport {
 
 fn forward_remote_pty_writes(
     session: &TerminalSession,
-    input_tx: &Mutex<Option<mpsc::Sender<Vec<u8>>>>,
+    input_tx: &Mutex<Option<mpsc::Sender<RemoteWriteChunk>>>,
 ) {
     let replies = session.drain_pty_writes();
     if replies.is_empty() {
@@ -331,7 +389,7 @@ fn forward_remote_pty_writes(
         return;
     };
     for reply in replies {
-        match tx.try_send(reply) {
+        match tx.try_send(RemoteWriteChunk::from_vec(reply)) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(_)) => {
                 tracing::trace!("remote terminal input channel full; dropping emulator reply");

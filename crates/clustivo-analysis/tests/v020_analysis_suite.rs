@@ -67,14 +67,14 @@ fn make_rec(
             .into_iter()
             .map(|(k, v)| (k.to_owned(), v.to_owned()))
             .collect(),
-        summary_json,
+        summary_json: summary_json.map(std::sync::Arc::new),
         ..Default::default()
     }
 }
 
 fn push_rec(snap: &mut ClusterSnapshot, rec: ResourceRecord) {
     let key = rec.key.kind.canonical_key();
-    snap.resources_by_kind.entry(key).or_default().push(rec);
+    snap.kind_records_mut(key).push(rec);
 }
 
 #[test]
@@ -474,9 +474,12 @@ fn autofix_generates_minimal_patch_and_diff_preview() {
             json!({ "apiVersion": "v1", "kind": "ServiceAccount", "metadata": { "name": "app-sa", "namespace": "prod" } }),
         ),
     );
-    let sa_patch =
-        generate_autofix_patch(&sa, sa.summary_json.as_ref().unwrap(), "automount-sa-token")
-            .unwrap();
+    let sa_patch = generate_autofix_patch(
+        &sa,
+        sa.summary_json.as_deref().unwrap(),
+        "automount-sa-token",
+    )
+    .unwrap();
     assert!(
         sa_patch
             .patch_yaml
@@ -695,10 +698,10 @@ fn ai_gpu_workloads_and_vcluster_lineage_and_custom_columns() {
             uid: ResourceUid::new("u1"),
         },
         labels: BTreeMap::new(),
-        summary_json: Some(json!({
+        summary_json: Some(std::sync::Arc::new(json!({
             "spec": { "nodeName": "gpu-node-1" },
             "status": { "restarts": 3, "uptimeSecs": 7200 }
-        })),
+        }))),
         ..Default::default()
     };
     let cols = project_custom_view_columns(

@@ -41,8 +41,8 @@ pub fn analyze_external_secrets(
     }
 
     for records in snapshot.resources_by_kind.values() {
-        for rec in records {
-            let Some(json) = rec.summary_json.as_ref() else {
+        for rec in records.iter() {
+            let Some(json) = rec.summary_json.as_deref() else {
                 continue;
             };
             let g = rec.key.kind.group.to_ascii_lowercase();

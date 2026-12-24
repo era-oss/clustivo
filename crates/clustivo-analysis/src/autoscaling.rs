@@ -69,8 +69,8 @@ pub fn analyze_autoscaling(
     let mut events = Vec::new();
 
     for records in snapshot.resources_by_kind.values() {
-        for rec in records {
-            let Some(json) = rec.summary_json.as_ref() else {
+        for rec in records.iter() {
+            let Some(json) = rec.summary_json.as_deref() else {
                 continue;
             };
             let kind = rec.key.kind.kind.as_str();

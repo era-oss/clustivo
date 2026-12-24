@@ -10,8 +10,17 @@
 //! - RBAC-aware button gating + tooltips (`F-13.3`)
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
+
+type OwnerIndexMap = BTreeMap<(String, String), (ObjectKey, String)>;
+
+thread_local! {
+    static OWNER_INDEX_CACHE: RefCell<Option<(u64, Rc<OwnerIndexMap>)>> =
+        const { RefCell::new(None) };
+}
 
 use clustivo_i18n::{format_bytes, format_millicores, tr};
 use clustivo_types::{
@@ -266,31 +275,56 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
         .key("table-live-newest-btn")
     });
 
-    let mut filter_bar = row()
-        .key("resource-filter-bar")
+    let mut filter_primary = row()
         .w_full()
         .min_w(0.0)
         .px(12.0)
-        .py(8.0)
+        .py(7.0)
         .gap(6.0)
         .flex_wrap()
         .shrink()
         .center_y()
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_weak)
         .child(filter_input)
-        .child(suggest_btn)
-        .child(sweep_btn)
-        .child(jsonpath_btn)
-        .child(webhooks_btn)
-        .child(operators_btn)
-        .child(wide_btn)
-        .child(export_gitops_btn)
-        .child(autofit_btn)
-        .child(error_zoom_btn);
+        .child(suggest_btn);
+
+    if !gui.filter_query.is_empty() {
+        filter_primary = filter_primary.child(
+            Button::new(tr(lang, "table.clear"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ClearFilter);
+                })
+                .build(k)
+                .key("table-clear-filter-btn"),
+        );
+    }
+
+    filter_primary = filter_primary
+        .child(chip_pill(
+            &format!(
+                "{total_rows} {}",
+                if sweep_mode {
+                    "resources"
+                } else {
+                    gui.active_kind.plural.as_str()
+                }
+            ),
+            theme,
+        ))
+        .child(spacer())
+        .child(
+            el().w(1.0)
+                .h(18.0)
+                .fill(k.c.border_weak)
+                .shrink_by(0.0)
+                .a11y_hidden(),
+        )
+        .child(error_zoom_btn)
+        .child(sweep_btn);
 
     if let Some(btn) = live_newest_btn {
-        filter_bar = filter_bar.child(btn);
+        filter_primary = filter_primary.child(btn);
     }
 
     let pinned_top = gui.table_pinned_top;
@@ -316,10 +350,24 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
     })
     .build(k)
     .key("table-stick-top-btn");
-    filter_bar = filter_bar.child(stick_top_btn);
+    filter_primary = filter_primary.child(stick_top_btn);
+
+    let mut utility_strip = row()
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .py(4.0)
+        .gap(5.0)
+        .flex_wrap()
+        .shrink()
+        .center_y()
+        .fill(k.c.bg_deep)
+        .child(jsonpath_btn)
+        .child(webhooks_btn)
+        .child(operators_btn);
 
     if let Some(sel_key) = gui.selected_key.clone() {
-        filter_bar = filter_bar.child(
+        utility_strip = utility_strip.child(
             Button::new(tr(lang, "ai.diagnose_selected"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
@@ -339,11 +387,23 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
     }
 
     if has_custom_view_cols {
-        filter_bar = filter_bar.child(chip_pill("Custom Views", theme));
+        utility_strip = utility_strip.child(chip_pill("Custom Views", theme));
     }
 
+    utility_strip = utility_strip
+        .child(spacer())
+        .child(
+            el().w(1.0)
+                .h(16.0)
+                .fill(k.c.border_muted)
+                .shrink_by(0.0)
+                .a11y_hidden(),
+        )
+        .child(wide_btn)
+        .child(autofit_btn);
+
     if !gui.persisted_column_widths.is_empty() {
-        filter_bar = filter_bar.child(
+        utility_strip = utility_strip.child(
             Button::new(tr(lang, "table.reset_cols"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
@@ -355,33 +415,17 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
         );
     }
 
-    if !gui.filter_query.is_empty() {
-        filter_bar = filter_bar.child(
-            Button::new(tr(lang, "table.clear"))
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::ClearFilter);
-                })
-                .build(k)
-                .key("table-clear-filter-btn"),
-        );
-    }
+    utility_strip = utility_strip.child(export_gitops_btn);
 
-    filter_bar = filter_bar.child(
-        text(format!(
-            "{total_rows} {}",
-            if sweep_mode {
-                "resources"
-            } else {
-                gui.active_kind.plural.as_str()
-            }
-        ))
-        .font(theme.ty_mono_num)
-        .color(k.c.text_muted)
-        .shrink()
-        .min_w(0.0),
-    );
+    let filter_bar = col()
+        .key("resource-filter-bar")
+        .w_full()
+        .min_w(0.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_weak)
+        .child(filter_primary)
+        .child(el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
+        .child(utility_strip);
 
     let mut container = col()
         .key("resource-table-view")
@@ -1030,8 +1074,21 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
     let rows_for_select = Rc::clone(&rows);
     let rows_for_open = Rc::clone(&rows);
     let theme_cloned = theme.clone();
-    let jp_result_rc = Rc::new(gui.jsonpath_bar.result.clone());
     let jp_open = gui.jsonpath_bar.open && gui.jsonpath_bar.result.is_some();
+    let jp_values_by_uid: Rc<BTreeMap<String, HashMap<String, String>>> = Rc::new(if jp_open {
+        let mut by_cluster: BTreeMap<String, HashMap<String, String>> = BTreeMap::new();
+        if let Some(res) = gui.jsonpath_bar.result.as_ref() {
+            for r in &res.rows {
+                by_cluster
+                    .entry(r.key.cluster_id.0.clone())
+                    .or_default()
+                    .insert(r.key.uid.0.clone(), r.values.join(", "));
+            }
+        }
+        by_cluster
+    } else {
+        BTreeMap::new()
+    });
     let cluster_display_names: Rc<std::collections::HashMap<String, String>> = Rc::new(
         gui.cluster_order
             .iter()
@@ -1054,25 +1111,25 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
     let cell_tooltip_layer: Rc<std::cell::RefCell<Vec<El>>> =
         Rc::new(std::cell::RefCell::new(Vec::new()));
     let cell_tooltip_layer_for_cell = Rc::clone(&cell_tooltip_layer);
-    let owner_index: Rc<BTreeMap<(String, String), (ObjectKey, String)>> =
-        if !sweep_mode && kind_name == "Pod" {
-            Rc::new(build_owner_index(gui))
-        } else {
-            Rc::new(BTreeMap::new())
-        };
-    let selected_uids: Rc<BTreeSet<(String, String)>> = Rc::new(
-        gui.table_selected_keys
-            .iter()
-            .map(|k| (k.cluster_id.0.clone(), k.uid.0.clone()))
-            .collect(),
-    );
+    let owner_index: Rc<OwnerIndexMap> = if !sweep_mode && kind_name == "Pod" {
+        cached_owner_index(gui)
+    } else {
+        Rc::new(BTreeMap::new())
+    };
+    let mut selected_by_cluster: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for sel in &gui.table_selected_keys {
+        selected_by_cluster
+            .entry(sel.cluster_id.0.clone())
+            .or_default()
+            .insert(sel.uid.0.clone());
+    }
+    let selected_uids: Rc<BTreeMap<String, BTreeSet<String>>> = Rc::new(selected_by_cluster);
     let visible_selected_count = rows
         .iter()
         .filter(|r| {
-            selected_uids.contains(&(
-                r.record.key.cluster_id.0.clone(),
-                r.record.key.uid.0.clone(),
-            ))
+            selected_uids
+                .get(r.record.key.cluster_id.0.as_str())
+                .is_some_and(|set| set.contains(r.record.key.uid.0.as_str()))
         })
         .count();
     let all_visible_selected = !rows.is_empty() && visible_selected_count == rows.len();
@@ -1222,13 +1279,6 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                 .sortable(),
         );
     }
-
-    table = table.column(
-        TableColumn::new("status", tr(lang, "col.status"))
-            .width(154.0)
-            .min(110.0)
-            .sortable(),
-    );
 
     if !sweep_mode {
         match kind_name.as_str() {
@@ -1397,6 +1447,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
 
     table = table
         .column(
+            TableColumn::new("status", tr(lang, "col.status"))
+                .width(154.0)
+                .min(110.0)
+                .sortable(),
+        )
+        .column(
             TableColumn::new("age", tr(lang, "col.age"))
                 .width(70.0)
                 .min(52.0)
@@ -1463,8 +1519,9 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
             };
             let rec = &row_data.record;
             if col_id == "select" {
-                let checked =
-                    selected_uids.contains(&(rec.key.cluster_id.0.clone(), rec.key.uid.0.clone()));
+                let checked = selected_uids
+                    .get(rec.key.cluster_id.0.as_str())
+                    .is_some_and(|set| set.contains(rec.key.uid.0.as_str()));
                 let key_for_cb = rec.key.clone();
                 let glyph = if checked { "☑" } else { "☐" };
                 let color = if checked {
@@ -1724,7 +1781,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                 "node_disk_bar" => {
                     let st =
                         node_kubelet_stats.get(&(rec.key.cluster_id.clone(), rec.key.name.clone()));
-                    match resolve_node_disk_summary(rec.summary_json.as_ref(), st) {
+                    match resolve_node_disk_summary(rec.summary_json.as_deref(), st) {
                         Some(disk) => {
                             match (disk.used_bytes, disk.total_bytes, disk.used_percent) {
                                 (Some(used), Some(total), Some(pct)) => {
@@ -1751,11 +1808,10 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                     }
                 }
                 "jsonpath_val" => {
-                    let matched = jp_result_rc
-                        .as_ref()
-                        .as_ref()
-                        .and_then(|res| res.rows.iter().find(|r| r.key.uid == rec.key.uid))
-                        .map(|r| r.values.join(", "))
+                    let matched = jp_values_by_uid
+                        .get(rec.key.cluster_id.0.as_str())
+                        .and_then(|m| m.get(rec.key.uid.0.as_str()))
+                        .cloned()
                         .unwrap_or_else(|| "—".to_owned());
                     Cell::text(matched).mono()
                 }
@@ -2705,10 +2761,41 @@ fn extract_pod_containers(rec: &ResourceRecord) -> Vec<PodContainerChip> {
     chips
 }
 
+/// Computes a lightweight fingerprint across active table clusters keyed on each cluster's
+/// monotonic `resources_revision` so `owner_index` catches every in-place/middle mutation.
+fn owner_index_fingerprint(gui: &crate::state::GuiState) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let active = gui.active_table_clusters();
+    active.len().hash(&mut h);
+    for cid in active {
+        cid.0.hash(&mut h);
+        let Some(cs) = gui.clusters.get(&cid) else {
+            0u64.hash(&mut h);
+            continue;
+        };
+        cs.resources_revision.hash(&mut h);
+        cs.resources_by_kind.len().hash(&mut h);
+    }
+    h.finish()
+}
+
+fn cached_owner_index(gui: &crate::state::GuiState) -> Rc<OwnerIndexMap> {
+    let fp = owner_index_fingerprint(gui);
+    OWNER_INDEX_CACHE.with(|cache| {
+        let mut slot = cache.borrow_mut();
+        if let Some((cached_fp, ref map)) = *slot
+            && cached_fp == fp
+        {
+            return Rc::clone(map);
+        }
+        let built = Rc::new(build_owner_index(gui));
+        *slot = Some((fp, Rc::clone(&built)));
+        built
+    })
+}
+
 /// Builds a `(cluster_id, uid) -> (ObjectKey, kind)` map for resolving Pod controlling owners.
-fn build_owner_index(
-    gui: &crate::state::GuiState,
-) -> BTreeMap<(String, String), (ObjectKey, String)> {
+fn build_owner_index(gui: &crate::state::GuiState) -> OwnerIndexMap {
     let mut map = BTreeMap::new();
     for cid in gui.active_table_clusters() {
         let Some(cs) = gui.clusters.get(&cid) else {
@@ -3016,7 +3103,7 @@ mod tests {
             status_phase: "Running".to_owned(),
             health: HealthLevel::Healthy,
             ready_ratio: Some((1, 1)),
-            summary_json: summary,
+            summary_json: summary.map(std::sync::Arc::new),
             ..Default::default()
         }
     }

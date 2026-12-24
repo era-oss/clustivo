@@ -15,14 +15,93 @@ use crate::helpers::{json_str, parse_rfc3339_epoch_ms};
 /// Hard recursion guard preventing stack overflow on pathological JSON inputs.
 const MAX_BLAME_DEPTH: usize = 64;
 
+/// Pre-parsed `fieldsV1` node eliminating repeated `format!("f:...")` allocations and repeated
+/// `serde_json::from_str` parses of `k:{...}` / `v:...` keys for every rendered YAML line.
+#[derive(Clone, Debug)]
+struct ParsedFieldsV1 {
+    has_dot: bool,
+    is_empty: bool,
+    fields: BTreeMap<String, ParsedFieldsV1>,
+    assoc_keys: Vec<(Map<String, Value>, ParsedFieldsV1)>,
+    set_values: Vec<(Value, ParsedFieldsV1)>,
+    indices: BTreeMap<usize, ParsedFieldsV1>,
+}
+
+impl ParsedFieldsV1 {
+    fn from_map(node: &Map<String, Value>, depth: usize) -> Self {
+        if depth >= MAX_BLAME_DEPTH || node.is_empty() {
+            return Self {
+                has_dot: false,
+                is_empty: node.is_empty(),
+                fields: BTreeMap::new(),
+                assoc_keys: Vec::new(),
+                set_values: Vec::new(),
+                indices: BTreeMap::new(),
+            };
+        }
+        let mut has_dot = false;
+        let mut fields = BTreeMap::new();
+        let mut assoc_keys = Vec::new();
+        let mut set_values = Vec::new();
+        let mut indices = BTreeMap::new();
+
+        for (k, v) in node {
+            if k == "." {
+                has_dot = true;
+                continue;
+            }
+            let Some(child_map) = v.as_object() else {
+                continue;
+            };
+            let child = Self::from_map(child_map, depth + 1);
+            if let Some(field_name) = k.strip_prefix("f:") {
+                fields.insert(field_name.to_owned(), child);
+            } else if let Some(key_json_str) = k.strip_prefix("k:") {
+                if let Ok(Value::Object(key_map)) = serde_json::from_str::<Value>(key_json_str)
+                    && !key_map.is_empty()
+                {
+                    assoc_keys.push((key_map, child));
+                }
+            } else if let Some(val_json_str) = k.strip_prefix("v:") {
+                if let Ok(expected) = serde_json::from_str::<Value>(val_json_str) {
+                    set_values.push((expected, child));
+                }
+            } else if let Some(idx_str) = k.strip_prefix("i:")
+                && let Ok(idx) = idx_str.parse::<usize>()
+            {
+                indices.insert(idx, child);
+            }
+        }
+
+        Self {
+            has_dot,
+            is_empty: false,
+            fields,
+            assoc_keys,
+            set_values,
+            indices,
+        }
+    }
+
+    const fn claim_kind(&self) -> ClaimKind {
+        if self.is_empty {
+            ClaimKind::Leaf
+        } else if self.has_dot {
+            ClaimKind::ContainerDot
+        } else {
+            ClaimKind::Ancestor
+        }
+    }
+}
+
 /// Parsed metadata for a single `metadata.managedFields[*]` entry.
 #[derive(Clone, Debug)]
-struct ManagedFieldEntry<'a> {
+struct ManagedFieldEntry {
     manager: String,
     operation: String,
     subresource: Option<String>,
     timestamp_epoch_ms: Option<i64>,
-    fields_v1: &'a Map<String, Value>,
+    fields_v1: ParsedFieldsV1,
 }
 
 /// Segment of the JSON path currently being rendered into canonical YAML.
@@ -46,7 +125,7 @@ enum ClaimKind {
 /// Matched manager claim on a rendered YAML line.
 #[derive(Clone, Debug)]
 struct MatchedClaim<'a> {
-    entry: &'a ManagedFieldEntry<'a>,
+    entry: &'a ManagedFieldEntry,
     claim: ClaimKind,
 }
 
@@ -153,7 +232,7 @@ pub fn compute_yaml_blame(key: &ObjectKey, raw_object_json: &Value) -> YamlBlame
     }
 }
 
-fn parse_managed_fields(raw: &Value) -> Vec<ManagedFieldEntry<'_>> {
+fn parse_managed_fields(raw: &Value) -> Vec<ManagedFieldEntry> {
     let Some(arr) = raw
         .get("metadata")
         .and_then(|m| m.get("managedFields"))
@@ -189,6 +268,7 @@ fn parse_managed_fields(raw: &Value) -> Vec<ManagedFieldEntry<'_>> {
             .and_then(Value::as_str)
             .and_then(parse_rfc3339_epoch_ms);
 
+        let fields_v1 = ParsedFieldsV1::from_map(fields_v1, 0);
         out.push(ManagedFieldEntry {
             manager,
             operation,
@@ -434,21 +514,21 @@ fn render_array_object_item<'a>(
 }
 
 fn collect_claims_for_path<'a>(
-    entries: &'a [ManagedFieldEntry<'a>],
+    entries: &'a [ManagedFieldEntry],
     path: &[PathStep<'_>],
 ) -> Vec<MatchedClaim<'a>> {
     let mut claims = Vec::new();
     for entry in entries {
-        if let Some(claim) = match_fields_v1(entry.fields_v1, path, 0) {
+        if let Some(claim) = match_fields_v1(&entry.fields_v1, path, 0) {
             claims.push(MatchedClaim { entry, claim });
         }
     }
     claims
 }
 
-/// Evaluates whether a `fieldsV1` tree claims the given JSON path.
+/// Evaluates whether a pre-parsed `fieldsV1` tree claims the given JSON path.
 fn match_fields_v1(
-    node: &Map<String, Value>,
+    node: &ParsedFieldsV1,
     path: &[PathStep<'_>],
     depth: usize,
 ) -> Option<ClaimKind> {
@@ -457,116 +537,90 @@ fn match_fields_v1(
     }
 
     if path.is_empty() {
-        if node.is_empty() {
-            return Some(ClaimKind::Leaf);
-        }
-        if node.contains_key(".") {
-            return Some(ClaimKind::ContainerDot);
-        }
-        return Some(ClaimKind::Ancestor);
+        return Some(node.claim_kind());
     }
 
     // Empty `{}` at an earlier step in `fieldsV1` means the manager owns this entire subtree
     // atomically (e.g. `"f:command": {}` owns all list items inside `command`).
-    if node.is_empty() && depth > 0 {
+    if node.is_empty && depth > 0 {
         return Some(ClaimKind::Leaf);
     }
 
     let (first, rest) = path.split_first()?;
     match first {
         PathStep::Field(field_name) => {
-            let key = format!("f:{field_name}");
-            let child = node.get(&key)?.as_object()?;
+            let child = node.fields.get(*field_name)?;
             if rest.is_empty() {
-                if child.is_empty() {
-                    Some(ClaimKind::Leaf)
-                } else if child.contains_key(".") {
-                    Some(ClaimKind::ContainerDot)
-                } else {
-                    Some(ClaimKind::Ancestor)
-                }
-            } else if child.is_empty() {
-                // Atomic ownership of container propagates as Leaf to descendants.
+                Some(child.claim_kind())
+            } else if child.is_empty {
                 Some(ClaimKind::Leaf)
             } else {
                 match_fields_v1(child, rest, depth + 1)
             }
         }
         PathStep::ArrayElem { index, value } => {
-            // Try matching associative key `k:{...}`, set value `v:<json>`, or index `i:<idx>`.
             let mut best: Option<ClaimKind> = None;
-            for (k, v) in node {
-                let Some(child_map) = v.as_object() else {
-                    continue;
-                };
-                let matched = if let Some(key_json_str) = k.strip_prefix("k:") {
-                    matches_associative_key(key_json_str, value)
-                } else if let Some(val_json_str) = k.strip_prefix("v:") {
-                    matches_set_value(val_json_str, value)
-                } else if let Some(idx_str) = k.strip_prefix("i:") {
-                    idx_str.parse::<usize>().ok() == Some(*index)
-                } else {
-                    false
-                };
 
-                if !matched {
+            if let Some(item_obj) = value.as_object() {
+                for (key_map, child) in &node.assoc_keys {
+                    let matched = key_map.iter().all(|(k, expected)| {
+                        if let Some(actual) = item_obj.get(k) {
+                            json_values_equivalent(actual, expected)
+                        } else {
+                            k == "protocol"
+                                && expected
+                                    .as_str()
+                                    .is_some_and(|s| s.eq_ignore_ascii_case("TCP"))
+                        }
+                    });
+                    if !matched {
+                        continue;
+                    }
+                    let candidate = if rest.is_empty() {
+                        Some(child.claim_kind())
+                    } else if child.is_empty {
+                        Some(ClaimKind::Leaf)
+                    } else {
+                        match_fields_v1(child, rest, depth + 1)
+                    };
+                    if let Some(c) = candidate {
+                        best = Some(best.map_or(c, |prev| prev.max(c)));
+                    }
+                }
+            }
+
+            for (expected, child) in &node.set_values {
+                if !json_values_equivalent(value, expected) {
                     continue;
                 }
-
                 let candidate = if rest.is_empty() {
-                    if child_map.is_empty() {
-                        Some(ClaimKind::Leaf)
-                    } else if child_map.contains_key(".") {
-                        Some(ClaimKind::ContainerDot)
-                    } else {
-                        Some(ClaimKind::Ancestor)
-                    }
-                } else if child_map.is_empty() {
+                    Some(child.claim_kind())
+                } else if child.is_empty {
                     Some(ClaimKind::Leaf)
                 } else {
-                    match_fields_v1(child_map, rest, depth + 1)
+                    match_fields_v1(child, rest, depth + 1)
                 };
-
                 if let Some(c) = candidate {
                     best = Some(best.map_or(c, |prev| prev.max(c)));
                 }
             }
+
+            if let Some(child) = node.indices.get(index) {
+                let candidate = if rest.is_empty() {
+                    Some(child.claim_kind())
+                } else if child.is_empty {
+                    Some(ClaimKind::Leaf)
+                } else {
+                    match_fields_v1(child, rest, depth + 1)
+                };
+                if let Some(c) = candidate {
+                    best = Some(best.map_or(c, |prev| prev.max(c)));
+                }
+            }
+
             best
         }
     }
-}
-
-fn matches_associative_key(key_json_str: &str, item: &Value) -> bool {
-    let Some(item_obj) = item.as_object() else {
-        return false;
-    };
-    let Ok(Value::Object(key_map)) = serde_json::from_str::<Value>(key_json_str) else {
-        return false;
-    };
-    if key_map.is_empty() {
-        return false;
-    }
-    key_map.iter().all(|(k, expected)| {
-        if let Some(actual) = item_obj.get(k) {
-            json_values_equivalent(actual, expected)
-        } else if k == "protocol"
-            && expected
-                .as_str()
-                .is_some_and(|s| s.eq_ignore_ascii_case("TCP"))
-        {
-            // Kubernetes defaults omitted containerPort / service port `protocol` to `"TCP"`.
-            true
-        } else {
-            false
-        }
-    })
-}
-
-fn matches_set_value(val_json_str: &str, item: &Value) -> bool {
-    let Ok(expected) = serde_json::from_str::<Value>(val_json_str) else {
-        return false;
-    };
-    json_values_equivalent(item, &expected)
 }
 
 fn json_values_equivalent(a: &Value, b: &Value) -> bool {

@@ -137,7 +137,7 @@ impl MockCoreBackend {
                 }
                 CoreCommand::ListCustomThemes => self.mock_list_custom_themes(&events).await,
                 CoreCommand::SaveCustomTheme(theme) => {
-                    self.mock_save_custom_theme(theme, &events).await
+                    self.mock_save_custom_theme(*theme, &events).await
                 }
                 CoreCommand::InspectAiWorkloads {
                     cluster_id,
@@ -204,7 +204,11 @@ impl MockCoreBackend {
                 .notices
                 .push("Offline demo mode: skipped outbound OCI registry tag checks.".to_owned());
         }
-        drop(events.send(CoreEvent::ImageInventoryReady(report)).await);
+        drop(
+            events
+                .send(CoreEvent::ImageInventoryReady(Box::new(report)))
+                .await,
+        );
         Ok(())
     }
 
@@ -334,16 +338,18 @@ impl MockCoreBackend {
         clustivo_k8s::sanitize_container_path(&path)?;
         drop(
             events
-                .send(CoreEvent::ContainerTailChunkReceived(ContainerTailChunk {
-                    key,
-                    container,
-                    path,
-                    lines: vec![
-                        "2026-12-23T04:00:00Z INFO mock container file tail started".to_owned(),
-                        "2026-12-23T04:00:01Z INFO ready".to_owned(),
-                    ],
-                    eof: true,
-                }))
+                .send(CoreEvent::ContainerTailChunkReceived(Box::new(
+                    ContainerTailChunk {
+                        key,
+                        container,
+                        path,
+                        lines: vec![
+                            "2026-12-23T04:00:00Z INFO mock container file tail started".to_owned(),
+                            "2026-12-23T04:00:01Z INFO ready".to_owned(),
+                        ],
+                        eof: true,
+                    },
+                )))
                 .await,
         );
         Ok(())
@@ -374,7 +380,7 @@ impl MockCoreBackend {
         drop(
             events
                 .send(CoreEvent::ContainerTarExported {
-                    key,
+                    key: Box::new(key),
                     output_path,
                     bytes_written: payload.len() as u64,
                 })
@@ -425,14 +431,14 @@ impl MockCoreBackend {
         let snap = self.mock_cluster_snapshot(&cluster_id)?;
         let mut combined = String::new();
         for records in snap.resources_by_kind.values() {
-            for rec in records {
+            for rec in records.iter() {
                 if let Some(ns_filter) = namespace.as_deref()
                     && rec.key.namespace.as_deref() != Some(ns_filter)
                 {
                     continue;
                 }
                 if let Some(json_val) = &rec.summary_json {
-                    let mut obj = json_val.clone();
+                    let mut obj = (**json_val).clone();
                     if let Some(map) = obj.as_object_mut() {
                         map.entry("apiVersion".to_owned())
                             .or_insert_with(|| Value::String(rec.key.kind.api_version()));
@@ -517,7 +523,7 @@ impl MockCoreBackend {
                 target.display_qualified()
             ))
         })?;
-        let mut raw_json = rec.summary_json.clone().unwrap_or(Value::Null);
+        let mut raw_json = rec.summary_json.as_deref().cloned().unwrap_or(Value::Null);
         if target.kind.kind.eq_ignore_ascii_case("Secret") {
             raw_json = SafetyGuard::redact_json_secrets(&raw_json);
         }
@@ -527,7 +533,11 @@ impl MockCoreBackend {
                 target.display_qualified()
             ))
         })?;
-        drop(events.send(CoreEvent::AutoFixPatchReady(proposal)).await);
+        drop(
+            events
+                .send(CoreEvent::AutoFixPatchReady(Box::new(proposal)))
+                .await,
+        );
         Ok(())
     }
 
