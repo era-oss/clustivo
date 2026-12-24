@@ -2100,6 +2100,20 @@ impl DaemonCoreBackend {
                 Ok(())
             }
             CoreCommand::ApplyStagedUpdate => {
+                // 0. Validate manifest & staged payloads BEFORE stopping the daemon so missing or
+                //    already-finalized update artifacts never kill warm cluster sessions.
+                {
+                    let updater_check = Arc::clone(&self.local_updater);
+                    let paths_check = self.session.paths.clone();
+                    tokio::task::spawn_blocking(move || {
+                        updater_check.validate_staged_update(&paths_check)
+                    })
+                    .await
+                    .map_err(|err| {
+                        AppError::internal(format!("validate staged update task failed: {err}"))
+                    })??;
+                }
+
                 // 1. Gather active session counts from live daemon before teardown.
                 let (active_terms, active_tunnels) = match tokio::time::timeout(
                     Duration::from_millis(500),

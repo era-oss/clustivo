@@ -341,6 +341,21 @@ pub struct StartupUpdateOutcome {
     pub cleaned_artifacts: usize,
 }
 
+/// Appends a single timestamped diagnostic line to an update trampoline log file (`0o600` on Unix)
+/// so failures inside detached `--apply-staged-update` runs (where `stderr` is `/dev/null`) remain
+/// inspectable after exit.
+pub fn append_update_trampoline_log(log_path: &Path, message: &str) {
+    let scrubbed = clustivo_core::redact_diagnostic_text(message, true).0;
+    let fake_manifest_in_same_dir = log_path
+        .parent()
+        .map(|d| d.join("update_handoff.json"))
+        .unwrap_or_else(|| log_path.to_path_buf());
+    clustivo_platform::updater::trampoline::append_trampoline_log(
+        &fake_manifest_in_same_dir,
+        &scrubbed,
+    );
+}
+
 /// Checks `state_dir/update_handoff.json` on startup, confirms healthy post-update boot,
 /// surfaces any unacknowledged crash-rollback once, and cleans stale update artifacts.
 pub fn process_post_update_startup(
@@ -349,6 +364,7 @@ pub fn process_post_update_startup(
 ) -> StartupUpdateOutcome {
     let mut outcome = StartupUpdateOutcome::default();
     let mpath = handoff_manifest_path(&paths.state_dir);
+    let log_path = paths.state_dir.join("update-trampoline.log");
 
     if let Ok(Some(before)) = read_handoff_manifest(&mpath) {
         match before.state {
@@ -356,6 +372,16 @@ pub fn process_post_update_startup(
                 if let Ok(Some(confirmed)) = confirm_post_update_boot(&paths.state_dir)
                     && confirmed.state == RollbackState::Confirmed
                 {
+                    append_update_trampoline_log(
+                        &log_path,
+                        &format!(
+                            "post-update boot confirmed for v{} (exe={})",
+                            confirmed.target_version,
+                            current_exe
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_else(|| "<unknown>".to_owned())
+                        ),
+                    );
                     outcome.confirmed_version = Some(confirmed.target_version);
                 }
             }
@@ -372,15 +398,45 @@ pub fn process_post_update_startup(
                             ack_path.display()
                         );
                     }
-                    outcome.rollback_notice = Some((
-                        before.target_version,
-                        before
-                            .failure_reason
-                            .unwrap_or_else(|| "unexpected non-zero exit during boot".to_owned()),
-                    ));
+                    let reason = before
+                        .failure_reason
+                        .unwrap_or_else(|| "unexpected non-zero exit during boot".to_owned());
+                    append_update_trampoline_log(
+                        &log_path,
+                        &format!(
+                            "post-update startup observed RolledBack for v{}: {reason}",
+                            before.target_version
+                        ),
+                    );
+                    outcome.rollback_notice = Some((before.target_version, reason));
                 }
             }
-            RollbackState::PendingSwap | RollbackState::Confirmed => {}
+            RollbackState::PendingSwap => {
+                if let Some(reason) = before.failure_reason.filter(|r| !r.trim().is_empty()) {
+                    let ack_path = paths.state_dir.join(ROLLBACK_ACK_FILENAME);
+                    let stamp = before.updated_at_ms.to_string();
+                    let already_acked = std::fs::read_to_string(&ack_path)
+                        .ok()
+                        .is_some_and(|s| s.trim() == stamp);
+                    if !already_acked {
+                        if let Err(err) = write_export_file_atomic(&ack_path, stamp.as_bytes()) {
+                            eprintln!(
+                                "clustivo warning: failed to persist update failure acknowledgement `{}`: {err}",
+                                ack_path.display()
+                            );
+                        }
+                        append_update_trampoline_log(
+                            &log_path,
+                            &format!(
+                                "post-update startup observed failed PendingSwap for v{}: {reason}",
+                                before.target_version
+                            ),
+                        );
+                        outcome.rollback_notice = Some((before.target_version, reason));
+                    }
+                }
+            }
+            RollbackState::Confirmed => {}
         }
     }
 
@@ -388,13 +444,46 @@ pub fn process_post_update_startup(
     outcome
 }
 
-/// Executes the pure-Rust staged-update trampoline directly from `--manifest <path>`.
+/// Executes the pure-Rust staged-update trampoline directly from `--manifest <path>`, recording
+/// start, completion, and error details into `<manifest_dir>/update-trampoline.log`.
 pub fn run_trampoline_from_manifest(manifest_path: &Path) -> Result<String, AppError> {
-    let outcome = run_staged_update_trampoline(manifest_path)?;
-    Ok(format!(
-        "Trampoline completed in state {:?}: {}",
-        outcome.state, outcome.detail
-    ))
+    let log_path = manifest_path
+        .parent()
+        .map(|dir| dir.join("update-trampoline.log"))
+        .or_else(|| {
+            StandardPaths::resolve()
+                .ok()
+                .map(|p| p.state_dir.join("update-trampoline.log"))
+        });
+    if let Some(ref lp) = log_path {
+        append_update_trampoline_log(
+            lp,
+            &format!(
+                "trampoline started pid={} version={} manifest={}",
+                std::process::id(),
+                env!("CARGO_PKG_VERSION"),
+                manifest_path.display()
+            ),
+        );
+    }
+    match run_staged_update_trampoline(manifest_path) {
+        Ok(outcome) => {
+            let msg = format!(
+                "Trampoline completed in state {:?}: {}",
+                outcome.state, outcome.detail
+            );
+            if let Some(ref lp) = log_path {
+                append_update_trampoline_log(lp, &msg);
+            }
+            Ok(msg)
+        }
+        Err(err) => {
+            if let Some(ref lp) = log_path {
+                append_update_trampoline_log(lp, &format!("trampoline FAILED: {err}"));
+            }
+            Err(err)
+        }
+    }
 }
 
 /// Checks whether any kubeconfig file exists on disk across `$KUBECONFIG` and `~/.kube/`.
@@ -2118,5 +2207,92 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(resp.trim()).unwrap();
         assert!(parsed["result"]["tools"].as_array().unwrap().len() >= 19);
         srv.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn run_trampoline_from_manifest_logs_errors_even_when_stderr_is_null() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let missing_manifest = tmp.path().join("update_handoff.json");
+        let err = run_trampoline_from_manifest(&missing_manifest)
+            .expect_err("missing manifest must return Err");
+        assert!(err.message.contains("not found") || err.message.contains("manifest"));
+
+        let log_path = tmp.path().join("update-trampoline.log");
+        let log_text = std::fs::read_to_string(&log_path).expect("trampoline log must exist");
+        assert!(log_text.contains("trampoline started"), "log: {log_text}");
+        assert!(log_text.contains("trampoline FAILED"), "log: {log_text}");
+    }
+
+    #[test]
+    fn process_post_update_startup_logs_confirmed_and_rollback_notices() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        std::fs::create_dir_all(&paths.state_dir).expect("create state dir");
+        let manifest_path = handoff_manifest_path(&paths.state_dir);
+
+        let manifest = clustivo_types::update::UpdateHandoffManifest {
+            schema_version: 1,
+            state: RollbackState::AppliedUnverified,
+            created_at_ms: 1_750_000_000_000,
+            updated_at_ms: 1_750_000_000_000,
+            parent_pid: std::process::id(),
+            previous_version: "0.2.0".to_owned(),
+            target_version: "0.3.0".to_owned(),
+            sha256_verified: "abc".to_owned(),
+            origin: clustivo_types::InstallOrigin::MacAppBundle {
+                bundle_path: "/Applications/Clustivo.app".to_owned(),
+                exe_name: "clustivo".to_owned(),
+            },
+            staged_binary: "/tmp/staged".to_owned(),
+            target_binary: "/Applications/Clustivo.app/Contents/MacOS/clustivo".to_owned(),
+            backup_binary: None,
+            relaunch_target: Some("/Applications/Clustivo.app".to_owned()),
+            relaunch_args: vec!["--post-update-handoff".to_owned()],
+            pending_msi: None,
+            pending_dmg: None,
+            macos_app_bundle: Some("/Applications/Clustivo.app".to_owned()),
+            already_swapped: true,
+            failure_reason: None,
+        };
+        clustivo_platform::updater::trampoline::write_handoff_manifest_atomic(
+            &manifest_path,
+            &manifest,
+        )
+        .expect("write manifest");
+        let outcome = process_post_update_startup(&paths, None);
+        assert_eq!(outcome.confirmed_version.as_deref(), Some("0.3.0"));
+        let log_text = std::fs::read_to_string(paths.state_dir.join("update-trampoline.log"))
+            .expect("read log");
+        assert!(
+            log_text.contains("post-update boot confirmed for v0.3.0"),
+            "log: {log_text}"
+        );
+
+        // Also surface PendingSwap failures when the trampoline wrote a failure_reason
+        // before completing swap (previously silently ignored on manual reopen).
+        let failed_pending = clustivo_types::update::UpdateHandoffManifest {
+            state: RollbackState::PendingSwap,
+            updated_at_ms: 1_750_000_000_999,
+            failure_reason: Some(
+                "permission denied swapping /Applications/Clustivo.app".to_owned(),
+            ),
+            ..manifest
+        };
+        clustivo_platform::updater::trampoline::write_handoff_manifest_atomic(
+            &manifest_path,
+            &failed_pending,
+        )
+        .expect("write failed pending manifest");
+        let failed_outcome = process_post_update_startup(&paths, None);
+        assert_eq!(
+            failed_outcome.rollback_notice,
+            Some((
+                "0.3.0".to_owned(),
+                "permission denied swapping /Applications/Clustivo.app".to_owned()
+            ))
+        );
+        // Re-running startup must NOT show the same notice twice.
+        let second_outcome = process_post_update_startup(&paths, None);
+        assert_eq!(second_outcome.rollback_notice, None);
     }
 }
