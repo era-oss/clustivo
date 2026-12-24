@@ -430,9 +430,9 @@ fn ensure_private_kubeconfig_dir(dir: &Path) -> Result<(), AppError> {
 }
 
 fn random_hex_128() -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     #[cfg(unix)]
     {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut buf = [0u8; 16];
         if let Ok(mut f) = fs::File::open("/dev/urandom")
             && f.read_exact(&mut buf).is_ok()

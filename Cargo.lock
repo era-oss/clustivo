@@ -900,7 +900,6 @@ dependencies = [
  "dashmap",
  "futures-util",
  "http",
- "http-body",
  "http-body-util",
  "k8s-metrics",
  "k8s-openapi",
