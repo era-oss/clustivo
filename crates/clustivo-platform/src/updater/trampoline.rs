@@ -1573,7 +1573,8 @@ fn install_macos_dmg_bundle(
     use clustivo_types::CLUSTIVO_BUNDLE_ID;
 
     use crate::updater::macos_signing::{
-        SystemMacosSigningOps, finalize_swapped_app_bundle, prepare_staged_app_bundle_signing,
+        MacosSigningOps, SystemMacosSigningOps, finalize_swapped_app_bundle,
+        prepare_staged_app_bundle_signing,
     };
 
     ensure_regular_non_symlink(dmg, "pending_dmg")?;
