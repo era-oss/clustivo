@@ -51,6 +51,18 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.3.2" date="2026-12-25">
+      <description>
+        <p>
+          Clustivo 0.3.2 fixes the macOS self-update Restart bug where
+          PermissionDenied on non-writable /Applications bundles did not trigger
+          privileged swap/rollback, adds persistent trampoline logging and
+          previous-app relaunch on failure or watchdog rollback, uses setsid
+          detachment and quarantine cleanup, and validates staged update
+          artifacts before stopping the daemon.
+        </p>
+      </description>
+    </release>
     <release version="0.3.1" date="2026-12-24">
       <description>
         <p>

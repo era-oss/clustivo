@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-25
+
+Patch release fixing the macOS self-update **Restart** bug where clicking Restart exited the app without relaunching or applying the staged update.
+
+### Fixed
+
+- **macOS Privileged `.app` Swap & Rollback (`clustivo-platform`)**: Mapped `std::io::ErrorKind::PermissionDenied` to `ErrorKind::Forbidden` in `swap_app_bundle_with` (`create_dir(&staged)` + renames), `rollback_app_bundle_directory`, and `ditto_copy` so `osascript` privileged swap/rollback actually runs on non-writable `/Applications` bundles instead of aborting as `ErrorKind::Internal`.
+- **Trampoline Diagnostics, Detach & Recovery (`clustivo-platform`, `clustivo-gui`)**:
+  - Redirected detached trampoline `stderr` and tracing to a `0o600` rotated `<state_dir>/update-trampoline.log` file, added a 25 ms immediate-exit grace check, and skipped the unnecessary 2 s macOS zsh `PATH` probe for `--apply-staged-update`.
+  - Added `libc::setsid()` detachment on Unix so LaunchServices teardown cannot SIGHUP the trampoline.
+  - Persisted `RollbackState::RolledBack` + `failure_reason` and relaunched the previous app on pre-relaunch failure or watchdog rollback; surfaced `PendingSwap` + `failure_reason` on manual reopen; logged and exited `1` on `--post-update-handoff` single-instance lock timeout.
+  - Stripped `com.apple.quarantine` (best-effort) on staged copies/`.app` bundles and preserved `bundle.file_name()` instead of hardcoding `Clustivo.app`.
+- **Staged Update Validation & PID Safety (`clustivo-core`)**: Removed silent fallback to executing the trampoline from inside the `.app` bundle being replaced; added `UpdateEngine::validate_staged_update()` executed **before** stopping the daemon; atomically refreshed `manifest.parent_pid`, `updated_at_ms`, and cleared stale `failure_reason` before spawning the trampoline.
+
 ## [0.3.1] - 2026-12-24
 
 Major performance, stability, security, and UI polish release fixing the `v0.3.0` cluster-connect regression, hardening the embedded `alacritty_terminal` / ephemeral `0600` kubeconfig flow, and refreshing core workspace views.

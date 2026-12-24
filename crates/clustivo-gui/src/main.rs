@@ -124,14 +124,28 @@ fn configure_windows_kube_exec_no_window() {
     }
 }
 
+/// Returns `true` when `argv` is invoking `--apply-staged-update` so startup skips the 2s
+/// macOS login-shell `PATH` probe (the trampoline only invokes absolute `/usr/bin/*` paths).
+#[cfg(any(target_os = "macos", test))]
+fn is_apply_staged_update_argv<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    args.into_iter()
+        .any(|a| a.as_ref() == "--apply-staged-update")
+}
+
 /// Runs single-threaded platform environment bootstrap before any runtime or thread starts.
 fn configure_platform_startup_env() {
     #[cfg(target_os = "macos")]
     {
-        // Spawned daemon children already inherit the parent GUI's hydrated login-shell `PATH`;
-        // skipping a redundant 2s `/bin/zsh -lc` probe avoids burning the daemon readiness budget
-        // on macOS machines with slow `.zshrc` startup scripts.
-        if !clustivo_platform::is_daemon_child_env_set() {
+        // Spawned daemon children already inherit the parent GUI's hydrated login-shell `PATH`,
+        // and `--apply-staged-update` invokes only absolute `/usr/bin/*` tools; skipping the 2s
+        // `/bin/zsh -lc` probe avoids delaying either daemon readiness or trampoline execution.
+        if !clustivo_platform::is_daemon_child_env_set()
+            && !is_apply_staged_update_argv(std::env::args_os())
+        {
             hydrate_macos_process_path_before_runtime();
         }
     }
@@ -209,6 +223,8 @@ fn init_tracing(
         None
     } else if frontend == "daemon" {
         paths.and_then(|p| try_open_log_file(&p.clustivo_daemon_log_file()))
+    } else if frontend == "trampoline" {
+        paths.and_then(|p| try_open_log_file(&p.state_dir.join("update-trampoline.log")))
     } else {
         paths.and_then(|p| try_open_log_file(&p.clustivo_log_file()))
     };
@@ -269,10 +285,12 @@ fn classify_cli_frontend(cli: &CliArgs, gui_available: bool) -> (&'static str, b
         ("daemon", false)
     } else if cli.web_server {
         ("web", false)
+    } else if cli.apply_staged_update {
+        // Detached trampoline runs with `stderr = Stdio::null()`, so route logs to a file.
+        ("trampoline", false)
     } else if cli.daemon_subcommand.is_some()
         || cli.has_headless_cli_command()
         || cli.mcp_stdio
-        || cli.apply_staged_update
         || cli.show_help
         || cli.show_version
     {
@@ -479,6 +497,20 @@ fn main() {
             let _timed_out = rx.recv_timeout(d).is_err();
         },
     ) {
+        if cli.post_update_handoff {
+            let msg = format!(
+                "post-update handoff failed to acquire single-instance lock within {}ms",
+                retry_budget.as_millis()
+            );
+            eprintln!("clustivo: {msg}");
+            if let Some(paths) = resolved_paths.as_ref() {
+                clustivo_gui::cli::append_update_trampoline_log(
+                    &paths.state_dir.join("update-trampoline.log"),
+                    &msg,
+                );
+            }
+            std::process::exit(1);
+        }
         return;
     }
 
@@ -624,7 +656,10 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_cli_frontend, format_startup_session_banner, merge_macos_login_path};
+    use super::{
+        classify_cli_frontend, format_startup_session_banner, is_apply_staged_update_argv,
+        merge_macos_login_path,
+    };
     use clustivo_gui::cli::{CliArgs, DaemonSubcommand};
 
     #[test]
@@ -733,6 +768,26 @@ mod tests {
             ),
             ("cli", true)
         );
+        assert_eq!(
+            classify_cli_frontend(
+                &CliArgs {
+                    apply_staged_update: true,
+                    ..Default::default()
+                },
+                true,
+            ),
+            ("trampoline", false)
+        );
+        assert!(is_apply_staged_update_argv([
+            "clustivo-trampoline",
+            "--apply-staged-update",
+            "--manifest",
+            "/tmp/update_handoff.json"
+        ]));
+        assert!(!is_apply_staged_update_argv([
+            "clustivo",
+            "--post-update-handoff"
+        ]));
         assert_eq!(
             classify_cli_frontend(&CliArgs::default(), true),
             ("gui", false)

@@ -32,7 +32,7 @@ use clustivo_platform::updater::macos_signing::{
 use clustivo_platform::updater::origin::detect_install_origin;
 use clustivo_platform::updater::trampoline::{
     StageUpdateRequest, handoff_manifest_path, read_handoff_manifest,
-    spawn_staged_update_trampoline, stage_and_verify_update,
+    spawn_staged_update_trampoline, stage_and_verify_update, write_handoff_manifest_atomic,
 };
 use clustivo_platform::{
     CLUSTIVO_KEYCHAIN_SERVICE, KeychainBackend, StandardPaths, ensure_private_dir,
@@ -40,9 +40,9 @@ use clustivo_platform::{
 };
 use clustivo_types::{
     AppConfig, AppError, CLUSTIVO_NO_UPDATE_CHECK_ENV, DEFAULT_UPDATE_REPO, InstallOrigin,
-    NetworkProfile, NetworkTransport, OsKind, PlatformProfile, ReleaseAsset, UpdateChannel,
-    UpdateProgress, UpdateReleaseInfo, UpdateSettings, UpdateStage, UpdateState,
-    UpdateStatusSnapshot,
+    NetworkProfile, NetworkTransport, OsKind, PlatformProfile, ReleaseAsset, RollbackState,
+    UpdateChannel, UpdateHandoffManifest, UpdateProgress, UpdateReleaseInfo, UpdateSettings,
+    UpdateStage, UpdateState, UpdateStatusSnapshot,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -2253,12 +2253,13 @@ impl UpdateEngine {
                 InstallOrigin::MacAppBundle { bundle_path, .. } => {
                     // Stage a detached trampoline copy outside the `.app` bundle being replaced so
                     // the trampoline never executes from inside the bundle directory being moved.
+                    // Fail closed if the copy cannot be staged rather than silently running from
+                    // inside the live `.app` bundle.
                     let trampoline_bin =
                         clustivo_platform::updater::trampoline::stage_trampoline_copy(
                             &target_exe,
                             &stage_dir,
-                        )
-                        .unwrap_or_else(|_| target_exe.clone());
+                        )?;
                     (
                         trampoline_bin,
                         expected_sha.clone(),
@@ -2322,14 +2323,14 @@ impl UpdateEngine {
         })
     }
 
-    /// Spawns the detached pure-Rust trampoline for the staged manifest and returns the
-    /// manifest path plus any K8s active-session warning string.
-    pub fn apply_staged_update(
+    /// Validates that a staged update handoff manifest and all referenced payloads
+    /// (`staged_binary`, optional `pending_dmg`, optional `pending_msi`) exist as non-empty
+    /// regular files and are in [`RollbackState::PendingSwap`] before stopping the daemon or
+    /// quitting the GUI.
+    pub fn validate_staged_update(
         &self,
         paths: &StandardPaths,
-        active_terminals: usize,
-        active_port_forwards: usize,
-    ) -> Result<(String, Option<String>), AppError> {
+    ) -> Result<(PathBuf, UpdateHandoffManifest), AppError> {
         let mpath = self
             .inner
             .read()
@@ -2342,10 +2343,65 @@ impl UpdateEngine {
                 mpath.display()
             ))
         })?;
+        if manifest.state != RollbackState::PendingSwap {
+            return Err(AppError::validation(format!(
+                "staged update manifest is in state {:?}, expected PendingSwap",
+                manifest.state
+            )));
+        }
+        verify_non_empty_regular_artifact(Path::new(&manifest.staged_binary), "staged_binary")?;
+        if let Some(ref dmg) = manifest.pending_dmg {
+            verify_non_empty_regular_artifact(Path::new(dmg), "pending_dmg")?;
+        }
+        if let Some(ref msi) = manifest.pending_msi {
+            verify_non_empty_regular_artifact(Path::new(msi), "pending_msi")?;
+        }
+        Ok((mpath, manifest))
+    }
+
+    /// Refreshes `parent_pid` to the current process, persists the updated manifest atomically,
+    /// spawns the detached pure-Rust trampoline, and returns the manifest path plus any K8s
+    /// active-session warning string.
+    pub fn apply_staged_update(
+        &self,
+        paths: &StandardPaths,
+        active_terminals: usize,
+        active_port_forwards: usize,
+    ) -> Result<(String, Option<String>), AppError> {
+        let (mpath, mut manifest) = self.validate_staged_update(paths)?;
+        // Refresh `parent_pid` so a user who staged in an earlier session and clicked Restart
+        // after reopening always has the trampoline wait for the ACTUAL exiting GUI process.
+        manifest.parent_pid = std::process::id();
+        manifest.updated_at_ms = crate::real_helpers::current_epoch_ms();
+        manifest.failure_reason = None;
+        write_handoff_manifest_atomic(&mpath, &manifest)?;
+
         spawn_staged_update_trampoline(&mpath, Path::new(&manifest.staged_binary))?;
         let warning = build_active_sessions_warning(active_terminals, active_port_forwards);
         Ok((mpath.to_string_lossy().into_owned(), warning))
     }
+}
+
+fn verify_non_empty_regular_artifact(path: &Path, role: &str) -> Result<(), AppError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|err| {
+        AppError::validation(format!(
+            "staged update {role} `{}` unavailable: {err}",
+            path.display()
+        ))
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(AppError::validation(format!(
+            "refusing non-regular or symlinked {role} `{}`",
+            path.display()
+        )));
+    }
+    if meta.len() == 0 {
+        return Err(AppError::validation(format!(
+            "staged update {role} `{}` is empty",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Runs a blocking external upgrade command (such as `brew upgrade`) while polling
@@ -3456,5 +3512,70 @@ mod tests {
         );
 
         drop(server.join());
+    }
+
+    #[test]
+    fn validate_staged_update_rejects_non_pending_or_missing_artifacts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        paths.ensure_private_dirs().unwrap();
+        let engine = UpdateEngine::new(&PlatformProfile::default());
+
+        // Missing manifest fails cleanly.
+        assert!(engine.validate_staged_update(&paths).is_err());
+
+        let staged_bin = tmp.path().join("clustivo-trampoline");
+        let dmg_path = tmp.path().join("clustivo-v0.3.1.dmg");
+        std::fs::write(&staged_bin, b"binary-bytes").unwrap();
+        std::fs::write(&dmg_path, b"dmg-bytes").unwrap();
+
+        let mpath = handoff_manifest_path(&paths.state_dir);
+        let base_manifest = UpdateHandoffManifest {
+            schema_version: 1,
+            state: RollbackState::PendingSwap,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+            parent_pid: 999_999,
+            previous_version: "0.3.0".to_owned(),
+            target_version: "0.3.1".to_owned(),
+            sha256_verified: "abc".to_owned(),
+            origin: InstallOrigin::MacAppBundle {
+                bundle_path: "/Applications/Clustivo.app".to_owned(),
+                exe_name: "clustivo".to_owned(),
+            },
+            staged_binary: staged_bin.to_string_lossy().into_owned(),
+            target_binary: "/Applications/Clustivo.app/Contents/MacOS/clustivo".to_owned(),
+            backup_binary: None,
+            relaunch_target: Some("/Applications/Clustivo.app".to_owned()),
+            relaunch_args: vec!["--post-update-handoff".to_owned()],
+            pending_msi: None,
+            pending_dmg: Some(dmg_path.to_string_lossy().into_owned()),
+            macos_app_bundle: Some("/Applications/Clustivo.app".to_owned()),
+            already_swapped: false,
+            failure_reason: None,
+        };
+
+        // 1. Valid PendingSwap passes.
+        write_handoff_manifest_atomic(&mpath, &base_manifest).unwrap();
+        assert!(engine.validate_staged_update(&paths).is_ok());
+
+        // 2. Non-PendingSwap state is rejected.
+        let mut wrong_state = base_manifest.clone();
+        wrong_state.state = RollbackState::RolledBack;
+        write_handoff_manifest_atomic(&mpath, &wrong_state).unwrap();
+        let err = engine.validate_staged_update(&paths).unwrap_err();
+        assert!(err.message.contains("PendingSwap"), "got: {err}");
+
+        // 3. Empty pending_dmg is rejected.
+        write_handoff_manifest_atomic(&mpath, &base_manifest).unwrap();
+        std::fs::write(&dmg_path, b"").unwrap();
+        let err = engine.validate_staged_update(&paths).unwrap_err();
+        assert!(err.message.contains("pending_dmg"), "got: {err}");
+
+        // 4. Missing staged_binary is rejected.
+        std::fs::write(&dmg_path, b"dmg-bytes").unwrap();
+        std::fs::remove_file(&staged_bin).unwrap();
+        let err = engine.validate_staged_update(&paths).unwrap_err();
+        assert!(err.message.contains("staged_binary"), "got: {err}");
     }
 }

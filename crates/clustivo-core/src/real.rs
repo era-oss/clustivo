@@ -5221,6 +5221,18 @@ impl RealCoreBackend {
                 Ok(())
             }
             CoreCommand::ApplyStagedUpdate => {
+                // Validate manifest & staged payloads BEFORE stopping any running daemon.
+                {
+                    let updater_check = Arc::clone(&self.updater);
+                    let paths_check = self.paths.clone();
+                    tokio::task::spawn_blocking(move || {
+                        updater_check.validate_staged_update(&paths_check)
+                    })
+                    .await
+                    .map_err(|e| {
+                        AppError::internal(format!("validate staged update task failed: {e}"))
+                    })??;
+                }
                 let mut active_terms = self.term_cancels.read().map(|g| g.len()).unwrap_or(0);
                 let mut active_pfs = self.pf_cancels.read().map(|g| g.len()).unwrap_or(0);
                 if !self.is_daemon_mode() {
