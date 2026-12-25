@@ -51,6 +51,18 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.3.4" date="2026-12-25">
+      <description>
+        <p>
+          Clustivo 0.3.4 fixes macOS DMG auto-update failures caused by
+          unsupported -- separators in hdiutil/ditto/lsregister, guards
+          port-forwarding against Pending pods, adds true server-side
+          multi-namespace resource watching, fixes live sticky-top table
+          auto-scrolling, and redesigns the sidebar Activity &amp; Log footer
+          with a new pulse+log icon.
+        </p>
+      </description>
+    </release>
     <release version="0.3.3" date="2026-12-25">
       <description>
         <p>

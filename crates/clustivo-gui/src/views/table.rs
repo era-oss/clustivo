@@ -41,8 +41,7 @@ use crate::state::{
 use crate::theme::ClustivoTheme;
 use crate::views::{ViewRenderCtx, chip_pill, empty_state, format_record_age, status_pill};
 
-const TABLE_VIEWPORT_KEY: &str = "resources-table/viewport-scroll-area/viewport";
-const TABLE_CONTENT_KEY: &str = "resources-table/viewport-scroll-area/viewport/content";
+pub(crate) const TABLE_VIEWPORT_KEY: &str = "resources-table/viewport-scroll-area/viewport";
 const MAX_CONTAINER_DOTS: usize = 8;
 
 /// Renders the virtualized Kubernetes resource table and all Round 1 interactive toolbars.
@@ -2256,16 +2255,15 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                 tx.scroll_to_y(TABLE_VIEWPORT_KEY, 0.0);
                 return;
             }
-            if let (Some(vp_y), Some(ct_y)) = (
-                rune::memo::layout_with(TABLE_VIEWPORT_KEY, |r| r[1]),
-                rune::memo::layout_with(TABLE_CONTENT_KEY, |r| r[1]),
-            ) {
-                let scroll_y = (vp_y - ct_y).max(0.0);
-                let prev = s.gui().table_scroll_y;
-                if (scroll_y - prev).abs() >= 1.0 {
-                    dispatch(s, tx, GuiAction::UpdateTableScrollOffset(scroll_y));
+            tx.read_scroll_offset(TABLE_VIEWPORT_KEY, |s: &mut S, pos, _tx| {
+                if let Some(pos) = pos {
+                    let scroll_y = pos.offset[1].max(0.0);
+                    let prev = s.gui().table_scroll_y;
+                    if (scroll_y - prev).abs() >= 1.0 {
+                        s.gui_mut().update_table_scroll_offset(scroll_y);
+                    }
                 }
-            }
+            });
         })
         .child(table_el);
 

@@ -1,6 +1,6 @@
 name: clustivo
 base: core24
-version: '0.3.3'
+version: '0.3.4'
 summary: Local-first native GPU Kubernetes Desktop IDE built in Rust and Rune
 description: |
   Clustivo is a local-first, cross-platform native Kubernetes Desktop IDE with

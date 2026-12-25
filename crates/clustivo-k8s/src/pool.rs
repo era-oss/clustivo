@@ -1456,14 +1456,28 @@ impl ClusterPool {
         tx: mpsc::Sender<Result<WatchBatch, AppError>>,
         cancel: CancellationToken,
     ) -> Result<WatchKey, AppError> {
+        self.watch_resource_kind_in_namespaces(cluster_id, kind, namespace, Vec::new(), tx, cancel)
+    }
+
+    /// Starts a lazy reflector-backed watch scoped to one or more explicit namespaces.
+    pub fn watch_resource_kind_in_namespaces(
+        &self,
+        cluster_id: &ClusterId,
+        kind: ResourceKindRef,
+        namespace: Option<String>,
+        namespaces: Vec<String>,
+        tx: mpsc::Sender<Result<WatchBatch, AppError>>,
+        cancel: CancellationToken,
+    ) -> Result<WatchKey, AppError> {
         let session = self.session(cluster_id)?;
         let linked = link_cancellation_detached(&session.cancel, cancel);
         let exit_token = linked.clone();
-        Ok(session.watches.start_watch_with_exit_token(
+        Ok(session.watches.start_watch_namespaces_with_exit_token(
             session.client.clone(),
             &session.discovery,
             kind,
             namespace,
+            namespaces,
             tx,
             linked,
             Some(exit_token),

@@ -316,21 +316,25 @@ pub fn hydrate_gui_from_mock(backend: &MockCoreBackend) -> GuiState {
                 cluster_ids: vec![prod.clone()],
                 kind: ResourceKindRef::deployment(),
                 namespace: None,
+                namespaces: Vec::new(),
             },
             CoreCommand::WatchResourceKind {
                 cluster_ids: vec![prod.clone()],
                 kind: ResourceKindRef::pod(),
                 namespace: None,
+                namespaces: Vec::new(),
             },
             CoreCommand::WatchResourceKind {
                 cluster_ids: vec![prod.clone()],
                 kind: ResourceKindRef::service(),
                 namespace: None,
+                namespaces: Vec::new(),
             },
             CoreCommand::WatchResourceKind {
                 cluster_ids: vec![prod.clone()],
                 kind: ResourceKindRef::node(),
                 namespace: None,
+                namespaces: Vec::new(),
             },
             CoreCommand::RunSanitizer {
                 cluster_id: prod.clone(),

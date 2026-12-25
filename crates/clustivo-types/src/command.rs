@@ -169,6 +169,10 @@ pub enum CoreCommand {
         cluster_ids: Vec<ClusterId>,
         kind: ResourceKindRef,
         namespace: Option<String>,
+        /// Optional explicit multi-namespace scope (when non-empty and `kind.namespaced`,
+        /// backend opens namespaced watches ONLY for these namespaces instead of `Api::all`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        namespaces: Vec<String>,
     },
     UnwatchResourceKind {
         cluster_id: ClusterId,

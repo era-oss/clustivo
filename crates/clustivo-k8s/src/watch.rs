@@ -44,6 +44,49 @@ pub struct WatchBatch {
     pub deletes: Vec<ResourceUid>,
 }
 
+/// Normalized namespace scope for a [`WatchManager`] subscription.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WatchNamespaceScope {
+    All,
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+/// Normalizes `(namespace, namespaces)` into a deduplicated, sorted [`WatchNamespaceScope`].
+#[must_use]
+pub fn normalize_watch_namespaces(
+    namespace: Option<String>,
+    namespaces: Vec<String>,
+) -> WatchNamespaceScope {
+    let mut set = std::collections::BTreeSet::new();
+    if let Some(ns) = namespace {
+        let trimmed = ns.trim();
+        if !trimmed.is_empty() {
+            set.insert(trimmed.to_owned());
+        }
+    }
+    for ns in namespaces {
+        let trimmed = ns.trim();
+        if !trimmed.is_empty() {
+            set.insert(trimmed.to_owned());
+        }
+    }
+    let list: Vec<String> = set.into_iter().collect();
+    match list.len() {
+        0 => WatchNamespaceScope::All,
+        1 => WatchNamespaceScope::Single(list[0].clone()),
+        _ => WatchNamespaceScope::Multiple(list),
+    }
+}
+
+fn watch_key_namespace(scope: &WatchNamespaceScope) -> Option<String> {
+    match scope {
+        WatchNamespaceScope::All => None,
+        WatchNamespaceScope::Single(ns) => Some(ns.clone()),
+        WatchNamespaceScope::Multiple(list) => Some(format!("ns:{}", list.join(","))),
+    }
+}
+
 /// Unique key for a watched resource subscription.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct WatchKey {
@@ -174,9 +217,40 @@ impl WatchManager {
         parent_cancel: CancellationToken,
         on_exit_cancel: Option<CancellationToken>,
     ) -> WatchKey {
+        self.start_watch_namespaces_with_exit_token(
+            client,
+            discovery,
+            kind,
+            namespace,
+            Vec::new(),
+            tx,
+            parent_cancel,
+            on_exit_cancel,
+        )
+    }
+
+    /// Starts (or replaces) a reflector-backed watch scoped to one or more explicit namespaces
+    /// (zero cluster-wide `Api::all` requests when `kind.namespaced` and namespaces are given).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_watch_namespaces_with_exit_token(
+        &self,
+        client: Client,
+        discovery: &DiscoveryCache,
+        kind: ResourceKindRef,
+        namespace: Option<String>,
+        namespaces: Vec<String>,
+        tx: mpsc::Sender<Result<WatchBatch, AppError>>,
+        parent_cancel: CancellationToken,
+        on_exit_cancel: Option<CancellationToken>,
+    ) -> WatchKey {
+        let scope = if kind.namespaced {
+            normalize_watch_namespaces(namespace, namespaces)
+        } else {
+            WatchNamespaceScope::All
+        };
         let key = WatchKey {
             kind_canonical: kind.canonical_key(),
-            namespace: namespace.clone(),
+            namespace: watch_key_namespace(&scope),
         };
         let watch_gen = self.next_gen.fetch_add(1, Ordering::Relaxed);
 
@@ -245,20 +319,68 @@ impl WatchManager {
         };
         tokio::spawn(async move {
             let _cleanup = cleanup;
-            run_reflector_loop(
-                cluster_id,
-                client,
-                ar,
-                kind,
-                namespace,
-                printer_columns,
-                #[cfg(any(test, feature = "test-support"))]
-                writer,
-                tx,
-                cancel,
-                fallback_namespaces,
-            )
-            .await;
+            match scope {
+                WatchNamespaceScope::All => {
+                    run_reflector_loop(
+                        cluster_id,
+                        client,
+                        ar,
+                        kind,
+                        None,
+                        printer_columns,
+                        #[cfg(any(test, feature = "test-support"))]
+                        writer,
+                        tx,
+                        cancel,
+                        fallback_namespaces,
+                    )
+                    .await;
+                }
+                WatchNamespaceScope::Single(ns) => {
+                    run_reflector_loop(
+                        cluster_id,
+                        client,
+                        ar,
+                        kind,
+                        Some(ns),
+                        printer_columns,
+                        #[cfg(any(test, feature = "test-support"))]
+                        writer,
+                        tx,
+                        cancel,
+                        fallback_namespaces,
+                    )
+                    .await;
+                }
+                WatchNamespaceScope::Multiple(ns_list)
+                    if ns_list.len() > MAX_CONCURRENT_NAMESPACE_LISTS =>
+                {
+                    run_namespaced_fallback_loop(
+                        cluster_id,
+                        client,
+                        ar,
+                        kind,
+                        printer_columns,
+                        ns_list,
+                        tx,
+                        cancel,
+                    )
+                    .await;
+                }
+                WatchNamespaceScope::Multiple(ns_list) => {
+                    run_multi_namespace_watch_loop(
+                        cluster_id,
+                        client,
+                        ar,
+                        kind,
+                        printer_columns,
+                        ns_list,
+                        tx,
+                        cancel,
+                    )
+                    .await;
+                }
+            }
         });
 
         key
@@ -753,6 +875,377 @@ async fn run_reflector_loop(
         )
         .await;
     }
+}
+
+async fn flush_multi_ns_initial(
+    cluster_id: &ClusterId,
+    kind: &ResourceKindRef,
+    initial_records: &mut Vec<ResourceRecord>,
+    deferred_deltas: &mut Vec<WatchBatch>,
+    tx: &mpsc::Sender<Result<WatchBatch, AppError>>,
+    cancel: &CancellationToken,
+) -> bool {
+    if initial_records.is_empty() {
+        if !send_watch_item(
+            tx,
+            Ok(WatchBatch {
+                cluster_id: cluster_id.clone(),
+                kind: kind.clone(),
+                is_reset: true,
+                upserts: Vec::new(),
+                deletes: Vec::new(),
+            }),
+            cancel,
+        )
+        .await
+        {
+            return false;
+        }
+    } else {
+        let mut idx = 0usize;
+        while !initial_records.is_empty() {
+            let take = initial_records.len().min(INITIAL_CHUNK_SIZE);
+            let chunk: Vec<ResourceRecord> = initial_records.drain(..take).collect();
+            if !send_watch_item(
+                tx,
+                Ok(WatchBatch {
+                    cluster_id: cluster_id.clone(),
+                    kind: kind.clone(),
+                    is_reset: idx == 0,
+                    upserts: chunk,
+                    deletes: Vec::new(),
+                }),
+                cancel,
+            )
+            .await
+            {
+                return false;
+            }
+            idx += 1;
+        }
+    }
+    for delta in deferred_deltas.drain(..) {
+        if !send_watch_item(tx, Ok(delta), cancel).await {
+            return false;
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_multi_namespace_watch_loop(
+    cluster_id: ClusterId,
+    client: Client,
+    ar: ApiResource,
+    kind: ResourceKindRef,
+    printer_columns: Vec<PrinterColumnSpec>,
+    namespaces: Vec<String>,
+    tx: mpsc::Sender<Result<WatchBatch, AppError>>,
+    cancel: CancellationToken,
+) {
+    enum SubMsg {
+        InitBatch {
+            ns: String,
+            records: Vec<ResourceRecord>,
+        },
+        InitSettled {
+            ns: String,
+        },
+        Delta(WatchBatch),
+        Err(AppError),
+    }
+
+    let (sub_tx, mut sub_rx) = mpsc::channel::<SubMsg>(64);
+    let mut pending_init: std::collections::HashSet<String> = namespaces.iter().cloned().collect();
+    let mut join_set = JoinSet::new();
+
+    for ns in namespaces {
+        let client = client.clone();
+        let ar = ar.clone();
+        let kind = kind.clone();
+        let cols = printer_columns.clone();
+        let cid = cluster_id.clone();
+        let sub_tx = sub_tx.clone();
+        let cancel = cancel.clone();
+
+        join_set.spawn(async move {
+            let api: Api<DynamicObject> = Api::namespaced_with(client, &ns, &ar);
+            let mut stream = std::pin::pin!(watcher::watcher(api, watcher::Config::default()));
+            let mut init_buffer: Vec<ResourceRecord> = Vec::new();
+            let mut known_rvs: HashMap<ResourceUid, String> = HashMap::new();
+            let mut has_completed_initial_load = false;
+            let mut sent_init_settled = false;
+            let mut backoff_ms: u64 = 500;
+            let mut consecutive_transient_errors: u32 = 0;
+
+            loop {
+                let next_event = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    ev = stream.next() => ev,
+                };
+                let Some(event_result) = next_event else {
+                    break;
+                };
+                match event_result {
+                    Ok(WatcherEvent::Init) => {
+                        init_buffer.clear();
+                        backoff_ms = 500;
+                    }
+                    Ok(WatcherEvent::InitApply(obj)) => {
+                        let mut rec = project_dynamic_object(&cid, &kind, &obj, &cols);
+                        strip_summary_managed_fields(&mut rec);
+                        init_buffer.push(rec);
+                    }
+                    Ok(WatcherEvent::InitDone) => {
+                        backoff_ms = 500;
+                        consecutive_transient_errors = 0;
+                        if !has_completed_initial_load {
+                            has_completed_initial_load = true;
+                            sent_init_settled = true;
+                            known_rvs.clear();
+                            for rec in &init_buffer {
+                                known_rvs.insert(rec.key.uid.clone(), rec.resource_version.clone());
+                            }
+                            let records = std::mem::take(&mut init_buffer);
+                            if sub_tx
+                                .send(SubMsg::InitBatch {
+                                    ns: ns.clone(),
+                                    records,
+                                })
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        } else {
+                            let mut next_rvs = HashMap::with_capacity(init_buffer.len());
+                            let mut upserts = Vec::new();
+                            for rec in init_buffer.drain(..) {
+                                next_rvs.insert(rec.key.uid.clone(), rec.resource_version.clone());
+                                let unchanged = known_rvs.get(&rec.key.uid).is_some_and(|rv| {
+                                    !rv.is_empty() && rv == &rec.resource_version
+                                });
+                                if !unchanged {
+                                    upserts.push(rec);
+                                }
+                            }
+                            let deletes: Vec<ResourceUid> = known_rvs
+                                .keys()
+                                .filter(|uid| !next_rvs.contains_key(*uid))
+                                .cloned()
+                                .collect();
+                            known_rvs = next_rvs;
+                            if (!upserts.is_empty() || !deletes.is_empty())
+                                && sub_tx
+                                    .send(SubMsg::Delta(WatchBatch {
+                                        cluster_id: cid.clone(),
+                                        kind: kind.clone(),
+                                        is_reset: false,
+                                        upserts,
+                                        deletes,
+                                    }))
+                                    .await
+                                    .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(WatcherEvent::Apply(obj)) => {
+                        backoff_ms = 500;
+                        consecutive_transient_errors = 0;
+                        let mut rec = project_dynamic_object(&cid, &kind, &obj, &cols);
+                        strip_summary_managed_fields(&mut rec);
+                        known_rvs.insert(rec.key.uid.clone(), rec.resource_version.clone());
+                        if sub_tx
+                            .send(SubMsg::Delta(WatchBatch {
+                                cluster_id: cid.clone(),
+                                kind: kind.clone(),
+                                is_reset: false,
+                                upserts: vec![rec],
+                                deletes: Vec::new(),
+                            }))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(WatcherEvent::Delete(obj)) => {
+                        backoff_ms = 500;
+                        consecutive_transient_errors = 0;
+                        let rec = project_dynamic_object(&cid, &kind, &obj, &cols);
+                        let uid = rec.key.uid;
+                        known_rvs.remove(&uid);
+                        if sub_tx
+                            .send(SubMsg::Delta(WatchBatch {
+                                cluster_id: cid.clone(),
+                                kind: kind.clone(),
+                                is_reset: false,
+                                upserts: Vec::new(),
+                                deletes: vec![uid],
+                            }))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(watch_err) => {
+                        if is_watch_gone_410(&watch_err) {
+                            backoff_ms = 500;
+                            continue;
+                        }
+                        let app_err = classify_watcher_error(&ar.plural, &watch_err);
+                        if app_err.kind == ErrorKind::Forbidden {
+                            tracing::debug!(
+                                cluster = %cid,
+                                namespace = %ns,
+                                resource = %ar.plural,
+                                "skipping forbidden namespace in multi-namespace watch"
+                            );
+                            if !sent_init_settled {
+                                drop(sub_tx.send(SubMsg::InitSettled { ns: ns.clone() }).await);
+                            }
+                            break;
+                        }
+                        let halt = is_sign_in_error(&app_err);
+                        let suppress_transient = is_transient_transport_error(&app_err)
+                            && !(is_timeout_error(&app_err) && !has_completed_initial_load);
+                        if suppress_transient {
+                            consecutive_transient_errors =
+                                consecutive_transient_errors.saturating_add(1);
+                            if consecutive_transient_errors
+                                >= TRANSIENT_WATCH_ERROR_REPORT_THRESHOLD
+                            {
+                                if !sent_init_settled {
+                                    sent_init_settled = true;
+                                    drop(sub_tx.send(SubMsg::InitSettled { ns: ns.clone() }).await);
+                                }
+                                if sub_tx.send(SubMsg::Err(app_err)).await.is_err() {
+                                    break;
+                                }
+                            }
+                        } else {
+                            consecutive_transient_errors = 0;
+                            if !sent_init_settled {
+                                sent_init_settled = true;
+                                drop(sub_tx.send(SubMsg::InitSettled { ns: ns.clone() }).await);
+                            }
+                            if sub_tx.send(SubMsg::Err(app_err)).await.is_err() || halt {
+                                break;
+                            }
+                        }
+                        let delay = Duration::from_millis(backoff_ms);
+                        backoff_ms = (backoff_ms.saturating_mul(2)).min(30_000);
+                        tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => break,
+                            () = tokio::time::sleep(delay) => {}
+                        }
+                    }
+                }
+            }
+            if !sent_init_settled {
+                drop(sub_tx.send(SubMsg::InitSettled { ns }).await);
+            }
+        });
+    }
+    drop(sub_tx);
+
+    let mut initial_records: Vec<ResourceRecord> = Vec::new();
+    let mut deferred_deltas: Vec<WatchBatch> = Vec::new();
+    let mut flushed_initial = false;
+
+    loop {
+        let next_msg = tokio::select! {
+            biased;
+            () = cancel.cancelled() => break,
+            msg = sub_rx.recv() => msg,
+        };
+        let Some(msg) = next_msg else {
+            break;
+        };
+        match msg {
+            SubMsg::InitBatch { ns, records } => {
+                if !flushed_initial {
+                    initial_records.extend(records);
+                    pending_init.remove(&ns);
+                    if pending_init.is_empty() {
+                        flushed_initial = true;
+                        if !flush_multi_ns_initial(
+                            &cluster_id,
+                            &kind,
+                            &mut initial_records,
+                            &mut deferred_deltas,
+                            &tx,
+                            &cancel,
+                        )
+                        .await
+                        {
+                            cancel.cancel();
+                            join_set.abort_all();
+                            return;
+                        }
+                    }
+                } else if !records.is_empty()
+                    && !send_watch_item(
+                        &tx,
+                        Ok(WatchBatch {
+                            cluster_id: cluster_id.clone(),
+                            kind: kind.clone(),
+                            is_reset: false,
+                            upserts: records,
+                            deletes: Vec::new(),
+                        }),
+                        &cancel,
+                    )
+                    .await
+                {
+                    break;
+                }
+            }
+            SubMsg::InitSettled { ns } => {
+                if !flushed_initial {
+                    pending_init.remove(&ns);
+                    if pending_init.is_empty() {
+                        flushed_initial = true;
+                        if !flush_multi_ns_initial(
+                            &cluster_id,
+                            &kind,
+                            &mut initial_records,
+                            &mut deferred_deltas,
+                            &tx,
+                            &cancel,
+                        )
+                        .await
+                        {
+                            cancel.cancel();
+                            join_set.abort_all();
+                            return;
+                        }
+                    }
+                }
+            }
+            SubMsg::Delta(batch) => {
+                if !flushed_initial {
+                    deferred_deltas.push(batch);
+                } else if !send_watch_item(&tx, Ok(batch), &cancel).await {
+                    break;
+                }
+            }
+            SubMsg::Err(err) => {
+                let halt = is_sign_in_error(&err);
+                if !send_watch_item(&tx, Err(err), &cancel).await || halt {
+                    break;
+                }
+            }
+        }
+    }
+
+    cancel.cancel();
+    join_set.abort_all();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1298,6 +1791,134 @@ mod tests {
         );
         assert!(first.unwrap().is_reset);
         assert!(attempts.load(Ordering::SeqCst) >= 3);
+
+        cancel.cancel();
+        manager.stop_all();
+        srv.abort();
+    }
+
+    #[test]
+    fn normalize_watch_namespaces_dedups_and_sorts() {
+        assert_eq!(
+            normalize_watch_namespaces(None, Vec::new()),
+            WatchNamespaceScope::All
+        );
+        assert_eq!(
+            normalize_watch_namespaces(Some("  ".to_owned()), vec![String::new()]),
+            WatchNamespaceScope::All
+        );
+        assert_eq!(
+            normalize_watch_namespaces(Some("payments".to_owned()), Vec::new()),
+            WatchNamespaceScope::Single("payments".to_owned())
+        );
+        assert_eq!(
+            normalize_watch_namespaces(None, vec!["payments".to_owned()]),
+            WatchNamespaceScope::Single("payments".to_owned())
+        );
+        assert_eq!(
+            normalize_watch_namespaces(
+                Some("zeta".to_owned()),
+                vec!["alpha".to_owned(), "zeta".to_owned(), " beta ".to_owned(),]
+            ),
+            WatchNamespaceScope::Multiple(vec![
+                "alpha".to_owned(),
+                "beta".to_owned(),
+                "zeta".to_owned(),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_namespace_watch_lists_only_selected_namespaces_and_never_cluster_wide() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requested_paths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let paths_srv = Arc::clone(&requested_paths);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = [0u8; 4096];
+                let n = stream.read(&mut req_buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                paths_srv.lock().unwrap().push(path.to_owned());
+
+                if path.contains("watch=true") {
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+                    drop(stream.write_all(resp.as_bytes()).await);
+                    drop(stream.flush().await);
+                    continue;
+                }
+                let body = if path.starts_with("/api/v1/namespaces/ns-a/pods") {
+                    r#"{"apiVersion":"v1","kind":"PodList","metadata":{"resourceVersion":"1"},"items":[{"apiVersion":"v1","kind":"Pod","metadata":{"name":"pod-a","namespace":"ns-a","uid":"uid-a","resourceVersion":"1"},"status":{"phase":"Running"}}]}"#
+                } else if path.starts_with("/api/v1/namespaces/ns-b/pods") {
+                    r#"{"apiVersion":"v1","kind":"PodList","metadata":{"resourceVersion":"2"},"items":[{"apiVersion":"v1","kind":"Pod","metadata":{"name":"pod-b","namespace":"ns-b","uid":"uid-b","resourceVersion":"2"},"status":{"phase":"Running"}}]}"#
+                } else {
+                    r#"{"apiVersion":"v1","kind":"Status","status":"Failure","message":"forbidden cluster-wide list","reason":"Forbidden","code":403}"#
+                };
+                let status = if body.contains("\"code\":403") {
+                    "403 Forbidden"
+                } else {
+                    "200 OK"
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                drop(stream.write_all(resp.as_bytes()).await);
+                drop(stream.flush().await);
+            }
+        });
+
+        let cfg = kube::Config::new(format!("http://{addr}").parse().unwrap());
+        let client = Client::try_from(cfg).unwrap();
+        let discovery = DiscoveryCache::default();
+        let manager = WatchManager::new(ClusterId::new("test-multi-ns"));
+        let cancel = CancellationToken::new();
+        let (tx, mut rx) = mpsc::channel(16);
+        let key = manager.start_watch_namespaces_with_exit_token(
+            client,
+            &discovery,
+            ResourceKindRef::pod(),
+            None,
+            vec!["ns-b".to_owned(), "ns-a".to_owned()],
+            tx,
+            cancel.clone(),
+            None,
+        );
+        assert_eq!(key.namespace.as_deref(), Some("ns:ns-a,ns-b"));
+
+        let batch = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("multi-ns watch must emit initial batch")
+            .expect("channel must stay open")
+            .expect("multi-ns watch must succeed");
+        assert!(batch.is_reset);
+        let mut names: Vec<String> = batch.upserts.iter().map(|r| r.key.name.clone()).collect();
+        names.sort();
+        assert_eq!(names, vec!["pod-a".to_owned(), "pod-b".to_owned()]);
+
+        let paths = requested_paths.lock().unwrap();
+        assert!(
+            paths
+                .iter()
+                .any(|p| p.starts_with("/api/v1/namespaces/ns-a/pods")),
+            "expected ns-a request, got: {paths:?}"
+        );
+        assert!(
+            paths
+                .iter()
+                .any(|p| p.starts_with("/api/v1/namespaces/ns-b/pods")),
+            "expected ns-b request, got: {paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|p| p.starts_with("/api/v1/pods")),
+            "multi-namespace watch must NEVER call cluster-wide /api/v1/pods: {paths:?}"
+        );
 
         cancel.cancel();
         manager.stop_all();

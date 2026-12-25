@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.4] - 2026-12-25
+
+Hotfix and UX polish release for macOS auto-update, port-forwarding, multi-namespace live loading, table auto-scroll, and the sidebar Activity & Log footer.
+
+### Added
+
+- **True Server-Side Multi-Namespace Watching (`clustivo-types`, `clustivo-k8s`, `clustivo-core`, `clustivo-gui`, `clustivo-i18n`)**: Added optional `namespaces` field (JSON-backwards-compatible `#[serde(default)]`) to `CoreCommand::WatchResourceKind`. Selecting `2..=16` namespaces now spawns dedicated namespaced `watcher::watcher` streams per selected namespace with an atomic initial `is_reset` flush (never falling back to cluster-wide `Api::all`); selections `> 16` reuse the 16-concurrency fallback loop. Added scope hint, active count, Clear Filter button, and top-bar tooltip to the namespace picker popover, plus EN/VI i18n parity.
+- **macOS Updater Smoke Test (`clustivo-platform`)**: Added cross-platform arg-builder tests and a `#[cfg(target_os = "macos")]` smoke test exercising real `hdiutil attach`/`detach` and `ditto` on macOS CI.
+
+### Changed
+
+- **Sidebar `Activity & Log` Redesign (`clustivo-gui`, `clustivo-i18n`)**: Renamed `Error Logs` navigation label to **`Activity & Log`** (`Hoạt Động & Nhật Ký`), replaced the warning-triangle icon with a custom 16×16 rounded log-sheet + live pulse waveform SVG icon, and redesigned the pinned sidebar footer as a full-width `Activity & Log` card (healthy dot / unread badge) above a grouped `AI · Updates · Settings` utility bar.
+
+### Fixed
+
+- **macOS Auto-Update `hdiutil attach` Failure (`clustivo-platform`)**: Removed unsupported `--` option terminators from `hdiutil attach`, `hdiutil detach` (restoring `detach <mp> -quiet [-force]` flag order), `ditto` (normal and `osascript` admin fallback), and `lsregister -f`, while rejecting empty or leading-`-` CLI paths via `ensure_non_option_cli_path`.
+- **Port-Forwarding Non-Running Pods (`clustivo-gui`)**: Guarded `resolve_port_forward_target` for both `Pod` and workload targets (`Deployment`, `StatefulSet`, `DaemonSet`, `ReplicaSet`) so `Pending`/non-`Running` pods show a warning toast instead of dispatching a doomed `StartPortForward` RPC, and preserved `Pod` mode when falling back to Quick Create.
+- **Table Sticky-Top Auto-Scroll (`clustivo-gui`)**: Switched `resources-table` scroll tracking from stale `memo::layout_with` checks inside `on_layout_tx` to live `tx.read_scroll_offset(TABLE_VIEWPORT_KEY, ...)` on `ResourceBatch` flushes — keeping `y = 0.0` when at the top, never stealing scroll after scrolling down, and automatically re-pinning when manually scrolled back to the top.
+
 ## [0.3.3] - 2026-12-25
 
 Feature, dependency modernization, UI polish, and two-pass security/correctness audit release.

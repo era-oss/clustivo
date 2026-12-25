@@ -280,6 +280,46 @@ impl TaskStateHandle {
             }
         }
     }
+
+    fn update_state_tx<F>(&self, f: F)
+    where
+        F: FnOnce(&mut RuneAppState, Option<&mut rune::Tx>) -> bool + Send + 'static,
+    {
+        match self {
+            Self::Rune(handle) => {
+                handle.update_if(move |state, tx| f(state, Some(tx)));
+            }
+            #[cfg(test)]
+            Self::Test(tx) => {
+                drop(tx.send(Box::new(move |state| f(state, None))));
+            }
+        }
+    }
+}
+
+/// Checks the live `resources-table` scroll offset when a `ResourceBatch` arrives and keeps the
+/// viewport pinned at `y = 0.0` ONLY when the user is currently at the very top (`<= 4.0px`).
+/// If the user actively scrolled down, unpins sticky-top and leaves their scroll untouched.
+/// If the user scrolled manually back to the top, re-engages sticky-top automatically.
+fn sync_table_sticky_top_on_batch(state: &mut RuneAppState, tx: &mut rune::Tx) {
+    if state.gui.active_view != crate::state::ActiveView::Workloads {
+        return;
+    }
+    tx.read_scroll_offset(
+        crate::views::table::TABLE_VIEWPORT_KEY,
+        |state: &mut RuneAppState, pos, tx| {
+            let was_pending = state.gui.table_pending_scroll_top;
+            state.gui.table_pending_scroll_top = false;
+            let live_y = pos.map(|p| p.offset[1]);
+            if let Some(y) = live_y {
+                state.gui.update_table_scroll_offset(y);
+            }
+            if state.gui.table_pinned_top && (was_pending || live_y.is_some()) {
+                state.gui.table_scroll_y = 0.0;
+                tx.scroll_to_y(crate::views::table::TABLE_VIEWPORT_KEY, 0.0);
+            }
+        },
+    );
 }
 
 /// Coordinates concurrent background Tokio tasks and routes batched [`CoreEvent`]s
@@ -491,13 +531,17 @@ impl GuiTaskManager {
                 let dropped = dropped_drain.swap(0, std::sync::atomic::Ordering::AcqRel);
                 let coalesced = coalesce_event_batch(batch);
                 let cancel_ui = c.clone();
-                h.update_state(move |state| {
+                h.update_state_tx(move |state, tx| {
                     if cancel_ui.is_cancelled() {
                         return false;
                     }
                     let mut changed = false;
+                    let mut saw_resource_batch = false;
                     let mut metrics_dirty: HashSet<ClusterId> = HashSet::new();
                     for ev in coalesced {
+                        if matches!(ev, CoreEvent::ResourceBatch { .. }) {
+                            saw_resource_batch = true;
+                        }
                         if state
                             .gui
                             .apply_core_event_deferred_metrics(ev, &mut metrics_dirty)
@@ -524,6 +568,11 @@ impl GuiTaskManager {
                         changed = true;
                     }
                     state.tasks.drain_pending_gui_os_io(&mut state.gui);
+                    if saw_resource_batch
+                        && let Some(tx) = tx
+                    {
+                        sync_table_sticky_top_on_batch(state, tx);
+                    }
                     if changed {
                         state.sync_tray_overlay();
                     }
@@ -1352,7 +1401,7 @@ fn flush_batch(
     batch: Vec<CoreEvent>,
 ) {
     let slot_owned = slot.clone();
-    handle.update_state(move |state| {
+    handle.update_state_tx(move |state, tx| {
         let active = if is_concurrent {
             state.tasks.is_concurrent_active(gen_id)
         } else {
@@ -1362,9 +1411,13 @@ fn flush_batch(
             return false;
         }
         let mut changed = false;
+        let mut saw_resource_batch = false;
         let mut newly_connected: Vec<ClusterId> = Vec::new();
         let mut metrics_dirty_clusters: HashSet<ClusterId> = HashSet::new();
         for ev in batch {
+            if matches!(ev, CoreEvent::ResourceBatch { .. }) {
+                saw_resource_batch = true;
+            }
             if let CoreEvent::ClusterStateChanged {
                 ref cluster_id,
                 state: ClusterConnectionState::Connected,
@@ -1437,6 +1490,9 @@ fn flush_batch(
         }
         if state.fulfill_pending_ephemeral_copy() {
             changed = true;
+        }
+        if saw_resource_batch && let Some(tx) = tx {
+            sync_table_sticky_top_on_batch(state, tx);
         }
         state.tasks.drain_pending_gui_os_io(&mut state.gui);
         if state.gui.drain_global_live_diagnostics() {

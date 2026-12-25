@@ -547,7 +547,7 @@ impl ActiveView {
             Self::TeamSync => "Encrypted Team Sync",
             Self::LocalClusters => "Local Clusters & CAPI",
             Self::AiPanel => "AI Agent",
-            Self::ErrorLogs => "Error Logs",
+            Self::ErrorLogs => "Activity & Log",
             Self::Updates => "Updates & About",
             Self::Settings => "Settings",
             Self::AutoScaling => "Auto Scaling",
@@ -5976,10 +5976,12 @@ impl GuiState {
                         });
                     }
                     if already_connected {
+                        let (ns, namespaces) = self.selected_watch_namespaces();
                         cmds.push(CoreCommand::WatchResourceKind {
                             cluster_ids: vec![cid],
                             kind: self.active_kind.clone(),
                             namespace: ns,
+                            namespaces,
                         });
                     }
                 }
@@ -6462,10 +6464,12 @@ impl GuiState {
                                 .iter()
                                 .map(|c| (c.clone(), kind.clone()))
                                 .collect();
+                            let (namespace, namespaces) = self.selected_watch_namespaces();
                             cmds.push(CoreCommand::WatchResourceKind {
                                 cluster_ids,
                                 kind,
-                                namespace: self.selected_single_namespace(),
+                                namespace,
+                                namespaces,
                             });
                         }
                     } else {
@@ -6510,10 +6514,12 @@ impl GuiState {
                 .iter()
                 .map(|c| (c.clone(), kind.clone()))
                 .collect();
+            let (namespace, namespaces) = self.selected_watch_namespaces();
             cmds.push(CoreCommand::WatchResourceKind {
                 cluster_ids,
                 kind,
-                namespace: self.selected_single_namespace(),
+                namespace,
+                namespaces,
             });
         }
     }
@@ -6876,6 +6882,38 @@ impl GuiState {
         match &self.namespace_scope {
             NamespaceScope::Named(ns) => Some(ns.clone()),
             NamespaceScope::All | NamespaceScope::Multiple(_) => None,
+        }
+    }
+
+    /// Returns `(namespace, namespaces)` formatted for `CoreCommand::WatchResourceKind` so both
+    /// single-namespace (`Named`) and multi-namespace (`Multiple`) scopes watch ONLY the selected
+    /// namespaces from the Kubernetes API instead of falling back to `Api::all`.
+    #[must_use]
+    pub fn selected_watch_namespaces(&self) -> (Option<String>, Vec<String>) {
+        match &self.namespace_scope {
+            NamespaceScope::All => (None, Vec::new()),
+            NamespaceScope::Named(ns) => {
+                let trimmed = ns.trim();
+                if trimmed.is_empty() {
+                    (None, Vec::new())
+                } else {
+                    (Some(trimmed.to_owned()), Vec::new())
+                }
+            }
+            NamespaceScope::Multiple(list) => {
+                let mut clean: Vec<String> = list
+                    .iter()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                clean.sort();
+                clean.dedup();
+                match clean.len() {
+                    0 => (None, Vec::new()),
+                    1 => (Some(clean.remove(0)), Vec::new()),
+                    _ => (None, clean),
+                }
+            }
         }
     }
 
@@ -10565,6 +10603,7 @@ mod tests {
                     cluster_ids: vec![ClusterId::from(PROD_CLUSTER_ID)],
                     kind: ResourceKindRef::pod(),
                     namespace: None,
+                    namespaces: Vec::new(),
                 },
                 tx.clone(),
                 cancel,
@@ -12899,5 +12938,215 @@ status:
                 panic!("expected PatchSecretData confirm modal");
             }
         }
+    }
+
+    #[cfg(feature = "rune-ui")]
+    #[test]
+    fn port_forward_skips_non_running_pods_and_preserves_pod_draft_kind() {
+        let mut gui = GuiState::new(PlatformProfile::default(), default_mock_config());
+        let cid = ClusterId::from(STAGING_CLUSTER_ID);
+        let mut tx = rune::Tx::default();
+
+        let pending_key = ObjectKey {
+            cluster_id: cid.clone(),
+            kind: ResourceKindRef::pod(),
+            namespace: Some("passiontech-dev".to_owned()),
+            name: "scheduler-pending".to_owned(),
+            uid: ResourceUid::new("pod:scheduler-pending"),
+        };
+        let running_key = ObjectKey {
+            cluster_id: cid.clone(),
+            kind: ResourceKindRef::pod(),
+            namespace: Some("passiontech-dev".to_owned()),
+            name: "scheduler-running".to_owned(),
+            uid: ResourceUid::new("pod:scheduler-running"),
+        };
+        let pending_rec = ResourceRecord {
+            key: pending_key.clone(),
+            status_phase: "Pending".to_owned(),
+            health: HealthLevel::Warning,
+            summary_json: Some(std::sync::Arc::new(serde_json::json!({
+                "spec": { "containers": [{ "name": "app", "ports": [{ "containerPort": 8080, "protocol": "TCP" }] }] }
+            }))),
+            ..Default::default()
+        };
+        let running_rec = ResourceRecord {
+            key: running_key.clone(),
+            status_phase: "Running".to_owned(),
+            health: HealthLevel::Healthy,
+            summary_json: Some(std::sync::Arc::new(serde_json::json!({
+                "spec": { "containers": [{ "name": "app", "ports": [{ "containerPort": 8080, "protocol": "TCP" }] }] }
+            }))),
+            ..Default::default()
+        };
+        gui.apply_core_event(CoreEvent::ResourceBatch {
+            cluster_id: cid.clone(),
+            kind: ResourceKindRef::pod(),
+            is_reset: true,
+            upserts: vec![pending_rec, running_rec],
+            deletes: Vec::new(),
+        });
+
+        // 1. Clicking Port-Forward on a Pending pod must NOT dispatch StartPortForward,
+        //    must keep pf_draft_is_service == false, and must surface a Warn toast.
+        gui.pf_draft_is_service = true;
+        let pending_cmds = crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::StartPortForwardForKey(pending_key),
+        );
+        assert!(pending_cmds.is_empty());
+        assert!(!gui.pf_draft_is_service);
+        assert!(
+            gui.toasts
+                .last()
+                .is_some_and(|t| t.message.contains("Pending") && t.message.contains("Running"))
+        );
+
+        // 2. Workload whose only owned pod is Pending must NOT dispatch StartPortForward.
+        let only_pending_pod_key = ObjectKey {
+            cluster_id: cid.clone(),
+            kind: ResourceKindRef::pod(),
+            namespace: Some("passiontech-dev".to_owned()),
+            name: "only-pending-pod-1".to_owned(),
+            uid: ResourceUid::new("pod:only-pending-pod-1"),
+        };
+        gui.apply_core_event(CoreEvent::ResourceBatch {
+            cluster_id: cid.clone(),
+            kind: ResourceKindRef::pod(),
+            is_reset: false,
+            upserts: vec![ResourceRecord {
+                key: only_pending_pod_key,
+                status_phase: "Pending".to_owned(),
+                health: HealthLevel::Warning,
+                summary_json: Some(std::sync::Arc::new(serde_json::json!({
+                    "spec": { "containers": [{ "name": "app", "ports": [{ "containerPort": 8080, "protocol": "TCP" }] }] }
+                }))),
+                ..Default::default()
+            }],
+            deletes: Vec::new(),
+        });
+        let deploy_key = ObjectKey {
+            cluster_id: cid,
+            kind: ResourceKindRef::deployment(),
+            namespace: Some("passiontech-dev".to_owned()),
+            name: "only-pending-pod".to_owned(),
+            uid: ResourceUid::new("deploy:only-pending-pod"),
+        };
+        let deploy_cmds = crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::StartPortForwardForKey(deploy_key),
+        );
+        assert!(deploy_cmds.is_empty());
+
+        // 3. Running pod still dispatches StartPortForward cleanly.
+        let ok_cmds = crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::StartPortForwardForKey(running_key),
+        );
+        assert!(ok_cmds.iter().any(|(_, _, c)| matches!(
+            c,
+            CoreCommand::StartPortForward(spec)
+                if matches!(&spec.target, clustivo_types::PortForwardTarget::Pod { name, remote_port } if name == "scheduler-running" && *remote_port == 8080)
+        )));
+    }
+
+    #[cfg(feature = "rune-ui")]
+    #[test]
+    fn multi_namespace_selection_emits_scoped_watch_resource_kind() {
+        let mut gui = GuiState::new(PlatformProfile::default(), default_mock_config());
+        let cid = ClusterId::from(STAGING_CLUSTER_ID);
+        let mut tx = rune::Tx::default();
+        gui.clusters.insert(
+            cid.clone(),
+            ClusterRuntimeState {
+                entry: ClusterCatalogEntry {
+                    cluster_id: cid.clone(),
+                    connection_state: ClusterConnectionState::Connected,
+                    ..ClusterCatalogEntry::default()
+                },
+                namespaces: vec!["alpha".to_owned(), "beta".to_owned(), "gamma".to_owned()],
+                ..ClusterRuntimeState::default()
+            },
+        );
+        gui.active_cluster = Some(cid.clone());
+        gui.selected_clusters = vec![cid];
+        gui.active_view = ActiveView::Workloads;
+        gui.active_kind = ResourceKindRef::pod();
+
+        // Check first namespace -> single Named scope (`namespace: Some("alpha"), namespaces: []`)
+        let cmds1 = crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::ToggleNamespaceInMultiScope("alpha".to_owned()),
+        );
+        assert_eq!(
+            gui.namespace_scope,
+            NamespaceScope::Named("alpha".to_owned())
+        );
+        assert!(cmds1.iter().any(|(_, _, c)| matches!(
+            c,
+            CoreCommand::WatchResourceKind {
+                namespace: Some(ns),
+                namespaces,
+                ..
+            } if ns == "alpha" && namespaces.is_empty()
+        )));
+
+        // Check second namespace -> Multiple scope (`namespace: None, namespaces: ["alpha", "beta"]`)
+        let cmds2 = crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::ToggleNamespaceInMultiScope("beta".to_owned()),
+        );
+        assert_eq!(
+            gui.namespace_scope,
+            NamespaceScope::Multiple(vec!["alpha".to_owned(), "beta".to_owned()])
+        );
+        assert!(cmds2.iter().any(|(_, _, c)| matches!(
+            c,
+            CoreCommand::WatchResourceKind {
+                namespace: None,
+                namespaces,
+                ..
+            } if *namespaces == vec!["alpha".to_owned(), "beta".to_owned()]
+        )));
+
+        // Uncheck first -> back to single Named("beta")
+        let cmds3 = crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::ToggleNamespaceInMultiScope("alpha".to_owned()),
+        );
+        assert_eq!(
+            gui.namespace_scope,
+            NamespaceScope::Named("beta".to_owned())
+        );
+        assert!(cmds3.iter().any(|(_, _, c)| matches!(
+            c,
+            CoreCommand::WatchResourceKind {
+                namespace: Some(ns),
+                namespaces,
+                ..
+            } if ns == "beta" && namespaces.is_empty()
+        )));
+
+        // Uncheck last -> back to All (`namespace: None, namespaces: []`)
+        let cmds4 = crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::ToggleNamespaceInMultiScope("beta".to_owned()),
+        );
+        assert_eq!(gui.namespace_scope, NamespaceScope::All);
+        assert!(cmds4.iter().any(|(_, _, c)| matches!(
+            c,
+            CoreCommand::WatchResourceKind {
+                namespace: None,
+                namespaces,
+                ..
+            } if namespaces.is_empty()
+        )));
     }
 }

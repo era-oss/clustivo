@@ -483,8 +483,14 @@ impl MacosSigningOps for SystemMacosSigningOps {
         if !Path::new(MACOS_LSREGISTER_PATH).is_file() {
             return Ok(());
         }
+        let raw = app_bundle.as_os_str().to_string_lossy();
+        if raw.is_empty() || raw.starts_with('-') {
+            return Err(AppError::validation(format!(
+                "refusing invalid app bundle path for lsregister: `{raw}`"
+            )));
+        }
         let out = std_command_no_window(MACOS_LSREGISTER_PATH)
-            .args(["-f", "--"])
+            .arg("-f")
             .arg(app_bundle)
             .output()
             .map_err(|e| AppError::internal(format!("failed running lsregister -f: {e}")))?;

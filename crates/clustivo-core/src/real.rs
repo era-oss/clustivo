@@ -2216,12 +2216,15 @@ impl RealCoreBackend {
         cluster_ids: Vec<ClusterId>,
         kind: ResourceKindRef,
         namespace: Option<String>,
+        namespaces: Vec<String>,
         events: &mpsc::Sender<CoreEvent>,
         cancel: &CancellationToken,
     ) -> Result<(), AppError> {
         let kind_key = kind.canonical_key();
         let mut rxs = Vec::new();
         let mut started_cancels: Vec<(ClusterId, u64, CancellationToken)> = Vec::new();
+        let scope =
+            clustivo_k8s::watch::normalize_watch_namespaces(namespace.clone(), namespaces.clone());
 
         for cid in cluster_ids {
             let watch_gen = self.watch_gen_seq.fetch_add(1, Ordering::AcqRel) + 1;
@@ -2235,10 +2238,11 @@ impl RealCoreBackend {
                 prev.cancel();
             }
             let (batch_tx, batch_rx) = mpsc::channel::<Result<WatchBatch, AppError>>(64);
-            if let Err(err) = self.pool.watch_resource_kind(
+            if let Err(err) = self.pool.watch_resource_kind_in_namespaces(
                 &cid,
                 kind.clone(),
                 namespace.clone(),
+                namespaces.clone(),
                 batch_tx,
                 child_cancel.clone(),
             ) {
@@ -2265,7 +2269,6 @@ impl RealCoreBackend {
             // immediately while the live reflector LIST+WATCH attaches in the background.
             if self.is_daemon_mode() {
                 let warm_upserts: Vec<ResourceRecord> = {
-                    let ns_filter = namespace.as_deref().filter(|ns| !ns.is_empty());
                     let shard = self.snapshot_shard(&cid);
                     shard
                         .read()
@@ -2275,13 +2278,28 @@ impl RealCoreBackend {
                                 .snapshot
                                 .resources_by_kind
                                 .get(&kind_key)
-                                .map(|records| match ns_filter {
-                                    Some(ns) => records
+                                .map(|records| match &scope {
+                                    _ if !kind.namespaced => (**records).clone(),
+                                    clustivo_k8s::watch::WatchNamespaceScope::All => {
+                                        (**records).clone()
+                                    }
+                                    clustivo_k8s::watch::WatchNamespaceScope::Single(ns) => records
                                         .iter()
-                                        .filter(|r| r.key.namespace.as_deref() == Some(ns))
+                                        .filter(|r| r.key.namespace.as_deref() == Some(ns.as_str()))
                                         .cloned()
                                         .collect(),
-                                    None => (**records).clone(),
+                                    clustivo_k8s::watch::WatchNamespaceScope::Multiple(list) => {
+                                        records
+                                            .iter()
+                                            .filter(|r| {
+                                                r.key
+                                                    .namespace
+                                                    .as_deref()
+                                                    .is_some_and(|n| list.iter().any(|x| x == n))
+                                            })
+                                            .cloned()
+                                            .collect()
+                                    }
                                 })
                         })
                         .unwrap_or_default()
@@ -3864,9 +3882,17 @@ impl RealCoreBackend {
                 cluster_ids,
                 kind,
                 namespace,
+                namespaces,
             } => {
-                self.handle_watch_resource_kind(cluster_ids, kind, namespace, &events, &cancel)
-                    .await
+                self.handle_watch_resource_kind(
+                    cluster_ids,
+                    kind,
+                    namespace,
+                    namespaces,
+                    &events,
+                    &cancel,
+                )
+                .await
             }
             CoreCommand::UnwatchResourceKind { cluster_id, kind } => {
                 if let Ok(mut guard) = self.watch_cancels.write()

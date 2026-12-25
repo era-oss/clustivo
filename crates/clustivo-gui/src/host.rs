@@ -431,7 +431,7 @@ impl RuneAppState {
         if !self.gui.is_cluster_connected(cid) {
             return;
         }
-        let ns = self.gui.selected_single_namespace();
+        let (ns, nss) = self.gui.selected_watch_namespaces();
         let active_kind = self.gui.active_kind.clone();
         if self.pending_hydration_watches.remove(cid) {
             self.pending_table_watches.remove(cid);
@@ -453,12 +453,13 @@ impl RuneAppState {
                     cluster_ids: table_clusters,
                     kind: active_kind,
                     namespace: ns.clone(),
+                    namespaces: nss.clone(),
                 }],
             );
-            for (kind, kind_ns) in [
-                (ResourceKindRef::deployment(), ns.clone()),
-                (ResourceKindRef::service(), ns.clone()),
-                (ResourceKindRef::node(), None),
+            for (kind, kind_ns, kind_nss) in [
+                (ResourceKindRef::deployment(), ns.clone(), nss.clone()),
+                (ResourceKindRef::service(), ns.clone(), nss.clone()),
+                (ResourceKindRef::node(), None, Vec::new()),
             ] {
                 let canonical = kind.canonical_key();
                 if canonical == active_key {
@@ -471,6 +472,7 @@ impl RuneAppState {
                         cluster_ids: vec![cid.clone()],
                         kind,
                         namespace: kind_ns,
+                        namespaces: kind_nss,
                     }],
                 );
             }
@@ -496,6 +498,7 @@ impl RuneAppState {
                     },
                     kind: active_kind,
                     namespace: ns,
+                    namespaces: nss,
                 }],
             );
         }
@@ -1378,7 +1381,7 @@ fn apply_action_local_inner(
             gui.select_cluster_local(cid.clone());
             gui.sync_active_tab();
             gui.watched_kinds = vec![(cid.clone(), gui.active_kind.clone())];
-            let ns = gui.selected_single_namespace();
+            let (ns, nss) = gui.selected_watch_namespaces();
             if already_connected {
                 cmds.push((
                     TaskSlot::ActiveTableWatch(gui.active_kind.canonical_key()),
@@ -1387,6 +1390,7 @@ fn apply_action_local_inner(
                         cluster_ids: vec![cid.clone()],
                         kind: gui.active_kind.clone(),
                         namespace: ns.clone(),
+                        namespaces: nss,
                     },
                 ));
                 if needs_hydration {
@@ -1454,13 +1458,15 @@ fn apply_action_local_inner(
                 .map(|c| (c.clone(), gui.active_kind.clone()))
                 .collect();
             if !cluster_ids.is_empty() {
+                let (namespace, namespaces) = gui.selected_watch_namespaces();
                 cmds.push((
                     TaskSlot::ActiveTableWatch(gui.active_kind.canonical_key()),
                     SpawnPolicy::ReplacePrevious,
                     CoreCommand::WatchResourceKind {
                         cluster_ids,
                         kind: gui.active_kind.clone(),
-                        namespace: gui.selected_single_namespace(),
+                        namespace,
+                        namespaces,
                     },
                 ));
             }
@@ -1489,39 +1495,11 @@ fn apply_action_local_inner(
         GuiAction::SelectNamespace(scope) => {
             gui.set_namespace_scope(scope);
             gui.ns_picker_open = false;
-            if gui.active_cluster.is_some() {
-                enqueue_view_refresh(gui, &mut cmds);
-                let connected = gui.connected_table_clusters();
-                if gui.active_view != ActiveView::Workloads && !connected.is_empty() {
-                    cmds.push((
-                        TaskSlot::ActiveTableWatch(gui.active_kind.canonical_key()),
-                        SpawnPolicy::ReplacePrevious,
-                        CoreCommand::WatchResourceKind {
-                            cluster_ids: connected,
-                            kind: gui.active_kind.clone(),
-                            namespace: gui.selected_single_namespace(),
-                        },
-                    ));
-                }
-            }
+            enqueue_namespace_scope_refresh(gui, &mut cmds);
         }
         GuiAction::TogglePreviousNamespace => {
             gui.toggle_previous_namespace();
-            if gui.active_cluster.is_some() {
-                enqueue_view_refresh(gui, &mut cmds);
-                let connected = gui.connected_table_clusters();
-                if gui.active_view != ActiveView::Workloads && !connected.is_empty() {
-                    cmds.push((
-                        TaskSlot::ActiveTableWatch(gui.active_kind.canonical_key()),
-                        SpawnPolicy::ReplacePrevious,
-                        CoreCommand::WatchResourceKind {
-                            cluster_ids: connected,
-                            kind: gui.active_kind.clone(),
-                            namespace: gui.selected_single_namespace(),
-                        },
-                    ));
-                }
-            }
+            enqueue_namespace_scope_refresh(gui, &mut cmds);
         }
         GuiAction::SetActiveView(view) => {
             if gui.active_view != view {
@@ -1598,13 +1576,15 @@ fn apply_action_local_inner(
                         | "ValidatingAdmissionPolicy"
                 );
                 let is_custom = kind.category == clustivo_types::ResourceCategory::Custom;
+                let (namespace, namespaces) = gui.selected_watch_namespaces();
                 cmds.push((
                     TaskSlot::ActiveTableWatch(kind.canonical_key()),
                     SpawnPolicy::ReplacePrevious,
                     CoreCommand::WatchResourceKind {
                         cluster_ids: connected_ids,
                         kind,
-                        namespace: gui.selected_single_namespace(),
+                        namespace,
+                        namespaces,
                     },
                 ));
                 if is_webhook_kind {
@@ -2427,7 +2407,7 @@ fn apply_action_local_inner(
                         ));
                     }
                     Err(hint) => {
-                        gui.pf_draft_is_service = true;
+                        gui.pf_draft_is_service = key.kind.kind != "Pod";
                         gui.widgets.pf_target_edit =
                             rune::TextEdit::new(format!("{ns}/{}", key.name));
                         gui.widgets.pf_remote_port_edit = rune::TextEdit::new("0");
@@ -4857,13 +4837,15 @@ fn apply_action_local_inner(
                 let connected = gui.connected_table_clusters();
                 if !connected.is_empty() {
                     let event_kind = ResourceKindRef::event();
+                    let (namespace, namespaces) = gui.selected_watch_namespaces();
                     cmds.push((
                         TaskSlot::ActiveTableWatch(event_kind.canonical_key()),
                         SpawnPolicy::ReplacePrevious,
                         CoreCommand::WatchResourceKind {
                             cluster_ids: connected,
                             kind: event_kind,
-                            namespace: gui.selected_single_namespace(),
+                            namespace,
+                            namespaces,
                         },
                     ));
                 }
@@ -8024,13 +8006,15 @@ fn apply_action_local_inner(
                     gui.widgets.filter_edit = rune::TextEdit::new(&name);
                 }
                 gui.sync_active_tab();
+                let (namespace, namespaces) = gui.selected_watch_namespaces();
                 cmds.push((
                     TaskSlot::ResourceWatch(cid.clone(), target_kind.canonical_key()),
                     SpawnPolicy::ReplacePrevious,
                     CoreCommand::WatchResourceKind {
                         cluster_ids: vec![cid],
                         kind: target_kind,
-                        namespace: gui.selected_single_namespace(),
+                        namespace,
+                        namespaces,
                     },
                 ));
                 gui.bump_revision();
@@ -9303,7 +9287,7 @@ fn apply_action_local_inner(
         }
         GuiAction::ToggleNamespaceInMultiScope(ns) => {
             gui.toggle_namespace_in_multi_scope(&ns);
-            enqueue_view_refresh(gui, &mut cmds);
+            enqueue_namespace_scope_refresh(gui, &mut cmds);
             enqueue_save_workspace_state(gui, &mut cmds);
         }
         GuiAction::ToggleAuditEntryExpanded(entry_key) => {
@@ -10175,6 +10159,16 @@ fn resolve_port_forward_target(
             ))
         }
         "Pod" => {
+            if let Some(rec) = gui.find_record(key) {
+                let phase = rec.status_phase.trim();
+                if !phase.is_empty() && !phase.eq_ignore_ascii_case("Running") {
+                    let ns = key.namespace.as_deref().unwrap_or("default");
+                    return Err(format!(
+                        "Pod `{ns}/{}` is in phase `{phase}` (must be Running to port-forward).",
+                        key.name
+                    ));
+                }
+            }
             let port = raw_for_key
                 .map(preferred_tcp_port_from_pod)
                 .filter(|&p| p > 0)
@@ -10236,7 +10230,10 @@ fn resolve_port_forward_target(
                             _ => 2u8,
                         }
                     });
-                    if let Some(pod) = owned_pods.first() {
+                    if let Some(pod) = owned_pods
+                        .first()
+                        .filter(|p| p.status_phase.eq_ignore_ascii_case("Running"))
+                    {
                         let port = pod
                             .summary_json
                             .as_deref()
@@ -10261,6 +10258,30 @@ fn resolve_port_forward_target(
             "Port-forward target `{other}/{}` is not a Pod or Service; pick a Pod or Service in Quick Create.",
             key.name
         )),
+    }
+}
+
+#[cfg(feature = "rune-ui")]
+fn enqueue_namespace_scope_refresh(
+    gui: &GuiState,
+    cmds: &mut Vec<(TaskSlot, SpawnPolicy, CoreCommand)>,
+) {
+    if gui.active_cluster.is_some() {
+        enqueue_view_refresh(gui, cmds);
+        let connected = gui.connected_table_clusters();
+        if gui.active_view != ActiveView::Workloads && !connected.is_empty() {
+            let (namespace, namespaces) = gui.selected_watch_namespaces();
+            cmds.push((
+                TaskSlot::ActiveTableWatch(gui.active_kind.canonical_key()),
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::WatchResourceKind {
+                    cluster_ids: connected,
+                    kind: gui.active_kind.clone(),
+                    namespace,
+                    namespaces,
+                },
+            ));
+        }
     }
 }
 
@@ -10342,6 +10363,7 @@ fn enqueue_view_refresh(gui: &GuiState, cmds: &mut Vec<(TaskSlot, SpawnPolicy, C
         return;
     }
     let ns = gui.selected_single_namespace();
+    let (watch_ns, watch_nss) = gui.selected_watch_namespaces();
     let connected_table_ids = {
         let ids = gui.connected_table_clusters();
         if ids.is_empty() {
@@ -10397,7 +10419,8 @@ fn enqueue_view_refresh(gui: &GuiState, cmds: &mut Vec<(TaskSlot, SpawnPolicy, C
                 CoreCommand::WatchResourceKind {
                     cluster_ids: connected_table_ids,
                     kind: gui.active_kind.clone(),
-                    namespace: ns,
+                    namespace: watch_ns,
+                    namespaces: watch_nss,
                 },
             ));
         }
@@ -10435,6 +10458,7 @@ fn enqueue_view_refresh(gui: &GuiState, cmds: &mut Vec<(TaskSlot, SpawnPolicy, C
                     cluster_ids: connected_table_ids,
                     kind: ResourceKindRef::node(),
                     namespace: None,
+                    namespaces: Vec::new(),
                 },
             ));
         }
@@ -10445,7 +10469,8 @@ fn enqueue_view_refresh(gui: &GuiState, cmds: &mut Vec<(TaskSlot, SpawnPolicy, C
                 CoreCommand::WatchResourceKind {
                     cluster_ids: connected_table_ids,
                     kind: ResourceKindRef::pod(),
-                    namespace: ns,
+                    namespace: watch_ns,
+                    namespaces: watch_nss,
                 },
             ));
         }
@@ -10562,7 +10587,8 @@ fn enqueue_view_refresh(gui: &GuiState, cmds: &mut Vec<(TaskSlot, SpawnPolicy, C
                         short_names: vec!["ev".to_owned()],
                         category: clustivo_types::ResourceCategory::Cluster,
                     },
-                    namespace: ns,
+                    namespace: watch_ns,
+                    namespaces: watch_nss,
                 },
             ));
         }
