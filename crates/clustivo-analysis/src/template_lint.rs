@@ -547,8 +547,10 @@ pub fn lint_rendered_cross_refs(manifests: &[serde_json::Value]) -> Vec<Template
                             {
                                 ports.insert(cp.to_string());
                             }
-                            if let Some(pn) = p.get("name").and_then(serde_json::Value::as_str) {
-                                ports.insert(pn.to_owned());
+                            if let Some(port_name) =
+                                p.get("name").and_then(serde_json::Value::as_str)
+                            {
+                                ports.insert(port_name.to_owned());
                             }
                         }
                     }
