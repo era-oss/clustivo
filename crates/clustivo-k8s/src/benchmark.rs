@@ -890,9 +890,12 @@ mod tests {
         let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let closed_port = closed_listener.local_addr().unwrap().port();
         drop(closed_listener);
+        // Windows loopback TCP SYN retries take ~2.05s before returning WSAECONNREFUSED,
+        // so give this check enough headroom to observe ConnectionRefused instead of timing out.
         let refused_spec = HttpBenchmarkSpec {
             total_requests: 1,
             concurrency: 1,
+            timeout_ms: 10_000,
             ..spec
         };
         let refused = run_http_benchmark_detailed(
@@ -903,7 +906,11 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(refused.summary.failed, 1);
-        assert_eq!(refused.error_breakdown.connection_refused, 1);
+        assert_eq!(refused.summary.failed, 1, "{:?}", refused.error_breakdown);
+        assert_eq!(
+            refused.error_breakdown.connection_refused, 1,
+            "{:?}",
+            refused.error_breakdown
+        );
     }
 }
