@@ -137,6 +137,48 @@ impl ServerState {
         self.event_bus
             .publish(DaemonPushPayload::DaemonStatus(self.status_info()));
     }
+
+    fn log_runtime_diagnostics(&self, reason: &str, warn_if_dropped: bool) {
+        let info = self.status_info();
+        let total_dropped = self.event_bus.total_dropped();
+        let receivers = self.event_bus.receiver_count();
+        let topic_subs = self.event_bus.active_topic_subscriber_total();
+        let retained_clusters = self.event_bus.retained_cluster_count();
+        let retained_pfs = self.event_bus.retained_port_forward_count();
+        if warn_if_dropped && total_dropped > 0 {
+            tracing::warn!(
+                reason,
+                total_dropped,
+                receivers,
+                topic_subs,
+                retained_clusters,
+                retained_pfs,
+                connected_clients = info.connected_clients,
+                connected_clusters = info.connected_clusters,
+                active_port_forwards = info.active_port_forwards,
+                active_ssh_tunnels = info.active_ssh_tunnels,
+                active_terminals = info.active_terminals,
+                active_commands = info.active_commands,
+                "daemon runtime diagnostics (dropped Pub/Sub events observed)"
+            );
+        } else {
+            tracing::debug!(
+                reason,
+                total_dropped,
+                receivers,
+                topic_subs,
+                retained_clusters,
+                retained_pfs,
+                connected_clients = info.connected_clients,
+                connected_clusters = info.connected_clusters,
+                active_port_forwards = info.active_port_forwards,
+                active_ssh_tunnels = info.active_ssh_tunnels,
+                active_terminals = info.active_terminals,
+                active_commands = info.active_commands,
+                "daemon runtime diagnostics"
+            );
+        }
+    }
 }
 
 struct ActiveCommandDropGuard {
@@ -354,12 +396,14 @@ impl DaemonServer {
                 biased;
 
                 () = state.shutdown.cancelled() => {
+                    state.log_runtime_diagnostics("shutdown_signal", true);
                     tracing::info!("daemon shutting down on cancellation/signal");
                     break;
                 }
 
                 () = idle_fut => {
                     if state.is_idle() {
+                        state.log_runtime_diagnostics("idle_timeout", true);
                         tracing::info!("daemon idle timeout reached; exiting cleanly");
                         state.shutdown.cancel();
                         break;
@@ -822,6 +866,7 @@ async fn handle_client_connection(
                 }
             }
             ClientFrame::GetStatus { req_id } => {
+                state.log_runtime_diagnostics("get_status", false);
                 let status = state.status_info();
                 if out_tx
                     .send(ServerFrame::Status { req_id, status })

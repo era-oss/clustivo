@@ -489,3 +489,207 @@ fn severity_rank(s: SanitizerSeverity) -> u8 {
         SanitizerSeverity::Info => 1,
     }
 }
+
+/// Checks rendered Kubernetes manifest JSON objects for dangling Service selectors,
+/// `targetPort` mismatches against container ports, and missing Pod Security `runAsNonRoot`.
+#[must_use]
+pub fn lint_rendered_cross_refs(manifests: &[serde_json::Value]) -> Vec<TemplateDiagnostic> {
+    let mut diags = Vec::new();
+    let mut workload_labels: Vec<(
+        String,
+        std::collections::BTreeMap<String, String>,
+        std::collections::BTreeSet<String>,
+    )> = Vec::new();
+
+    for m in manifests {
+        let kind = m
+            .get("kind")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let ns = m
+            .pointer("/metadata/namespace")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("default");
+        let name = m
+            .pointer("/metadata/name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("<unnamed>");
+
+        let pod_spec = match kind {
+            "Pod" => m.get("spec"),
+            "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" | "Job" => {
+                m.pointer("/spec/template/spec")
+            }
+            _ => None,
+        };
+        if let Some(spec) = pod_spec {
+            let label_ptr = if kind == "Pod" {
+                "/metadata/labels"
+            } else {
+                "/spec/template/metadata/labels"
+            };
+            let labels: std::collections::BTreeMap<String, String> = m
+                .pointer(label_ptr)
+                .and_then(serde_json::Value::as_object)
+                .map(|map| {
+                    map.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut ports = std::collections::BTreeSet::new();
+            if let Some(cs) = spec.get("containers").and_then(serde_json::Value::as_array) {
+                for c in cs {
+                    if let Some(ps) = c.get("ports").and_then(serde_json::Value::as_array) {
+                        for p in ps {
+                            if let Some(cp) =
+                                p.get("containerPort").and_then(serde_json::Value::as_i64)
+                            {
+                                ports.insert(cp.to_string());
+                            }
+                            if let Some(pn) = p.get("name").and_then(serde_json::Value::as_str) {
+                                ports.insert(pn.to_owned());
+                            }
+                        }
+                    }
+                    let non_root = c
+                        .pointer("/securityContext/runAsNonRoot")
+                        .or_else(|| spec.pointer("/securityContext/runAsNonRoot"))
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    if !non_root {
+                        diags.push(TemplateDiagnostic {
+                            rule_id: "TPL-PSS-NONROOT".to_owned(),
+                            severity: SanitizerSeverity::Warn,
+                            file_path: format!("{ns}/{kind}/{name}.yaml"),
+                            line_no: None,
+                            message: format!(
+                                "{kind} '{name}' does not set securityContext.runAsNonRoot: true"
+                            ),
+                            remediation:
+                                "Set runAsNonRoot: true at Pod or container securityContext."
+                                    .to_owned(),
+                        });
+                    }
+                }
+            }
+            workload_labels.push((ns.to_owned(), labels, ports));
+        }
+    }
+
+    for m in manifests {
+        if m.get("kind").and_then(serde_json::Value::as_str) != Some("Service") {
+            continue;
+        }
+        let ns = m
+            .pointer("/metadata/namespace")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("default");
+        let name = m
+            .pointer("/metadata/name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("<unnamed>");
+        let Some(sel) = m
+            .pointer("/spec/selector")
+            .and_then(serde_json::Value::as_object)
+        else {
+            continue;
+        };
+        if sel.is_empty() {
+            continue;
+        }
+        let matching: Vec<_> = workload_labels
+            .iter()
+            .filter(|(wns, labels, _)| {
+                wns == ns
+                    && sel.iter().all(|(k, v)| {
+                        v.as_str()
+                            .is_some_and(|sv| labels.get(k).map(String::as_str) == Some(sv))
+                    })
+            })
+            .collect();
+        if matching.is_empty() {
+            diags.push(TemplateDiagnostic {
+                rule_id: "TPL-SVC-SELECTOR".to_owned(),
+                severity: SanitizerSeverity::Error,
+                file_path: format!("{ns}/Service/{name}.yaml"),
+                line_no: None,
+                message: format!(
+                    "Service '{name}' selector matches no rendered workload in namespace '{ns}'"
+                ),
+                remediation: "Align spec.selector with spec.template.metadata.labels.".to_owned(),
+            });
+            continue;
+        }
+        if let Some(ports) = m
+            .pointer("/spec/ports")
+            .and_then(serde_json::Value::as_array)
+        {
+            for p in ports {
+                let target = p.get("targetPort").or_else(|| p.get("port")).map(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| v.to_string())
+                });
+                let is_named = p
+                    .get("targetPort")
+                    .is_some_and(serde_json::Value::is_string);
+                if let Some(tp) = target {
+                    let mismatch = if is_named {
+                        matching.iter().all(|(_, _, wports)| !wports.contains(&tp))
+                    } else {
+                        matching.iter().any(|(_, _, wports)| !wports.is_empty())
+                            && matching
+                                .iter()
+                                .all(|(_, _, wports)| wports.is_empty() || !wports.contains(&tp))
+                    };
+                    if mismatch {
+                        diags.push(TemplateDiagnostic {
+                            rule_id: "TPL-SVC-PORT".to_owned(),
+                            severity: SanitizerSeverity::Warn,
+                            file_path: format!("{ns}/Service/{name}.yaml"),
+                            line_no: None,
+                            message: format!("Service '{name}' targetPort '{tp}' does not match any containerPort on matched workloads"),
+                            remediation: "Update targetPort or containerPort so they match.".to_owned(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    diags
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn lint_rendered_cross_refs_catches_dangling_selector_port_and_pss() {
+        let manifests = vec![
+            json!({
+                "kind": "Deployment",
+                "metadata": { "name": "api", "namespace": "app" },
+                "spec": { "template": {
+                    "metadata": { "labels": { "app": "api" } },
+                    "spec": { "containers": [{ "name": "c", "ports": [{ "containerPort": 8080 }] }] }
+                } }
+            }),
+            json!({
+                "kind": "Service",
+                "metadata": { "name": "api-bad-port", "namespace": "app" },
+                "spec": { "selector": { "app": "api" }, "ports": [{ "port": 80, "targetPort": 9090 }] }
+            }),
+            json!({
+                "kind": "Service",
+                "metadata": { "name": "api-orphan", "namespace": "app" },
+                "spec": { "selector": { "app": "missing" }, "ports": [{ "port": 80 }] }
+            }),
+        ];
+        let diags = lint_rendered_cross_refs(&manifests);
+        assert!(diags.iter().any(|d| d.rule_id == "TPL-SVC-SELECTOR"));
+        assert!(diags.iter().any(|d| d.rule_id == "TPL-SVC-PORT"));
+        assert!(diags.iter().any(|d| d.rule_id == "TPL-PSS-NONROOT"));
+    }
+}

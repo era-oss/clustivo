@@ -92,9 +92,10 @@ fn ansi_256(idx: u8, dark: bool) -> Color {
     rgb(adjusted, adjusted, adjusted)
 }
 
-fn resolve_vt_color(color: VtColor, default: Color, dark: bool) -> Color {
+fn resolve_vt_color(color: VtColor, default_fg: Color, default_bg: Color, dark: bool) -> Color {
     match color {
-        VtColor::DefaultFg | VtColor::DefaultBg => default,
+        VtColor::DefaultFg => default_fg,
+        VtColor::DefaultBg => default_bg,
         VtColor::Indexed(idx) => ansi_256(idx, dark),
         VtColor::Rgb([r, g, b]) => rgb(r, g, b),
     }
@@ -183,7 +184,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                                 ButtonVariant::Ghost
                             })
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::SelectTerminalTab(sid.clone()));
                             })
                             .build(k),
@@ -192,7 +193,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         Button::new("×")
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::CloseTerminalTab(close_sid.clone()));
                             })
                             .build(k)
@@ -232,7 +233,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
                 .disabled(gui.active_cluster.is_none())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -249,7 +250,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             Button::new("+ Local Shell")
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::OpenLocalShell);
                 })
                 .build(k),
@@ -260,7 +261,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .control_size(ControlSize::Small)
                 .disabled(node_debug_disabled)
                 .help(node_debug_help)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     if let Some(ref node_name) = node_debug_target_click {
                         dispatch(
                             s,
@@ -321,7 +322,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 ButtonVariant::Ghost
             })
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ToggleTerminalRawTty);
             })
             .build(k)
@@ -346,7 +347,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         ButtonVariant::Outline
                     })
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SelectTerminalContainer(c_click.clone()));
                     })
                     .build(k),
@@ -366,7 +367,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     ButtonVariant::Ghost
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SelectTerminalShell(sh_str.clone()));
                 })
                 .build(k),
@@ -388,7 +389,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     .control_size(ControlSize::Small)
                     .disabled(exec_gate.is_some())
                     .help(exec_gate.unwrap_or(tr(lang, "action.exec")))
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -405,7 +406,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     .control_size(ControlSize::Small)
                     .disabled(exec_gate.is_some())
                     .help(exec_gate.unwrap_or(tr(lang, "action.attach_pod")))
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -422,7 +423,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     .control_size(ControlSize::Small)
                     .disabled(debug_gate.is_some())
                     .help(debug_gate.unwrap_or(tr(lang, "action.debug_ephemeral")))
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -447,7 +448,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             Button::new(format!("⊞ {size_badge}"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -464,7 +465,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             Button::new("Ctrl+C")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SendTerminalControl(0x03));
                 })
                 .build(k),
@@ -473,7 +474,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             Button::new("Ctrl+D")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SendTerminalControl(0x04));
                 })
                 .build(k),
@@ -482,7 +483,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             Button::new("Clear")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ClearTerminalView);
                 })
                 .build(k),
@@ -545,12 +546,7 @@ fn render_cell_grid(snap: &VtGridSnapshot, theme: &ClustivoTheme) -> El {
     let default_fg = k.c.text_base;
     let default_bg = k.c.bg_deep;
 
-    let mut rows_col = col()
-        .w_full()
-        .min_w(0.0)
-        .padding(8.0)
-        .gap(1.0)
-        .fill(default_bg);
+    let mut rows_col = col().w_full().min_w(0.0).padding(8.0).fill(default_bg);
 
     let row_height = theme.ty_mono_code.line_height.max(14.0);
     for (row_idx, grid_row) in snap.rows().enumerate() {
@@ -611,8 +607,8 @@ fn render_cell_grid(snap: &VtGridSnapshot, theme: &ClustivoTheme) -> El {
                 col_idx += 1;
             }
 
-            let mut fg = resolve_vt_color(cell.fg, default_fg, theme.dark);
-            let mut bg = resolve_vt_color(cell.bg, default_bg, theme.dark);
+            let mut fg = resolve_vt_color(cell.fg, default_fg, default_bg, theme.dark);
+            let mut bg = resolve_vt_color(cell.bg, default_fg, default_bg, theme.dark);
             if cell.flags.inverse() {
                 std::mem::swap(&mut fg, &mut bg);
             }

@@ -139,7 +139,7 @@ pub fn analyze_webhook_objects(
         match kind {
             WebhookKind::MutatingWebhookConfiguration
             | WebhookKind::ValidatingWebhookConfiguration => {
-                audit_webhook_config(obj, kind, &svc_index, &mut entries);
+                audit_webhook_config(obj, kind, &svc_index, now_epoch_ms, &mut entries);
             }
             WebhookKind::ValidatingAdmissionPolicy => {
                 audit_validating_admission_policy(obj, &mut entries);
@@ -309,6 +309,7 @@ fn audit_webhook_config(
     obj: &Value,
     kind: WebhookKind,
     svc_index: &HashMap<(String, String), ServiceEndpointInfo>,
+    now_epoch_ms: i64,
     entries: &mut Vec<WebhookAuditEntry>,
 ) {
     let config_name = json_str(obj, &["metadata", "name"])
@@ -428,6 +429,102 @@ fn audit_webhook_config(
             remediations.push(format!(
                 "Reduce timeoutSeconds to <= {DEFAULT_WEBHOOK_TIMEOUT_WARN_SECS}s or optimize webhook latency"
             ));
+        }
+
+        // 5. clientConfig.caBundle X.509 expiry & validity check (reusing crate::tls parser).
+        if let Some(ca_bundle) = json_str(wh, &["clientConfig", "caBundle"])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match crate::tls::parse_x509_certificate(ca_bundle.as_bytes()) {
+                Ok(cert) => {
+                    if now_epoch_ms > 0 {
+                        let days = cert.days_remaining(now_epoch_ms);
+                        if cert.not_after_epoch_ms <= now_epoch_ms {
+                            escalate(
+                                &mut risk,
+                                if is_fail_policy {
+                                    WebhookRiskLevel::Critical
+                                } else {
+                                    WebhookRiskLevel::Warning
+                                },
+                            );
+                            findings.push(format!(
+                                "clientConfig.caBundle expired ({} day(s) ago); API server TLS verification will fail",
+                                days.saturating_abs()
+                            ));
+                            remediations.push(
+                                "Rotate webhook TLS CA bundle and update clientConfig.caBundle"
+                                    .to_owned(),
+                            );
+                        } else if days < crate::tls::DEFAULT_TLS_EXPIRY_WARN_DAYS {
+                            escalate(&mut risk, WebhookRiskLevel::Warning);
+                            findings
+                                .push(format!("clientConfig.caBundle expires in {days} day(s)"));
+                            remediations.push(
+                                "Schedule webhook CA bundle rotation before expiry".to_owned(),
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    escalate(&mut risk, WebhookRiskLevel::Warning);
+                    findings.push(format!(
+                        "clientConfig.caBundle could not be parsed as X.509 ({err})"
+                    ));
+                    remediations.push(
+                        "Verify clientConfig.caBundle contains valid base64-encoded PEM certificate(s)"
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+
+        // 6. sideEffects check (admissionregistration.k8s.io/v1 requires None or NoneOnDryRun).
+        if let Some(side_effects) = wh.get("sideEffects").and_then(Value::as_str)
+            && !matches!(side_effects, "None" | "NoneOnDryRun")
+        {
+            escalate(&mut risk, WebhookRiskLevel::Warning);
+            findings.push(format!(
+                "sideEffects is '{side_effects}' (blocks kubectl --dry-run and is disallowed in v1)"
+            ));
+            remediations.push("Set sideEffects to None or NoneOnDryRun".to_owned());
+        }
+
+        // 7. Self-intercepting / control-plane deadlock risk when failurePolicy: Fail.
+        let intercepts_ks =
+            intercepts_kube_system(wh.get("namespaceSelector"), &rules, wh.get("rules"));
+        if is_fail_policy && intercepts_ks {
+            let targets_webhook_configs = rules.iter().any(|r| {
+                r.resources.iter().any(|res| {
+                    let rl = res.to_ascii_lowercase();
+                    rl == "*"
+                        || rl == "*/*"
+                        || rl == "mutatingwebhookconfigurations"
+                        || rl == "validatingwebhookconfigurations"
+                        || rl == "pods"
+                        || rl == "deployments"
+                })
+            });
+            if service_namespace.as_deref() == Some("kube-system") || targets_webhook_configs {
+                escalate(&mut risk, WebhookRiskLevel::Critical);
+                findings.push(
+                    "failurePolicy: Fail with kube-system interception risks self-deadlock during webhook/control-plane recovery"
+                        .to_owned(),
+                );
+                remediations.push(
+                    "Exclude kube-system via namespaceSelector and avoid matching webhook configuration kinds under failurePolicy: Fail"
+                        .to_owned(),
+                );
+            }
+        }
+
+        // 8. Non-escalating objectSelector hint for wildcard rules.
+        if has_wildcard_rule(&rules) && wh.get("objectSelector").is_none() {
+            findings.push(
+                "No objectSelector set on wildcard webhook (consider scoping to labeled objects)"
+                    .to_owned(),
+            );
         }
 
         let finding = if findings.is_empty() {
@@ -928,4 +1025,48 @@ pub fn summarize_webhooks_by_config(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn webhook_audit_flags_invalid_cabundle_side_effects_and_deadlock() {
+        let cluster_id = ClusterId::new("c1");
+        let wh = json!({
+            "kind": "ValidatingWebhookConfiguration",
+            "metadata": { "name": "gatekeeper" },
+            "webhooks": [{
+                "name": "check.example.com",
+                "failurePolicy": "Fail",
+                "sideEffects": "Some",
+                "clientConfig": {
+                    "caBundle": "not-a-valid-cert",
+                    "service": { "namespace": "kube-system", "name": "gk-svc", "port": 443 }
+                },
+                "rules": [{
+                    "apiGroups": ["*"],
+                    "apiVersions": ["*"],
+                    "resources": ["*"],
+                    "operations": ["CREATE"]
+                }]
+            }]
+        });
+        let svc = json!({ "metadata": { "namespace": "kube-system", "name": "gk-svc" } });
+        let ep = json!({
+            "metadata": { "namespace": "kube-system", "name": "gk-svc" },
+            "subsets": [{ "addresses": [{ "ip": "10.0.0.2" }] }]
+        });
+
+        let report =
+            analyze_webhook_objects(&cluster_id, &[wh], &[svc], &[], &[ep], 1_700_000_000_000);
+        assert_eq!(report.critical_count, 1);
+        let entry = &report.entries[0];
+        assert!(entry.finding.contains("caBundle"));
+        assert!(entry.finding.contains("sideEffects"));
+        assert!(entry.finding.contains("self-deadlock"));
+        assert!(entry.finding.contains("objectSelector"));
+    }
 }

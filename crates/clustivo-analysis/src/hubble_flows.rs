@@ -486,3 +486,105 @@ fn protocol_label(p: HubbleL7Protocol) -> &'static str {
         HubbleL7Protocol::Unknown => "L4",
     }
 }
+
+/// Directional, protocol, and drop-reason breakdown of Hubble flows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HubbleFlowBreakdown {
+    pub total_flows: usize,
+    pub east_west_count: usize,
+    pub cross_namespace_count: usize,
+    pub external_egress_count: usize,
+    pub tls_or_https_count: usize,
+    pub dropped_count: usize,
+    pub drop_reasons: BTreeMap<String, usize>,
+    pub protocols: BTreeMap<String, usize>,
+}
+
+/// Computes east-west vs cross-namespace vs external breakdown, protocol counts, TLS/443 hints,
+/// and drop-reason counts from parsed [`HubbleFlowRecord`]s.
+#[must_use]
+pub fn analyze_hubble_flow_breakdown(flows: &[HubbleFlowRecord]) -> HubbleFlowBreakdown {
+    let mut b = HubbleFlowBreakdown {
+        total_flows: flows.len(),
+        ..HubbleFlowBreakdown::default()
+    };
+    for f in flows {
+        if f.dest_namespace.is_empty()
+            || f.dest_namespace == "world"
+            || f.dest_workload.eq_ignore_ascii_case("world")
+        {
+            b.external_egress_count += 1;
+        } else if f.source_namespace == f.dest_namespace {
+            b.east_west_count += 1;
+        } else {
+            b.cross_namespace_count += 1;
+        }
+        if f.dest_port == 443
+            || f.l7_summary
+                .as_deref()
+                .is_some_and(|s| s.to_ascii_lowercase().contains("tls"))
+        {
+            b.tls_or_https_count += 1;
+        }
+        *b.protocols
+            .entry(protocol_label(f.protocol).to_owned())
+            .or_insert(0) += 1;
+        if f.verdict == HubbleVerdict::Dropped {
+            b.dropped_count += 1;
+            let reason = f
+                .drop_reason
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("UNKNOWN_DROP");
+            *b.drop_reasons.entry(reason.to_owned()).or_insert(0) += 1;
+        }
+    }
+    b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hubble_flow_breakdown_splits_directions_tls_and_drops() {
+        let mk =
+            |src_ns: &str, dst_ns: &str, port: u16, verdict: HubbleVerdict, drop: Option<&str>| {
+                HubbleFlowRecord {
+                    timestamp_epoch_ms: 1_000,
+                    verdict,
+                    drop_reason: drop.map(str::to_owned),
+                    source_namespace: src_ns.to_owned(),
+                    source_pod: "src".to_owned(),
+                    source_workload: "src".to_owned(),
+                    dest_namespace: dst_ns.to_owned(),
+                    dest_pod: "dst".to_owned(),
+                    dest_workload: if dst_ns.is_empty() { "world" } else { "dst" }.to_owned(),
+                    dest_port: port,
+                    protocol: HubbleL7Protocol::Http,
+                    l7_summary: None,
+                    status_code: None,
+                    latency_ms: None,
+                    is_error: verdict == HubbleVerdict::Dropped,
+                }
+            };
+        let flows = vec![
+            mk("app", "app", 8080, HubbleVerdict::Forwarded, None),
+            mk(
+                "app",
+                "db",
+                5432,
+                HubbleVerdict::Dropped,
+                Some("POLICY_DENIED"),
+            ),
+            mk("app", "", 443, HubbleVerdict::Forwarded, None),
+        ];
+        let b = analyze_hubble_flow_breakdown(&flows);
+        assert_eq!(b.east_west_count, 1);
+        assert_eq!(b.cross_namespace_count, 1);
+        assert_eq!(b.external_egress_count, 1);
+        assert_eq!(b.tls_or_https_count, 1);
+        assert_eq!(b.dropped_count, 1);
+        assert_eq!(b.drop_reasons.get("POLICY_DENIED"), Some(&1));
+    }
+}

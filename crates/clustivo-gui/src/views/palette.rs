@@ -169,7 +169,7 @@ fn mount_command_palette<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
                     rune::Color::TRANSPARENT
                 },
             )
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 s.gui_mut().palette_history.record_palette_id(&item_id);
                 dispatch(s, tx, GuiAction::ClosePalette);
                 dispatch(s, tx, action.clone());
@@ -448,7 +448,7 @@ fn mount_confirm_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<E
                 Button::new(tr(lang, "action.cancel"))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::DismissConfirmModal);
                     })
                     .build(k)
@@ -459,7 +459,7 @@ fn mount_confirm_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<E
                     .variant(ButtonVariant::Danger)
                     .control_size(ControlSize::Small)
                     .disabled(!can_confirm)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SubmitConfirmModal);
                     })
                     .build(k)
@@ -656,7 +656,7 @@ fn mount_shortcuts_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
                         Button::new("×")
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::RemoveKeymapEntry(rm_act.clone()));
                             })
                             .build(k)
@@ -696,7 +696,7 @@ fn mount_shortcuts_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
                     Button::new(tr(lang, "action.close"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::ToggleShortcutsHelp);
                         })
                         .build(k),
@@ -731,7 +731,7 @@ fn mount_shortcuts_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
             .w_full()
             .h_full()
             .fill(k.c.scrim)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ToggleShortcutsHelp);
             })
             .a11y_hidden(),
@@ -809,7 +809,7 @@ fn mount_toasts<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) {
                 Button::new("×")
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::DismissToast(tid));
                     })
                     .build(k)
@@ -858,7 +858,7 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
                     ButtonVariant::Ghost
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetUpdateChannel(UpdateChannel::Stable));
                 })
                 .build(k),
@@ -871,7 +871,7 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
                     ButtonVariant::Ghost
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetUpdateChannel(UpdateChannel::Beta));
                 })
                 .build(k),
@@ -880,7 +880,7 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
             Button::new("×")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::CloseUpdateModal);
                 })
                 .build(k)
@@ -1233,7 +1233,7 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
                                 .help(tr(lang, "update.download_and_restart_btn"))
                                 .variant(ButtonVariant::Submit)
                                 .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(s, tx, GuiAction::DownloadAndStageUpdate);
                                 })
                                 .build(k)
@@ -1243,7 +1243,7 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
                             Button::new(tr(lang, "update.open_release_btn"))
                                 .variant(ButtonVariant::Outline)
                                 .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(
                                         s,
                                         tx,
@@ -1257,7 +1257,7 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
                             Button::new(tr(lang, "update.skip_version_btn"))
                                 .variant(ButtonVariant::Ghost)
                                 .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(s, tx, GuiAction::SkipUpdateVersion(skip_ver.clone()));
                                 })
                                 .build(k),
@@ -1321,7 +1321,7 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
                                 .variant(ButtonVariant::Danger)
                                 .control_size(ControlSize::Small)
                                 .disabled(cancel_disabled)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(s, tx, GuiAction::CancelUpdate);
                                 })
                                 .build(k)
@@ -1363,7 +1363,7 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
                                 .variant(ButtonVariant::Outline)
                                 .control_size(ControlSize::Small)
                                 .disabled(cancel_disabled)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(s, tx, GuiAction::CancelUpdate);
                                 })
                                 .build(k)
@@ -1383,7 +1383,7 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
                         Button::new(tr(lang, "update.confirm_restart_anyway"))
                             .variant(ButtonVariant::Danger)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::ApplyStagedUpdate);
                             })
                             .build(k)
@@ -1393,7 +1393,7 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
                         Button::new(tr(lang, "update.cancel_btn"))
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::CancelUpdateRestartConfirm);
                             })
                             .build(k)
@@ -1405,7 +1405,7 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
                         Button::new(tr(lang, "update.restart_now_btn"))
                             .variant(ButtonVariant::Submit)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::ApplyStagedUpdate);
                             })
                             .build(k)
@@ -1415,7 +1415,7 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
                         Button::new(tr(lang, "update.remind_later_btn"))
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::CloseUpdateModal);
                             })
                             .build(k),
@@ -1510,7 +1510,7 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
                             Button::new(tr(lang, "update.copy_command_btn"))
                                 .variant(ButtonVariant::Outline)
                                 .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(s, tx, GuiAction::CopyExternalUpgradeCommand);
                                 })
                                 .build(k),
@@ -1548,7 +1548,7 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
                 Button::new(tr(lang, "update.open_release_btn"))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::OpenExternalUrl(release_url.clone()));
                     })
                     .build(k),
@@ -1574,7 +1574,7 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
                             Button::new(tr(lang, "update.retry_btn"))
                                 .variant(ButtonVariant::Outline)
                                 .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(s, tx, GuiAction::CheckForUpdates { force: true });
                                 })
                                 .build(k)
@@ -1610,7 +1610,7 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
                             Button::new(tr(lang, "update.retry_btn"))
                                 .variant(ButtonVariant::Outline)
                                 .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(s, tx, GuiAction::CheckForUpdates { force: true });
                                 })
                                 .build(k)
@@ -1643,7 +1643,7 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
             })
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ToggleAutoCheckUpdates);
             })
             .build(k),
@@ -1653,7 +1653,7 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
             Button::new(tr(lang, "update.check_btn"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::CheckForUpdates { force: true });
                 })
                 .build(k)

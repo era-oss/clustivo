@@ -37,7 +37,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     let refresh_btn = Button::new(tr(lang, "shell.refresh"))
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::ListTeamSyncSpaces);
         })
         .build(k)
@@ -205,7 +205,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             ButtonVariant::Outline
                         })
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                        .on_press(move |s: &mut S, _tx: &mut Tx| {
                             s.gui_mut().config.team_sync.backend =
                                 TeamSyncBackendKind::LocalDirectory {
                                     path: s.gui().widgets.team_sync_location_edit.text.clone(),
@@ -223,7 +223,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             ButtonVariant::Outline
                         })
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                        .on_press(move |s: &mut S, _tx: &mut Tx| {
                             s.gui_mut().config.team_sync.backend = TeamSyncBackendKind::GitRepo {
                                 repo_path: s.gui().widgets.team_sync_location_edit.text.clone(),
                                 remote_name: "origin".to_owned(),
@@ -243,7 +243,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             ButtonVariant::Outline
                         })
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                        .on_press(move |s: &mut S, _tx: &mut Tx| {
                             s.gui_mut().config.team_sync.backend = TeamSyncBackendKind::WebDav {
                                 endpoint_url: s.gui().widgets.team_sync_location_edit.text.clone(),
                                 username: None,
@@ -263,7 +263,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             ButtonVariant::Outline
                         })
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                        .on_press(move |s: &mut S, _tx: &mut Tx| {
                             s.gui_mut().config.team_sync.backend =
                                 TeamSyncBackendKind::S3Compatible {
                                     endpoint_url: s
@@ -367,7 +367,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     Button::new(tr(lang, "sync.save_config_btn"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -385,7 +385,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     Button::new(tr(lang, "sync.preview"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -399,7 +399,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     Button::new(tr(lang, "sync.pull"))
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -416,7 +416,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     Button::new(tr(lang, "sync.push"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -530,7 +530,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         Button::new(tr(lang, "sync.accept_remote"))
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(
                                     s,
                                     tx,
@@ -547,7 +547,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         Button::new(tr(lang, "sync.keep_local"))
                             .variant(ButtonVariant::Danger)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(
                                     s,
                                     tx,
@@ -564,7 +564,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         Button::new(tr(lang, "sync.merge"))
                             .variant(ButtonVariant::Submit)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(
                                     s,
                                     tx,
@@ -671,7 +671,7 @@ fn render_space_card<S: GuiHost>(
                     Button::new(tr(lang, "sync.preview"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::PreviewTeamSyncDiff(sid_preview.clone()));
                         })
                         .build(k),
@@ -680,7 +680,7 @@ fn render_space_card<S: GuiHost>(
                     Button::new(tr(lang, "sync.pull"))
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,

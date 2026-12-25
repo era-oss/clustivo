@@ -1091,6 +1091,96 @@ fn api_version_suffix(api_version: &str, default_ver: &str) -> String {
         .to_owned()
 }
 
+/// Reconciliation lag and revision-skew summary derived from a Flux resource's status.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FluxReconcileLagNote {
+    pub last_handled_reconcile_at: Option<String>,
+    pub last_attempted_revision: Option<String>,
+    pub last_applied_revision: Option<String>,
+    pub reconcile_lag_secs: Option<i64>,
+    pub revision_behind: bool,
+    pub note: Option<String>,
+}
+
+/// Extracts `status.lastHandledReconcileAt` lag (against `now_epoch_ms`) and compares
+/// `status.lastAttemptedRevision` against `status.lastAppliedRevision`.
+#[must_use]
+pub fn extract_flux_reconcile_lag_note(raw: &Value, now_epoch_ms: i64) -> FluxReconcileLagNote {
+    let last_handled_reconcile_at = str_at(raw, "/status/lastHandledReconcileAt")
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let last_attempted_revision = str_at(raw, "/status/lastAttemptedRevision")
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let last_applied_revision = str_at(raw, "/status/lastAppliedRevision")
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let reconcile_lag_secs = last_handled_reconcile_at
+        .as_deref()
+        .and_then(parse_rfc3339_epoch_ms)
+        .map(|ts| (now_epoch_ms.saturating_sub(ts)).max(0) / 1000);
+
+    let revision_behind = match (&last_attempted_revision, &last_applied_revision) {
+        (Some(attempted), Some(applied)) => attempted != applied,
+        _ => false,
+    };
+
+    let mut parts = Vec::new();
+    if let Some(lag) = reconcile_lag_secs {
+        parts.push(format!("last reconcile {lag}s ago"));
+    }
+    if revision_behind
+        && let (Some(att), Some(app)) = (&last_attempted_revision, &last_applied_revision)
+    {
+        parts.push(format!("attempted {att} != applied {app}"));
+    }
+    let note = (!parts.is_empty()).then(|| parts.join("; "));
+
+    FluxReconcileLagNote {
+        last_handled_reconcile_at,
+        last_attempted_revision,
+        last_applied_revision,
+        reconcile_lag_secs,
+        revision_behind,
+        note,
+    }
+}
+
 fn str_at<'a>(val: &'a Value, pointer: &str) -> Option<&'a str> {
     val.pointer(pointer).and_then(Value::as_str)
+}
+
+#[cfg(test)]
+mod lag_tests {
+    use super::*;
+
+    #[test]
+    fn extract_flux_reconcile_lag_note_reports_elapsed_seconds_and_revision_skew() {
+        let now_ms = parse_rfc3339_epoch_ms("2026-12-25T10:05:00Z").unwrap();
+        let raw = json!({
+            "status": {
+                "lastHandledReconcileAt": "2026-12-25T10:02:00Z",
+                "lastAttemptedRevision": "main@sha1:bbbb",
+                "lastAppliedRevision": "main@sha1:aaaa"
+            }
+        });
+        let info = extract_flux_reconcile_lag_note(&raw, now_ms);
+        assert_eq!(info.reconcile_lag_secs, Some(180));
+        assert!(info.revision_behind);
+        let note = info.note.expect("note");
+        assert!(note.contains("180s ago"));
+        assert!(note.contains("attempted main@sha1:bbbb != applied main@sha1:aaaa"));
+
+        let clean = json!({
+            "status": {
+                "lastHandledReconcileAt": "2026-12-25T10:04:50Z",
+                "lastAttemptedRevision": "main@sha1:aaaa",
+                "lastAppliedRevision": "main@sha1:aaaa"
+            }
+        });
+        let clean_info = extract_flux_reconcile_lag_note(&clean, now_ms);
+        assert_eq!(clean_info.reconcile_lag_secs, Some(10));
+        assert!(!clean_info.revision_behind);
+    }
 }

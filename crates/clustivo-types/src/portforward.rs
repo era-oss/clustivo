@@ -63,5 +63,15 @@ pub struct PortForwardStatus {
     pub active_connections: u32,
     pub bytes_in: u64,
     pub bytes_out: u64,
+    #[serde(default)]
+    pub total_connections: u64,
+    #[serde(default)]
+    pub failed_dials: u64,
+    #[serde(default)]
+    pub tx_bytes_per_sec: u64,
+    #[serde(default)]
+    pub rx_bytes_per_sec: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
     pub started_at_epoch_ms: i64,
 }

@@ -56,6 +56,64 @@ pub fn build_xray_tree(
         }
     }
 
+    // Pre-index HPA / PDB / NetworkPolicy badges for compact XRay status annotations.
+    let mut node_badges: HashMap<String, Vec<&'static str>> = HashMap::new();
+    let add_badge =
+        |map: &mut HashMap<String, Vec<&'static str>>, id: &str, badge: &'static str| {
+            let entry = map.entry(id.to_owned()).or_default();
+            if !entry.contains(&badge) {
+                entry.push(badge);
+            }
+        };
+    for rec in &records {
+        match rec.key.kind.kind.as_str() {
+            "HorizontalPodAutoscaler" => {
+                if let Some(j) = rec.summary_json.as_deref()
+                    && let (Some(tk), Some(tn)) = (
+                        json_str(j, &["spec", "scaleTargetRef", "kind"]),
+                        json_str(j, &["spec", "scaleTargetRef", "name"]),
+                    )
+                    && let Some(target_id) = by_ns_kind_name.get(&(
+                        rec.key.namespace.clone(),
+                        tk.to_ascii_lowercase(),
+                        tn.to_owned(),
+                    ))
+                {
+                    add_badge(&mut node_badges, target_id, "HPA");
+                }
+            }
+            "PodDisruptionBudget" => {
+                if let Some(j) = rec.summary_json.as_deref()
+                    && let Some(sel_val) = json_at(j, &["spec", "selector"])
+                    && let Some(sel) =
+                        crate::helpers::LabelSelectorSpec::from_k8s_selector_json(sel_val)
+                    && let Some(ns_pods) = pods_by_ns.get(&rec.key.namespace)
+                {
+                    for (pod, pod_id) in ns_pods {
+                        if sel.matches(&pod.labels) {
+                            add_badge(&mut node_badges, pod_id, "PDB");
+                        }
+                    }
+                }
+            }
+            "NetworkPolicy" => {
+                if let Some(j) = rec.summary_json.as_deref()
+                    && let Some(sel_val) = json_at(j, &["spec", "podSelector"])
+                    && let Some(sel) =
+                        crate::helpers::LabelSelectorSpec::from_k8s_selector_json(sel_val)
+                    && let Some(ns_pods) = pods_by_ns.get(&rec.key.namespace)
+                {
+                    for (pod, pod_id) in ns_pods {
+                        if sel.matches(&pod.labels) {
+                            add_badge(&mut node_badges, pod_id, "NetPol");
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     // Build parent -> children adjacency list (preserving determinism with BTreeMap + BTreeSet)
     let mut children_set: BTreeMap<String, HashSet<String>> = BTreeMap::new();
     let mut children_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -327,6 +385,7 @@ pub fn build_xray_tree(
             &rid,
             &by_id,
             &children_map,
+            &node_badges,
             &mut active_path,
             &mut visited_global,
             &mut rolled_health_cache,
@@ -357,6 +416,7 @@ pub fn build_xray_tree(
                 &rid,
                 &by_id,
                 &children_map,
+                &node_badges,
                 &mut active_path,
                 &mut visited_global,
                 &mut rolled_health_cache,
@@ -381,6 +441,7 @@ fn build_node(
     id: &str,
     by_id: &HashMap<String, &ResourceRecord>,
     children_map: &BTreeMap<String, Vec<String>>,
+    node_badges: &HashMap<String, Vec<&'static str>>,
     active_path: &mut HashSet<String>,
     visited_global: &mut HashSet<String>,
     rolled_health_cache: &mut HashMap<String, HealthLevel>,
@@ -399,13 +460,18 @@ fn build_node(
     };
     *emitted_nodes += 1;
 
-    let status = if let Some(d) = &rec.derived_pod_health {
+    let mut status = if let Some(d) = &rec.derived_pod_health {
         d.compact_label()
     } else if !rec.status_phase.is_empty() {
         rec.status_phase.clone()
     } else {
         "Unknown".to_owned()
     };
+    if let Some(badges) = node_badges.get(id)
+        && !badges.is_empty()
+    {
+        status = format!("{status} [{}]", badges.join(","));
+    }
 
     // If this node's subtree was already expanded elsewhere in the DAG, emit it as a leaf
     // with its memoized rolled health instead of re-expanding its entire descendant subtree.
@@ -438,6 +504,7 @@ fn build_node(
                 cid,
                 by_id,
                 children_map,
+                node_badges,
                 active_path,
                 visited_global,
                 rolled_health_cache,
@@ -521,6 +588,7 @@ mod tests {
 
         let by_id = HashMap::from([(parent_id.clone(), &parent), (child_id.clone(), &child)]);
         let children_map = BTreeMap::from([(parent_id.clone(), vec![child_id.clone()])]);
+        let node_badges = HashMap::new();
 
         // Depth truncation: child at depth 33 is skipped, so parent must not be cached.
         let mut active_path = HashSet::new();
@@ -531,6 +599,7 @@ mod tests {
             &parent_id,
             &by_id,
             &children_map,
+            &node_badges,
             &mut active_path,
             &mut visited_global,
             &mut cache,
@@ -550,6 +619,7 @@ mod tests {
             &parent_id,
             &by_id,
             &children_map,
+            &node_badges,
             &mut active_path,
             &mut visited_global,
             &mut cache,
@@ -569,6 +639,7 @@ mod tests {
             &parent_id,
             &by_id,
             &children_map,
+            &node_badges,
             &mut active_path,
             &mut visited_global,
             &mut cache,

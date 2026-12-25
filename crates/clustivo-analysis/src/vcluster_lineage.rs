@@ -173,3 +173,163 @@ fn find_matching_catalog_entry<'a>(
         matches_name && looks_vcluster
     })
 }
+
+/// Extended diagnostic note for a host vCluster StatefulSet (sleep mode, version skew, syncer health).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VclusterHealthNote {
+    pub name: String,
+    pub namespace: String,
+    pub sleeping: bool,
+    pub syncer_image: Option<String>,
+    pub has_version_skew: bool,
+}
+
+fn parse_k8s_major_minor(raw: &str) -> Option<(u32, u32)> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let mut parts = trimmed.split('.');
+    let major: u32 = parts.next()?.parse().ok()?;
+    let minor_part = parts.next()?;
+    let minor_digits: String = minor_part
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if minor_digits.is_empty() {
+        return None;
+    }
+    let minor: u32 = minor_digits.parse().ok()?;
+    Some((major, minor))
+}
+
+fn extract_image_k8s_major_minor(image: &str) -> Option<(u32, u32)> {
+    let no_digest = image.split('@').next().unwrap_or(image);
+    let last_segment = no_digest.rsplit('/').next().unwrap_or(no_digest);
+    let (_, tag) = last_segment.split_once(':')?;
+    parse_k8s_major_minor(tag)
+}
+
+/// Checks vCluster StatefulSets for sleep-mode (`replicas == 0` / pause annotation) and
+/// syncer image vs host Kubernetes version skew.
+#[must_use]
+pub fn inspect_vcluster_health_notes(snapshot: &ClusterSnapshot) -> Vec<VclusterHealthNote> {
+    let host_ver = snapshot
+        .server_version
+        .as_deref()
+        .and_then(parse_k8s_major_minor);
+    let mut notes = Vec::new();
+    for sts in resources_of_kind(snapshot, "StatefulSet") {
+        let is_vc = sts.key.name.to_ascii_lowercase().contains("vcluster")
+            || sts.labels.contains_key("app")
+                && sts
+                    .labels
+                    .get("app")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("vcluster"));
+        if !is_vc {
+            continue;
+        }
+        let j = sts.summary_json.as_deref();
+        let replicas = j
+            .and_then(|v| v.pointer("/spec/replicas"))
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(1);
+        let sleeping = replicas == 0
+            || sts
+                .annotations
+                .get("loft.sh/paused")
+                .is_some_and(|v| v == "true");
+        let syncer_image = j
+            .and_then(|v| v.pointer("/spec/template/spec/containers"))
+            .and_then(serde_json::Value::as_array)
+            .and_then(|cs| cs.first())
+            .and_then(|c| c.get("image"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let has_version_skew = match (
+            host_ver,
+            syncer_image
+                .as_deref()
+                .and_then(extract_image_k8s_major_minor),
+        ) {
+            (Some(host_mm), Some(img_mm)) => host_mm != img_mm,
+            _ => false,
+        };
+        notes.push(VclusterHealthNote {
+            name: sts.key.name.clone(),
+            namespace: sts.key.namespace.clone().unwrap_or_default(),
+            sleeping,
+            syncer_image,
+            has_version_skew,
+        });
+    }
+    notes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clustivo_types::{
+        ClusterId, ObjectKey, ResourceCategory, ResourceKindRef, ResourceRecord, ResourceUid,
+    };
+    use serde_json::json;
+    use std::sync::Arc;
+
+    #[test]
+    fn vcluster_health_notes_detect_sleep_mode_and_syncer_image() {
+        let mut snap = ClusterSnapshot {
+            cluster_id: ClusterId::new("host"),
+            server_version: Some("v1.34.0".to_owned()),
+            ..ClusterSnapshot::default()
+        };
+        let sts = ResourceRecord {
+            key: ObjectKey {
+                cluster_id: ClusterId::new("host"),
+                kind: ResourceKindRef {
+                    group: "apps".to_owned(),
+                    version: "v1".to_owned(),
+                    kind: "StatefulSet".to_owned(),
+                    plural: "statefulsets".to_owned(),
+                    namespaced: true,
+                    category: ResourceCategory::Custom,
+                    short_names: Vec::new(),
+                },
+                namespace: Some("vc-dev".to_owned()),
+                name: "vcluster-dev".to_owned(),
+                uid: ResourceUid::new("sts-vc"),
+            },
+            summary_json: Some(Arc::new(json!({
+                "spec": {
+                    "replicas": 0,
+                    "template": { "spec": { "containers": [{ "name": "syncer", "image": "rancher/k3s:v1.30.0-k3s1" }] } }
+                }
+            }))),
+            ..ResourceRecord::default()
+        };
+        let k = sts.key.kind.canonical_key();
+        snap.kind_records_mut(k).push(sts);
+        let notes = inspect_vcluster_health_notes(&snap);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].sleeping);
+        assert!(notes[0].has_version_skew);
+    }
+
+    #[test]
+    fn vcluster_version_parse_handles_non_ascii_and_prevents_prefix_collision() {
+        assert_eq!(parse_k8s_major_minor("v1.3"), Some((1, 3)));
+        assert_eq!(parse_k8s_major_minor("v1.30.1"), Some((1, 30)));
+        assert_eq!(parse_k8s_major_minor("v1.34.0-eks"), Some((1, 34)));
+        assert_eq!(parse_k8s_major_minor("v1.π.0"), None);
+        assert_eq!(parse_k8s_major_minor("αβγδε"), None);
+
+        assert_eq!(
+            extract_image_k8s_major_minor("rancher/k3s:v1.30.0-k3s1"),
+            Some((1, 30))
+        );
+        assert_ne!(
+            extract_image_k8s_major_minor("rancher/k3s:v1.30.0-k3s1"),
+            parse_k8s_major_minor("v1.3.0")
+        );
+        assert_ne!(
+            extract_image_k8s_major_minor("rancher/k3s:v1.34.0-k3s1"),
+            parse_k8s_major_minor("v1.340.0")
+        );
+    }
+}

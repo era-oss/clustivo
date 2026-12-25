@@ -286,11 +286,57 @@ pub struct KubeletNodeStats {
     pub psi_memory_some_avg10: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub psi_io_some_avg10: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inode_used: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inode_capacity: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rlimit_curproc: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rlimit_maxproc: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_rx_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_tx_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_rx_errors: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_tx_errors: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_psi_full_avg10: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_psi_full_avg10: Option<f64>,
     #[serde(default)]
     pub volumes: Vec<KubeletVolumeStat>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stats_unavailable_reason: Option<String>,
     pub collected_at_epoch_ms: i64,
+}
+
+impl KubeletNodeStats {
+    /// Returns node filesystem inode utilization percentage in `0.0..=100.0` when both
+    /// `inode_used` and `inode_capacity > 0` are reported.
+    #[must_use]
+    pub fn inode_usage_percent(&self) -> Option<f64> {
+        let used = self.inode_used?;
+        let capacity = self.inode_capacity?;
+        if capacity == 0 {
+            return None;
+        }
+        Some(((used as f64 / capacity as f64) * 100.0).clamp(0.0, 100.0))
+    }
+
+    /// Returns node `rlimit` process utilization percentage in `0.0..=100.0` when both
+    /// `rlimit_curproc` and `rlimit_maxproc > 0` are reported.
+    #[must_use]
+    pub fn rlimit_usage_percent(&self) -> Option<f64> {
+        let cur = self.rlimit_curproc?;
+        let max = self.rlimit_maxproc?;
+        if max == 0 {
+            return None;
+        }
+        Some(((cur as f64 / max as f64) * 100.0).clamp(0.0, 100.0))
+    }
 }
 
 /// Resolved Node disk usage & capacity combining kubelet `/stats/summary` (`node.fs`)
@@ -553,6 +599,41 @@ mod tests {
         assert_eq!(summary.image_fs_used_bytes, Some(12 * gib));
         assert_eq!(summary.image_fs_capacity_bytes, Some(100 * gib));
         assert_eq!(summary.stats_unavailable_reason, None);
+        assert_eq!(stats.inode_usage_percent(), None);
+        assert_eq!(stats.rlimit_usage_percent(), None);
+    }
+
+    #[test]
+    fn kubelet_node_stats_inode_and_rlimit_percentages_handle_zero_capacity() {
+        let stats = KubeletNodeStats {
+            inode_used: Some(250),
+            inode_capacity: Some(1_000),
+            rlimit_curproc: Some(128),
+            rlimit_maxproc: Some(512),
+            ..KubeletNodeStats::default()
+        };
+        assert!((stats.inode_usage_percent().expect("inode %") - 25.0).abs() < 0.01);
+        assert!((stats.rlimit_usage_percent().expect("rlimit %") - 25.0).abs() < 0.01);
+
+        let zero_cap = KubeletNodeStats {
+            inode_used: Some(1),
+            inode_capacity: Some(0),
+            rlimit_curproc: Some(1),
+            rlimit_maxproc: Some(0),
+            ..KubeletNodeStats::default()
+        };
+        assert_eq!(zero_cap.inode_usage_percent(), None);
+        assert_eq!(zero_cap.rlimit_usage_percent(), None);
+
+        let over_cap = KubeletNodeStats {
+            inode_used: Some(1_500),
+            inode_capacity: Some(1_000),
+            rlimit_curproc: Some(600),
+            rlimit_maxproc: Some(512),
+            ..KubeletNodeStats::default()
+        };
+        assert_eq!(over_cap.inode_usage_percent(), Some(100.0));
+        assert_eq!(over_cap.rlimit_usage_percent(), Some(100.0));
     }
 
     #[test]

@@ -475,3 +475,152 @@ pub(crate) fn extract_pod_gpu_request(pod: &ResourceRecord) -> u32 {
     }
     total
 }
+
+/// Zone-level node/pod imbalance summary for a region in [`NodeTopology`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ZoneBalanceSummary {
+    pub region: String,
+    pub max_zone: String,
+    pub min_zone: String,
+    pub max_nodes: usize,
+    pub min_nodes: usize,
+    /// Percentage skew between largest and smallest zone (`0.0` = balanced).
+    pub skew_pct: f64,
+}
+
+/// Computes node-count balance skew across availability zones for each multi-zone region.
+#[must_use]
+pub fn compute_zone_balance_skew(topology: &NodeTopology) -> Vec<ZoneBalanceSummary> {
+    let mut out = Vec::new();
+    for region in &topology.regions {
+        if region.zones.len() < 2 {
+            continue;
+        }
+        let Some(max_z) = region.zones.iter().max_by_key(|z| z.nodes.len()) else {
+            continue;
+        };
+        let Some(min_z) = region.zones.iter().min_by_key(|z| z.nodes.len()) else {
+            continue;
+        };
+        let max_n = max_z.nodes.len();
+        let min_n = min_z.nodes.len();
+        let skew_pct = if max_n == 0 {
+            0.0
+        } else {
+            ((max_n - min_n) as f64 / max_n as f64) * 100.0
+        };
+        out.push(ZoneBalanceSummary {
+            region: region.region.clone(),
+            max_zone: max_z.zone.clone(),
+            min_zone: min_z.zone.clone(),
+            max_nodes: max_n,
+            min_nodes: min_n,
+            skew_pct,
+        });
+    }
+    out
+}
+
+/// Summarizes degraded node conditions (`Ready!=True`, `*Pressure=True`, `NetworkUnavailable=True`)
+/// keyed by node name.
+#[must_use]
+pub fn summarize_node_conditions(snapshot: &ClusterSnapshot) -> BTreeMap<String, Vec<String>> {
+    let mut out = BTreeMap::new();
+    for node in resources_of_kind(snapshot, "Node") {
+        let Some(conds) = node
+            .summary_json
+            .as_deref()
+            .and_then(|j| json_at(j, &["status", "conditions"]))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        let mut issues = Vec::new();
+        for c in conds {
+            let t = c.get("type").and_then(Value::as_str).unwrap_or("");
+            let s = c.get("status").and_then(Value::as_str).unwrap_or("");
+            if (t == "Ready" && s != "True")
+                || (matches!(
+                    t,
+                    "DiskPressure" | "MemoryPressure" | "PIDPressure" | "NetworkUnavailable"
+                ) && s == "True")
+            {
+                issues.push(format!("{t}={s}"));
+            }
+        }
+        if !issues.is_empty() {
+            out.insert(node.key.name.clone(), issues);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clustivo_types::{ObjectKey, ResourceCategory, ResourceKindRef, ResourceUid};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    #[test]
+    fn node_topology_computes_zone_skew_and_degraded_conditions() {
+        let mut snap = ClusterSnapshot {
+            cluster_id: ClusterId::new("c1"),
+            ..ClusterSnapshot::default()
+        };
+        let mk_node = |name: &str, zone: &str, conds: Value| ResourceRecord {
+            key: ObjectKey {
+                cluster_id: ClusterId::new("c1"),
+                kind: ResourceKindRef {
+                    group: String::new(),
+                    version: "v1".to_owned(),
+                    kind: "Node".to_owned(),
+                    plural: "nodes".to_owned(),
+                    namespaced: false,
+                    category: ResourceCategory::Custom,
+                    short_names: Vec::new(),
+                },
+                namespace: None,
+                name: name.to_owned(),
+                uid: ResourceUid::new(format!("node-{name}")),
+            },
+            labels: BTreeMap::from([
+                (
+                    "topology.kubernetes.io/region".to_owned(),
+                    "us-east-1".to_owned(),
+                ),
+                ("topology.kubernetes.io/zone".to_owned(), zone.to_owned()),
+            ]),
+            summary_json: Some(Arc::new(json!({ "status": { "conditions": conds } }))),
+            ..ResourceRecord::default()
+        };
+        let n1 = mk_node(
+            "n1",
+            "us-east-1a",
+            json!([{ "type": "Ready", "status": "True" }]),
+        );
+        let n2 = mk_node(
+            "n2",
+            "us-east-1a",
+            json!([{ "type": "DiskPressure", "status": "True" }]),
+        );
+        let n3 = mk_node(
+            "n3",
+            "us-east-1b",
+            json!([{ "type": "Ready", "status": "True" }]),
+        );
+        let k = n1.key.kind.canonical_key();
+        snap.kind_records_mut(k).extend([n1, n2, n3]);
+
+        let topo = build_node_topology(&snap);
+        let skew = compute_zone_balance_skew(&topo);
+        assert_eq!(skew.len(), 1);
+        assert_eq!(skew[0].max_nodes, 2);
+        assert_eq!(skew[0].min_nodes, 1);
+        assert!((skew[0].skew_pct - 50.0).abs() < 0.01);
+
+        let conds = summarize_node_conditions(&snap);
+        assert_eq!(conds.get("n2"), Some(&vec!["DiskPressure=True".to_owned()]));
+        assert!(!conds.contains_key("n1"));
+    }
+}

@@ -121,7 +121,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .disabled(gui.active_cluster.is_none())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     let seed = s.gui().widgets.ai_prompt_edit.text.trim().to_owned();
                     let initial_prompt = (!seed.is_empty()).then_some(seed);
                     dispatch(
@@ -140,7 +140,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             Button::new(tr(lang, "nav.settings"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -218,7 +218,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         Button::new("Enable AI Agent Panel")
                             .variant(ButtonVariant::Submit)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 let cur = s.gui().config.ai_config.clone();
                                 dispatch(
                                     s,
@@ -239,7 +239,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         Button::new("Configure in Settings")
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(
                                     s,
                                     tx,
@@ -273,6 +273,29 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             .scroll_bar(k);
     }
 
+    let safety_note = row()
+        .key("ai-panel-safety-context-note")
+        .w_full()
+        .min_w(0.0)
+        .px(10.0)
+        .py(5.0)
+        .gap(6.0)
+        .flex_wrap()
+        .shrink()
+        .center_y()
+        .radius(6.0)
+        .fill(k.c.bg_deep)
+        .border(1.0, k.c.border_weak)
+        .child(status_pill("RO Proxy", theme.k8s.running, theme))
+        .child(
+            text("Read-only K8s proxy enforced · Embedded context redacted · Prompts >16 KiB staged via 0o600 CLUSTIVO_AI_CONTEXT_FILE and deleted on exit.")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .grow(1.0)
+                .min_w(160.0),
+        );
+
     let mut agent_bar = row()
         .w_full()
         .min_w(0.0)
@@ -284,7 +307,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             Button::new("Discover Agents")
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ListAiAgents);
                 })
                 .build(k),
@@ -304,7 +327,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 ButtonVariant::Outline
             })
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::SelectAiAgent(id_pick.clone()));
             })
             .build(k),
@@ -335,7 +358,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             Button::new(tr(lang, "ai.send"))
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     let p = s.gui().widgets.ai_prompt_edit.text.clone();
                     dispatch(s, tx, GuiAction::SendAiPrompt(p));
                 })
@@ -526,7 +549,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     Button::new(tr(lang, "ai.deny_action"))
                         .variant(ButtonVariant::Danger)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::DenyAiAction(deny_id.clone()));
                         })
                         .build(k)
@@ -537,7 +560,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
                         .disabled(approve_disabled)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             // BUG-19: Pass typed resource confirmation name on Production clusters
                             // so SafetyGuard validates and executes instead of rejecting/dropping!
                             if proposal_cluster_is_prod {
@@ -633,7 +656,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -672,7 +695,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             Button::new("Save Model")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     let model = s.gui().widgets.ai_model_edit.text.clone();
                     dispatch(
                         s,
@@ -693,6 +716,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .padding(14.0)
         .gap(12.0)
         .child(header)
+        .child(safety_note)
         .child(agent_bar)
         .child(model_bar)
         .child(h_divider(k.c.border_weak))

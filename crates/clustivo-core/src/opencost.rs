@@ -159,6 +159,136 @@ pub async fn fetch_opencost_allocations(
     ))
 }
 
+/// Enriched OpenCost allocation entry capturing request/usage averages, shared cost,
+/// per-resource efficiency ratios, and estimated idle/waste USD.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OpenCostDetailedAllocation {
+    pub summary: OpenCostAllocation,
+    pub cpu_core_request_average: Option<f64>,
+    pub cpu_core_usage_average: Option<f64>,
+    pub ram_byte_request_average: Option<f64>,
+    pub ram_byte_usage_average: Option<f64>,
+    pub shared_cost_usd: f64,
+    pub cpu_efficiency: Option<f64>,
+    pub ram_efficiency: Option<f64>,
+    pub estimated_waste_usd: f64,
+}
+
+/// Parses OpenCost `/allocation` (or `/model/allocation`) JSON payloads into enriched
+/// [`OpenCostDetailedAllocation`] rows containing request/usage averages, `sharedCost`,
+/// per-resource efficiency ratios, and estimated idle/waste USD.
+pub fn parse_opencost_allocation_details_json(
+    cluster_id: &ClusterId,
+    window: &str,
+    raw_json: &str,
+) -> Result<Vec<OpenCostDetailedAllocation>, AppError> {
+    let val: Value = serde_json::from_str(raw_json)
+        .map_err(|e| AppError::validation(format!("invalid OpenCost allocation JSON: {e}")))?;
+
+    let sets = val
+        .get("data")
+        .and_then(Value::as_array)
+        .ok_or_else(|| AppError::validation("OpenCost payload missing `data` array"))?;
+
+    let mut out = Vec::new();
+    for set in sets {
+        let Some(map) = set.as_object() else {
+            continue;
+        };
+        for (key_name, entry) in map {
+            let summary = parse_single_opencost_entry(cluster_id, window, key_name, entry);
+            let cpu_req = opt_nonneg_f64_field(entry, "cpuCoreRequestAverage");
+            let cpu_use = opt_nonneg_f64_field(entry, "cpuCoreUsageAverage");
+            let ram_req = opt_nonneg_f64_field(entry, "ramByteRequestAverage");
+            let ram_use = opt_nonneg_f64_field(entry, "ramByteUsageAverage");
+            let shared_cost = round_cents(f64_field(entry, "sharedCost"));
+
+            let cpu_efficiency = match (cpu_use, cpu_req) {
+                (Some(u), Some(r)) if r > 0.0 => Some((u / r).clamp(0.0, 1.0)),
+                _ => None,
+            };
+            let ram_efficiency = match (ram_use, ram_req) {
+                (Some(u), Some(r)) if r > 0.0 => Some((u / r).clamp(0.0, 1.0)),
+                _ => None,
+            };
+
+            let cpu_waste =
+                cpu_efficiency.map_or(0.0, |eff| summary.cpu_cost_usd.max(0.0) * (1.0 - eff));
+            let ram_waste =
+                ram_efficiency.map_or(0.0, |eff| summary.ram_cost_usd.max(0.0) * (1.0 - eff));
+
+            out.push(OpenCostDetailedAllocation {
+                summary,
+                cpu_core_request_average: cpu_req,
+                cpu_core_usage_average: cpu_use,
+                ram_byte_request_average: ram_req,
+                ram_byte_usage_average: ram_use,
+                shared_cost_usd: shared_cost,
+                cpu_efficiency,
+                ram_efficiency,
+                estimated_waste_usd: round_cents(cpu_waste + ram_waste),
+            });
+        }
+    }
+
+    out.sort_by(|a, b| {
+        b.summary
+            .total_cost_usd
+            .total_cmp(&a.summary.total_cost_usd)
+            .then_with(|| a.summary.name.cmp(&b.summary.name))
+    });
+    Ok(out)
+}
+
+fn parse_single_opencost_entry(
+    cluster_id: &ClusterId,
+    window: &str,
+    key_name: &str,
+    entry: &Value,
+) -> OpenCostAllocation {
+    let name = entry
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or(key_name)
+        .to_owned();
+    let namespace = entry
+        .pointer("/properties/namespace")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            if name != "__idle__" && name != "__unallocated__" {
+                Some(name.clone())
+            } else {
+                None
+            }
+        });
+    let cpu_cost = f64_field(entry, "cpuCost");
+    let ram_cost = f64_field(entry, "ramCost");
+    let gpu_cost = f64_field(entry, "gpuCost");
+    let pv_cost = f64_field(entry, "pvCost");
+    let network_cost = f64_field(entry, "networkCost");
+    let total_cost = entry
+        .get("totalCost")
+        .and_then(Value::as_f64)
+        .unwrap_or(cpu_cost + ram_cost + gpu_cost + pv_cost + network_cost);
+    let efficiency = entry.get("totalEfficiency").and_then(Value::as_f64);
+
+    OpenCostAllocation {
+        cluster_id: cluster_id.clone(),
+        name,
+        namespace,
+        cpu_cost_usd: round_cents(cpu_cost),
+        ram_cost_usd: round_cents(ram_cost),
+        gpu_cost_usd: round_cents(gpu_cost),
+        pv_cost_usd: round_cents(pv_cost),
+        network_cost_usd: round_cents(network_cost),
+        total_cost_usd: round_cents(total_cost),
+        efficiency,
+        window: window.to_owned(),
+        estimated: false,
+    }
+}
+
 /// Parses OpenCost `/allocation` (or `/model/allocation`) JSON payloads into [`OpenCostAllocation`] rows.
 pub fn parse_opencost_allocation_json(
     cluster_id: &ClusterId,
@@ -179,47 +309,9 @@ pub fn parse_opencost_allocation_json(
             continue;
         };
         for (key_name, entry) in map {
-            let name = entry
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or(key_name)
-                .to_owned();
-            let namespace = entry
-                .pointer("/properties/namespace")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .or_else(|| {
-                    if name != "__idle__" && name != "__unallocated__" {
-                        Some(name.clone())
-                    } else {
-                        None
-                    }
-                });
-            let cpu_cost = f64_field(entry, "cpuCost");
-            let ram_cost = f64_field(entry, "ramCost");
-            let gpu_cost = f64_field(entry, "gpuCost");
-            let pv_cost = f64_field(entry, "pvCost");
-            let network_cost = f64_field(entry, "networkCost");
-            let total_cost = entry
-                .get("totalCost")
-                .and_then(Value::as_f64)
-                .unwrap_or(cpu_cost + ram_cost + gpu_cost + pv_cost + network_cost);
-            let efficiency = entry.get("totalEfficiency").and_then(Value::as_f64);
-
-            out.push(OpenCostAllocation {
-                cluster_id: cluster_id.clone(),
-                name,
-                namespace,
-                cpu_cost_usd: round_cents(cpu_cost),
-                ram_cost_usd: round_cents(ram_cost),
-                gpu_cost_usd: round_cents(gpu_cost),
-                pv_cost_usd: round_cents(pv_cost),
-                network_cost_usd: round_cents(network_cost),
-                total_cost_usd: round_cents(total_cost),
-                efficiency,
-                window: window.to_owned(),
-                estimated: false,
-            });
+            out.push(parse_single_opencost_entry(
+                cluster_id, window, key_name, entry,
+            ));
         }
     }
 
@@ -361,6 +453,12 @@ fn f64_field(v: &Value, key: &str) -> f64 {
     v.get(key).and_then(Value::as_f64).unwrap_or(0.0)
 }
 
+fn opt_nonneg_f64_field(v: &Value, key: &str) -> Option<f64> {
+    v.get(key)
+        .and_then(Value::as_f64)
+        .filter(|n| n.is_finite() && *n >= 0.0)
+}
+
 fn round_cents(val: f64) -> f64 {
     (val * 100.0).round() / 100.0
 }
@@ -446,5 +544,51 @@ mod tests {
         assert_eq!(parsed.len(), 1);
         assert!(!parsed[0].estimated);
         assert!((parsed[0].gpu_cost_usd - 5.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn parse_opencost_allocation_details_extracts_efficiency_shared_cost_and_waste() {
+        let cid = ClusterId::from("finops-1");
+        let payload = r#"{
+            "data": [{
+                "payments": {
+                    "name": "payments",
+                    "properties": { "namespace": "payments" },
+                    "cpuCost": 100.0,
+                    "ramCost": 80.0,
+                    "sharedCost": 12.345,
+                    "totalCost": 192.35,
+                    "totalEfficiency": 0.45,
+                    "cpuCoreRequestAverage": 4.0,
+                    "cpuCoreUsageAverage": 1.0,
+                    "ramByteRequestAverage": 1073741824.0,
+                    "ramByteUsageAverage": 536870912.0
+                },
+                "edge": {
+                    "name": "edge",
+                    "cpuCost": 20.0,
+                    "ramCost": 10.0,
+                    "cpuCoreRequestAverage": 0.0,
+                    "cpuCoreUsageAverage": 0.0
+                }
+            }]
+        }"#;
+
+        let rows = super::parse_opencost_allocation_details_json(&cid, "7d", payload).unwrap();
+        assert_eq!(rows.len(), 2);
+        let pay = &rows[0];
+        assert_eq!(pay.summary.name, "payments");
+        assert!((pay.shared_cost_usd - 12.35).abs() < 0.001);
+        assert!((pay.cpu_efficiency.unwrap() - 0.25).abs() < 0.001);
+        assert!((pay.ram_efficiency.unwrap() - 0.5).abs() < 0.001);
+        // CPU waste: 100 * 0.75 = 75.0, RAM waste: 80 * 0.5 = 40.0 -> 115.0
+        assert!((pay.estimated_waste_usd - 115.0).abs() < 0.01);
+        assert!((pay.cpu_core_request_average.unwrap() - 4.0).abs() < 0.001);
+        assert!((pay.cpu_core_usage_average.unwrap() - 1.0).abs() < 0.001);
+
+        let edge = &rows[1];
+        assert!(edge.cpu_efficiency.is_none());
+        assert!(edge.ram_efficiency.is_none());
+        assert!((edge.estimated_waste_usd - 0.0).abs() < 0.001);
     }
 }

@@ -1416,6 +1416,16 @@ impl MockCoreBackend {
             }],
             stats_unavailable_reason: None,
             collected_at_epoch_ms: self.mock_now_ms(),
+            inode_used: Some(420_000),
+            inode_capacity: Some(2_097_152),
+            rlimit_curproc: Some(1_184),
+            rlimit_maxproc: Some(32_768),
+            net_rx_bytes: Some(48 * 1024 * 1024),
+            net_tx_bytes: Some(22 * 1024 * 1024),
+            net_rx_errors: Some(0),
+            net_tx_errors: Some(0),
+            cpu_psi_full_avg10: Some(0.04),
+            mem_psi_full_avg10: Some(0.01),
         }
     }
 

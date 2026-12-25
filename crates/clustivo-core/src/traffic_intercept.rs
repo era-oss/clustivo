@@ -376,6 +376,98 @@ pub fn write_temp_intercept_config(
     Ok(file_path)
 }
 
+/// Enriched traffic intercept tool status carrying CLI version compatibility notes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrafficInterceptToolCompat {
+    pub status: TrafficInterceptToolStatus,
+    pub compatibility_note: String,
+}
+
+/// Evaluates compatibility guidance for a probed [`TrafficInterceptToolStatus`].
+#[must_use]
+pub fn classify_intercept_tool_compat(status: &TrafficInterceptToolStatus) -> String {
+    if !status.available {
+        return format!("{} is not installed on PATH", tool_binary_name(status.tool));
+    }
+    match (status.tool, status.version.as_deref()) {
+        (TrafficInterceptTool::MirrorD, Some(v)) => {
+            format!("MirrorD detected ({v}); read-only mirror mode recommended")
+        }
+        (TrafficInterceptTool::Telepresence, Some(v)) if v.contains("v2") || v.contains("2.") => {
+            format!("Telepresence v2 detected ({v})")
+        }
+        (TrafficInterceptTool::Telepresence, Some(v)) => {
+            format!("Telepresence version `{v}` detected; v2.x recommended")
+        }
+        (TrafficInterceptTool::KubectlSniff, Some(v)) => format!("kubectl-sniff detected ({v})"),
+        (_, None) => format!(
+            "{} found on PATH (version probe unavailable)",
+            tool_binary_name(status.tool)
+        ),
+    }
+}
+
+/// Probes `MirrorD`, `telepresence`, and `kubectl-sniff` with compatibility notes.
+pub async fn probe_traffic_intercept_tools_with_compat() -> Vec<TrafficInterceptToolCompat> {
+    probe_traffic_intercept_tools()
+        .await
+        .into_iter()
+        .map(|status| {
+            let compatibility_note = classify_intercept_tool_compat(&status);
+            TrafficInterceptToolCompat {
+                status,
+                compatibility_note,
+            }
+        })
+        .collect()
+}
+
+/// Pre-flight check verifying the target Pod/Service/workload exists and is ready in `snapshot`
+/// before starting a traffic intercept session.
+pub fn check_intercept_target_readiness(
+    snapshot: &clustivo_types::ClusterSnapshot,
+    namespace: &str,
+    kind: &str,
+    name: &str,
+) -> Result<String, AppError> {
+    validate_rfc1123_label(namespace, "namespace")?;
+    validate_target_name(name)?;
+    let found = snapshot
+        .resources_by_kind
+        .values()
+        .flat_map(|v| v.iter())
+        .find(|r| {
+            r.key.namespace.as_deref() == Some(namespace)
+                && r.key.kind.kind.eq_ignore_ascii_case(kind)
+                && r.key.name == name
+        });
+    let Some(rec) = found else {
+        return Err(AppError::new(
+            clustivo_types::ErrorKind::NotFound,
+            format!(
+                "intercept target `{kind}` `{namespace}/{name}` not found in cached cluster snapshot"
+            ),
+        ));
+    };
+    if rec.key.kind.kind.eq_ignore_ascii_case("Pod")
+        && !rec.status_phase.eq_ignore_ascii_case("Running")
+    {
+        return Err(AppError::validation(format!(
+            "target Pod `{namespace}/{name}` is `{}`; expected `Running` before intercept",
+            rec.status_phase
+        )));
+    }
+    Ok(format!(
+        "target `{}/{name}` ({}) ready for intercept",
+        rec.key.kind.kind,
+        if rec.status_phase.is_empty() {
+            "present"
+        } else {
+            rec.status_phase.as_str()
+        }
+    ))
+}
+
 /// Probes local availability and version of `MirrorD`, `telepresence`, and `kubectl-sniff` on
 /// `PATH` (hydrating macOS login-shell `PATH` when applicable).
 pub async fn probe_traffic_intercept_tools() -> Vec<TrafficInterceptToolStatus> {
@@ -938,5 +1030,57 @@ mod tests {
                 "leading-dash filter `{bad_filter}` must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn check_intercept_target_readiness_and_compat_notes() {
+        let cid = clustivo_types::ClusterId::from("dev");
+        let mut snap = clustivo_types::ClusterSnapshot {
+            cluster_id: cid.clone(),
+            ..clustivo_types::ClusterSnapshot::default()
+        };
+        snap.resources_by_kind.insert(
+            clustivo_types::ResourceKindRef::pod().canonical_key(),
+            std::sync::Arc::new(vec![
+                clustivo_types::ResourceRecord {
+                    key: clustivo_types::ObjectKey {
+                        cluster_id: cid.clone(),
+                        kind: clustivo_types::ResourceKindRef::pod(),
+                        namespace: Some("payments".to_owned()),
+                        name: "api-0".to_owned(),
+                        uid: clustivo_types::ResourceUid::from("p1"),
+                    },
+                    status_phase: "Running".to_owned(),
+                    ..clustivo_types::ResourceRecord::default()
+                },
+                clustivo_types::ResourceRecord {
+                    key: clustivo_types::ObjectKey {
+                        cluster_id: cid,
+                        kind: clustivo_types::ResourceKindRef::pod(),
+                        namespace: Some("payments".to_owned()),
+                        name: "crash-0".to_owned(),
+                        uid: clustivo_types::ResourceUid::from("p2"),
+                    },
+                    status_phase: "Pending".to_owned(),
+                    ..clustivo_types::ResourceRecord::default()
+                },
+            ]),
+        );
+
+        assert!(super::check_intercept_target_readiness(&snap, "payments", "Pod", "api-0").is_ok());
+        assert!(
+            super::check_intercept_target_readiness(&snap, "payments", "Pod", "crash-0").is_err()
+        );
+        assert!(
+            super::check_intercept_target_readiness(&snap, "payments", "Pod", "missing").is_err()
+        );
+
+        let compat = super::classify_intercept_tool_compat(&TrafficInterceptToolStatus {
+            tool: TrafficInterceptTool::Telepresence,
+            available: true,
+            binary_path: Some("/usr/local/bin/telepresence".to_owned()),
+            version: Some("Client: v2.20.0".to_owned()),
+        });
+        assert!(compat.contains("v2"), "got: {compat}");
     }
 }

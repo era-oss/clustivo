@@ -557,3 +557,104 @@ fn split_api_version(api_version: &str) -> (String, String) {
         None => (String::new(), api_version.to_owned()),
     }
 }
+
+/// Aggregated breakdown of a [`PolicyReportSummary`] by severity, category, and top namespaces.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PolicyReportBreakdown {
+    pub by_severity: BTreeMap<String, usize>,
+    pub by_category: BTreeMap<String, usize>,
+    pub top_namespaces: Vec<(String, usize)>,
+}
+
+/// Summarizes failing/warning policy findings by severity, category, and top offending namespaces.
+#[must_use]
+pub fn summarize_policy_report_breakdown(summary: &PolicyReportSummary) -> PolicyReportBreakdown {
+    let mut by_severity: BTreeMap<String, usize> = BTreeMap::new();
+    let mut by_category: BTreeMap<String, usize> = BTreeMap::new();
+    let mut by_ns: BTreeMap<String, usize> = BTreeMap::new();
+    for f in &summary.findings {
+        if !matches!(
+            f.result,
+            PolicyReportResult::Fail | PolicyReportResult::Warn | PolicyReportResult::Error
+        ) {
+            continue;
+        }
+        *by_severity.entry(format!("{:?}", f.severity)).or_insert(0) += 1;
+        let cat = if f.category.is_empty() {
+            "uncategorized"
+        } else {
+            f.category.as_str()
+        };
+        *by_category.entry(cat.to_owned()).or_insert(0) += 1;
+        let ns = f
+            .target
+            .as_ref()
+            .and_then(|t| t.namespace.as_deref())
+            .unwrap_or("_cluster");
+        *by_ns.entry(ns.to_owned()).or_insert(0) += 1;
+    }
+    let mut top_namespaces: Vec<(String, usize)> = by_ns.into_iter().collect();
+    top_namespaces.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    top_namespaces.truncate(10);
+    PolicyReportBreakdown {
+        by_severity,
+        by_category,
+        top_namespaces,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clustivo_types::{ClusterId, ResourceCategory, ResourceKindRef, ResourceUid};
+
+    #[test]
+    fn policy_report_breakdown_ranks_top_namespaces_and_categories() {
+        let mk_finding = |ns: &str, cat: &str, res: PolicyReportResult| PolicyReportFinding {
+            report_name: "r".to_owned(),
+            policy: "p".to_owned(),
+            rule: "rule".to_owned(),
+            source: "kyverno".to_owned(),
+            category: cat.to_owned(),
+            severity: SecuritySeverity::High,
+            result: res,
+            message: "msg".to_owned(),
+            target: Some(ObjectKey {
+                cluster_id: ClusterId::new("c1"),
+                kind: ResourceKindRef {
+                    group: String::new(),
+                    version: "v1".to_owned(),
+                    kind: "Pod".to_owned(),
+                    plural: "pods".to_owned(),
+                    namespaced: true,
+                    category: ResourceCategory::Custom,
+                    short_names: Vec::new(),
+                },
+                namespace: Some(ns.to_owned()),
+                name: "pod".to_owned(),
+                uid: ResourceUid::new("u"),
+            }),
+            timestamp_epoch_ms: None,
+        };
+        let summary = PolicyReportSummary {
+            cluster_id: ClusterId::new("c1"),
+            pass_count: 1,
+            fail_count: 2,
+            warn_count: 1,
+            error_count: 0,
+            skip_count: 0,
+            findings: vec![
+                mk_finding("prod", "PSS", PolicyReportResult::Fail),
+                mk_finding("prod", "PSS", PolicyReportResult::Warn),
+                mk_finding("staging", "RBAC", PolicyReportResult::Fail),
+                mk_finding("dev", "PSS", PolicyReportResult::Pass),
+            ],
+            detected_sources: vec!["kyverno".to_owned()],
+            scanned_at_epoch_ms: 0,
+        };
+        let br = summarize_policy_report_breakdown(&summary);
+        assert_eq!(br.by_category.get("PSS"), Some(&2));
+        assert_eq!(br.by_category.get("RBAC"), Some(&1));
+        assert_eq!(br.top_namespaces[0], ("prod".to_owned(), 2));
+    }
+}

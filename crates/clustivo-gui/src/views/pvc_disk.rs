@@ -60,7 +60,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     let refresh_btn = Button::new(tr(lang, "shell.refresh"))
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::ComputePvcDiskUsage);
         })
         .build(k)
@@ -317,7 +317,7 @@ fn render_pvc_row<S: GuiHost>(
                 Button::new("Logs")
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -376,7 +376,7 @@ fn render_pvc_row<S: GuiHost>(
                     Button::new("Inspect")
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -406,7 +406,7 @@ fn render_pvc_row<S: GuiHost>(
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .disabled(vac_disabled)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             // BUG-11: Never read stale hidden `pvc_vac_edit` directly from `:dfpv`
                             // to silently dispatch a live mutation! Always seed with this PVC's
                             // current VAC (or blank) and open Inspector > Actions for explicit review.
@@ -430,7 +430,7 @@ fn render_pvc_row<S: GuiHost>(
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .disabled(!item.allow_expansion || is_ro)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,

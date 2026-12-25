@@ -197,6 +197,102 @@ pub async fn discover_cloud_clusters(
     }
 }
 
+/// Enriched cloud discovery entry carrying Kubernetes version, provider status, and
+/// kubeconfig-diff metadata alongside [`DiscoveredCloudCluster`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudClusterDiffMetadata {
+    pub cluster: DiscoveredCloudCluster,
+    pub k8s_version: Option<String>,
+    pub status: Option<String>,
+    pub already_in_kubeconfig: bool,
+}
+
+/// Parses cloud CLI cluster-list JSON (`aws eks list-clusters`, `az aks list`, or
+/// `gcloud container clusters list`) into [`CloudClusterDiffMetadata`] rows exposing
+/// `k8s_version`, provider `status`, and `already_in_kubeconfig` diff state.
+pub fn parse_cloud_clusters_with_metadata(
+    provider: CloudProviderKind,
+    raw_json: &str,
+    region_or_filter: Option<&str>,
+    account_or_profile: Option<&str>,
+    existing_contexts: &HashSet<String>,
+) -> Result<Vec<CloudClusterDiffMetadata>, AppError> {
+    let clusters = match provider {
+        CloudProviderKind::AwsEks => parse_eks_clusters_json(
+            raw_json,
+            region_or_filter.unwrap_or("us-east-1"),
+            account_or_profile.unwrap_or("default"),
+            existing_contexts,
+        )?,
+        CloudProviderKind::AzureAks => {
+            parse_aks_clusters_json(raw_json, region_or_filter, existing_contexts)?
+        }
+        CloudProviderKind::GcpGke => {
+            parse_gke_clusters_json(raw_json, region_or_filter, existing_contexts)?
+        }
+    };
+
+    let val: Value = serde_json::from_str(raw_json).unwrap_or(Value::Null);
+    let mut status_by_key: std::collections::BTreeMap<(String, String), String> =
+        std::collections::BTreeMap::new();
+    let mut version_by_key: std::collections::BTreeMap<(String, String), String> =
+        std::collections::BTreeMap::new();
+    let arr_opt = val.as_array().or_else(|| {
+        val.get("clusters")
+            .and_then(Value::as_array)
+            .filter(|a| a.iter().any(Value::is_object))
+    });
+    if let Some(arr) = arr_opt {
+        for item in arr {
+            let Some(name) = item.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let region = item
+                .get("location")
+                .or_else(|| item.get("zone"))
+                .or_else(|| item.get("region"))
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| region_or_filter.unwrap_or("unknown"))
+                .to_owned();
+            let status = item
+                .get("status")
+                .and_then(Value::as_str)
+                .or_else(|| item.get("provisioningState").and_then(Value::as_str))
+                .or_else(|| item.pointer("/powerState/code").and_then(Value::as_str));
+            if let Some(s) = status.map(str::trim).filter(|s| !s.is_empty()) {
+                status_by_key.insert((region.clone(), name.to_owned()), s.to_owned());
+            }
+            let ver = item
+                .get("kubernetesVersion")
+                .or_else(|| item.get("currentMasterVersion"))
+                .or_else(|| item.get("version"))
+                .and_then(Value::as_str);
+            if let Some(v) = ver.map(str::trim).filter(|v| !v.is_empty()) {
+                version_by_key.insert((region, name.to_owned()), v.to_owned());
+            }
+        }
+    }
+
+    Ok(clusters
+        .into_iter()
+        .map(|cluster| {
+            let key = (cluster.region.clone(), cluster.name.clone());
+            let k8s_version = cluster
+                .version
+                .clone()
+                .or_else(|| version_by_key.get(&key).cloned());
+            let status = status_by_key.get(&key).cloned();
+            let already_in_kubeconfig = cluster.already_imported;
+            CloudClusterDiffMetadata {
+                cluster,
+                k8s_version,
+                status,
+                already_in_kubeconfig,
+            }
+        })
+        .collect())
+}
+
 /// Parses JSON output from `aws eks list-clusters --output json`.
 pub fn parse_eks_clusters_json(
     raw_json: &str,
@@ -641,5 +737,44 @@ mod tests {
         .unwrap();
         assert!(!gke[0].already_imported);
         assert!(gke[0].import_command_hint.contains("--zone us-central1-a"));
+    }
+
+    #[test]
+    fn parse_cloud_clusters_with_metadata_surfaces_version_status_and_kubeconfig_diff() {
+        let existing = HashSet::from(["gke_demo-proj_us-central1_running-prod".to_owned()]);
+        let gke_json = r#"[
+            {"name":"running-prod","location":"us-central1","currentMasterVersion":"1.31.2","status":"RUNNING","selfLink":"https://container.googleapis.com/v1/projects/demo-proj/locations/us-central1/clusters/running-prod"},
+            {"name":"staging-new","location":"us-central1","currentMasterVersion":"1.32.0","status":"PROVISIONING"}
+        ]"#;
+        let gke_meta = super::parse_cloud_clusters_with_metadata(
+            CloudProviderKind::GcpGke,
+            gke_json,
+            None,
+            None,
+            &existing,
+        )
+        .unwrap();
+        assert_eq!(gke_meta.len(), 2);
+        assert_eq!(gke_meta[0].k8s_version.as_deref(), Some("1.31.2"));
+        assert_eq!(gke_meta[0].status.as_deref(), Some("RUNNING"));
+        assert!(gke_meta[0].already_in_kubeconfig);
+        assert_eq!(gke_meta[1].k8s_version.as_deref(), Some("1.32.0"));
+        assert_eq!(gke_meta[1].status.as_deref(), Some("PROVISIONING"));
+        assert!(!gke_meta[1].already_in_kubeconfig);
+
+        let aks_json = r#"[
+            {"name":"aks-eu","location":"westeurope","resourceGroup":"rg-eu","kubernetesVersion":"1.30.9","provisioningState":"Succeeded"}
+        ]"#;
+        let aks_meta = super::parse_cloud_clusters_with_metadata(
+            CloudProviderKind::AzureAks,
+            aks_json,
+            None,
+            None,
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(aks_meta[0].k8s_version.as_deref(), Some("1.30.9"));
+        assert_eq!(aks_meta[0].status.as_deref(), Some("Succeeded"));
+        assert!(!aks_meta[0].already_in_kubeconfig);
     }
 }

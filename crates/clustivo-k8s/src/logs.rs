@@ -1034,6 +1034,24 @@ pub async fn fetch_pod_logs_once(
     previous: bool,
     timestamps: bool,
 ) -> Result<Vec<LogLine>, AppError> {
+    fetch_pod_logs_once_with_limit(
+        client, namespace, pod_name, container, tail_lines, previous, timestamps, None,
+    )
+    .await
+}
+
+/// Fetches a bounded non-streaming log snapshot with an optional server-side `limitBytes` cap.
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_pod_logs_once_with_limit(
+    client: &Client,
+    namespace: &str,
+    pod_name: &str,
+    container: Option<&str>,
+    tail_lines: Option<i64>,
+    previous: bool,
+    timestamps: bool,
+    limit_bytes: Option<i64>,
+) -> Result<Vec<LogLine>, AppError> {
     let pods: Api<Pod> = Api::namespaced(client.clone(), namespace);
     let lp = LogParams {
         container: container.map(str::to_owned),
@@ -1041,6 +1059,7 @@ pub async fn fetch_pod_logs_once(
         previous,
         tail_lines,
         timestamps,
+        limit_bytes: limit_bytes.filter(|&b| b > 0),
         ..LogParams::default()
     };
     let text = pods
@@ -1607,6 +1626,72 @@ pub fn strip_ansi_escapes(input: &str) -> String {
     out
 }
 
+/// Structured correlation/latency fields extracted during the single JSON log parse pass.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StructuredLogFields {
+    pub trace_id: Option<String>,
+    pub span_id: Option<String>,
+    pub req_id: Option<String>,
+    pub duration_ms: Option<String>,
+}
+
+fn extract_json_field_str(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    keys: &[&str],
+) -> Option<String> {
+    for key in keys {
+        if let Some(val) = obj.get(*key) {
+            if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                return Some(s.to_owned());
+            }
+            if val.is_number() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_structured_fields(parsed_json: Option<&serde_json::Value>) -> StructuredLogFields {
+    let Some(obj) = parsed_json.and_then(serde_json::Value::as_object) else {
+        return StructuredLogFields::default();
+    };
+    StructuredLogFields {
+        trace_id: extract_json_field_str(
+            obj,
+            &[
+                "trace_id",
+                "traceId",
+                "traceID",
+                "trace.id",
+                "logging.googleapis.com/trace",
+            ],
+        ),
+        span_id: extract_json_field_str(obj, &["span_id", "spanId", "spanID", "span.id"]),
+        req_id: extract_json_field_str(
+            obj,
+            &[
+                "req_id",
+                "request_id",
+                "requestId",
+                "reqId",
+                "x_request_id",
+                "correlation_id",
+            ],
+        ),
+        duration_ms: extract_json_field_str(
+            obj,
+            &[
+                "duration_ms",
+                "durationMs",
+                "latency_ms",
+                "elapsed_ms",
+                "duration",
+            ],
+        ),
+    }
+}
+
 /// Parses a single raw log line (splitting optional leading Kubernetes RFC3339 timestamp,
 /// stripping ANSI escapes for `plain_text`, and inferring JSON structure and heuristic severity).
 #[must_use]
@@ -1618,6 +1703,28 @@ pub fn parse_log_line(
     raw: &str,
     expect_timestamp: bool,
 ) -> LogLine {
+    parse_log_line_with_fields(
+        seq,
+        pod_name,
+        container_name,
+        pod_color_index,
+        raw,
+        expect_timestamp,
+    )
+    .0
+}
+
+/// Parses a single raw log line and returns any structured correlation/latency fields extracted
+/// from the same single JSON parse pass.
+#[must_use]
+pub fn parse_log_line_with_fields(
+    seq: u64,
+    pod_name: &str,
+    container_name: &str,
+    pod_color_index: u8,
+    raw: &str,
+    expect_timestamp: bool,
+) -> (LogLine, StructuredLogFields) {
     let (timestamp_rfc3339, body) = if expect_timestamp {
         split_leading_timestamp(raw)
     } else {
@@ -1643,20 +1750,24 @@ pub fn parse_log_line(
         };
     let is_json = parsed_json.is_some();
     let severity = infer_severity(trimmed, parsed_json.as_ref());
+    let fields = extract_structured_fields(parsed_json.as_ref());
 
-    LogLine {
-        seq,
-        timestamp_rfc3339,
-        pod_name: Arc::<str>::from(pod_name),
-        container_name: Arc::<str>::from(container_name),
-        pod_color_index,
-        raw_text,
-        plain_text,
-        severity,
-        is_json,
-        pod_terminated: false,
-        spans: Vec::new(),
-    }
+    (
+        LogLine {
+            seq,
+            timestamp_rfc3339,
+            pod_name: Arc::<str>::from(pod_name),
+            container_name: Arc::<str>::from(container_name),
+            pod_color_index,
+            raw_text,
+            plain_text,
+            severity,
+            is_json,
+            pod_terminated: false,
+            spans: Vec::new(),
+        },
+        fields,
+    )
 }
 
 fn split_leading_timestamp(line: &str) -> (Option<String>, &str) {
@@ -1963,5 +2074,22 @@ mod tests {
         );
         spec.additional_namespaces.clear();
         assert_eq!(deduplicated_log_namespaces(&spec), vec!["prod"]);
+    }
+
+    #[test]
+    fn parse_log_line_with_fields_extracts_trace_span_req_and_duration_in_one_pass() {
+        let raw = r#"2026-12-25T10:00:00Z {"level":"error","msg":"boom","trace_id":"t-123","spanId":"s-456","request_id":"r-789","duration_ms":42.5}"#;
+        let (line, fields) = parse_log_line_with_fields(1, "api-0", "api", 2, raw, true);
+        assert!(line.is_json);
+        assert_eq!(line.severity, LogSeverity::Error);
+        assert_eq!(fields.trace_id.as_deref(), Some("t-123"));
+        assert_eq!(fields.span_id.as_deref(), Some("s-456"));
+        assert_eq!(fields.req_id.as_deref(), Some("r-789"));
+        assert_eq!(fields.duration_ms.as_deref(), Some("42.5"));
+
+        let (plain_line, plain_fields) =
+            parse_log_line_with_fields(2, "api-0", "api", 2, "plain text log", false);
+        assert!(!plain_line.is_json);
+        assert_eq!(plain_fields, StructuredLogFields::default());
     }
 }

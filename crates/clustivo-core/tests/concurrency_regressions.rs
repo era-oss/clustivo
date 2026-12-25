@@ -1611,17 +1611,32 @@ async fn reload_kubeconfigs_closes_event_channel_when_complete_and_live_watch_re
         .await
         .unwrap();
 
-    // Write updated kubeconfig pointing at `server2` with context name `ctx-two`.
+    // Rewrite updated kubeconfig pointing at `server2` with context name `ctx-two`.
+    // Retry the write on a short interval inside `select!` so if the initial write raced ahead of
+    // OS inotify/FSEvents watch registration under parallel test load, the watcher still observes
+    // the change deterministically without any bare `std::thread::sleep`.
     server2.write_kubeconfig(&kc_path, "ctx-two").unwrap();
+    let mut rewrite_tick = tokio::time::interval(Duration::from_millis(150));
+    rewrite_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    rewrite_tick.tick().await; // consume immediate initial tick
     let new_entry = tokio::time::timeout(Duration::from_secs(5), async {
-        while let Some(ev) = w_rx.recv().await {
-            if let CoreEvent::CatalogUpdated(entries) = ev
-                && let Some(found) = entries.into_iter().find(|e| e.context_name == "ctx-two")
-            {
-                return Some(found);
+        loop {
+            tokio::select! {
+                ev = w_rx.recv() => {
+                    let Some(ev) = ev else {
+                        break None;
+                    };
+                    if let CoreEvent::CatalogUpdated(entries) = ev
+                        && let Some(found) = entries.into_iter().find(|e| e.context_name == "ctx-two")
+                    {
+                        break Some(found);
+                    }
+                }
+                _ = rewrite_tick.tick() => {
+                    server2.write_kubeconfig(&kc_path, "ctx-two").unwrap();
+                }
             }
         }
-        None
     })
     .await
     .unwrap()

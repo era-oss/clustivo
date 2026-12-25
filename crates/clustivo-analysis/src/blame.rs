@@ -641,20 +641,69 @@ fn json_values_equivalent(a: &Value, b: &Value) -> bool {
     }
 }
 
-/// Detects overlapping Server-Side Apply field ownership: at least one `Apply` manager AND at
-/// least one other distinct manager (`Apply` or `Update`) co-owning the same leaf/atomic field.
+/// Returns `true` when `manager` looks like a GitOps / IaC reconciler.
+#[must_use]
+pub fn is_gitops_manager(manager: &str) -> bool {
+    let lower = manager.to_ascii_lowercase();
+    lower.contains("argocd")
+        || lower.contains("argo-cd")
+        || lower.contains("argo-rollouts")
+        || lower.contains("flux")
+        || lower.contains("kustomize-controller")
+        || lower.contains("helm-controller")
+        || lower == "helm"
+        || lower.contains("crossplane")
+}
+
+/// Returns `true` when `manager` looks like an interactive / manual operator tool.
+#[must_use]
+pub fn is_manual_manager(manager: &str) -> bool {
+    let lower = manager.to_ascii_lowercase();
+    lower.contains("kubectl")
+        || lower.contains("clustivo")
+        || lower.contains("k9s")
+        || lower.contains("openlens")
+        || lower.contains("lens")
+        || lower.contains("dashboard")
+        || lower.contains("curl")
+}
+
+/// Returns sorted distinct manager names participating in conflicted / dual-owner lines.
+#[must_use]
+pub fn summarize_gitops_drift_managers(report: &YamlBlameReport) -> Vec<String> {
+    let mut set = BTreeSet::new();
+    for line in &report.lines {
+        if line.conflict && !line.manager.is_empty() {
+            set.insert(line.manager.clone());
+        }
+    }
+    set.into_iter().collect()
+}
+
+/// Detects overlapping Server-Side Apply field ownership OR dual-owner GitOps drift:
+/// 1. At least one `Apply` manager AND at least one other distinct manager co-owning a leaf field.
+/// 2. A GitOps controller AND a manual tool (`kubectl`/`clustivo`/`k9s`/etc.) co-owning a leaf field
+///    (even when both use `operation: Update`).
 fn detect_ssa_conflict(claims: &[MatchedClaim<'_>], is_leaf: bool) -> bool {
     let mut has_apply_manager = false;
+    let mut has_gitops = false;
+    let mut has_manual = false;
     let mut leaf_managers: BTreeSet<&str> = BTreeSet::new();
     for c in claims {
         if c.claim == ClaimKind::Leaf || (is_leaf && c.claim == ClaimKind::ContainerDot) {
             if c.entry.operation.eq_ignore_ascii_case("Apply") {
                 has_apply_manager = true;
             }
+            if is_gitops_manager(&c.entry.manager) {
+                has_gitops = true;
+            }
+            if is_manual_manager(&c.entry.manager) {
+                has_manual = true;
+            }
             leaf_managers.insert(c.entry.manager.as_str());
         }
     }
-    has_apply_manager && leaf_managers.len() > 1
+    (has_apply_manager || (has_gitops && has_manual)) && leaf_managers.len() > 1
 }
 
 /// Picks the deterministic winning manager for a YAML line:
@@ -792,5 +841,62 @@ fn yaml_scalar_str(s: &str) -> String {
         escape_yaml_double_quoted(s)
     } else {
         s.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clustivo_types::{ClusterId, ResourceCategory, ResourceKindRef, ResourceUid};
+    use serde_json::json;
+
+    #[test]
+    fn blame_detects_gitops_plus_kubectl_dual_owner_drift_on_update() {
+        let key = ObjectKey {
+            cluster_id: ClusterId::new("c1"),
+            kind: ResourceKindRef {
+                group: "apps".to_owned(),
+                version: "v1".to_owned(),
+                kind: "Deployment".to_owned(),
+                plural: "deployments".to_owned(),
+                namespaced: true,
+                category: ResourceCategory::Custom,
+                short_names: Vec::new(),
+            },
+            namespace: Some("prod".to_owned()),
+            name: "api".to_owned(),
+            uid: ResourceUid::new("dep-api"),
+        };
+        let obj = json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {
+                "name": "api",
+                "namespace": "prod",
+                "managedFields": [
+                    {
+                        "manager": "argocd-application-controller",
+                        "operation": "Update",
+                        "time": "2024-01-01T00:00:00Z",
+                        "fieldsV1": { "f:spec": { "f:replicas": {} } }
+                    },
+                    {
+                        "manager": "kubectl-edit",
+                        "operation": "Update",
+                        "time": "2024-01-01T01:00:00Z",
+                        "fieldsV1": { "f:spec": { "f:replicas": {} } }
+                    }
+                ]
+            },
+            "spec": { "replicas": 5 }
+        });
+        let report = compute_yaml_blame(&key, &obj);
+        assert!(
+            report.conflict_paths.iter().any(|p| p == "spec.replicas"),
+            "expected spec.replicas drift in {:?}",
+            report.conflict_paths
+        );
+        let drift_mgrs = summarize_gitops_drift_managers(&report);
+        assert!(drift_mgrs.contains(&"kubectl-edit".to_owned()));
     }
 }

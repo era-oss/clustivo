@@ -1937,6 +1937,29 @@ fn escape_promql_label_value(raw: &str) -> String {
         .replace('\r', "\\r")
 }
 
+/// Built-in read-only PromQL query detecting container restart spikes over the last 15 minutes.
+pub const PROMQL_RESTART_SPIKE_RATE: &str = "sum by (namespace, pod, container) (increase(kube_pod_container_status_restarts_total[15m])) > 0";
+
+/// Built-in read-only PromQL query computing API server p99 request latency excluding long-lived streams.
+pub const PROMQL_APISERVER_P99_LATENCY: &str = r#"histogram_quantile(0.99, sum by (le, verb, resource) (rate(apiserver_request_duration_seconds_bucket{verb!~"WATCH|CONNECT"}[5m])))"#;
+
+/// Built-in read-only PromQL query computing CoreDNS error response rates by `rcode`.
+pub const PROMQL_COREDNS_ERROR_RATE: &str =
+    r#"sum by (rcode) (rate(coredns_dns_responses_total{rcode=~"SERVFAIL|NXDOMAIN|REFUSED"}[5m]))"#;
+
+/// Builds a namespace/pod-scoped container restart spike rate PromQL query.
+#[must_use]
+pub fn promql_restart_spike_rate(namespace: Option<&str>, pod: Option<&str>) -> String {
+    let filter = build_selector_filters(namespace, pod, None);
+    if filter.is_empty() {
+        PROMQL_RESTART_SPIKE_RATE.to_owned()
+    } else {
+        format!(
+            "sum by (namespace, pod, container) (increase(kube_pod_container_status_restarts_total{{{filter}}}[15m])) > 0"
+        )
+    }
+}
+
 /// Builds a PromQL query computing CPU CFS throttling percentage (`0..100`) per Pod/Namespace.
 #[must_use]
 pub fn promql_cpu_cfs_throttling(namespace: Option<&str>, pod: Option<&str>) -> String {
@@ -2347,8 +2370,25 @@ pub fn parse_prometheus_alerts_response(json_str: &str) -> Result<Vec<Prometheus
 
     let mut out = Vec::with_capacity(alerts.len());
     for item in alerts {
-        let labels = extract_metric_labels(item.get("labels"));
+        let mut labels = extract_metric_labels(item.get("labels"));
         let annotations = extract_metric_labels(item.get("annotations"));
+        if let Some(runbook) = annotations
+            .get("runbook_url")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            labels
+                .entry("runbook_url".to_owned())
+                .or_insert_with(|| runbook.to_owned());
+        }
+        if let Some(val_str) = item.get("value").and_then(|v| {
+            v.as_str()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .or_else(|| v.as_f64().map(|n| n.to_string()))
+        }) {
+            labels.entry("value".to_owned()).or_insert(val_str);
+        }
         let name = labels
             .get("alertname")
             .cloned()
@@ -2430,6 +2470,24 @@ pub fn parse_kubelet_stats_summary(
             Some(cap.saturating_sub(used))
         });
 
+    let inode_capacity = val.pointer("/node/fs/inodes").and_then(Value::as_u64);
+    let inode_used = val
+        .pointer("/node/fs/inodesUsed")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            let cap = inode_capacity?;
+            let free = val.pointer("/node/fs/inodesFree").and_then(Value::as_u64)?;
+            Some(cap.saturating_sub(free))
+        });
+    let rlimit_curproc = val.pointer("/node/rlimit/curproc").and_then(Value::as_u64);
+    let rlimit_maxproc = val.pointer("/node/rlimit/maxproc").and_then(Value::as_u64);
+
+    let net = val.pointer("/node/network");
+    let net_rx_bytes = net.and_then(|n| extract_network_stat(n, "rxBytes"));
+    let net_tx_bytes = net.and_then(|n| extract_network_stat(n, "txBytes"));
+    let net_rx_errors = net.and_then(|n| extract_network_stat(n, "rxErrors"));
+    let net_tx_errors = net.and_then(|n| extract_network_stat(n, "txErrors"));
+
     let psi_cpu_some_avg10 = val
         .pointer("/node/cpu/psi/some/avg10")
         .and_then(Value::as_f64)
@@ -2442,6 +2500,12 @@ pub fn parse_kubelet_stats_summary(
         .pointer("/node/io/psi/some/avg10")
         .and_then(Value::as_f64)
         .map(|v| v as f32);
+    let cpu_psi_full_avg10 = val
+        .pointer("/node/cpu/psi/full/avg10")
+        .and_then(Value::as_f64);
+    let mem_psi_full_avg10 = val
+        .pointer("/node/memory/psi/full/avg10")
+        .and_then(Value::as_f64);
 
     let mut volumes = Vec::new();
     if let Some(pods) = val.get("pods").and_then(Value::as_array) {
@@ -2511,10 +2575,54 @@ pub fn parse_kubelet_stats_summary(
         psi_cpu_some_avg10,
         psi_memory_some_avg10,
         psi_io_some_avg10,
+        inode_used,
+        inode_capacity,
+        rlimit_curproc,
+        rlimit_maxproc,
+        net_rx_bytes,
+        net_tx_bytes,
+        net_rx_errors,
+        net_tx_errors,
+        cpu_psi_full_avg10,
+        mem_psi_full_avg10,
         volumes,
         stats_unavailable_reason: None,
         collected_at_epoch_ms: now_epoch_ms(),
     })
+}
+
+fn is_virtual_network_interface(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "lo"
+        || lower.starts_with("veth")
+        || lower.starts_with("cali")
+        || lower.starts_with("flannel")
+        || lower.starts_with("cni")
+        || lower.starts_with("docker")
+        || lower.starts_with("br-")
+        || lower.starts_with("tunl")
+        || lower.starts_with("cilium_")
+}
+
+fn extract_network_stat(net: &Value, field: &str) -> Option<u64> {
+    if let Some(v) = net.get(field).and_then(Value::as_u64) {
+        return Some(v);
+    }
+    let interfaces = net.get("interfaces").and_then(Value::as_array)?;
+    let mut found = false;
+    let mut sum = 0u64;
+    for iface in interfaces {
+        if let Some(name) = iface.get("name").and_then(Value::as_str)
+            && is_virtual_network_interface(name)
+        {
+            continue;
+        }
+        if let Some(v) = iface.get(field).and_then(Value::as_u64) {
+            found = true;
+            sum = sum.saturating_add(v);
+        }
+    }
+    found.then_some(sum)
 }
 
 async fn execute_prom_proxy_get(
@@ -3875,5 +3983,111 @@ mod tests {
         );
         assert_eq!(ncpu.len(), 1);
         assert_eq!(ncpu[0].id, "node:k0s-worker-1:cpu");
+    }
+
+    #[test]
+    fn parse_kubelet_stats_summary_extracts_extended_node_signals() {
+        let cid = ClusterId::from("c-ext");
+        let payload = r#"{
+            "node": {
+                "fs": {
+                    "usedBytes": 1000,
+                    "capacityBytes": 4000,
+                    "inodes": 1000,
+                    "inodesFree": 250
+                },
+                "rlimit": { "curproc": 400, "maxproc": 1000 },
+                "network": {
+                    "interfaces": [
+                        { "name": "eth0", "rxBytes": 100, "txBytes": 200, "rxErrors": 1, "txErrors": 0 },
+                        { "name": "eth1", "rxBytes": 50, "txBytes": 75, "rxErrors": 2, "txErrors": 3 },
+                        { "name": "lo", "rxBytes": 9999, "txBytes": 9999, "rxErrors": 9, "txErrors": 9 },
+                        { "name": "veth1a2b", "rxBytes": 500, "txBytes": 500 },
+                        { "name": "cali123", "rxBytes": 500, "txBytes": 500 },
+                        { "name": "flannel.1", "rxBytes": 500, "txBytes": 500 },
+                        { "name": "cni0", "rxBytes": 500, "txBytes": 500 },
+                        { "name": "docker0", "rxBytes": 500, "txBytes": 500 },
+                        { "name": "br-abcd", "rxBytes": 500, "txBytes": 500 },
+                        { "name": "tunl0", "rxBytes": 500, "txBytes": 500 },
+                        { "name": "cilium_host", "rxBytes": 500, "txBytes": 500 }
+                    ]
+                },
+                "cpu": { "psi": { "some": { "avg10": 1.5 }, "full": { "avg10": 0.4 } } },
+                "memory": { "psi": { "some": { "avg10": 2.0 }, "full": { "avg10": 0.8 } } }
+            }
+        }"#;
+        let stats = parse_kubelet_stats_summary(&cid, "node-1", payload).unwrap();
+        assert_eq!(stats.inode_used, Some(750));
+        assert_eq!(stats.inode_capacity, Some(1000));
+        assert_eq!(stats.inode_usage_percent(), Some(75.0));
+        assert_eq!(stats.rlimit_curproc, Some(400));
+        assert_eq!(stats.rlimit_maxproc, Some(1000));
+        assert_eq!(stats.rlimit_usage_percent(), Some(40.0));
+        assert_eq!(stats.net_rx_bytes, Some(150));
+        assert_eq!(stats.net_tx_bytes, Some(275));
+        assert_eq!(stats.net_rx_errors, Some(3));
+        assert_eq!(stats.net_tx_errors, Some(3));
+        assert_eq!(stats.cpu_psi_full_avg10, Some(0.4));
+        assert_eq!(stats.mem_psi_full_avg10, Some(0.8));
+
+        // Top-level network fields take precedence over interfaces[] summation.
+        let top_level_payload = r#"{
+            "node": {
+                "fs": { "inodes": 100, "inodesUsed": 90, "inodesFree": 99 },
+                "network": {
+                    "rxBytes": 999,
+                    "txBytes": 888,
+                    "interfaces": [ { "rxBytes": 1, "txBytes": 2 } ]
+                }
+            }
+        }"#;
+        let top = parse_kubelet_stats_summary(&cid, "node-2", top_level_payload).unwrap();
+        assert_eq!(top.inode_used, Some(90));
+        assert_eq!(top.net_rx_bytes, Some(999));
+        assert_eq!(top.net_tx_bytes, Some(888));
+        assert_eq!(top.net_rx_errors, None);
+        assert_eq!(top.rlimit_usage_percent(), None);
+    }
+
+    #[test]
+    fn parse_prometheus_alerts_captures_runbook_url_and_value() {
+        let json = r#"{
+            "status": "success",
+            "data": {
+                "alerts": [
+                    {
+                        "labels": { "alertname": "HighCPU", "severity": "critical", "namespace": "prod" },
+                        "annotations": { "summary": "CPU high", "runbook_url": "https://runbooks.example/cpu" },
+                        "state": "firing",
+                        "activeAt": "2026-12-25T00:00:00Z",
+                        "value": "0.95"
+                    }
+                ]
+            }
+        }"#;
+        let alerts = parse_prometheus_alerts_response(json).unwrap();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(
+            alerts[0].labels.get("runbook_url").map(String::as_str),
+            Some("https://runbooks.example/cpu")
+        );
+        assert_eq!(
+            alerts[0].labels.get("value").map(String::as_str),
+            Some("0.95")
+        );
+    }
+
+    #[test]
+    fn builtin_diagnostic_promql_constants_and_scoped_helper_are_valid() {
+        assert!(PROMQL_RESTART_SPIKE_RATE.contains("kube_pod_container_status_restarts_total"));
+        assert!(PROMQL_APISERVER_P99_LATENCY.contains("histogram_quantile(0.99"));
+        assert!(PROMQL_COREDNS_ERROR_RATE.contains("coredns_dns_responses_total"));
+        assert_eq!(
+            promql_restart_spike_rate(None, None),
+            PROMQL_RESTART_SPIKE_RATE
+        );
+        let scoped = promql_restart_spike_rate(Some("prod\"bad"), Some("api-0"));
+        assert!(scoped.contains(r#"namespace="prod\"bad""#));
+        assert!(scoped.contains(r#"pod="api-0""#));
     }
 }

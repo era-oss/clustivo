@@ -46,7 +46,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     let refresh_btn = Button::new(tr(lang, "shell.refresh"))
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::RunDnsProbeStatic);
         })
         .build(k)
@@ -126,6 +126,64 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     theme,
                 )),
         );
+    let mut ha_row = row()
+        .key("dns-probe-ha-advisories")
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .flex_wrap()
+        .shrink()
+        .center_y();
+    let mut has_ha_badge = false;
+    if coredns.total_pods >= 2 && coredns.ready_pods == coredns.total_pods {
+        ha_row = ha_row.child(status_pill("HA Ready (2+ pods)", theme.k8s.running, theme));
+        has_ha_badge = true;
+    } else if coredns.total_pods == 1 {
+        ha_row = ha_row.child(status_pill(
+            "Single replica (no HA)",
+            theme.k8s.pending,
+            theme,
+        ));
+        has_ha_badge = true;
+    }
+    let has_external_name = report.findings.iter().any(|f| {
+        f.title.to_ascii_lowercase().contains("externalname")
+            || f.detail.to_ascii_lowercase().contains("externalname")
+    });
+    let has_headless = report.findings.iter().any(|f| {
+        f.title.to_ascii_lowercase().contains("headless")
+            || f.detail.to_ascii_lowercase().contains("headless")
+    });
+    let has_pdb_or_aa = report.findings.iter().any(|f| {
+        let t = f.title.to_ascii_lowercase();
+        let d = f.detail.to_ascii_lowercase();
+        t.contains("pdb")
+            || t.contains("poddisruptionbudget")
+            || t.contains("anti-affinity")
+            || d.contains("pdb")
+            || d.contains("poddisruptionbudget")
+            || d.contains("anti-affinity")
+    });
+    if has_external_name {
+        ha_row = ha_row.child(status_pill(
+            "ExternalName advisory",
+            theme.k8s.pending,
+            theme,
+        ));
+        has_ha_badge = true;
+    }
+    if has_headless {
+        ha_row = ha_row.child(status_pill("Headless advisory", k.c.info, theme));
+        has_ha_badge = true;
+    }
+    if has_pdb_or_aa {
+        ha_row = ha_row.child(status_pill("HA policy advisory", theme.k8s.pending, theme));
+        has_ha_badge = true;
+    }
+    if has_ha_badge {
+        coredns_card = coredns_card.child(ha_row);
+    }
+
     for note in &coredns.notes {
         coredns_card = coredns_card.child(
             text(note.clone())
@@ -234,7 +292,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetDnsProbeSeverityFilter(sev_opt));
                 })
                 .build(k),
@@ -336,7 +394,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                                 k.c.border_weak
                             },
                         )
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -710,7 +768,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ToggleDnsProbeActiveConfirm);
                 })
                 .build(k)
@@ -722,7 +780,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     .variant(ButtonVariant::Danger)
                     .control_size(ControlSize::Small)
                     .disabled(!can_run_active)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::RunDnsProbeActive);
                     })
                     .build(k)
@@ -833,7 +891,7 @@ fn tab_btn<S: GuiHost>(
             ButtonVariant::Outline
         })
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::SetDnsProbeSubTab(tab));
         })
         .build(&theme.kit)

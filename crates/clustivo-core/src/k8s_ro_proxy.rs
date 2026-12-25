@@ -15,8 +15,9 @@
 //!   `http://127.0.0.1:<port>` with the ephemeral session bearer token — **zero real cloud
 //!   credentials, client keys, or exec plugin commands** are ever written to disk!
 
-use std::sync::Arc;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -33,7 +34,43 @@ const MAX_RO_PROXY_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_RO_PROXY_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RO_PROXY_CONCURRENT_CONNS: usize = 32;
 const DEFAULT_RO_PROXY_IO_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum number of recent allowed/blocked proxy requests retained for audit inspection.
+pub const MAX_RO_PROXY_AUDIT_ENTRIES: usize = 128;
 static RO_PROXY_TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Single bounded audit record capturing an allowed or blocked Read-Only K8s proxy request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoProxyAuditEntry {
+    pub timestamp_epoch_ms: i64,
+    pub method: String,
+    pub path: String,
+    pub allowed: bool,
+    pub status_or_reason: String,
+}
+
+fn push_ro_proxy_audit(
+    audit_log: &StdMutex<VecDeque<RoProxyAuditEntry>>,
+    method: &str,
+    target: &str,
+    allowed: bool,
+    status_or_reason: String,
+) {
+    // Strip query string so any sensitive query parameters are never retained in the audit ring.
+    let path = target.split('?').next().unwrap_or(target).to_owned();
+    let entry = RoProxyAuditEntry {
+        timestamp_epoch_ms: crate::real_helpers::current_epoch_ms(),
+        method: method.to_owned(),
+        path,
+        allowed,
+        status_or_reason,
+    };
+    if let Ok(mut guard) = audit_log.lock() {
+        while guard.len() >= MAX_RO_PROXY_AUDIT_ENTRIES {
+            drop(guard.pop_front());
+        }
+        guard.push_back(entry);
+    }
+}
 
 /// Upstream Kubernetes API forwarder backing [`K8sReadOnlyProxyHandle`].
 #[async_trait]
@@ -94,6 +131,7 @@ pub struct K8sReadOnlyProxyHandle {
     cancel: CancellationToken,
     request_count: Arc<AtomicU64>,
     blocked_count: Arc<AtomicU64>,
+    audit_log: Arc<StdMutex<VecDeque<RoProxyAuditEntry>>>,
     accept_task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -156,6 +194,9 @@ impl K8sReadOnlyProxyHandle {
         let cancel = CancellationToken::new();
         let request_count = Arc::new(AtomicU64::new(0));
         let blocked_count = Arc::new(AtomicU64::new(0));
+        let audit_log = Arc::new(StdMutex::new(VecDeque::with_capacity(
+            MAX_RO_PROXY_AUDIT_ENTRIES.min(32),
+        )));
         let io_timeout = config.io_timeout.unwrap_or(DEFAULT_RO_PROXY_IO_TIMEOUT);
         let allowed_namespaces = Arc::new(config.allowed_namespaces);
         let expected_token = Arc::new(bearer_token.clone());
@@ -164,6 +205,7 @@ impl K8sReadOnlyProxyHandle {
         let loop_cancel = cancel.clone();
         let req_ctr = Arc::clone(&request_count);
         let blk_ctr = Arc::clone(&blocked_count);
+        let audit_c_outer = Arc::clone(&audit_log);
         let accept_task = tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -181,6 +223,7 @@ impl K8sReadOnlyProxyHandle {
                         let ns_c = Arc::clone(&allowed_namespaces);
                         let req_c = Arc::clone(&req_ctr);
                         let blk_c = Arc::clone(&blk_ctr);
+                        let audit_c = Arc::clone(&audit_c_outer);
                         let conn_cancel = loop_cancel.child_token();
                         tokio::spawn(async move {
                             let _permit = permit;
@@ -193,6 +236,7 @@ impl K8sReadOnlyProxyHandle {
                                     upstream_c,
                                     req_c,
                                     blk_c,
+                                    audit_c,
                                     io_timeout,
                                     conn_cancel,
                                 )
@@ -212,6 +256,7 @@ impl K8sReadOnlyProxyHandle {
             cancel,
             request_count,
             blocked_count,
+            audit_log,
             accept_task: Some(accept_task),
         })
     }
@@ -244,6 +289,16 @@ impl K8sReadOnlyProxyHandle {
     #[must_use]
     pub fn blocked_count(&self) -> u64 {
         self.blocked_count.load(Ordering::Relaxed)
+    }
+
+    /// Returns a snapshot of the bounded recent allowed/blocked proxy request audit ring
+    /// (oldest first, capped at [`MAX_RO_PROXY_AUDIT_ENTRIES`], query strings stripped).
+    #[must_use]
+    pub fn recent_requests(&self) -> Vec<RoProxyAuditEntry> {
+        self.audit_log
+            .lock()
+            .map(|g| g.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Gracefully stops the proxy listener and awaits task completion.
@@ -325,17 +380,50 @@ pub fn validate_ro_proxy_request(
         }
     }
 
-    // Enforce optional `allowed_namespaces` scope
-    if !allowed_namespaces.is_empty() {
-        for pair in segments.windows(2) {
-            if pair[0] == "namespaces" {
-                let target_ns = &pair[1];
-                let permitted = allowed_namespaces
-                    .iter()
-                    .any(|a| a.eq_ignore_ascii_case(target_ns));
-                if !permitted {
+    // Enforce optional `allowed_namespaces` scope (fail closed on cluster-wide list/watch paths!).
+    if !allowed_namespaces.is_empty() && !segments.is_empty() {
+        let is_discovery = matches!(
+            segments[0].as_str(),
+            "version" | "openapi" | "healthz" | "livez" | "readyz"
+        ) || (segments[0] == "api" && segments.len() <= 2)
+            || (segments[0] == "apis" && segments.len() <= 3);
+
+        if !is_discovery {
+            let ns_idx = if segments[0] == "api"
+                && segments.len() >= 4
+                && segments[2] == "namespaces"
+            {
+                Some(3)
+            } else if segments[0] == "apis" && segments.len() >= 5 && segments[3] == "namespaces" {
+                Some(4)
+            } else {
+                None
+            };
+
+            let Some(idx) = ns_idx else {
+                return Err(
+                    "cluster-wide endpoint is forbidden when allowed_namespaces policy is active"
+                        .to_owned(),
+                );
+            };
+            let target_ns = &segments[idx];
+            if !allowed_namespaces
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(target_ns))
+            {
+                return Err(format!(
+                    "namespace `{target_ns}` is not in allowed_namespaces policy"
+                ));
+            }
+            for pair in segments.windows(2) {
+                if pair[0] == "namespaces"
+                    && !allowed_namespaces
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case(&pair[1]))
+                {
                     return Err(format!(
-                        "namespace `{target_ns}` is not in allowed_namespaces policy"
+                        "namespace `{}` is not in allowed_namespaces policy",
+                        pair[1]
                     ));
                 }
             }
@@ -417,8 +505,12 @@ async fn write_http_response(
     body: &[u8],
     is_head: bool,
 ) -> std::io::Result<()> {
+    let safe_ct: String = content_type
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+        .collect();
     let header = format!(
-        "HTTP/1.1 {status_code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status_code} {reason}\r\nContent-Type: {safe_ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(header.as_bytes()).await?;
@@ -452,6 +544,7 @@ async fn handle_ro_proxy_connection(
     upstream: Arc<dyn K8sReadOnlyUpstream>,
     request_count: Arc<AtomicU64>,
     blocked_count: Arc<AtomicU64>,
+    audit_log: Arc<StdMutex<VecDeque<RoProxyAuditEntry>>>,
     io_timeout: Duration,
     cancel: CancellationToken,
 ) -> std::io::Result<()> {
@@ -571,6 +664,13 @@ async fn handle_ro_proxy_connection(
     // 1. Anti-DNS-rebinding Host check
     if !host_header.is_some_and(|h| is_allowed_loopback_host(h, bound_port)) {
         blocked_count.fetch_add(1, Ordering::Relaxed);
+        push_ro_proxy_audit(
+            &audit_log,
+            method,
+            target,
+            false,
+            "403 disallowed Host header".to_owned(),
+        );
         let body = b"{\"kind\":\"Status\",\"status\":\"Failure\",\"reason\":\"Forbidden\",\"message\":\"disallowed Host header\",\"code\":403}";
         drop(
             write_http_response(
@@ -596,6 +696,13 @@ async fn handle_ro_proxy_connection(
     let expected_bytes = expected_token.expose_secret().as_bytes();
     if !provided.is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected_bytes)) {
         blocked_count.fetch_add(1, Ordering::Relaxed);
+        push_ro_proxy_audit(
+            &audit_log,
+            method,
+            target,
+            false,
+            "401 missing or invalid bearer token".to_owned(),
+        );
         let body = b"{\"kind\":\"Status\",\"status\":\"Failure\",\"reason\":\"Unauthorized\",\"message\":\"missing or invalid read-only proxy session token\",\"code\":401}";
         drop(
             write_http_response(
@@ -614,6 +721,7 @@ async fn handle_ro_proxy_connection(
     // 3. Strict Read-Only Method + Path Allow/Deny validation
     if let Err(reason) = validate_ro_proxy_request(method, target, &allowed_namespaces) {
         blocked_count.fetch_add(1, Ordering::Relaxed);
+        push_ro_proxy_audit(&audit_log, method, target, false, format!("403 {reason}"));
         let body = serde_json::json!({
             "kind": "Status",
             "apiVersion": "v1",
@@ -649,6 +757,7 @@ async fn handle_ro_proxy_connection(
         ) => res,
     } {
         Ok(Ok((status, content_type, body))) => {
+            push_ro_proxy_audit(&audit_log, method, target, true, status.to_string());
             drop(
                 write_http_response(
                     &mut stream,
@@ -662,12 +771,14 @@ async fn handle_ro_proxy_connection(
             );
         }
         Ok(Err(err)) => {
+            let safe_msg = crate::safety::SafetyGuard::redact_text_secrets(&err.message);
+            push_ro_proxy_audit(&audit_log, method, target, true, format!("502 {safe_msg}"));
             let body = serde_json::json!({
                 "kind": "Status",
                 "apiVersion": "v1",
                 "status": "Failure",
                 "reason": "BadGateway",
-                "message": err.message,
+                "message": safe_msg,
                 "code": 502
             })
             .to_string();
@@ -930,7 +1041,81 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         assert!(proxy.blocked_count() >= 11);
 
+        let audit = proxy.recent_requests();
+        assert!(!audit.is_empty());
+        assert!(audit.len() <= super::MAX_RO_PROXY_AUDIT_ENTRIES);
+        assert!(
+            audit
+                .iter()
+                .any(|e| e.allowed && e.method == "GET" && e.status_or_reason == "200"),
+            "expected allowed GET 200 in audit ring: {audit:?}"
+        );
+        assert!(
+            audit.iter().any(|e| !e.allowed
+                && e.method == "DELETE"
+                && e.status_or_reason.starts_with("403")),
+            "expected blocked DELETE 403 in audit ring: {audit:?}"
+        );
+        assert!(
+            audit
+                .iter()
+                .any(|e| !e.allowed && e.path.contains("/secrets")),
+            "expected blocked /secrets entry in audit ring: {audit:?}"
+        );
+
         proxy.stop_async().await;
         stub_task.abort();
+    }
+
+    #[test]
+    fn push_ro_proxy_audit_strips_query_and_enforces_cap() {
+        let ring = super::StdMutex::new(super::VecDeque::new());
+        for i in 0..(super::MAX_RO_PROXY_AUDIT_ENTRIES + 10) {
+            super::push_ro_proxy_audit(
+                &ring,
+                "GET",
+                &format!("/api/v1/pods/{i}?token=secret-value"),
+                true,
+                "200".to_owned(),
+            );
+        }
+        let guard = ring.lock().unwrap();
+        assert_eq!(guard.len(), super::MAX_RO_PROXY_AUDIT_ENTRIES);
+        assert_eq!(guard.front().unwrap().path, "/api/v1/pods/10");
+        assert!(guard.iter().all(|e| !e.path.contains("secret-value")));
+    }
+
+    #[test]
+    fn allowed_namespaces_denies_cluster_wide_lists_but_allows_discovery_and_scoped_ns() {
+        let allowed = vec!["payments".to_owned()];
+        for denied in [
+            "/api/v1/pods",
+            "/api/v1/events",
+            "/api/v1/namespaces",
+            "/api/v1/nodes",
+            "/apis/apps/v1/deployments",
+            "/apis/rbac.authorization.k8s.io/v1/clusterroles",
+            "/api/v1/namespaces/kube-system/pods",
+        ] {
+            assert!(
+                validate_ro_proxy_request("GET", denied, &allowed).is_err(),
+                "expected `{denied}` to be denied under allowed_namespaces={allowed:?}"
+            );
+        }
+        for permitted in [
+            "/version",
+            "/api",
+            "/api/v1",
+            "/apis",
+            "/apis/apps/v1",
+            "/openapi/v2",
+            "/api/v1/namespaces/payments/pods",
+            "/apis/apps/v1/namespaces/payments/deployments",
+        ] {
+            assert!(
+                validate_ro_proxy_request("GET", permitted, &allowed).is_ok(),
+                "expected `{permitted}` to be allowed under allowed_namespaces={allowed:?}"
+            );
+        }
     }
 }

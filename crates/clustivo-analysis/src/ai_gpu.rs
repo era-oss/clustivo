@@ -311,3 +311,157 @@ fn sum_json_gpu_requests_bounded(value: &Value, depth: usize) -> u32 {
         _ => 0,
     }
 }
+
+/// Advisory summary covering GPU sharing modes (MIG/time-slicing), vendor skew, and unmonitored GPUs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GpuTopologyAdvisory {
+    pub mig_nodes: Vec<String>,
+    pub time_sliced_nodes: Vec<String>,
+    pub detected_vendors: Vec<String>,
+    pub has_vendor_skew: bool,
+    pub pods_without_dcgm_metrics: usize,
+}
+
+/// Inspects nodes and GPU-requesting pods for MIG/time-slicing sharing, mixed GPU vendors, and
+/// missing DCGM utilization signals.
+#[must_use]
+pub fn analyze_gpu_sharing_and_vendor_skew(snapshot: &ClusterSnapshot) -> GpuTopologyAdvisory {
+    let mut adv = GpuTopologyAdvisory::default();
+    let mut vendors = std::collections::BTreeSet::new();
+
+    for node in resources_of_kind(snapshot, "Node") {
+        let mut is_mig = false;
+        let mut is_timesliced = false;
+        if let Some(alloc) = node
+            .summary_json
+            .as_deref()
+            .and_then(|j| json_at(j, &["status", "allocatable"]))
+            .and_then(Value::as_object)
+        {
+            for k in alloc.keys() {
+                if k.starts_with("nvidia.com/mig-") {
+                    is_mig = true;
+                    vendors.insert("nvidia".to_owned());
+                } else if k == "nvidia.com/gpu" {
+                    vendors.insert("nvidia".to_owned());
+                } else if k.starts_with("amd.com/gpu") {
+                    vendors.insert("amd".to_owned());
+                } else if k.starts_with("intel.com/gpu") {
+                    vendors.insert("intel".to_owned());
+                } else if k.starts_with("google.com/tpu") {
+                    vendors.insert("google-tpu".to_owned());
+                } else if k.starts_with("habana.ai/gaudi") {
+                    vendors.insert("habana".to_owned());
+                }
+            }
+        }
+        if node
+            .labels
+            .get("nvidia.com/mig.config")
+            .is_some_and(|v| v != "all-disabled")
+        {
+            is_mig = true;
+        }
+        if node.labels.contains_key("nvidia.com/gpu.replicas")
+            || node
+                .annotations
+                .keys()
+                .any(|k| k.contains("gpu-sharing") || k.contains("time-slicing"))
+        {
+            is_timesliced = true;
+        }
+        if is_mig {
+            adv.mig_nodes.push(node.key.name.clone());
+        }
+        if is_timesliced {
+            adv.time_sliced_nodes.push(node.key.name.clone());
+        }
+    }
+
+    for pod in resources_of_kind(snapshot, "Pod") {
+        if extract_pod_gpu_request(pod) > 0 && extract_dcgm_utilization_pct(pod).is_none() {
+            adv.pods_without_dcgm_metrics += 1;
+        }
+    }
+
+    adv.detected_vendors = vendors.into_iter().collect();
+    adv.has_vendor_skew = adv.detected_vendors.len() > 1;
+    adv.mig_nodes.sort();
+    adv.time_sliced_nodes.sort();
+    adv
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clustivo_types::{ClusterId, ObjectKey, ResourceCategory, ResourceKindRef, ResourceUid};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    #[test]
+    fn gpu_advisory_detects_mig_timeslicing_vendor_skew_and_missing_dcgm() {
+        let mut snap = ClusterSnapshot {
+            cluster_id: ClusterId::new("c1"),
+            ..ClusterSnapshot::default()
+        };
+        let n1 = ResourceRecord {
+            key: ObjectKey {
+                cluster_id: ClusterId::new("c1"),
+                kind: ResourceKindRef {
+                    group: String::new(),
+                    version: "v1".to_owned(),
+                    kind: "Node".to_owned(),
+                    plural: "nodes".to_owned(),
+                    namespaced: false,
+                    category: ResourceCategory::Custom,
+                    short_names: Vec::new(),
+                },
+                namespace: None,
+                name: "gpu-1".to_owned(),
+                uid: ResourceUid::new("n1"),
+            },
+            summary_json: Some(Arc::new(
+                json!({ "status": { "allocatable": { "nvidia.com/mig-1g.5gb": "7" } } }),
+            )),
+            ..ResourceRecord::default()
+        };
+        let mut n2 = n1.clone();
+        n2.key.name = "gpu-2".to_owned();
+        n2.key.uid = ResourceUid::new("n2");
+        n2.labels
+            .insert("nvidia.com/gpu.replicas".to_owned(), "4".to_owned());
+        n2.summary_json = Some(Arc::new(
+            json!({ "status": { "allocatable": { "amd.com/gpu": "2" } } }),
+        ));
+        let base_key = n2.key.clone();
+        let k = n1.key.kind.canonical_key();
+        snap.kind_records_mut(k).extend([n1, n2]);
+
+        let p = ResourceRecord {
+            key: ObjectKey {
+                kind: ResourceKindRef {
+                    kind: "Pod".to_owned(),
+                    plural: "pods".to_owned(),
+                    namespaced: true,
+                    ..ResourceKindRef::default()
+                },
+                namespace: Some("ml".to_owned()),
+                name: "train-0".to_owned(),
+                uid: ResourceUid::new("p1"),
+                ..base_key
+            },
+            summary_json: Some(Arc::new(json!({
+                "spec": { "containers": [{ "name": "t", "resources": { "requests": { "nvidia.com/gpu": "1" } } }] }
+            }))),
+            ..ResourceRecord::default()
+        };
+        let pk = p.key.kind.canonical_key();
+        snap.kind_records_mut(pk).push(p);
+
+        let adv = analyze_gpu_sharing_and_vendor_skew(&snap);
+        assert_eq!(adv.mig_nodes, vec!["gpu-1".to_owned()]);
+        assert_eq!(adv.time_sliced_nodes, vec!["gpu-2".to_owned()]);
+        assert!(adv.has_vendor_skew);
+        assert_eq!(adv.pods_without_dcgm_metrics, 1);
+    }
+}

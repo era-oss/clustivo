@@ -66,7 +66,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             Button::new(tr(lang, "sanitizer.run"))
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RunSanitizer);
                 })
                 .build(k),
@@ -75,7 +75,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             Button::new(tr(lang, "table.export_json"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ExportSanitizer { sarif: false });
                 })
                 .build(k)
@@ -85,7 +85,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             Button::new(tr(lang, "security.export_sarif"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ExportSanitizer { sarif: true });
                 })
                 .build(k)
@@ -241,7 +241,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             Button::new("Copy Patch YAML")
                                 .variant(ButtonVariant::Outline)
                                 .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(
                                         s,
                                         tx,
@@ -308,7 +308,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetSanitizerSeverityFilter(sev));
                 })
                 .build(k),
@@ -335,7 +335,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             Button::new("Reset Filters")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     s.gui_mut().view_states.sanitizer.reset();
                     dispatch(s, tx, GuiAction::SetSanitizerSeverityFilter(None));
                 })
@@ -367,7 +367,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         ButtonVariant::Outline
                     })
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                    .on_press(move |s: &mut S, _tx: &mut Tx| {
                         s.gui_mut().view_states.sanitizer.category_filter = None;
                         s.gui_mut().bump_revision();
                     })
@@ -385,7 +385,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         ButtonVariant::Outline
                     })
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                    .on_press(move |s: &mut S, _tx: &mut Tx| {
                         s.gui_mut().view_states.sanitizer.category_filter = Some(cat_click.clone());
                         s.gui_mut().bump_revision();
                     })
@@ -417,7 +417,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         ButtonVariant::Outline
                     })
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                    .on_press(move |s: &mut S, _tx: &mut Tx| {
                         s.gui_mut().view_states.sanitizer.namespace_filter = None;
                         s.gui_mut().bump_revision();
                     })
@@ -435,7 +435,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         ButtonVariant::Outline
                     })
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                    .on_press(move |s: &mut S, _tx: &mut Tx| {
                         s.gui_mut().view_states.sanitizer.namespace_filter = Some(ns_click.clone());
                         s.gui_mut().bump_revision();
                     })
@@ -526,7 +526,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     Button::new(tr(lang, "compliance.preview_fix"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -543,7 +543,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 Button::new("Inspect")
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,

@@ -5,8 +5,7 @@ use clustivo_i18n::{format_age, tr, tr_fmt};
 use clustivo_types::{
     AiProviderKind, CloudProviderKind, ClusterWorkspaceDef, DiagnosticExportFormat, Language,
     NetworkProfile, NetworkTransport, RedactedSecret, SidebarPersona, SshConfigHostSource,
-    ThemeKind, UpdateChannel, UpdateStage, UpdateState, WasmExtensionInstallSpec,
-    WasmHostDispatchRequest,
+    ThemeKind, UpdateState, WasmExtensionInstallSpec, WasmHostDispatchRequest,
 };
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, Switch, TextInput};
@@ -79,7 +78,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     let save_btn = Button::new(tr(lang, "settings.save"))
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::SaveSettings);
         })
         .build(k)
@@ -96,7 +95,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetSettingsSubTab(tab));
                 })
                 .build(k),
@@ -164,7 +163,7 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetTheme(tk));
                 })
                 .build(k)
@@ -182,7 +181,7 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetLanguage(l));
                 })
                 .build(k)
@@ -230,7 +229,7 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -247,7 +246,7 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -356,7 +355,7 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     Button::new(tr(lang, "nav.error_logs"))
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::SetActiveView(ActiveView::ErrorLogs));
                         })
                         .build(k)
@@ -366,7 +365,7 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     Button::new(tr(lang, "error_logs.btn_open_file"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::OpenAppLogFile);
                         })
                         .build(k)
@@ -376,7 +375,7 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     Button::new(tr(lang, "error_logs.btn_export_md"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -578,7 +577,7 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     Button::new(tr(lang, "daemon.btn.refresh"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::RefreshDaemonStatus);
                         })
                         .build(k)
@@ -592,7 +591,7 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     })
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::RestartDaemon);
                     })
                     .build(k)
@@ -603,7 +602,7 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .variant(ButtonVariant::Danger)
                         .control_size(ControlSize::Small)
                         .disabled(!ds.running)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::StopDaemon);
                         })
                         .build(k)
@@ -613,7 +612,7 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     Button::new(tr(lang, "daemon.btn.quit_all_stop"))
                         .variant(ButtonVariant::Danger)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::QuitAllAndStopDaemon);
                         })
                         .build(k)
@@ -799,7 +798,7 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 ButtonVariant::Submit
             })
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 if s.gui().web_server_state.running {
                     dispatch(s, tx, GuiAction::StopWebServer);
                 } else {
@@ -820,7 +819,7 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             })
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(
                     s,
                     tx,
@@ -838,7 +837,7 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         Button::new(tr(lang, "shell.refresh"))
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::GetWebServerStatus);
             })
             .build(k),
@@ -893,7 +892,7 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     Button::new(tr(lang, "workspace.new"))
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             let name = s.gui().widgets.workspace_name_edit.text.trim().to_owned();
                             if name.is_empty() {
                                 return;
@@ -964,7 +963,7 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         ButtonVariant::Outline
                     })
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         let next = if is_active { None } else { Some(sw_id.clone()) };
                         dispatch(s, tx, GuiAction::SelectClusterWorkspace(next));
                     })
@@ -974,7 +973,7 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     Button::new("×")
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::DeleteClusterWorkspace(rm_id.clone()));
                         })
                         .build(k)
@@ -990,7 +989,7 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             Button::new(format!("{p} ×"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     if idx < s.gui().config.kubeconfig_paths.len() {
                         s.gui_mut().config.kubeconfig_paths.remove(idx);
                         dispatch(s, tx, GuiAction::SaveSettings);
@@ -1023,7 +1022,7 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     s.gui_mut().config.api_qps = qps;
                     s.gui_mut().config.api_burst = burst;
                     dispatch(s, tx, GuiAction::SaveSettings);
@@ -1064,7 +1063,7 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     Button::new(tr(lang, "settings.add_path_btn"))
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             let path = s
                                 .gui()
                                 .widgets
@@ -1087,7 +1086,7 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     Button::new(tr(lang, "settings.reload_btn"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::SaveSettings);
                             dispatch(s, tx, GuiAction::ReloadKubeconfigs);
                         })
@@ -1134,7 +1133,7 @@ fn render_v020_theme_and_tls_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El 
                 ButtonVariant::Outline
             })
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::SetActiveCustomThemeId(None));
             })
             .build(k),
@@ -1150,7 +1149,7 @@ fn render_v020_theme_and_tls_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El 
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetActiveCustomThemeId(Some(tid.clone())));
                 })
                 .build(k),
@@ -1179,7 +1178,7 @@ fn render_v020_theme_and_tls_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El 
                     Button::new("Reload Themes")
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::ListCustomThemes);
                         })
                         .build(k),
@@ -1205,7 +1204,7 @@ fn render_v020_theme_and_tls_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El 
                     Button::new("Apply Accent")
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             let val = s.gui().widgets.settings_custom_accent_edit.text.clone();
                             dispatch(s, tx, GuiAction::SetCustomAccentHex(Some(val)));
                         })
@@ -1215,7 +1214,7 @@ fn render_v020_theme_and_tls_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El 
                     Button::new("Clear Accent")
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             s.gui_mut().widgets.settings_custom_accent_edit.text.clear();
                             dispatch(s, tx, GuiAction::SetCustomAccentHex(None));
                         })
@@ -1271,7 +1270,7 @@ fn render_v020_theme_and_tls_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El 
                     Button::new("Set SNI")
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             if let Some(cid) = s.gui().active_cluster.clone() {
                                 let val = s.gui().widgets.settings_tls_sni_edit.text.clone();
                                 dispatch(
@@ -1310,7 +1309,7 @@ fn render_v020_custom_gvks_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             Button::new(label)
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     if let Some(cid) = cid_opt.clone() {
                         dispatch(
                             s,
@@ -1351,7 +1350,7 @@ fn render_v020_custom_gvks_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     Button::new("Reload views.toml")
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::LoadCustomViews);
                         })
                         .build(k),
@@ -1394,7 +1393,7 @@ fn render_v020_custom_gvks_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     Button::new("Pin GVK")
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             if let Some(cid) = s.gui().active_cluster.clone() {
                                 let group = s
                                     .gui()
@@ -1473,7 +1472,7 @@ fn render_v020_notifications_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El 
                     Button::new("Send Test Alert")
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -1559,7 +1558,7 @@ fn scale_btn<S: GuiHost>(label: &str, scale: f32, ctx: &ViewRenderCtx<'_, S>) ->
     Button::new(label)
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::SetFontScale(scale));
         })
         .build(&ctx.theme.kit)
@@ -1650,7 +1649,7 @@ fn render_safety<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     ButtonVariant::Ghost
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ToggleClusterReadOnly(toggle_cid.clone()));
                 })
                 .build(k),
@@ -1677,7 +1676,7 @@ fn render_safety<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 Button::new(tr(lang, "shell.refresh"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::LoadAuditHistory);
                     })
                     .build(k),
@@ -1771,7 +1770,7 @@ fn render_network<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     Button::new(":port -1")
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             if let Some(prof) = s.gui_mut().config.network_profiles.get_mut(idx)
                                 && let NetworkTransport::SshBastion {
                                     dynamic_socks_port, ..
@@ -1789,7 +1788,7 @@ fn render_network<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     Button::new(":port +1")
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             if let Some(prof) = s.gui_mut().config.network_profiles.get_mut(idx)
                                 && let NetworkTransport::SshBastion {
                                     dynamic_socks_port, ..
@@ -1808,7 +1807,7 @@ fn render_network<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             Button::new("Delete")
                 .variant(ButtonVariant::Danger)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     if idx < s.gui().config.network_profiles.len() {
                         s.gui_mut().config.network_profiles.remove(idx);
                         for ov in s.gui_mut().config.cluster_overrides.values_mut() {
@@ -1861,7 +1860,7 @@ fn render_network<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     Button::new(tr(lang, "network.add_profile"))
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             let url = s.gui().widgets.settings_proxy_url_edit.text.clone();
                             dispatch(
                                 s,
@@ -1943,7 +1942,7 @@ fn render_network<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         ButtonVariant::Outline
                     })
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -1967,7 +1966,7 @@ fn render_network<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                             ButtonVariant::Outline
                         })
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -1999,7 +1998,7 @@ fn render_network<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 Button::new("Scan ~/.ssh/config")
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::ListSshConfigHosts);
                     })
                     .build(k),
@@ -2039,7 +2038,7 @@ fn render_network<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 ))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     let id = s.gui_mut().alloc_proxy_profile_id();
                     let dynamic_socks_port =
                         allocate_unique_ssh_socks_port(&s.gui().config.network_profiles);
@@ -2099,7 +2098,7 @@ fn render_network<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     Button::new(tr(lang, "action.apply"))
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             let url = s.gui().widgets.settings_prom_url_edit.text.clone();
                             let org_id = s.gui().widgets.settings_prom_org_edit.text.clone();
                             dispatch(s, tx, GuiAction::SaveExternalPrometheus { url, org_id });
@@ -2161,7 +2160,7 @@ fn render_network<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         Button::new("Apply CA")
                             .variant(ButtonVariant::Submit)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 let raw = s.gui().widgets.settings_ca_bundle_edit.text.clone();
                                 let path = if raw.trim().is_empty() {
                                     None
@@ -2183,7 +2182,7 @@ fn render_network<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         Button::new("Clear CA")
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(
                                     s,
                                     tx,
@@ -2241,7 +2240,7 @@ fn render_cloud<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetCloudProvider(prov));
                 })
                 .build(k),
@@ -2252,7 +2251,7 @@ fn render_cloud<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         Button::new(tr(lang, "cloud.discover"))
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::DiscoverCloudClusters(active_prov));
             })
             .build(k)
@@ -2348,7 +2347,7 @@ fn render_cloud<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         ButtonVariant::Submit
                     })
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::ImportCloudCluster(imp.clone()));
                     })
                     .build(k),
@@ -2387,7 +2386,7 @@ fn render_keymaps<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     Button::new(format!("? {}", tr(lang, "shell.shortcuts_title")))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::ToggleShortcutsHelp);
                         })
                         .build(k)
@@ -2423,7 +2422,7 @@ fn render_keymaps<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     Button::new("Bind")
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             let action = s.gui().widgets.settings_keymap_action_edit.text.clone();
                             let chord = s.gui().widgets.settings_keymap_chord_edit.text.clone();
                             dispatch(s, tx, GuiAction::AddKeymapEntry { action, chord });
@@ -2455,7 +2454,7 @@ fn render_keymaps<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         Button::new("×")
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::RemoveKeymapEntry(rm_act.clone()));
                             })
                             .build(k)
@@ -2535,7 +2534,7 @@ fn render_keymaps<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             Button::new(format!("+ {p_name}"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -2585,7 +2584,7 @@ fn render_keymaps<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     Button::new("Add Link")
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             let name = s.gui().widgets.settings_ext_link_name_edit.text.clone();
                             let url_template =
                                 s.gui().widgets.settings_ext_link_url_edit.text.clone();
@@ -2632,7 +2631,7 @@ fn render_keymaps<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         Button::new("Edit")
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                            .on_press(move |s: &mut S, _tx: &mut Tx| {
                                 s.gui_mut().widgets.settings_ext_link_name_edit =
                                     rune::TextEdit::new(edit_name.clone());
                                 s.gui_mut().widgets.settings_ext_link_url_edit =
@@ -2647,7 +2646,7 @@ fn render_keymaps<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         Button::new("×")
                             .variant(ButtonVariant::Danger)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 if idx < s.gui().config.external_links.len() {
                                     s.gui_mut().config.external_links.remove(idx);
                                     dispatch(s, tx, GuiAction::SaveSettings);
@@ -2724,7 +2723,7 @@ fn render_keymaps<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     Button::new("Save Paths")
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             let kubectl_path =
                                 s.gui().widgets.settings_kubectl_path_edit.text.clone();
                             let helm_path = s.gui().widgets.settings_helm_path_edit.text.clone();
@@ -2792,7 +2791,7 @@ fn render_keymaps<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     Button::new(tr(lang, "settings.reload_btn"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::LoadAliases);
                         })
                         .build(k)
@@ -2806,7 +2805,7 @@ fn render_keymaps<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     })
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         let global = s.gui().global_aliases.clone();
                         let clusters = s.gui().cluster_aliases.clone();
                         dispatch(s, tx, GuiAction::SaveAliases { global, clusters });
@@ -2835,7 +2834,7 @@ fn render_keymaps<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         ButtonVariant::Outline
                     })
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                    .on_press(move |s: &mut S, _tx: &mut Tx| {
                         s.gui_mut().view_states.settings.alias_scope_per_cluster = false;
                         s.gui_mut().bump_revision();
                     })
@@ -2854,7 +2853,7 @@ fn render_keymaps<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     })
                     .control_size(ControlSize::Small)
                     .disabled(active_cluster_key.is_none())
-                    .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                    .on_press(move |s: &mut S, _tx: &mut Tx| {
                         s.gui_mut().view_states.settings.alias_scope_per_cluster = true;
                         s.gui_mut().bump_revision();
                     })
@@ -2896,7 +2895,7 @@ fn render_keymaps<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     })
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         let alias = s.gui().widgets.form_kv_key_edit.text.trim().to_owned();
                         let target = s.gui().widgets.form_kv_val_edit.text.trim().to_owned();
                         if alias.is_empty() || target.is_empty() {
@@ -2959,7 +2958,7 @@ fn render_keymaps<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         Button::new("×")
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 let mut global = s.gui().global_aliases.clone();
                                 global.remove(&rm_key);
                                 let clusters = s.gui().cluster_aliases.clone();
@@ -3001,7 +3000,7 @@ fn render_keymaps<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                             Button::new("×")
                                 .variant(ButtonVariant::Ghost)
                                 .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     let global = s.gui().global_aliases.clone();
                                     let mut clusters = s.gui().cluster_aliases.clone();
                                     if let Some(m) = clusters.get_mut(&rm_cid) {
@@ -3056,7 +3055,7 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 Button::new(tr(lang, "plugins.reload"))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::ReloadPlugins);
                     })
                     .build(k)
@@ -3084,7 +3083,7 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     Button::new(tr(lang, "plugins.run"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::RunPluginAction(pid.clone()));
                         })
                         .build(k),
@@ -3128,7 +3127,7 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     Button::new(tr(lang, "presets.export"))
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             let name = s.gui().widgets.settings_preset_name_edit.text.clone();
                             dispatch(s, tx, GuiAction::ExportWorkspacePreset(name));
                         })
@@ -3156,7 +3155,7 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     Button::new(tr(lang, "presets.import"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             let input = s.gui().widgets.settings_preset_import_edit.text.clone();
                             dispatch(s, tx, GuiAction::ImportWorkspacePreset(input));
                         })
@@ -3208,7 +3207,7 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     Button::new("Update Prices")
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             let cpu = s.gui().widgets.settings_cpu_price_edit.text.clone();
                             let memory = s.gui().widgets.settings_mem_price_edit.text.clone();
                             let gpu = s.gui().widgets.settings_gpu_price_edit.text.clone();
@@ -3236,7 +3235,7 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     let cur = s.gui().config.ai_config.clone();
                     dispatch(
                         s,
@@ -3354,7 +3353,7 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     Button::new(tr(lang, "settings.save_ai_btn"))
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             let cur = s.gui().config.ai_config.clone();
                             let ep_raw = s.gui().widgets.ai_endpoint_edit.text.trim().to_owned();
                             let endpoint = if ep_raw.is_empty() {
@@ -3456,7 +3455,7 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         ButtonVariant::Submit
                     })
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -3489,7 +3488,7 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     Button::new("Copy Endpoint URL")
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -3511,7 +3510,7 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .disabled(!mcp_running)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         // BUG-21: Copy live ephemeral MCP Bearer token into auto-clearing clipboard.
                         dispatch(
                             s,
@@ -3534,7 +3533,7 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
                     .disabled(!mcp_running)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         // BUG-21: Copy ready-to-paste Claude/Cursor MCP JSON with the live
                         // ephemeral Bearer token (never hardcoded placeholder, never persisted).
                         dispatch(
@@ -3577,7 +3576,7 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     Button::new(tr(lang, "wasm.extensions_reload"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::ListWasmExtensions);
                         })
                         .build(k)
@@ -3605,7 +3604,7 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     Button::new(tr(lang, "wasm.install_btn"))
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             let src = s
                                 .gui()
                                 .widgets
@@ -3726,7 +3725,7 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                             })
                             .control_size(ControlSize::Small)
                             .disabled(!ext.valid)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(
                                     s,
                                     tx,
@@ -3743,7 +3742,7 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                                 .variant(ButtonVariant::Ghost)
                                 .control_size(ControlSize::Small)
                                 .disabled(!ext.valid || !ext_enabled)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(
                                         s,
                                         tx,
@@ -3763,7 +3762,7 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                             Button::new(tr(lang, "wasm.remove"))
                                 .variant(ButtonVariant::Danger)
                                 .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(
                                         s,
                                         tx,
@@ -3851,37 +3850,8 @@ fn render_updates<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let k = &theme.kit;
     let lang = ctx.lang;
     let dispatch = ctx.dispatch;
-    let us = &gui.config.update_settings;
     let snap = &gui.update_status;
-    let is_active_transfer = matches!(
-        gui.update_state,
-        UpdateState::Downloading(..) | UpdateState::Verifying { .. }
-    );
-    // BUG-06: Disable Cancel during non-cancellable Verifying / Installing / Finalizing / Completed phases.
-    let cancel_disabled = matches!(gui.update_state, UpdateState::Verifying { .. })
-        || matches!(
-            &gui.update_state,
-            UpdateState::Downloading(p)
-                if matches!(
-                    p.stage,
-                    UpdateStage::Verifying
-                        | UpdateStage::Installing
-                        | UpdateStage::Finalizing
-                        | UpdateStage::Completed
-                )
-        );
-    let transfer_stage_label = match &gui.update_state {
-        UpdateState::Verifying { .. } => tr(lang, "update.stage.verifying"),
-        UpdateState::Downloading(p) => match p.stage {
-            UpdateStage::Checking => tr(lang, "update.stage.checking"),
-            UpdateStage::Downloading => tr(lang, "update.stage.downloading"),
-            UpdateStage::Verifying => tr(lang, "update.stage.verifying"),
-            UpdateStage::Installing => tr(lang, "update.stage.installing"),
-            UpdateStage::Finalizing => tr(lang, "update.stage.finalizing"),
-            UpdateStage::Completed => tr(lang, "update.stage.completed"),
-        },
-        _ => tr(lang, "update.stage.downloading"),
-    };
+    let current_ver = env!("CARGO_PKG_VERSION");
 
     let fmt_ts = |ts: Option<i64>| -> String {
         ts.map(|ms| {
@@ -3892,82 +3862,18 @@ fn render_updates<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     };
     let fmt_next = |ts: Option<i64>| -> String {
         ts.map(|ms| format_age(lang, ctx.now_ms, ms.max(ctx.now_ms)))
-            .unwrap_or_else(|| "12h".to_owned())
+            .unwrap_or_else(|| {
+                format!(
+                    "{}h",
+                    gui.config
+                        .update_settings
+                        .check_interval_hours
+                        .clamp(1, 168)
+                )
+            })
     };
 
-    let mut card = card_shell(theme)
-        .key("settings-updates-card")
-        .gap(10.0)
-        .child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .gap(8.0)
-                .flex_wrap()
-                .shrink()
-                .center_y()
-                .child(
-                    text(tr(lang, "settings.section.updates_prefs"))
-                        .font(theme.ty_section)
-                        .color(k.c.text_base)
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .child(chip_pill(&format!("v{}", env!("CARGO_PKG_VERSION")), theme))
-                .child(status_pill(
-                    snap.install_origin.method_label(),
-                    k.c.info,
-                    theme,
-                ))
-                .child(
-                    Button::new(tr(lang, "update.open_modal_btn"))
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::OpenUpdateModal);
-                        })
-                        .build(k)
-                        .key("settings-open-update-modal-btn"),
-                )
-                .child(
-                    Button::new(tr(lang, "update.check_btn"))
-                        .variant(ButtonVariant::Submit)
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::CheckForUpdates { force: true });
-                        })
-                        .build(k),
-                ),
-        )
-        .child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .gap(6.0)
-                .flex_wrap()
-                .shrink()
-                .center_y()
-                .child(chip_pill(
-                    &format!(
-                        "{}: {}",
-                        tr(lang, "update.last_checked_label"),
-                        fmt_ts(snap.last_checked_epoch_ms)
-                    ),
-                    theme,
-                ))
-                .child(chip_pill(
-                    &format!(
-                        "{}: {}",
-                        tr(lang, "update.next_check_label"),
-                        fmt_next(snap.next_check_epoch_ms)
-                    ),
-                    theme,
-                )),
-        );
-
-    // Version comparison tiles (current vs latest) + result/error line.
-    let current_ver = env!("CARGO_PKG_VERSION");
-    let (status_label, latest_text) = match &gui.update_state {
+    let (status_badge, latest_text) = match &gui.update_state {
         UpdateState::Checking => (
             status_pill(tr(lang, "update.checking"), k.c.info, theme),
             "…".to_owned(),
@@ -3990,14 +3896,6 @@ fn render_updates<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             status_pill(tr(lang, "update.stage.completed"), theme.k8s.running, theme),
             format!("v{target_version}"),
         ),
-        UpdateState::Unavailable { .. } => (
-            status_pill(tr(lang, "update.unavailable"), theme.k8s.pending, theme),
-            tr(lang, "update.not_checked").to_owned(),
-        ),
-        UpdateState::Error { .. } => (
-            status_pill(tr(lang, "update.error_title"), theme.k8s.failed, theme),
-            tr(lang, "update.not_checked").to_owned(),
-        ),
         UpdateState::ExternallyManaged { origin, release } => (
             status_pill(
                 &tr_fmt(
@@ -4018,12 +3916,68 @@ fn render_updates<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .map(|r| format!("v{}", r.latest_version))
                 .unwrap_or_else(|| "—".to_owned()),
         ),
-        _ => (
+        UpdateState::Unavailable { .. } => (
+            status_pill(tr(lang, "update.unavailable"), theme.k8s.pending, theme),
+            tr(lang, "update.not_checked").to_owned(),
+        ),
+        UpdateState::Error { .. } => (
+            status_pill(tr(lang, "update.error_title"), theme.k8s.failed, theme),
+            tr(lang, "update.not_checked").to_owned(),
+        ),
+        UpdateState::Idle => (
             status_pill(tr(lang, "update.not_checked"), theme.k8s.neutral, theme),
             "—".to_owned(),
         ),
+        UpdateState::Downloading(..) | UpdateState::Verifying { .. } => (
+            status_pill(tr(lang, "update.stage.downloading"), k.c.info, theme),
+            "…".to_owned(),
+        ),
     };
-    card = card
+
+    let mut card = card_shell(theme)
+        .key("settings-updates-card")
+        .gap(10.0)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    text(tr(lang, "updates.title"))
+                        .font(theme.ty_section)
+                        .color(k.c.text_base)
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(chip_pill(&format!("v{current_ver}"), theme))
+                .child(status_pill(
+                    snap.install_origin.method_label(),
+                    k.c.info,
+                    theme,
+                ))
+                .child(
+                    Button::new(tr(lang, "updates.open_tab"))
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Updates));
+                        })
+                        .build(k)
+                        .key("settings-open-updates-tab-btn"),
+                )
+                .child(
+                    Button::new(tr(lang, "update.check_btn"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::CheckForUpdates { force: true });
+                        })
+                        .build(k),
+                ),
+        )
         .child(
             row()
                 .key("settings-update-status-row")
@@ -4033,59 +3987,36 @@ fn render_updates<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .flex_wrap()
                 .shrink()
                 .center_y()
-                .child(status_label)
+                .child(status_badge)
                 .child(chip_pill(
-                    &format!("{}: v{current_ver}", tr(lang, "update.current_version")),
+                    &format!("{}: {}", tr(lang, "update.latest_version"), latest_text),
                     theme,
                 ))
                 .child(chip_pill(
-                    &format!("{}: {}", tr(lang, "update.latest_version"), latest_text),
+                    &format!(
+                        "{}: {}",
+                        tr(lang, "update.last_checked_label"),
+                        fmt_ts(snap.last_checked_epoch_ms)
+                    ),
+                    theme,
+                ))
+                .child(chip_pill(
+                    &format!(
+                        "{}: {}",
+                        tr(lang, "update.next_check_label"),
+                        fmt_next(snap.next_check_epoch_ms)
+                    ),
                     theme,
                 )),
         )
         .child(
-            text(tr(lang, "update.verified_note"))
+            text("Full release notes, stage progress, channel preferences, and system info live in the dedicated Updates & About tab.")
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .wrap()
                 .w_full()
                 .min_w(0.0),
         );
-
-    if let UpdateState::Error { message } = &gui.update_state {
-        card = card.child(
-            row()
-                .key("settings-update-error-row")
-                .w_full()
-                .min_w(0.0)
-                .gap(8.0)
-                .flex_wrap()
-                .shrink()
-                .center_y()
-                .padding(8.0)
-                .radius(6.0)
-                .fill(theme.k8s.failed.bg)
-                .border(1.0, theme.k8s.failed.border)
-                .child(
-                    text(message.clone())
-                        .font(k.ty.small)
-                        .color(theme.k8s.failed.fg)
-                        .wrap()
-                        .grow(1.0)
-                        .min_w(140.0),
-                )
-                .child(
-                    Button::new(tr(lang, "update.retry_btn"))
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::CheckForUpdates { force: true });
-                        })
-                        .build(k)
-                        .key("settings-update-retry-btn"),
-                ),
-        );
-    }
 
     if let UpdateState::ExternallyManaged { origin, release } = &gui.update_state
         && let Some(cmd_text) = origin.guided_upgrade_command()
@@ -4121,7 +4052,7 @@ fn render_updates<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     Button::new(tr(lang, "update.copy_command_btn"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::CopyExternalUpgradeCommand);
                         })
                         .build(k)
@@ -4131,7 +4062,7 @@ fn render_updates<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     Button::new(tr(lang, "update.open_release_btn"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::OpenExternalUrl(release_url.clone()));
                         })
                         .build(k),
@@ -4139,262 +4070,7 @@ fn render_updates<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         );
     }
 
-    if let UpdateState::Available(info) = &gui.update_state {
-        let size_str = info
-            .asset_size
-            .map(|b| clustivo_i18n::format_bytes(lang, b))
-            .unwrap_or_else(|| "—".to_owned());
-        let mut details = card_shell(theme)
-            .key("settings-update-details-card")
-            .gap(4.0)
-            .child(kv_row(
-                tr(lang, "update.available"),
-                &format!("v{} → v{}", info.current_version, info.latest_version),
-                theme,
-            ))
-            .child(kv_row(
-                tr(lang, "update.asset_label"),
-                &format!("{} ({size_str})", info.asset_name.as_deref().unwrap_or("—")),
-                theme,
-            ))
-            .child(kv_row(
-                tr(lang, "update.checksum_label"),
-                info.sha256_url
-                    .as_deref()
-                    .unwrap_or(tr(lang, "update.not_published")),
-                theme,
-            ));
-        let skip_ver = info.latest_version.clone();
-        let release_url = info.release_url.clone();
-        details = details.child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .gap(6.0)
-                .flex_wrap()
-                .shrink()
-                .center_y()
-                .child(
-                    Button::new(tr(lang, "update.download_btn"))
-                        .variant(ButtonVariant::Submit)
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::DownloadAndStageUpdate);
-                        })
-                        .build(k)
-                        .key("settings-update-download-btn"),
-                )
-                .child(
-                    Button::new(tr(lang, "update.open_release_btn"))
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::OpenExternalUrl(release_url.clone()));
-                        })
-                        .build(k),
-                )
-                .child(spacer())
-                .child(
-                    Button::new(tr(lang, "update.skip_version_btn"))
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::SkipUpdateVersion(skip_ver.clone()));
-                        })
-                        .build(k),
-                ),
-        );
-        card = card.child(details);
-    }
-
-    if let Some(warn) = &snap.signing_warning {
-        card = card.child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .padding(8.0)
-                .radius(6.0)
-                .fill(theme.k8s.pending.bg)
-                .border(1.0, theme.k8s.pending.border)
-                .child(
-                    text(format!(
-                        "{}: {warn}",
-                        tr(lang, "update.signing_warning_title")
-                    ))
-                    .font(k.ty.small)
-                    .color(theme.k8s.pending.fg)
-                    .wrap()
-                    .w_full()
-                    .min_w(0.0),
-                ),
-        );
-    }
-
-    if is_active_transfer {
-        card = card.child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .gap(8.0)
-                .flex_wrap()
-                .shrink()
-                .center_y()
-                .child(status_pill(transfer_stage_label, k.c.info, theme))
-                .child(spacer())
-                .child(
-                    Button::new(tr(lang, "update.cancel_download_btn"))
-                        .variant(ButtonVariant::Danger)
-                        .control_size(ControlSize::Small)
-                        .disabled(cancel_disabled)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::CancelUpdate);
-                        })
-                        .build(k)
-                        .key("settings-cancel-update-btn"),
-                ),
-        );
-    }
-
-    if let UpdateState::StagedReady { target_version, .. } = &gui.update_state {
-        let mut staged_row = row()
-            .w_full()
-            .min_w(0.0)
-            .gap(8.0)
-            .flex_wrap()
-            .shrink()
-            .center_y()
-            .child(status_pill(
-                tr(lang, "update.smoke_probe_passed"),
-                theme.k8s.running,
-                theme,
-            ))
-            .child(chip_pill(&format!("v{target_version}"), theme))
-            .child(spacer());
-        if gui.update_restart_confirm_armed {
-            staged_row = staged_row
-                .child(
-                    Button::new(tr(lang, "update.confirm_restart_anyway"))
-                        .variant(ButtonVariant::Danger)
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::ApplyStagedUpdate);
-                        })
-                        .build(k)
-                        .key("settings-confirm-restart-anyway-btn"),
-                )
-                .child(
-                    Button::new(tr(lang, "update.cancel_btn"))
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::CancelUpdateRestartConfirm);
-                        })
-                        .build(k)
-                        .key("settings-cancel-restart-confirm-btn"),
-                );
-        } else {
-            staged_row = staged_row.child(
-                Button::new(tr(lang, "update.restart_now_btn"))
-                    .variant(ButtonVariant::Submit)
-                    .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::ApplyStagedUpdate);
-                    })
-                    .build(k)
-                    .key("settings-staged-restart-now-btn"),
-            );
-        }
-        card = card.child(staged_row);
-    }
-
-    card.child(
-        row()
-            .w_full()
-            .min_w(0.0)
-            .gap(6.0)
-            .flex_wrap()
-            .shrink()
-            .center_y()
-            .child(
-                text(format!("{}:", tr(lang, "update.channel_label")))
-                    .font(k.ty.small_medium)
-                    .color(k.c.text_base),
-            )
-            .child(
-                Button::new(tr(lang, "update.channel.stable"))
-                    .variant(if us.channel == UpdateChannel::Stable {
-                        ButtonVariant::Submit
-                    } else {
-                        ButtonVariant::Outline
-                    })
-                    .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::SetUpdateChannel(UpdateChannel::Stable));
-                    })
-                    .build(k),
-            )
-            .child(
-                Button::new(tr(lang, "update.channel.beta"))
-                    .variant(if us.channel == UpdateChannel::Beta {
-                        ButtonVariant::Submit
-                    } else {
-                        ButtonVariant::Outline
-                    })
-                    .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::SetUpdateChannel(UpdateChannel::Beta));
-                    })
-                    .build(k),
-            ),
-    )
-    .child(
-        row()
-            .w_full()
-            .center_y()
-            .gap(8.0)
-            .child(
-                text(tr(lang, "update.auto_check"))
-                    .font(k.ty.small_medium)
-                    .color(k.c.text_base),
-            )
-            .child(spacer())
-            .child(
-                Switch::new(us.auto_check)
-                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::ToggleAutoCheckUpdates);
-                    })
-                    .build(k)
-                    .label(tr(lang, "update.auto_check")),
-            ),
-    )
-    .child(
-        row()
-            .w_full()
-            .min_w(0.0)
-            .gap(8.0)
-            .flex_wrap()
-            .shrink()
-            .center_y()
-            .child(chip_pill(
-                &format!(
-                    "Skipped: {}",
-                    us.skipped_version
-                        .as_deref()
-                        .unwrap_or(tr(lang, "settings.empty_list"))
-                ),
-                theme,
-            ))
-            .child(
-                Button::new(tr(lang, "update.clear_skipped_btn"))
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
-                    .disabled(us.skipped_version.is_none())
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::SkipUpdateVersion(String::new()));
-                    })
-                    .build(k),
-            ),
-    )
+    card
 }
 
 #[cfg(test)]

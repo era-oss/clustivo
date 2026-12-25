@@ -14,16 +14,19 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clustivo_analysis::{
-    DiagnosticBundleInput, TopologyOptions, analyze_attack_paths, analyze_cloud_iam,
+    CrossplaneAnalysisInput, DiagnosticBundleInput, TopologyOptions, analyze_attack_paths,
+    analyze_cloud_iam, analyze_crossplane_raw, analyze_dns_and_connectivity,
     build_correlated_incidents, build_diagnostic_bundle, build_rbac_subject_tree, build_topology,
     build_xray_tree, compute_blast_radius, compute_capacity_matrix, compute_reachability,
-    detect_rbac_escalation_risks, run_sanitizer, scan_orphaned_resources, scan_upgrade_readiness,
-    triage_pod_with_events,
+    detect_rbac_escalation_risks, evaluate_compliance_scorecard, run_sanitizer,
+    scan_orphaned_resources, scan_upgrade_readiness, triage_pod_with_events,
 };
 use clustivo_platform::updater::crypto::Sha256Hasher;
 use clustivo_types::{
-    AppError, ClusterId, ClusterSnapshot, ErrorKind, McpConfig, McpServerState, RedactedSecret,
-    ResourceRecord, TopologyLayoutKind,
+    AppError, ClusterId, ClusterSnapshot, ComplianceFramework, ErrorKind,
+    FalcoWebhookReceiverState, HelmReleaseSummary, HubbleFlowRecord, KubeconfigAuthHealthReport,
+    LocalPricingConfig, McpConfig, McpServerState, RedactedSecret, ResourceRecord,
+    RuntimeSecurityReport, TopologyLayoutKind, TraceSpan,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -58,6 +61,54 @@ pub trait McpDataSource: Send + Sync {
     fn list_cluster_ids(&self) -> Vec<ClusterId>;
     fn get_snapshot(&self, cluster_id: &ClusterId) -> Option<ClusterSnapshot>;
     fn get_recent_logs(&self, cluster_id: &ClusterId, namespace: &str, pod: &str) -> Vec<String>;
+
+    /// Optional read-only OTLP trace spans for `get_otlp_traces` (defaults to empty).
+    fn get_otlp_traces(&self, _cluster_id: &ClusterId, _namespace: Option<&str>) -> Vec<TraceSpan> {
+        Vec::new()
+    }
+
+    /// Optional read-only kubeconfig auth/exec/TLS health report for `get_auth_health`.
+    fn get_auth_health(&self) -> Option<KubeconfigAuthHealthReport> {
+        None
+    }
+
+    /// Optional read-only runtime security report for `get_runtime_security`.
+    /// Defaults to inspecting Tetragon `TracingPolicy` CRDs & detector pods from `get_snapshot`.
+    fn get_runtime_security(
+        &self,
+        cluster_id: &ClusterId,
+        namespace: Option<&str>,
+    ) -> RuntimeSecurityReport {
+        let snap = self.get_snapshot(cluster_id);
+        let empty_ring = crate::runtime_sec::RuntimeAlertRing::new();
+        crate::runtime_sec::build_runtime_security_report(
+            cluster_id,
+            snap.as_ref(),
+            &empty_ring,
+            FalcoWebhookReceiverState::default(),
+            namespace,
+            crate::real_helpers::current_epoch_ms(),
+        )
+    }
+
+    /// Optional read-only Hubble flow ring for `get_hubble_flows` (defaults to empty).
+    fn get_hubble_flows(
+        &self,
+        _cluster_id: &ClusterId,
+        _namespace: Option<&str>,
+    ) -> Vec<HubbleFlowRecord> {
+        Vec::new()
+    }
+
+    /// Optional read-only Helm release summaries for `list_helm_releases` (defaults to empty;
+    /// MCP tool falls back to Helm provenance labels/annotations on cached snapshot resources).
+    fn list_helm_releases(
+        &self,
+        _cluster_id: &ClusterId,
+        _namespace: Option<&str>,
+    ) -> Vec<HelmReleaseSummary> {
+        Vec::new()
+    }
 }
 
 /// Runtime controller for the opt-in localhost-only read-only MCP JSON-RPC 2.0 server.
@@ -1039,6 +1090,118 @@ fn mcp_read_only_tools_list() -> Value {
                 },
                 "required": ["cluster_id"]
             }
+        },
+        {
+            "name": "get_crossplane",
+            "description": "Analyze Crossplane XRDs, Compositions, Providers, Functions, Claims, XRs, and Managed Resources DAG (read-only)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "cluster_id": { "type": "string" },
+                    "namespace": { "type": "string" }
+                },
+                "required": ["cluster_id"]
+            }
+        },
+        {
+            "name": "get_otlp_traces",
+            "description": "List recent secret-redacted OpenTelemetry trace spans captured by the local OTLP receiver (read-only)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "cluster_id": { "type": "string" },
+                    "namespace": { "type": "string" },
+                    "service_name": { "type": "string" },
+                    "trace_id": { "type": "string" },
+                    "limit": { "type": "integer" }
+                },
+                "required": ["cluster_id"]
+            }
+        },
+        {
+            "name": "get_dns_health",
+            "description": "Run static read-only CoreDNS, Service/Endpoints/EndpointSlice, NetworkPolicy, and ndots DNS diagnostics (read-only)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "cluster_id": { "type": "string" },
+                    "namespace": { "type": "string" }
+                },
+                "required": ["cluster_id"]
+            }
+        },
+        {
+            "name": "get_auth_health",
+            "description": "Inspect kubeconfig exec-plugin, certificate expiry, and authentication health report (read-only)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "cluster_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "get_compliance_scorecard",
+            "description": "Evaluate offline Kubernetes compliance scorecard (nsa-cisa, cis-k8s, mitre-attack) (read-only)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "cluster_id": { "type": "string" },
+                    "namespace": { "type": "string" },
+                    "framework": { "type": "string" }
+                },
+                "required": ["cluster_id"]
+            }
+        },
+        {
+            "name": "get_runtime_security",
+            "description": "Inspect Tetragon TracingPolicies, Falco/Tetragon detector pods, and buffered runtime alerts (read-only)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "cluster_id": { "type": "string" },
+                    "namespace": { "type": "string" }
+                },
+                "required": ["cluster_id"]
+            }
+        },
+        {
+            "name": "get_hubble_flows",
+            "description": "List recent Hubble L4/L7 network flows along with DNS NXDOMAIN, HTTP 5xx, and drop-surge anomaly counts (read-only)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "cluster_id": { "type": "string" },
+                    "namespace": { "type": "string" },
+                    "limit": { "type": "integer" }
+                },
+                "required": ["cluster_id"]
+            }
+        },
+        {
+            "name": "get_cost_allocation",
+            "description": "Estimate local namespace CPU/memory/GPU cost allocations from cached Pod requests (read-only)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "cluster_id": { "type": "string" },
+                    "namespace": { "type": "string" },
+                    "window": { "type": "string" }
+                },
+                "required": ["cluster_id"]
+            }
+        },
+        {
+            "name": "list_helm_releases",
+            "description": "List Helm v3 releases (or Helm release provenance metadata from cached resources) (read-only)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "cluster_id": { "type": "string" },
+                    "namespace": { "type": "string" }
+                },
+                "required": ["cluster_id"]
+            }
         }
     ])
 }
@@ -1724,6 +1887,422 @@ fn handle_tool_call(
                 "provenance": entries,
             }))
         }
+        "get_crossplane" => {
+            let cid = require_allowed_cluster(args, config)?;
+            let ns = args.get("namespace").and_then(Value::as_str);
+            if let Some(ns_val) = ns
+                && !namespace_allowed(ns_val, config)
+            {
+                return Err((
+                    -32602,
+                    format!("namespace `{ns_val}` is not in MCP allowed_namespaces"),
+                ));
+            }
+            let raw_snap = data_source
+                .get_snapshot(&cid)
+                .ok_or_else(|| (-32602, format!("cluster `{cid}` snapshot not available")))?;
+            let scoped_snap = scope_snapshot_to_allowed_namespaces(raw_snap, config);
+            let mut xrds = Vec::new();
+            let mut compositions = Vec::new();
+            let mut providers = Vec::new();
+            let mut functions = Vec::new();
+            let mut provider_configs = Vec::new();
+            let mut claims = Vec::new();
+            let mut xrs = Vec::new();
+            let mut managed_resources = Vec::new();
+            let mut events = Vec::new();
+            for rec in scoped_snap
+                .resources_by_kind
+                .values()
+                .flat_map(|v| v.iter())
+            {
+                let group = rec.key.kind.group.to_ascii_lowercase();
+                let kind = rec.key.kind.kind.as_str();
+                let Some(val) = rec.summary_json.as_deref() else {
+                    continue;
+                };
+                if kind == "Event" && group.is_empty() {
+                    events.push(val.clone());
+                } else if kind == "CompositeResourceDefinition" && group.contains("crossplane.io") {
+                    xrds.push(val.clone());
+                } else if kind == "Composition" && group.contains("crossplane.io") {
+                    compositions.push(val.clone());
+                } else if kind == "Provider" && group.contains("pkg.crossplane.io") {
+                    providers.push(val.clone());
+                } else if kind == "Function" && group.contains("pkg.crossplane.io") {
+                    functions.push(val.clone());
+                } else if kind == "ProviderConfig" && group.contains("crossplane.io") {
+                    provider_configs.push(val.clone());
+                } else if group.contains("crossplane.io") {
+                    if rec.key.namespace.is_some() {
+                        claims.push(val.clone());
+                    } else if kind.starts_with('X') {
+                        xrs.push(val.clone());
+                    } else {
+                        managed_resources.push(val.clone());
+                    }
+                }
+            }
+            let installed = !xrds.is_empty()
+                || !compositions.is_empty()
+                || !providers.is_empty()
+                || !functions.is_empty()
+                || !provider_configs.is_empty()
+                || !claims.is_empty()
+                || !xrs.is_empty()
+                || !managed_resources.is_empty()
+                || scoped_snap
+                    .discovered_kinds
+                    .iter()
+                    .any(|k| k.group.to_ascii_lowercase().contains("crossplane.io"));
+            let report = analyze_crossplane_raw(&CrossplaneAnalysisInput {
+                cluster_id: &cid,
+                installed,
+                namespace: ns,
+                now_epoch_ms: crate::real_helpers::current_epoch_ms(),
+                xrds: &xrds,
+                compositions: &compositions,
+                providers: &providers,
+                functions: &functions,
+                provider_configs: &provider_configs,
+                claims: &claims,
+                xrs: &xrs,
+                managed_resources: &managed_resources,
+                events: &events,
+            });
+            serde_json::to_value(report).map_err(|e| (-32603, e.to_string()))
+        }
+        "get_otlp_traces" => {
+            let cid = require_allowed_cluster(args, config)?;
+            let ns = args.get("namespace").and_then(Value::as_str);
+            if let Some(ns_val) = ns
+                && !namespace_allowed(ns_val, config)
+            {
+                return Err((
+                    -32602,
+                    format!("namespace `{ns_val}` is not in MCP allowed_namespaces"),
+                ));
+            }
+            let service_filter = args.get("service_name").and_then(Value::as_str);
+            let trace_id_filter = args.get("trace_id").and_then(Value::as_str);
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map_or(100usize, |n| (n as usize).clamp(1, 200));
+            let spans: Vec<TraceSpan> = data_source
+                .get_otlp_traces(&cid, ns)
+                .into_iter()
+                .filter(|s| {
+                    let span_ns = s
+                        .k8s_namespace
+                        .as_deref()
+                        .or_else(|| {
+                            s.attributes
+                                .get("k8s.namespace.name")
+                                .or_else(|| s.attributes.get("service.namespace"))
+                                .map(String::as_str)
+                        })
+                        .filter(|v| !v.is_empty());
+                    match span_ns {
+                        Some(ns_val) if !namespace_allowed(ns_val, config) => return false,
+                        None if !config.allowed_namespaces.is_empty()
+                            && !config.allow_cluster_scoped =>
+                        {
+                            return false;
+                        }
+                        _ => {}
+                    }
+                    if let Some(svc) = service_filter
+                        && !s.service_name.eq_ignore_ascii_case(svc)
+                    {
+                        return false;
+                    }
+                    if let Some(tid) = trace_id_filter
+                        && s.trace_id != tid
+                    {
+                        return false;
+                    }
+                    true
+                })
+                .take(limit)
+                .collect();
+            Ok(json!({
+                "cluster_id": cid.0,
+                "count": spans.len(),
+                "spans": spans,
+            }))
+        }
+        "get_dns_health" => {
+            let cid = require_allowed_cluster(args, config)?;
+            let ns = args.get("namespace").and_then(Value::as_str);
+            if let Some(ns_val) = ns
+                && !namespace_allowed(ns_val, config)
+            {
+                return Err((
+                    -32602,
+                    format!("namespace `{ns_val}` is not in MCP allowed_namespaces"),
+                ));
+            }
+            let raw_snap = data_source
+                .get_snapshot(&cid)
+                .ok_or_else(|| (-32602, format!("cluster `{cid}` snapshot not available")))?;
+            let scoped_snap = scope_snapshot_to_allowed_namespaces(raw_snap, config);
+            let report = analyze_dns_and_connectivity(
+                &scoped_snap,
+                ns,
+                crate::real_helpers::current_epoch_ms(),
+            );
+            serde_json::to_value(report).map_err(|e| (-32603, e.to_string()))
+        }
+        "get_auth_health" => {
+            let requested_cid = args.get("cluster_id").and_then(Value::as_str);
+            if let Some(cid_raw) = requested_cid {
+                let cid = ClusterId::from(cid_raw);
+                if !cluster_allowed(&cid, config) {
+                    return Err((
+                        -32602,
+                        format!("cluster `{cid}` is not in MCP allowed_clusters"),
+                    ));
+                }
+            }
+            match data_source.get_auth_health() {
+                Some(mut report) => {
+                    if !config.allowed_clusters.is_empty() || requested_cid.is_some() {
+                        report.contexts.retain(|row| {
+                            let ctx_cid = ClusterId::from(row.context_name.as_str());
+                            let cls_cid = ClusterId::from(row.cluster_name.as_str());
+                            let allowed = cluster_allowed(&ctx_cid, config)
+                                || cluster_allowed(&cls_cid, config);
+                            let matches_req = requested_cid.is_none_or(|req| {
+                                row.context_name == req || row.cluster_name == req
+                            });
+                            allowed && matches_req
+                        });
+                        report.total_contexts = report.contexts.len();
+                        report.scanned_files.clear();
+                    }
+                    serde_json::to_value(report).map_err(|e| (-32603, e.to_string()))
+                }
+                None => Ok(json!({
+                    "available": false,
+                    "entries": [],
+                    "note": "kubeconfig auth health report not attached to this MCP data source"
+                })),
+            }
+        }
+        "get_compliance_scorecard" => {
+            let cid = require_allowed_cluster(args, config)?;
+            let ns = args.get("namespace").and_then(Value::as_str);
+            if let Some(ns_val) = ns
+                && !namespace_allowed(ns_val, config)
+            {
+                return Err((
+                    -32602,
+                    format!("namespace `{ns_val}` is not in MCP allowed_namespaces"),
+                ));
+            }
+            let framework = match args
+                .get("framework")
+                .and_then(Value::as_str)
+                .map(|s| s.to_ascii_lowercase())
+                .as_deref()
+            {
+                None | Some("nsa-cisa") | Some("nsa_cisa") => ComplianceFramework::NsaCisa,
+                Some("cis-k8s") | Some("cis_k8s") | Some("cis") => ComplianceFramework::CisK8sApi,
+                Some("mitre-attack") | Some("mitre_attack") | Some("mitre") => {
+                    ComplianceFramework::MitreAttackContainers
+                }
+                Some(other) => {
+                    return Err((
+                        -32602,
+                        format!(
+                            "unknown compliance framework `{other}`; expected nsa-cisa, cis-k8s, or mitre-attack"
+                        ),
+                    ));
+                }
+            };
+            let raw_snap = data_source
+                .get_snapshot(&cid)
+                .ok_or_else(|| (-32602, format!("cluster `{cid}` snapshot not available")))?;
+            let scoped_snap = scope_snapshot_to_allowed_namespaces(raw_snap, config);
+            let scorecard = evaluate_compliance_scorecard(&scoped_snap, framework, ns);
+            serde_json::to_value(scorecard).map_err(|e| (-32603, e.to_string()))
+        }
+        "get_runtime_security" => {
+            let cid = require_allowed_cluster(args, config)?;
+            let ns = args.get("namespace").and_then(Value::as_str);
+            if let Some(ns_val) = ns
+                && !namespace_allowed(ns_val, config)
+            {
+                return Err((
+                    -32602,
+                    format!("namespace `{ns_val}` is not in MCP allowed_namespaces"),
+                ));
+            }
+            let mut report = data_source.get_runtime_security(&cid, ns);
+            // Enforce MCP namespace & cluster-scoped policy on both policies and alerts!
+            if !config.allowed_namespaces.is_empty() || !config.allow_cluster_scoped {
+                report.tracing_policies.retain(|pol| {
+                    if pol.namespaced {
+                        pol.key
+                            .namespace
+                            .as_deref()
+                            .is_some_and(|n| namespace_allowed(n, config))
+                    } else {
+                        config.allow_cluster_scoped
+                    }
+                });
+                report
+                    .alerts
+                    .retain(|alert| match alert.namespace.as_deref() {
+                        Some(n) => namespace_allowed(n, config),
+                        None => config.allow_cluster_scoped,
+                    });
+            }
+            serde_json::to_value(report).map_err(|e| (-32603, e.to_string()))
+        }
+        "get_hubble_flows" => {
+            let cid = require_allowed_cluster(args, config)?;
+            let ns = args.get("namespace").and_then(Value::as_str);
+            if let Some(ns_val) = ns
+                && !namespace_allowed(ns_val, config)
+            {
+                return Err((
+                    -32602,
+                    format!("namespace `{ns_val}` is not in MCP allowed_namespaces"),
+                ));
+            }
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map_or(100usize, |n| (n as usize).clamp(1, 500));
+            let flows: Vec<HubbleFlowRecord> = data_source
+                .get_hubble_flows(&cid, ns)
+                .into_iter()
+                .filter(|f| {
+                    (f.source_namespace.is_empty()
+                        || namespace_allowed(&f.source_namespace, config))
+                        && (f.dest_namespace.is_empty()
+                            || namespace_allowed(&f.dest_namespace, config))
+                })
+                .take(limit)
+                .collect();
+            let anomalies = crate::hubble_bridge::summarize_hubble_anomalies(&flows);
+            Ok(json!({
+                "cluster_id": cid.0,
+                "count": flows.len(),
+                "anomalies": {
+                    "total_flows": anomalies.total_flows,
+                    "dropped_flows": anomalies.dropped_flows,
+                    "dns_nxdomain_count": anomalies.dns_nxdomain_count,
+                    "http_5xx_count": anomalies.http_5xx_count,
+                    "top_drop_reasons": anomalies.top_drop_reasons,
+                    "drop_surge_warning": anomalies.drop_surge_warning,
+                },
+                "flows": flows,
+            }))
+        }
+        "get_cost_allocation" => {
+            let cid = require_allowed_cluster(args, config)?;
+            let ns = args.get("namespace").and_then(Value::as_str);
+            if let Some(ns_val) = ns
+                && !namespace_allowed(ns_val, config)
+            {
+                return Err((
+                    -32602,
+                    format!("namespace `{ns_val}` is not in MCP allowed_namespaces"),
+                ));
+            }
+            let window = args.get("window").and_then(Value::as_str).unwrap_or("24h");
+            let raw_snap = data_source
+                .get_snapshot(&cid)
+                .ok_or_else(|| (-32602, format!("cluster `{cid}` snapshot not available")))?;
+            let scoped_snap = scope_snapshot_to_allowed_namespaces(raw_snap, config);
+            let mut allocations = crate::opencost::estimate_local_allocations(
+                &cid,
+                window,
+                &scoped_snap,
+                &LocalPricingConfig::default(),
+            );
+            if let Some(ns_f) = ns {
+                allocations.retain(|a| a.namespace.as_deref() == Some(ns_f));
+            }
+            let total_cost_usd: f64 = allocations.iter().map(|a| a.total_cost_usd).sum();
+            Ok(json!({
+                "cluster_id": cid.0,
+                "window": window,
+                "estimated": true,
+                "total_cost_usd": (total_cost_usd * 100.0).round() / 100.0,
+                "allocations": allocations,
+            }))
+        }
+        "list_helm_releases" => {
+            let cid = require_allowed_cluster(args, config)?;
+            let ns = args.get("namespace").and_then(Value::as_str);
+            if let Some(ns_val) = ns
+                && !namespace_allowed(ns_val, config)
+            {
+                return Err((
+                    -32602,
+                    format!("namespace `{ns_val}` is not in MCP allowed_namespaces"),
+                ));
+            }
+            let live_releases: Vec<HelmReleaseSummary> = data_source
+                .list_helm_releases(&cid, ns)
+                .into_iter()
+                .filter(|r| namespace_allowed(&r.namespace, config))
+                .collect();
+            if !live_releases.is_empty() {
+                return Ok(json!({
+                    "cluster_id": cid.0,
+                    "source": "helm_storage",
+                    "count": live_releases.len(),
+                    "releases": live_releases,
+                }));
+            }
+            // Fallback: surface Helm release metadata inferred from cached snapshot annotations/labels.
+            let mut inferred: BTreeMap<(String, String), Option<String>> = BTreeMap::new();
+            if let Some(raw_snap) = data_source.get_snapshot(&cid) {
+                let scoped_snap = scope_snapshot_to_allowed_namespaces(raw_snap, config);
+                for rec in scoped_snap
+                    .resources_by_kind
+                    .values()
+                    .flat_map(|v| v.iter())
+                {
+                    let Some(rec_ns) = rec.key.namespace.as_deref() else {
+                        continue;
+                    };
+                    if let Some(ns_f) = ns
+                        && rec_ns != ns_f
+                    {
+                        continue;
+                    }
+                    let Some(rel_name) = rec.annotations.get("meta.helm.sh/release-name") else {
+                        continue;
+                    };
+                    let chart = rec.labels.get("helm.sh/chart").cloned();
+                    inferred
+                        .entry((rec_ns.to_owned(), rel_name.clone()))
+                        .or_insert(chart);
+                }
+            }
+            let releases: Vec<Value> = inferred
+                .into_iter()
+                .map(|((namespace, name), chart)| {
+                    json!({
+                        "namespace": namespace,
+                        "name": name,
+                        "chart": chart,
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "cluster_id": cid.0,
+                "source": "snapshot_labels",
+                "count": releases.len(),
+                "releases": releases,
+            }))
+        }
         other => Err((
             -32601,
             format!("read-only MCP server does not expose tool `{other}`"),
@@ -2204,7 +2783,7 @@ mod tests {
             ..McpConfig::default()
         };
 
-        // 1. Verify tools/list exposes 19 strictly read-only tools
+        // 1. Verify tools/list exposes 28 strictly read-only tools
         let list_res = dispatch_jsonrpc_message(
             &json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}).to_string(),
             ds.as_ref(),
@@ -2212,8 +2791,8 @@ mod tests {
         );
         let tools = list_res["result"]["tools"].as_array().unwrap();
         assert!(
-            tools.len() >= 19,
-            "expected >=19 read-only tools, got {}",
+            tools.len() >= 28,
+            "expected >=28 read-only tools, got {}",
             tools.len()
         );
         for t in tools {
@@ -2267,6 +2846,39 @@ mod tests {
             ),
             (
                 "get_gitops_provenance",
+                json!({"cluster_id":"mcp-full","namespace":"payments"}),
+            ),
+            (
+                "get_crossplane",
+                json!({"cluster_id":"mcp-full","namespace":"payments"}),
+            ),
+            (
+                "get_otlp_traces",
+                json!({"cluster_id":"mcp-full","namespace":"payments"}),
+            ),
+            (
+                "get_dns_health",
+                json!({"cluster_id":"mcp-full","namespace":"payments"}),
+            ),
+            ("get_auth_health", json!({"cluster_id":"mcp-full"})),
+            (
+                "get_compliance_scorecard",
+                json!({"cluster_id":"mcp-full","namespace":"payments","framework":"nsa-cisa"}),
+            ),
+            (
+                "get_runtime_security",
+                json!({"cluster_id":"mcp-full","namespace":"payments"}),
+            ),
+            (
+                "get_hubble_flows",
+                json!({"cluster_id":"mcp-full","namespace":"payments"}),
+            ),
+            (
+                "get_cost_allocation",
+                json!({"cluster_id":"mcp-full","namespace":"payments","window":"24h"}),
+            ),
+            (
+                "list_helm_releases",
                 json!({"cluster_id":"mcp-full","namespace":"payments"}),
             ),
         ] {
@@ -2340,5 +2952,138 @@ mod tests {
         );
 
         srv_task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn mcp_new_tools_enforce_allowed_clusters_namespaces_and_cluster_scoped_policy() {
+        use clustivo_types::{
+            AuthContextHealthRow, KubeconfigAuthHealthReport, RuntimeSecurityAlert,
+            RuntimeSecurityReport, TetragonPolicySummary, TraceSpan,
+        };
+        use serde_json::Value;
+
+        use super::McpDataSource;
+
+        struct ScopedDs;
+        impl McpDataSource for ScopedDs {
+            fn list_cluster_ids(&self) -> Vec<ClusterId> {
+                vec![ClusterId::from("allowed-c"), ClusterId::from("secret-c")]
+            }
+            fn get_snapshot(&self, _cid: &ClusterId) -> Option<ClusterSnapshot> {
+                Some(ClusterSnapshot::default())
+            }
+            fn get_recent_logs(&self, _cid: &ClusterId, _ns: &str, _pod: &str) -> Vec<String> {
+                Vec::new()
+            }
+            fn get_otlp_traces(&self, _cid: &ClusterId, _ns: Option<&str>) -> Vec<TraceSpan> {
+                vec![
+                    TraceSpan {
+                        trace_id: "t-ok".to_owned(),
+                        k8s_namespace: Some("payments".to_owned()),
+                        ..TraceSpan::default()
+                    },
+                    TraceSpan {
+                        trace_id: "t-deny".to_owned(),
+                        k8s_namespace: Some("kube-system".to_owned()),
+                        ..TraceSpan::default()
+                    },
+                ]
+            }
+            fn get_auth_health(&self) -> Option<KubeconfigAuthHealthReport> {
+                Some(KubeconfigAuthHealthReport {
+                    contexts: vec![
+                        AuthContextHealthRow {
+                            context_name: "allowed-c".to_owned(),
+                            cluster_name: "allowed-c".to_owned(),
+                            ..AuthContextHealthRow::default()
+                        },
+                        AuthContextHealthRow {
+                            context_name: "secret-c".to_owned(),
+                            cluster_name: "secret-c".to_owned(),
+                            ..AuthContextHealthRow::default()
+                        },
+                    ],
+                    ..KubeconfigAuthHealthReport::default()
+                })
+            }
+            fn get_runtime_security(
+                &self,
+                cid: &ClusterId,
+                _ns: Option<&str>,
+            ) -> RuntimeSecurityReport {
+                RuntimeSecurityReport {
+                    cluster_id: cid.clone(),
+                    alerts: vec![
+                        RuntimeSecurityAlert {
+                            id: "a-ok".to_owned(),
+                            namespace: Some("payments".to_owned()),
+                            ..RuntimeSecurityAlert::default()
+                        },
+                        RuntimeSecurityAlert {
+                            id: "a-ns-deny".to_owned(),
+                            namespace: Some("kube-system".to_owned()),
+                            ..RuntimeSecurityAlert::default()
+                        },
+                        RuntimeSecurityAlert {
+                            id: "a-cluster".to_owned(),
+                            namespace: None,
+                            ..RuntimeSecurityAlert::default()
+                        },
+                    ],
+                    tracing_policies: vec![TetragonPolicySummary {
+                        namespaced: false,
+                        ..TetragonPolicySummary::default()
+                    }],
+                    ..RuntimeSecurityReport::default()
+                }
+            }
+        }
+
+        let ds = ScopedDs;
+        let cfg = McpConfig {
+            enabled: true,
+            read_only: true,
+            allowed_clusters: vec![ClusterId::from("allowed-c")],
+            allowed_namespaces: vec!["payments".to_owned()],
+            allow_cluster_scoped: false,
+            ..McpConfig::default()
+        };
+
+        // 1. get_otlp_traces post-filters by allowed_namespaces when ns arg is omitted
+        let tr = dispatch_jsonrpc_message(
+            &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_otlp_traces","arguments":{"cluster_id":"allowed-c"}}}).to_string(),
+            &ds,
+            &cfg,
+        );
+        let tr_txt = tr["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(tr_txt.contains("t-ok"));
+        assert!(!tr_txt.contains("t-deny"));
+
+        // 2. get_auth_health enforces allowed_clusters when cluster_id is omitted
+        let ah = dispatch_jsonrpc_message(
+            &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_auth_health","arguments":{}}}).to_string(),
+            &ds,
+            &cfg,
+        );
+        let ah_txt = ah["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(ah_txt.contains("allowed-c"));
+        assert!(!ah_txt.contains("secret-c"));
+
+        // 3. get_runtime_security filters disallowed namespaces & cluster-scoped policies/alerts
+        let rs = dispatch_jsonrpc_message(
+            &json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_runtime_security","arguments":{"cluster_id":"allowed-c"}}}).to_string(),
+            &ds,
+            &cfg,
+        );
+        let rs_val: Value =
+            serde_json::from_str(rs["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let alert_ids: Vec<&str> = rs_val["alerts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(alert_ids, vec!["a-ok"]);
+        assert!(rs_val["tracing_policies"].as_array().unwrap().is_empty());
     }
 }

@@ -85,7 +85,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             Button::new(tr(lang, "shell.refresh"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RefreshActiveView);
                 })
                 .build(k),
@@ -166,7 +166,7 @@ fn sub_tab_btn<S: GuiHost>(label: &str, tab: HelmSubTab, ctx: &ViewRenderCtx<'_,
             ButtonVariant::Outline
         })
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::SetHelmSubTab(tab));
         })
         .build(&ctx.theme.kit)
@@ -232,7 +232,7 @@ fn render_releases_list<S: GuiHost>(
                         k.c.border_weak
                     },
                 )
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -394,7 +394,7 @@ fn render_gitops_list<S: GuiHost>(
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .disabled(read_only)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -415,7 +415,7 @@ fn render_gitops_list<S: GuiHost>(
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .disabled(read_only)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -433,7 +433,7 @@ fn render_gitops_list<S: GuiHost>(
                 Button::new("Inspect")
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -452,7 +452,7 @@ fn render_gitops_list<S: GuiHost>(
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
                     .disabled(read_only)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::OpenArgoSyncDialogFor(key_sync.clone()));
                     })
                     .build(k),
@@ -525,7 +525,7 @@ fn render_argo_sync_dialog<S: GuiHost>(read_only: bool, ctx: &ViewRenderCtx<'_, 
                         Button::new(tr(lang, "action.close"))
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::CloseArgoSyncDialog);
                             })
                             .build(k),
@@ -553,7 +553,7 @@ fn render_argo_sync_dialog<S: GuiHost>(read_only: bool, ctx: &ViewRenderCtx<'_, 
             ButtonVariant::Outline
         })
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::ToggleArgoSyncOption(field));
         })
         .build(k)
@@ -578,7 +578,7 @@ fn render_argo_sync_dialog<S: GuiHost>(read_only: bool, ctx: &ViewRenderCtx<'_, 
                     Button::new(tr(lang, "action.close"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::CloseArgoSyncDialog);
                         })
                         .build(k),
@@ -635,7 +635,7 @@ fn render_argo_sync_dialog<S: GuiHost>(read_only: bool, ctx: &ViewRenderCtx<'_, 
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
                     .disabled(read_only)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SubmitArgoSync(target_key.clone()));
                     })
                     .build(k),
@@ -671,7 +671,7 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     Button::new(tr(lang, "shell.refresh"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::HelmListRepos);
                         })
                         .build(k),
@@ -680,7 +680,7 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     Button::new(tr(lang, "helm.update_repos"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::HelmUpdateRepos);
                         })
                         .build(k),
@@ -715,7 +715,7 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     Button::new(tr(lang, "helm.add_repo"))
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             let name = s.gui().widgets.helm_repo_name_edit.text.clone();
                             let url = s.gui().widgets.helm_repo_url_edit.text.clone();
                             dispatch(s, tx, GuiAction::HelmAddRepo { name, url });
@@ -775,7 +775,7 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     Button::new("Search")
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             let q = s.gui().widgets.helm_chart_search_edit.text.clone();
                             dispatch(s, tx, GuiAction::HelmSearchCharts(q));
                         })
@@ -832,7 +832,7 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                                 Button::new(tr(lang, "helm.readme"))
                                     .variant(ButtonVariant::Outline)
                                     .control_size(ControlSize::Small)
-                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    .on_press(move |s: &mut S, tx: &mut Tx| {
                                         dispatch(
                                             s,
                                             tx,
@@ -845,7 +845,7 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                                 Button::new(tr(lang, "action.dry_run"))
                                     .variant(ButtonVariant::Outline)
                                     .control_size(ControlSize::Small)
-                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    .on_press(move |s: &mut S, tx: &mut Tx| {
                                         let vals =
                                             s.gui().widgets.helm_dry_run_values_edit.text.clone();
                                         dispatch(
@@ -865,7 +865,7 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                                     .variant(ButtonVariant::Submit)
                                     .control_size(ControlSize::Small)
                                     .disabled(read_only)
-                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    .on_press(move |s: &mut S, tx: &mut Tx| {
                                         let custom = s
                                             .gui()
                                             .widgets
@@ -902,7 +902,7 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                                     .variant(ButtonVariant::Ghost)
                                     .control_size(ControlSize::Small)
                                     .disabled(read_only)
-                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    .on_press(move |s: &mut S, tx: &mut Tx| {
                                         let custom = s
                                             .gui()
                                             .widgets
@@ -996,7 +996,7 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                             Button::new("Apply Default")
                                 .variant(ButtonVariant::Ghost)
                                 .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(
                                         s,
                                         tx,
@@ -1036,7 +1036,7 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
                         .disabled(read_only)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             let custom = s
                                 .gui()
                                 .widgets
@@ -1069,7 +1069,7 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .disabled(read_only)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             let custom = s
                                 .gui()
                                 .widgets
@@ -1158,7 +1158,7 @@ fn render_fleet_matrix<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let refresh_btn = Button::new("Build Matrix")
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::BuildGitOpsFleetMatrix);
         })
         .build(k);
@@ -1332,7 +1332,7 @@ fn render_detail_pane<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -1401,7 +1401,7 @@ fn render_detail_pane<S: GuiHost>(
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
                         .disabled(read_only)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             let vals = s.gui().widgets.helm_dry_run_values_edit.text.clone();
                             let edited = s.gui().widgets.helm_repo_name_edit.text.trim().to_owned();
                             let chart_ref = if edited.is_empty() {
@@ -1427,7 +1427,7 @@ fn render_detail_pane<S: GuiHost>(
                     Button::new(tr(ctx.lang, "helm.diff_revisions"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -1446,7 +1446,7 @@ fn render_detail_pane<S: GuiHost>(
                         .variant(ButtonVariant::Danger)
                         .control_size(ControlSize::Small)
                         .disabled(read_only || rel.revision <= 1)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -1466,7 +1466,7 @@ fn render_detail_pane<S: GuiHost>(
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .disabled(read_only)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -1524,7 +1524,7 @@ fn render_detail_pane<S: GuiHost>(
                             ButtonVariant::Ghost
                         })
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                        .on_press(move |s: &mut S, _tx: &mut Tx| {
                             s.gui_mut().view_states.helm.hooks_tab_active = true;
                             s.gui_mut().bump_revision();
                         })
@@ -1540,7 +1540,7 @@ fn render_detail_pane<S: GuiHost>(
                             ButtonVariant::Ghost
                         })
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             s.gui_mut().view_states.helm.hooks_tab_active = false;
                             dispatch(
                                 s,
@@ -1558,7 +1558,7 @@ fn render_detail_pane<S: GuiHost>(
                             ButtonVariant::Ghost
                         })
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             s.gui_mut().view_states.helm.hooks_tab_active = false;
                             dispatch(s, tx, GuiAction::SetHelmDiffTarget(HelmDiffTarget::Values));
                         })
@@ -1577,44 +1577,61 @@ fn render_detail_pane<S: GuiHost>(
             } else {
                 let mut hooks_col = col().w_full().min_w(0.0).padding(10.0).gap(8.0);
                 for h in &detail.hooks {
+                    let is_test = h.events.iter().any(|e| e.eq_ignore_ascii_case("test"));
+                    let is_delete = h
+                        .events
+                        .iter()
+                        .any(|e| e.to_ascii_lowercase().contains("delete"));
+                    let is_upgrade_or_install = h.events.iter().any(|e| {
+                        let lower = e.to_ascii_lowercase();
+                        lower.contains("install")
+                            || lower.contains("upgrade")
+                            || lower.contains("rollback")
+                    });
+                    let mut hook_hdr = row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .flex_wrap()
+                        .shrink()
+                        .center_y()
+                        .child(chip_pill(&h.kind, theme))
+                        .child(
+                            text(h.name.clone())
+                                .font(theme.ty_mono_num)
+                                .color(k.c.text_base)
+                                .truncate()
+                                .grow(1.0)
+                                .min_w(100.0),
+                        );
+                    if is_test {
+                        hook_hdr = hook_hdr.child(status_pill("test hook", k.c.info, theme));
+                    }
+                    if is_delete {
+                        hook_hdr =
+                            hook_hdr.child(status_pill("delete hook", theme.k8s.pending, theme));
+                    } else if is_upgrade_or_install {
+                        hook_hdr =
+                            hook_hdr.child(status_pill("lifecycle", theme.k8s.running, theme));
+                    }
+                    hook_hdr = hook_hdr.child(chip_pill(&format!("weight {}", h.weight), theme));
                     hooks_col = hooks_col.child(
-                        card_shell(theme)
-                            .gap(4.0)
-                            .child(
-                                row()
-                                    .w_full()
-                                    .min_w(0.0)
-                                    .gap(6.0)
-                                    .flex_wrap()
-                                    .shrink()
-                                    .center_y()
-                                    .child(chip_pill(&h.kind, theme))
-                                    .child(
-                                        text(h.name.clone())
-                                            .font(theme.ty_mono_num)
-                                            .color(k.c.text_base)
-                                            .truncate()
-                                            .grow(1.0)
-                                            .min_w(100.0),
-                                    )
-                                    .child(chip_pill(&format!("weight {}", h.weight), theme)),
-                            )
-                            .child(
-                                text(format!(
-                                    "Events: {}  •  Path: {}",
-                                    if h.events.is_empty() {
-                                        "none".to_owned()
-                                    } else {
-                                        h.events.join(", ")
-                                    },
-                                    h.path
-                                ))
-                                .font(k.ty.small)
-                                .color(k.c.text_muted)
-                                .wrap()
-                                .w_full()
-                                .min_w(0.0),
-                            ),
+                        card_shell(theme).gap(4.0).child(hook_hdr).child(
+                            text(format!(
+                                "Events: {}  •  Path: {}",
+                                if h.events.is_empty() {
+                                    "none".to_owned()
+                                } else {
+                                    h.events.join(", ")
+                                },
+                                h.path
+                            ))
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .wrap()
+                            .w_full()
+                            .min_w(0.0),
+                        ),
                     );
                 }
                 col()
@@ -1740,7 +1757,7 @@ fn render_detail_pane<S: GuiHost>(
                                     ButtonVariant::Outline
                                 })
                                 .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                                .on_press(move |s: &mut S, _tx: &mut Tx| {
                                     s.gui_mut().view_states.helm.values_mode =
                                         HelmValuesViewMode::User;
                                     s.gui_mut().bump_revision();
@@ -1756,7 +1773,7 @@ fn render_detail_pane<S: GuiHost>(
                                     ButtonVariant::Outline
                                 })
                                 .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                                .on_press(move |s: &mut S, _tx: &mut Tx| {
                                     s.gui_mut().view_states.helm.values_mode =
                                         HelmValuesViewMode::Default;
                                     s.gui_mut().bump_revision();
@@ -1772,7 +1789,7 @@ fn render_detail_pane<S: GuiHost>(
                                     ButtonVariant::Outline
                                 })
                                 .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                                .on_press(move |s: &mut S, _tx: &mut Tx| {
                                     s.gui_mut().view_states.helm.values_mode =
                                         HelmValuesViewMode::Computed;
                                     s.gui_mut().bump_revision();
@@ -1841,29 +1858,88 @@ fn render_detail_pane<S: GuiHost>(
             }
             HelmDetailTab::Notes => {
                 if let Some(detail) = &cs.helm_detail {
+                    let has_notes = !detail.notes.trim().is_empty();
+                    let (redacted_notes, redacted_count) = if has_notes {
+                        clustivo_core::redact_diagnostic_text(&detail.notes, true)
+                    } else {
+                        (
+                            "No release NOTES.txt recorded for this revision.".to_owned(),
+                            0,
+                        )
+                    };
+                    let copy_notes = redacted_notes.clone();
+                    let mut notes_hdr = row()
+                        .w_full()
+                        .min_w(0.0)
+                        .px(10.0)
+                        .py(6.0)
+                        .gap(6.0)
+                        .flex_wrap()
+                        .shrink()
+                        .center_y()
+                        .fill(k.c.bg_deep)
+                        .child(
+                            text("NOTES.txt (Post-Install Instructions)")
+                                .font(theme.ty_overline)
+                                .color(k.c.text_muted)
+                                .truncate()
+                                .grow(1.0)
+                                .min_w(0.0),
+                        );
+                    if redacted_count > 0 {
+                        notes_hdr = notes_hdr.child(status_pill(
+                            &format!("{redacted_count} redacted"),
+                            theme.k8s.running,
+                            theme,
+                        ));
+                    }
+                    notes_hdr = notes_hdr.child(
+                        Button::new("Copy NOTES.txt")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .disabled(!has_notes)
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::CopyText {
+                                        label: "Helm NOTES.txt".to_owned(),
+                                        text: copy_notes.clone(),
+                                        sensitive: false,
+                                    },
+                                );
+                            })
+                            .build(k)
+                            .key("helm-copy-notes-btn"),
+                    );
                     col()
                         .w_full()
                         .grow(1.0)
                         .min_w(0.0)
                         .min_h(0.0)
-                        .padding(12.0)
-                        .scroll(ScrollSpec {
-                            stick_bottom: false,
-                        })
+                        .child(notes_hdr)
+                        .child(h_divider(k.c.border_muted))
                         .child(
-                            text(if detail.notes.trim().is_empty() {
-                                "No release NOTES.txt recorded for this revision."
-                            } else {
-                                detail.notes.as_str()
-                            })
-                            .font(theme.ty_mono_code)
-                            .color(k.c.text_base)
-                            .selectable(true)
-                            .wrap()
-                            .w_full()
-                            .min_w(0.0),
+                            col()
+                                .w_full()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .min_h(0.0)
+                                .padding(12.0)
+                                .scroll(ScrollSpec {
+                                    stick_bottom: false,
+                                })
+                                .child(
+                                    text(redacted_notes)
+                                        .font(theme.ty_mono_code)
+                                        .color(k.c.text_base)
+                                        .selectable(true)
+                                        .wrap()
+                                        .w_full()
+                                        .min_w(0.0),
+                                )
+                                .scroll_bar(k),
                         )
-                        .scroll_bar(k)
                 } else {
                     empty_state(
                         "Notes Not Loaded",
@@ -1904,7 +1980,7 @@ fn detail_tab_btn<S: GuiHost>(
             ButtonVariant::Ghost
         })
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             s.gui_mut().view_states.helm.hooks_tab_active = false;
             dispatch(s, tx, GuiAction::SetHelmDetailTab(tab));
         })

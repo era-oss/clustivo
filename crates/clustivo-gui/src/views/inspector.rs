@@ -143,7 +143,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                                 } else {
                                     tr(lang, "inspector.expand_modal")
                                 })
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(s, tx, GuiAction::ToggleInspectorWideModal);
                                 })
                                 .build(k)
@@ -158,7 +158,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                             Button::new("×")
                                 .variant(ButtonVariant::Ghost)
                                 .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(s, tx, GuiAction::CloseInspector);
                                 })
                                 .build(k)
@@ -185,7 +185,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                             ButtonVariant::Ghost
                         })
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::SetInspectorTab(InspectorTab::Yaml));
                         })
                         .build(k)
@@ -199,7 +199,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                             ButtonVariant::Ghost
                         })
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::SetInspectorTab(InspectorTab::Diff));
                         })
                         .build(k)
@@ -258,7 +258,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .help(tr(lang, "inspector.back"))
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::InspectorNavigateBack);
                 })
                 .build(k)
@@ -284,7 +284,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             } else {
                 "Add to ★ Favorites watchlist"
             })
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ToggleFavoriteResource(fav_key.clone()));
             })
             .build(k)
@@ -297,7 +297,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .help(tr(lang, "inspector.expand_modal"))
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ToggleInspectorWideModal);
                 })
                 .build(k)
@@ -311,7 +311,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .help(tr(lang, "inspector.minimize_to_dock"))
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::MinimizeInspectorToDock);
                 })
                 .build(k)
@@ -331,7 +331,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 } else {
                     tr(lang, "inspector.pin_drawer")
                 })
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ToggleInspectorPin);
                 })
                 .build(k)
@@ -347,7 +347,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .help(tr(lang, "inspector.tear_out"))
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::TearOutCurrentTabToWindow);
                 })
                 .build(k)
@@ -359,7 +359,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             Button::new("×")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::CloseInspector);
                 })
                 .build(k)
@@ -378,7 +378,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .grow(1.0)
                 .min_w(0.0)
                 .center_y()
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -574,7 +574,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             } else {
                 Color::TRANSPARENT
             })
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::SetInspectorTab(tab));
             })
             .child(tab_label_row)
@@ -679,7 +679,7 @@ fn inline_link_chip<S: GuiHost>(
         .radius(5.0)
         .fill(bg)
         .border(1.0, border)
-        .on_press_tx(on_press)
+        .on_press(on_press)
         .child(
             text(label)
                 .font(theme.ty_mono_num)
@@ -915,7 +915,7 @@ fn render_header_primary_actions<S: GuiHost>(
                     Button::new(tr(lang, "action.logs"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -933,7 +933,7 @@ fn render_header_primary_actions<S: GuiHost>(
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .disabled(exec_gate.is_some())
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::OpenTerminalForPod { key: k_sh.clone() });
                         })
                         .build(k)
@@ -944,7 +944,7 @@ fn render_header_primary_actions<S: GuiHost>(
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .disabled(pf_gate.is_some())
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::StartPortForwardForKey(k_pf.clone()));
                         })
                         .build(k)
@@ -959,7 +959,7 @@ fn render_header_primary_actions<S: GuiHost>(
                     Button::new(tr(lang, "action.logs"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -976,7 +976,7 @@ fn render_header_primary_actions<S: GuiHost>(
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .disabled(write_disabled)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -992,7 +992,7 @@ fn render_header_primary_actions<S: GuiHost>(
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .disabled(write_disabled)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::SetInspectorTab(InspectorTab::Actions));
                         })
                         .build(k),
@@ -1007,7 +1007,7 @@ fn render_header_primary_actions<S: GuiHost>(
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .disabled(pf_gate.is_some())
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::StartPortForwardForKey(k_pf.clone()));
                         })
                         .build(k),
@@ -1016,7 +1016,7 @@ fn render_header_primary_actions<S: GuiHost>(
                     Button::new("Intercept")
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::OpenTrafficInterceptModal(k_int.clone()));
                         })
                         .build(k),
@@ -1036,7 +1036,7 @@ fn render_header_primary_actions<S: GuiHost>(
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .disabled(write_disabled)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -1054,7 +1054,7 @@ fn render_header_primary_actions<S: GuiHost>(
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .disabled(write_disabled)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::SetInspectorTab(InspectorTab::Actions));
                             if !s.gui().inspector.drain_dialog.open {
                                 dispatch(s, tx, GuiAction::ToggleDrainDialog);
@@ -1075,7 +1075,7 @@ fn render_header_primary_actions<S: GuiHost>(
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .disabled(secret_gate.is_some())
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SetInspectorTab(InspectorTab::Secrets));
                         dispatch(s, tx, GuiAction::ToggleSecretReveal);
                     })
@@ -1086,7 +1086,7 @@ fn render_header_primary_actions<S: GuiHost>(
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .disabled(read_only || secret_gate.is_some())
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::SetInspectorTab(InspectorTab::Secrets));
                             if !s.gui().inspector.secret_edit_mode {
                                 dispatch(s, tx, GuiAction::ToggleSecretEditMode);
@@ -1101,7 +1101,7 @@ fn render_header_primary_actions<S: GuiHost>(
                 Button::new(tr(lang, "action.logs"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -1120,7 +1120,7 @@ fn render_header_primary_actions<S: GuiHost>(
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .disabled(write_disabled)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -1140,7 +1140,7 @@ fn render_header_primary_actions<S: GuiHost>(
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .disabled(write_disabled)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -1158,11 +1158,46 @@ fn render_header_primary_actions<S: GuiHost>(
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .disabled(write_disabled)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SetInspectorTab(InspectorTab::Actions));
                     })
                     .build(k),
             );
+        }
+        "Event" => {
+            let event_md = record.map(crate::state::format_event_context_markdown);
+            actions = actions
+                .child(
+                    Button::new("Copy Event")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .disabled(event_md.is_none())
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            if let Some(text) = event_md.clone() {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::CopyText {
+                                        label: "Event".to_owned(),
+                                        text,
+                                        sensitive: false,
+                                    },
+                                );
+                            }
+                        })
+                        .build(k)
+                        .key("inspector-copy-event-btn"),
+                )
+                .child(
+                    Button::new(format!("✨ {}", tr(lang, "inspector.ask_ai")))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::AskAiAboutResource);
+                        })
+                        .build(k)
+                        .key("inspector-hdr-ask-ai-btn"),
+                );
         }
         kind_other => {
             if supports_structured_form(kind_other) {
@@ -1170,7 +1205,7 @@ fn render_header_primary_actions<S: GuiHost>(
                     Button::new(tr(lang, "inspector.form"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -1184,7 +1219,7 @@ fn render_header_primary_actions<S: GuiHost>(
                 Button::new(format!("✨ {}", tr(lang, "inspector.ask_ai")))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::AskAiAboutResource);
                     })
                     .build(k),
@@ -1279,7 +1314,7 @@ pub fn render_minimized_dock_tab<S: GuiHost>(
             Button::new(tr(ctx.lang, "inspector.open_as_drawer"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RestoreMinimizedDrawer(restore_id.clone()));
                 })
                 .build(k)
@@ -1289,7 +1324,7 @@ pub fn render_minimized_dock_tab<S: GuiHost>(
             Button::new(tr(ctx.lang, "action.close"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::CloseMinimizedDrawer(close_id.clone()));
                 })
                 .build(k)
@@ -1515,7 +1550,7 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
                     } else {
                         "Trigger GitOps reconciliation on managing controller"
                     })
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         let action = match rec_tool {
                             clustivo_types::GitOpsTool::FluxKustomization
                             | clustivo_types::GitOpsTool::FluxHelmRelease => {
@@ -1563,7 +1598,7 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
                             ButtonVariant::Outline
                         })
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -1641,7 +1676,7 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
                             Button::new(tr(lang, "runtime_sec.nav"))
                                 .variant(ButtonVariant::Outline)
                                 .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(
                                         s,
                                         tx,
@@ -1758,7 +1793,7 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
                 Button::new(tr(lang, "logs.previous"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -1775,7 +1810,7 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
                 Button::new(tr(lang, "action.logs"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -1798,7 +1833,7 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .disabled(write_disabled)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::OpenPodResizeModal(resize_key.clone()));
                     })
                     .build(k),
@@ -1877,7 +1912,7 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
                         Button::new(tr(lang, "inspector.inspect_tls_certs"))
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::InspectTlsCerts);
                             })
                             .build(k)
@@ -2912,7 +2947,7 @@ fn render_policy_violations_banner<S: GuiHost>(
         Button::new(tr(lang, "nav.policy_reports"))
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::SetActiveView(ActiveView::PolicyReports));
             })
             .build(k)
@@ -3497,6 +3532,126 @@ fn render_overview_summary_list<S: GuiHost>(
                     &compact_iso_timestamp(last),
                     theme,
                 ));
+            }
+        }
+        "Event" => {
+            let get_ev = |keys: &[&str]| -> Option<String> {
+                if let Some(rec) = record
+                    && let Some(v) = keys
+                        .iter()
+                        .find_map(|k| rec.extra_columns.get(*k).map(String::as_str))
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                {
+                    return Some(v.to_owned());
+                }
+                None
+            };
+            let ev_type = get_ev(&["Type", "type"])
+                .or_else(|| {
+                    raw_json
+                        .and_then(|v| v.get("type"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                })
+                .or_else(|| record.map(|r| r.status_phase.clone()))
+                .unwrap_or_else(|| "—".to_owned());
+            let reason = get_ev(&["Reason", "reason"])
+                .or_else(|| {
+                    raw_json
+                        .and_then(|v| v.get("reason"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| "—".to_owned());
+            let object = get_ev(&[
+                "Object",
+                "InvolvedObject",
+                "object",
+                "involvedObject",
+                "regarding",
+            ])
+            .or_else(|| {
+                raw_json.and_then(|v| {
+                    let obj = v.get("involvedObject").or_else(|| v.get("regarding"))?;
+                    let kind = obj.get("kind").and_then(serde_json::Value::as_str)?;
+                    let name = obj.get("name").and_then(serde_json::Value::as_str)?;
+                    Some(format!("{kind}/{name}"))
+                })
+            })
+            .unwrap_or_else(|| "—".to_owned());
+            let count = get_ev(&["Count", "count"])
+                .or_else(|| {
+                    raw_json
+                        .and_then(|v| v.get("count"))
+                        .and_then(serde_json::Value::as_i64)
+                        .map(|n| n.to_string())
+                })
+                .unwrap_or_else(|| "1".to_owned());
+            let source = get_ev(&["Source", "source", "reportingComponent"])
+                .or_else(|| {
+                    raw_json.and_then(|v| {
+                        v.pointer("/source/component")
+                            .or_else(|| v.get("reportingComponent"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                    })
+                })
+                .unwrap_or_else(|| "—".to_owned());
+            let first_seen = get_ev(&["FirstSeen", "firstSeen", "firstTimestamp"])
+                .or_else(|| {
+                    raw_json
+                        .and_then(|v| v.get("firstTimestamp").or_else(|| v.get("eventTime")))
+                        .and_then(serde_json::Value::as_str)
+                        .map(compact_iso_timestamp)
+                })
+                .unwrap_or_else(|| "—".to_owned());
+            let last_seen = get_ev(&["LastSeen", "lastSeen", "lastTimestamp"])
+                .or_else(|| {
+                    raw_json
+                        .and_then(|v| v.get("lastTimestamp").or_else(|| v.get("eventTime")))
+                        .and_then(serde_json::Value::as_str)
+                        .map(compact_iso_timestamp)
+                })
+                .unwrap_or_else(|| "—".to_owned());
+            let message = get_ev(&["Message", "message", "note"])
+                .or_else(|| {
+                    raw_json
+                        .and_then(|v| v.get("message").or_else(|| v.get("note")))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                })
+                .unwrap_or_default();
+
+            rows = rows
+                .child(meta_kv_mono("Type", &ev_type, theme))
+                .child(meta_kv_mono("Reason", &reason, theme))
+                .child(meta_kv_mono("Object", &object, theme))
+                .child(meta_kv_mono("Count", &count, theme))
+                .child(meta_kv_mono("Source", &source, theme))
+                .child(meta_kv_mono("First Seen", &first_seen, theme))
+                .child(meta_kv_mono("Last Seen", &last_seen, theme));
+            if !message.is_empty() {
+                rows = rows.child(
+                    col()
+                        .w_full()
+                        .min_w(0.0)
+                        .pt(4.0)
+                        .gap(2.0)
+                        .child(
+                            text("Message")
+                                .font(theme.ty_overline)
+                                .color(k.c.text_muted),
+                        )
+                        .child(
+                            text(message)
+                                .font(k.ty.small)
+                                .color(k.c.text_base)
+                                .wrap()
+                                .w_full()
+                                .min_w(0.0),
+                        ),
+                );
             }
         }
         _ => {
@@ -4599,7 +4754,7 @@ fn render_primary_kind_section<S: GuiHost>(
                         Button::new(tr(lang, "resize.btn"))
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::OpenPodResizeModal(resize_key.clone()));
                             })
                             .build(k)
@@ -4609,7 +4764,7 @@ fn render_primary_kind_section<S: GuiHost>(
                         Button::new(tr(lang, "intercept.btn"))
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(
                                     s,
                                     tx,
@@ -4657,7 +4812,7 @@ fn render_primary_kind_section<S: GuiHost>(
                             .min_w(110.0)
                             .gap(6.0)
                             .center_y()
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(
                                     s,
                                     tx,
@@ -4712,7 +4867,7 @@ fn render_primary_kind_section<S: GuiHost>(
                     Button::new("Logs")
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -4730,7 +4885,7 @@ fn render_primary_kind_section<S: GuiHost>(
                         Button::new("Prev")
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(
                                     s,
                                     tx,
@@ -4750,7 +4905,7 @@ fn render_primary_kind_section<S: GuiHost>(
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
                             .disabled(exec_gate.is_some())
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(
                                     s,
                                     tx,
@@ -4781,7 +4936,7 @@ fn render_primary_kind_section<S: GuiHost>(
                             .grow(1.0)
                             .min_w(0.0)
                             .center_y()
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(
                                     s,
                                     tx,
@@ -4914,7 +5069,7 @@ fn render_primary_kind_section<S: GuiHost>(
                                 .variant(ButtonVariant::Outline)
                                 .control_size(ControlSize::Small)
                                 .disabled(pf_gate.is_some())
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(
                                         s,
                                         tx,
@@ -5195,7 +5350,7 @@ fn render_primary_kind_section<S: GuiHost>(
                 Button::new(tr(lang, "intercept.btn"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -5268,7 +5423,7 @@ fn render_primary_kind_section<S: GuiHost>(
                         .help(format!("{} (click to copy)", c.image))
                         .w_full()
                         .min_w(0.0)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -5351,7 +5506,7 @@ fn render_primary_kind_section<S: GuiHost>(
                         Button::new(tr(lang, "intercept.btn"))
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(
                                     s,
                                     tx,
@@ -5401,7 +5556,7 @@ fn render_primary_kind_section<S: GuiHost>(
                         Button::new("Refresh")
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(
                                     s,
                                     tx,
@@ -5507,6 +5662,88 @@ fn render_primary_kind_section<S: GuiHost>(
                     _ => format!("{} used", format_bytes(lang, img_used)),
                 };
                 card = card.child(meta_kv_mono("Image Filesystem", &img_lbl, theme));
+            }
+            if let Some(ks) = kubelet_stats {
+                if let (Some(used), Some(cap), Some(pct)) =
+                    (ks.inode_used, ks.inode_capacity, ks.inode_usage_percent())
+                {
+                    let c = if pct >= 90.0 {
+                        theme.k8s.failed
+                    } else if pct >= 75.0 {
+                        theme.k8s.pending
+                    } else {
+                        theme.k8s.running
+                    };
+                    card = card.child(meta_kv_el(
+                        "Inodes",
+                        status_pill(&format!("{used} / {cap} ({pct:.0}%)"), c, theme),
+                        theme,
+                    ));
+                }
+                if let (Some(cur), Some(max), Some(pct)) = (
+                    ks.rlimit_curproc,
+                    ks.rlimit_maxproc,
+                    ks.rlimit_usage_percent(),
+                ) {
+                    let c = if pct >= 90.0 {
+                        theme.k8s.failed
+                    } else if pct >= 75.0 {
+                        theme.k8s.pending
+                    } else {
+                        theme.k8s.neutral
+                    };
+                    card = card.child(meta_kv_el(
+                        "PIDs (rlimit)",
+                        status_pill(&format!("{cur} / {max} ({pct:.0}%)"), c, theme),
+                        theme,
+                    ));
+                }
+                if ks.net_rx_bytes.is_some() || ks.net_tx_bytes.is_some() {
+                    let rx = format_bytes(lang, ks.net_rx_bytes.unwrap_or(0));
+                    let tx_b = format_bytes(lang, ks.net_tx_bytes.unwrap_or(0));
+                    let rx_err = ks.net_rx_errors.unwrap_or(0);
+                    let tx_err = ks.net_tx_errors.unwrap_or(0);
+                    let label = if rx_err > 0 || tx_err > 0 {
+                        format!("Rx {rx} / Tx {tx_b} (err {rx_err}/{tx_err})")
+                    } else {
+                        format!("Rx {rx} / Tx {tx_b}")
+                    };
+                    if rx_err > 0 || tx_err > 0 {
+                        card = card.child(meta_kv_el(
+                            "Node Network",
+                            status_pill(&label, theme.k8s.pending, theme),
+                            theme,
+                        ));
+                    } else {
+                        card = card.child(meta_kv_mono("Node Network", &label, theme));
+                    }
+                }
+                if ks.cpu_psi_full_avg10.is_some() || ks.mem_psi_full_avg10.is_some() {
+                    let mut psi_row = row().w_full().min_w(0.0).gap(5.0).flex_wrap().shrink();
+                    if let Some(v) = ks.cpu_psi_full_avg10 {
+                        let c = if v >= 20.0 {
+                            theme.k8s.failed
+                        } else if v >= 5.0 {
+                            theme.k8s.pending
+                        } else {
+                            theme.k8s.neutral
+                        };
+                        psi_row =
+                            psi_row.child(status_pill(&format!("CPU full {v:.2}%"), c, theme));
+                    }
+                    if let Some(v) = ks.mem_psi_full_avg10 {
+                        let c = if v >= 20.0 {
+                            theme.k8s.failed
+                        } else if v >= 5.0 {
+                            theme.k8s.pending
+                        } else {
+                            theme.k8s.neutral
+                        };
+                        psi_row =
+                            psi_row.child(status_pill(&format!("MEM full {v:.2}%"), c, theme));
+                    }
+                    card = card.child(meta_kv_el("PSI Full (avg10)", psi_row, theme));
+                }
             }
             if !d.from_kubelet_stats {
                 let note = match &d.stats_unavailable_reason {
@@ -5631,7 +5868,7 @@ fn render_startup_waterfall_section<S: GuiHost>(
                     Button::new(tr(lang, "shell.refresh"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::ComputePodStartupWaterfall(wf_key.clone()));
                         })
                         .build(k)
@@ -5736,7 +5973,7 @@ fn render_startup_waterfall_section<S: GuiHost>(
                     Button::new(tr(lang, "shell.refresh"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::ComputePodStartupWaterfall(wf_key.clone()));
                         })
                         .build(k)
@@ -5830,7 +6067,7 @@ fn render_labels_and_annotations_section<S: GuiHost>(
                     Button::new(kv)
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -5935,7 +6172,7 @@ fn render_relationships_section<S: GuiHost>(
                 Button::new(format!("{okind}/{oname} ↗"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -5983,7 +6220,7 @@ fn render_relationships_section<S: GuiHost>(
                 ))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -6010,7 +6247,7 @@ fn render_relationships_section<S: GuiHost>(
                 Button::new(format!("🗺 {}", tr(lang, "inspector.open_object_map")))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SetInspectorTab(InspectorTab::EgoMap));
                     })
                     .build(k)
@@ -6059,7 +6296,7 @@ fn render_external_links_section<S: GuiHost>(
             Button::new(tr(lang, "inspector.configure_links"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Settings));
                 })
                 .build(k)
@@ -6091,7 +6328,7 @@ fn render_external_links_section<S: GuiHost>(
                 Button::new(format!("↗ {}", tpl.name))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::OpenExternalUrl(expanded.clone()));
                     })
                     .build(k),
@@ -6212,7 +6449,7 @@ fn render_wide_recent_events_preview<S: GuiHost>(
     let view_all_btn = Button::new(format!("{} →", tr(lang, "inspector.events")))
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::SetInspectorTab(InspectorTab::Events));
         })
         .build(k);
@@ -6319,7 +6556,7 @@ fn render_form<S: GuiHost>(
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
                 .disabled(disable_write)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SyncFormToYaml);
                 })
                 .build(k)
@@ -6329,7 +6566,7 @@ fn render_form<S: GuiHost>(
             Button::new(tr(lang, "form.sync_from_yaml"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SyncFormFromYaml);
                 })
                 .build(k)
@@ -6341,7 +6578,7 @@ fn render_form<S: GuiHost>(
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .disabled(disable_write)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SyncFormToYaml);
                     dispatch(s, tx, GuiAction::TriggerDryRunYaml);
                 })
@@ -6352,7 +6589,7 @@ fn render_form<S: GuiHost>(
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
                 .disabled(disable_write)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SyncFormToYaml);
                     dispatch(
                         s,
@@ -6726,7 +6963,7 @@ fn render_form_kv_card<S: GuiHost>(
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .disabled(disable_write)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::AddFormKeyValue);
                         })
                         .build(k)
@@ -6761,7 +6998,7 @@ fn render_form_kv_card<S: GuiHost>(
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .disabled(disable_write)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::RemoveFormKeyValue(idx));
                         })
                         .build(k)
@@ -6804,7 +7041,7 @@ fn render_yaml<S: GuiHost>(
             })
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ToggleManagedFields);
             })
             .build(k)
@@ -6822,7 +7059,7 @@ fn render_yaml<S: GuiHost>(
                 ButtonVariant::Outline
             })
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ToggleYamlBlame);
             })
             .build(k)
@@ -6836,7 +7073,7 @@ fn render_yaml<S: GuiHost>(
             })
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ToggleYamlFindBar);
             })
             .build(k)
@@ -6854,7 +7091,7 @@ fn render_yaml<S: GuiHost>(
                 ButtonVariant::Ghost
             })
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ToggleOpenApiDocs);
             })
             .build(k)
@@ -6872,7 +7109,7 @@ fn render_yaml<S: GuiHost>(
                 ButtonVariant::Outline
             })
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ToggleYamlTemplates);
             })
             .build(k)
@@ -6890,7 +7127,7 @@ fn render_yaml<S: GuiHost>(
                 ButtonVariant::Ghost
             })
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ToggleNeatYamlExport);
             })
             .build(k)
@@ -6904,7 +7141,7 @@ fn render_yaml<S: GuiHost>(
             })
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::SaveYamlToFile);
             })
             .build(k)
@@ -6914,7 +7151,7 @@ fn render_yaml<S: GuiHost>(
             Button::new(format!("✨ {}", tr(lang, "inspector.ask_ai")))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::AskAiAboutResource);
                 })
                 .build(k)
@@ -6928,7 +7165,7 @@ fn render_yaml<S: GuiHost>(
                 Button::new(tr(lang, "action.dry_run"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::TriggerDryRunYaml);
                     })
                     .build(k)
@@ -6939,7 +7176,7 @@ fn render_yaml<S: GuiHost>(
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
                     .disabled(disable_write)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -6955,7 +7192,7 @@ fn render_yaml<S: GuiHost>(
                 Button::new(tr(lang, "action.cancel"))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::ToggleYamlEditing(false));
                     })
                     .build(k),
@@ -6966,7 +7203,7 @@ fn render_yaml<S: GuiHost>(
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .disabled(disable_write)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ToggleYamlEditing(true));
                 })
                 .build(k)
@@ -7131,7 +7368,7 @@ fn render_yaml<S: GuiHost>(
                 Button::new(btn_label)
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -7198,7 +7435,7 @@ fn render_yaml<S: GuiHost>(
             Button::new(tr(lang, "inspector.validate_yaml"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ValidateYamlNow);
                 })
                 .build(k),
@@ -7424,7 +7661,7 @@ fn render_yaml_templates_panel<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, disable_w
                     ButtonVariant::Ghost
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetYamlTemplatesCategory(c_val));
                 })
                 .build(k),
@@ -7451,7 +7688,7 @@ fn render_yaml_templates_panel<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, disable_w
                 .control_size(ControlSize::Small)
                 .disabled(disable_write)
                 .help(tr(lang, "templates.insert"))
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::InsertYamlTemplate(yaml_insert.clone()));
                 })
                 .build(k),
@@ -7600,7 +7837,7 @@ fn render_diff<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types::Obj
                     },
                 )
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetDiffSubMode(DiffSubMode::ManifestDiff));
                 })
                 .build(k)
@@ -7614,7 +7851,7 @@ fn render_diff<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types::Obj
                     ButtonVariant::Ghost
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetDiffSubMode(DiffSubMode::LocalDrift));
                 })
                 .build(k)
@@ -7680,7 +7917,7 @@ fn render_diff<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types::Obj
                         Button::new("Keep Mine & Force SSA Apply")
                             .variant(ButtonVariant::Danger)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::ResolveConflictUseMine);
                             })
                             .build(k)
@@ -7690,7 +7927,7 @@ fn render_diff<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types::Obj
                         Button::new("Accept Latest Live")
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::ResolveConflictUseLive);
                             })
                             .build(k)
@@ -7700,7 +7937,7 @@ fn render_diff<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types::Obj
                         Button::new("Dismiss")
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::DismissConflictMerge);
                             })
                             .build(k),
@@ -7741,7 +7978,7 @@ fn render_diff<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types::Obj
                 Button::new(tr(lang, "drift.run"))
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         let p = s.gui().widgets.local_drift_path_edit.text.clone();
                         dispatch(s, tx, GuiAction::RunLocalDriftDiff(p));
                     })
@@ -7797,7 +8034,7 @@ fn render_diff<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types::Obj
                                 st_cols.border
                             },
                         )
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::SelectLocalDriftEntry(idx));
                         })
                         .child(status_pill(st_lbl, st_cols, theme))
@@ -7863,7 +8100,7 @@ fn render_diff<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types::Obj
                         ButtonVariant::Outline
                     })
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -7977,7 +8214,7 @@ fn render_ego_map<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types::
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetInspectorEgoHops(1));
                 })
                 .build(k),
@@ -7990,7 +8227,7 @@ fn render_ego_map<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types::
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetInspectorEgoHops(2));
                 })
                 .build(k),
@@ -8056,7 +8293,7 @@ fn render_ego_map<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types::
                             Button::new("Inspect")
                                 .variant(ButtonVariant::Ghost)
                                 .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(
                                         s,
                                         tx,
@@ -8159,7 +8396,7 @@ fn render_file_browser<S: GuiHost>(
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .disabled(exec_gate.is_some())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -8176,7 +8413,7 @@ fn render_file_browser<S: GuiHost>(
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
                 .disabled(exec_gate.is_some())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     let p = s.gui().widgets.file_browser_path_edit.text.clone();
                     dispatch(s, tx, GuiAction::ListContainerFiles { path: p });
                 })
@@ -8187,7 +8424,7 @@ fn render_file_browser<S: GuiHost>(
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .disabled(exec_gate.is_some())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     let p = s.gui().widgets.file_browser_path_edit.text.clone();
                     dispatch(
                         s,
@@ -8207,7 +8444,7 @@ fn render_file_browser<S: GuiHost>(
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .disabled(exec_gate.is_some())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     let p = s.gui().widgets.file_browser_path_edit.text.clone();
                     dispatch(
                         s,
@@ -8228,7 +8465,7 @@ fn render_file_browser<S: GuiHost>(
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .disabled(exec_gate.is_some() || write_disabled)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     let p = s.gui().widgets.file_browser_path_edit.text.clone();
                     dispatch(
                         s,
@@ -8288,7 +8525,7 @@ fn render_file_browser<S: GuiHost>(
                     })
                     .control_size(ControlSize::Small)
                     .disabled(exec_gate.is_some())
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         s.gui_mut().inspector.file_browser.container = c_pick.clone();
                         let p = s.gui().widgets.file_browser_path_edit.text.clone();
                         dispatch(s, tx, GuiAction::ListContainerFiles { path: p });
@@ -8321,7 +8558,7 @@ fn render_file_browser<S: GuiHost>(
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .disabled(exec_gate.is_some())
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         s.gui_mut().widgets.file_browser_path_edit =
                             rune::TextEdit::new(mp_nav.clone());
                         dispatch(
@@ -8376,7 +8613,7 @@ fn render_file_browser<S: GuiHost>(
                         Button::new(if is_dir { "Open" } else { "Preview" })
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 if is_dir {
                                     dispatch(
                                         s,
@@ -8424,7 +8661,7 @@ fn render_file_browser<S: GuiHost>(
                             Button::new(tr(lang, "files.download"))
                                 .variant(ButtonVariant::Outline)
                                 .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(s, tx, GuiAction::DownloadContainerFile);
                                 })
                                 .build(k),
@@ -8544,6 +8781,9 @@ fn render_events<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types::O
         .child(summary);
     for ev in events.into_iter().take(MAX_INSPECTOR_EVENTS) {
         let colors = theme.status_colors(&ev.status_phase, ev.health);
+        let dispatch = ctx.dispatch;
+        let event_md = crate::state::format_event_context_markdown(ev);
+        let ev_key = ev.key.clone();
         // T4-16: Read capitalized "Message" first (with lowercase fallback)
         let message_text = ev
             .extra_columns
@@ -8576,15 +8816,50 @@ fn render_events<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types::O
         if let Some(cnt) = count_str.filter(|c| !c.is_empty() && c != "1") {
             hdr = hdr.child(chip_pill(&format!("×{cnt}"), theme));
         }
-        hdr = hdr.child(spacer()).child(
-            text(format_record_age(
-                ctx.lang,
-                ev.created_at_epoch_ms,
-                ctx.now_ms,
-            ))
-            .font(theme.ty_mono_num)
-            .color(k.c.text_muted),
-        );
+        hdr = hdr
+            .child(spacer())
+            .child(
+                text(format_record_age(
+                    ctx.lang,
+                    ev.created_at_epoch_ms,
+                    ctx.now_ms,
+                ))
+                .font(theme.ty_mono_num)
+                .color(k.c.text_muted),
+            )
+            .child(
+                Button::new("Copy")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::CopyText {
+                                label: "Event".to_owned(),
+                                text: event_md.clone(),
+                                sensitive: false,
+                            },
+                        );
+                    })
+                    .build(k),
+            )
+            .child(
+                Button::new(format!("✨ {}", tr(ctx.lang, "inspector.ask_ai")))
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::AskAiAboutTarget {
+                                key: ev_key.clone(),
+                                prompt_prefix: "Explain this Kubernetes Event".to_owned(),
+                            },
+                        );
+                    })
+                    .build(k),
+            );
 
         list = list.child(
             row()
@@ -8691,7 +8966,7 @@ fn render_secrets<S: GuiHost>(
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .disabled(read_gate.is_some())
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::ToggleSecretReveal);
                     })
                     .build(k)
@@ -8710,7 +8985,7 @@ fn render_secrets<S: GuiHost>(
                 })
                 .control_size(ControlSize::Small)
                 .disabled(!can_edit)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ToggleSecretEditMode);
                 })
                 .build(k)
@@ -8724,7 +8999,7 @@ fn render_secrets<S: GuiHost>(
                 })
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ToggleSecretBase64Mode);
                 })
                 .build(k)
@@ -8765,7 +9040,7 @@ fn render_secrets<S: GuiHost>(
                     Button::new(tr(lang, "secret.add_key"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::AddSecretDraftKey);
                         })
                         .build(k),
@@ -8852,7 +9127,7 @@ fn render_secrets<S: GuiHost>(
                                     .variant(ButtonVariant::Outline)
                                     .control_size(ControlSize::Small)
                                     .disabled(row_item.deleted)
-                                    .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                                    .on_press(move |s: &mut S, _tx: &mut Tx| {
                                         s.gui_mut().widgets.secret_new_key_edit =
                                             rune::TextEdit::new(edit_k.clone());
                                         s.gui_mut().widgets.secret_new_val_edit =
@@ -8872,7 +9147,7 @@ fn render_secrets<S: GuiHost>(
                                     ButtonVariant::Danger
                                 })
                                 .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(s, tx, GuiAction::ToggleSecretRowDeleted(idx));
                                 })
                                 .build(k)
@@ -8932,7 +9207,7 @@ fn render_secrets<S: GuiHost>(
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
                     .disabled(modified_count == 0)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SaveSecretEdits);
                     })
                     .build(k)
@@ -9000,7 +9275,7 @@ fn render_secrets<S: GuiHost>(
                         Button::new(if is_masked { "👁" } else { "🙈" })
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                            .on_press(move |s: &mut S, _tx: &mut Tx| {
                                 let buf = &mut s.gui_mut().widgets.secret_edit_scratch;
                                 if buf.contains(&toggle_token) {
                                     *buf = buf.replace(&toggle_token, "");
@@ -9019,7 +9294,7 @@ fn render_secrets<S: GuiHost>(
                         Button::new(tr(lang, "action.copy"))
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(
                                     s,
                                     tx,
@@ -9217,7 +9492,7 @@ fn render_actions<S: GuiHost>(
                 Button::new(tr(lang, "action.logs"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -9237,7 +9512,7 @@ fn render_actions<S: GuiHost>(
                 Button::new(tr(lang, "logs.previous"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -9278,7 +9553,7 @@ fn render_actions<S: GuiHost>(
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .disabled(exec_gate.is_some())
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -9298,7 +9573,7 @@ fn render_actions<S: GuiHost>(
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .disabled(exec_gate.is_some())
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -9318,7 +9593,7 @@ fn render_actions<S: GuiHost>(
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .disabled(exec_gate.is_some() || write_disabled)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -9352,7 +9627,7 @@ fn render_actions<S: GuiHost>(
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .disabled(pf_gate.is_some())
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::StartPortForwardForKey(k_pf.clone()));
                     })
                     .build(k),
@@ -9365,7 +9640,7 @@ fn render_actions<S: GuiHost>(
                 Button::new(tr(lang, "intercept.btn"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -9403,7 +9678,7 @@ fn render_actions<S: GuiHost>(
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .disabled(write_disabled)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::OpenPodResizeModal(k_resize.clone()));
                     })
                     .build(k)
@@ -9422,7 +9697,7 @@ fn render_actions<S: GuiHost>(
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .disabled(write_disabled)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -9463,7 +9738,7 @@ fn render_actions<S: GuiHost>(
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Small)
                             .disabled(write_disabled)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(
                                     s,
                                     tx,
@@ -9481,7 +9756,7 @@ fn render_actions<S: GuiHost>(
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Small)
                             .disabled(write_disabled)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(
                                     s,
                                     tx,
@@ -9499,7 +9774,7 @@ fn render_actions<S: GuiHost>(
                             .variant(ButtonVariant::Danger)
                             .control_size(ControlSize::Small)
                             .disabled(write_disabled)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::ToggleDrainDialog);
                             })
                             .build(k),
@@ -9530,7 +9805,7 @@ fn render_actions<S: GuiHost>(
                             })
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::ToggleDrainIgnoreDaemonSets);
                             })
                             .build(k),
@@ -9543,7 +9818,7 @@ fn render_actions<S: GuiHost>(
                             })
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::ToggleDrainDeleteEmptyDir);
                             })
                             .build(k),
@@ -9566,7 +9841,7 @@ fn render_actions<S: GuiHost>(
                             Button::new(tr(lang, "node.drain_preview"))
                                 .variant(ButtonVariant::Outline)
                                 .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(s, tx, GuiAction::PreviewNodeDrain);
                                 })
                                 .build(k),
@@ -9576,7 +9851,7 @@ fn render_actions<S: GuiHost>(
                                 .variant(ButtonVariant::Danger)
                                 .control_size(ControlSize::Small)
                                 .disabled(write_disabled)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(s, tx, GuiAction::ExecuteNodeDrain);
                                 })
                                 .build(k),
@@ -9669,7 +9944,7 @@ fn render_actions<S: GuiHost>(
                         ButtonVariant::Ghost
                     })
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SetNodeTaintEffect(eff_s.clone()));
                     })
                     .build(k),
@@ -9698,7 +9973,7 @@ fn render_actions<S: GuiHost>(
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Small)
                             .disabled(write_disabled)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::SubmitNodeLabelAdd);
                             })
                             .build(k)
@@ -9715,7 +9990,7 @@ fn render_actions<S: GuiHost>(
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .disabled(write_disabled)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::SubmitNodeLabelRemove(rm_key.clone()));
                         })
                         .build(k),
@@ -9741,7 +10016,7 @@ fn render_actions<S: GuiHost>(
                             .variant(ButtonVariant::Submit)
                             .control_size(ControlSize::Small)
                             .disabled(write_disabled)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::SubmitNodeTaintAdd);
                             })
                             .build(k)
@@ -9763,7 +10038,7 @@ fn render_actions<S: GuiHost>(
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .disabled(write_disabled)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::SubmitNodeTaintRemove(rm_key.clone()));
                         })
                         .build(k),
@@ -9888,7 +10163,7 @@ fn render_actions<S: GuiHost>(
                                 .variant(ButtonVariant::Submit)
                                 .control_size(ControlSize::Small)
                                 .disabled(write_disabled || !is_bound)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(s, tx, GuiAction::SubmitPvcResize);
                                 })
                                 .build(k),
@@ -9940,7 +10215,7 @@ fn render_actions<S: GuiHost>(
                                 .variant(ButtonVariant::Outline)
                                 .control_size(ControlSize::Small)
                                 .disabled(write_disabled)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     let class_name =
                                         s.gui().widgets.pvc_vac_edit.text.trim().to_owned();
                                     if !class_name.is_empty() {
@@ -9976,7 +10251,7 @@ fn render_actions<S: GuiHost>(
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
                     .disabled(write_disabled)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::ExportSaKubeconfig);
                     })
                     .build(k),
@@ -9994,7 +10269,7 @@ fn render_actions<S: GuiHost>(
                     Button::new("Copy Kubeconfig (30s auto-clear)")
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -10053,7 +10328,7 @@ fn render_actions<S: GuiHost>(
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
                         .disabled(write_disabled || is_default)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -10103,7 +10378,7 @@ fn render_actions<S: GuiHost>(
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Small)
                             .disabled(write_disabled)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::AdjustScaleDraft(-1));
                             })
                             .build(k)
@@ -10119,7 +10394,7 @@ fn render_actions<S: GuiHost>(
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Small)
                             .disabled(write_disabled)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::AdjustScaleDraft(1));
                             })
                             .build(k)
@@ -10130,7 +10405,7 @@ fn render_actions<S: GuiHost>(
                             .variant(ButtonVariant::Submit)
                             .control_size(ControlSize::Small)
                             .disabled(write_disabled)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(
                                     s,
                                     tx,
@@ -10149,7 +10424,7 @@ fn render_actions<S: GuiHost>(
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .disabled(write_disabled)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -10167,7 +10442,7 @@ fn render_actions<S: GuiHost>(
                                 .variant(ButtonVariant::Ghost)
                                 .control_size(ControlSize::Small)
                                 .disabled(write_disabled)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(
                                         s,
                                         tx,
@@ -10185,7 +10460,7 @@ fn render_actions<S: GuiHost>(
                                 .variant(ButtonVariant::Ghost)
                                 .control_size(ControlSize::Small)
                                 .disabled(write_disabled)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(
                                         s,
                                         tx,
@@ -10204,7 +10479,7 @@ fn render_actions<S: GuiHost>(
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .disabled(write_disabled)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -10228,7 +10503,7 @@ fn render_actions<S: GuiHost>(
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .disabled(write_disabled)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -10247,7 +10522,7 @@ fn render_actions<S: GuiHost>(
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
                             .disabled(write_disabled)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(
                                     s,
                                     tx,
@@ -10266,7 +10541,7 @@ fn render_actions<S: GuiHost>(
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
                             .disabled(write_disabled)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(
                                     s,
                                     tx,
@@ -10287,7 +10562,7 @@ fn render_actions<S: GuiHost>(
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .disabled(write_disabled)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -10337,7 +10612,7 @@ fn render_actions<S: GuiHost>(
                 .variant(ButtonVariant::Danger)
                 .control_size(ControlSize::Small)
                 .disabled(write_disabled)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -10358,7 +10633,7 @@ fn render_actions<S: GuiHost>(
                 .variant(ButtonVariant::Danger)
                 .control_size(ControlSize::Small)
                 .disabled(write_disabled)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -10379,7 +10654,7 @@ fn render_actions<S: GuiHost>(
                 .variant(ButtonVariant::Danger)
                 .control_size(ControlSize::Small)
                 .disabled(write_disabled)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -10466,7 +10741,7 @@ fn render_yaml_blame_gutter<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         ButtonVariant::Outline
                     })
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SetBlameManagerFilter(None));
                     })
                     .build(k),
@@ -10495,7 +10770,7 @@ fn render_yaml_blame_gutter<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     let next = if s.gui().inspector.blame_manager_filter.as_deref()
                         == Some(m_pick.as_str())
                     {

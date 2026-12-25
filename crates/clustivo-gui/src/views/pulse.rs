@@ -51,7 +51,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     let refresh_btn = Button::new(tr(lang, "shell.refresh"))
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::RefreshActiveView);
         })
         .build(k);
@@ -200,7 +200,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             Button::new(format!("{} →", tr(lang, "nav.cluster")))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -216,6 +216,54 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             .key("control-plane-health-strip")
             .child(header_row)
             .child(comp_row);
+
+        let mut cp_notes: Vec<(&str, &str, bool)> = Vec::new();
+        for comp in &cp.components {
+            if let Some(detail) = comp
+                .detail
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let is_skew = detail.to_ascii_lowercase().contains("skew");
+                if is_skew || comp.status != ControlPlaneComponentStatus::Healthy {
+                    cp_notes.push((comp.name.as_str(), detail, is_skew));
+                }
+            }
+        }
+        if !cp_notes.is_empty() {
+            let mut detail_col = col().w_full().min_w(0.0).gap(4.0);
+            for (cname, detail, is_skew) in cp_notes {
+                let c = if is_skew {
+                    theme.k8s.pending
+                } else {
+                    theme.k8s.neutral
+                };
+                detail_col = detail_col.child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .flex_wrap()
+                        .shrink()
+                        .center_y()
+                        .child(status_pill(
+                            if is_skew { "HA version skew" } else { cname },
+                            c,
+                            theme,
+                        ))
+                        .child(
+                            text(format!("{cname}: {detail}"))
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .wrap()
+                                .grow(1.0)
+                                .min_w(140.0),
+                        ),
+                );
+            }
+            strip = strip.child(detail_col);
+        }
 
         if !cp.failing_checks.is_empty() {
             strip = strip.child(
@@ -269,10 +317,6 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .child(render_pods_allocation_card(&overview, ctx));
     content = content.child(allocation_cards);
 
-    // 3. Embedded Cluster Events Feed Card (`Warnings & Errors` vs `All Events`)
-    let warnings_only = gui.pulse_events_warnings_only;
-    content = content.child(render_cluster_events_card(ctx, cs, warnings_only));
-
     // Active Prometheus Alerts Strip
     if !cs.prometheus_alerts.is_empty() {
         let mut alert_strip = card_shell(theme).child(
@@ -297,24 +341,58 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     Button::new("Open PromQL")
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::SetActiveView(ActiveView::PromQl));
                         })
                         .build(k),
                 ),
         );
-        let mut pills = row().w_full().min_w(0.0).gap(6.0).flex_wrap().shrink();
+        let mut pills = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .flex_wrap()
+            .shrink()
+            .center_y();
         for a in cs.prometheus_alerts.iter().take(6) {
             let h = if a.severity.eq_ignore_ascii_case("critical") {
                 HealthLevel::Error
             } else {
                 HealthLevel::Warning
             };
-            pills = pills.child(status_pill(
-                &format!("{} ({})", a.name, a.severity),
-                theme.status_colors(&a.severity, h),
-                theme,
-            ));
+            let val_suffix = a
+                .labels
+                .get("value")
+                .map(|v| format!(" = {v}"))
+                .unwrap_or_default();
+            let mut alert_chip = row()
+                .shrink()
+                .min_w(0.0)
+                .gap(4.0)
+                .flex_wrap()
+                .center_y()
+                .child(status_pill(
+                    &format!("{} ({}){val_suffix}", a.name, a.severity),
+                    theme.status_colors(&a.severity, h),
+                    theme,
+                ));
+            if let Some(runbook) = a
+                .labels
+                .get("runbook_url")
+                .filter(|u| !u.trim().is_empty())
+                .cloned()
+            {
+                alert_chip = alert_chip.child(
+                    Button::new("Runbook ↗")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::OpenExternalUrl(runbook.clone()));
+                        })
+                        .build(k),
+                );
+            }
+            pills = pills.child(alert_chip);
         }
         alert_strip = alert_strip.child(pills);
         content = content.child(alert_strip);
@@ -471,7 +549,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         })
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::TogglePulseChartTableView);
                         })
                         .build(k)
@@ -621,7 +699,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 Button::new("Open")
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Sanitizer));
                     })
                     .build(k),
@@ -643,7 +721,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 Button::new("Scan")
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Sanitizer));
                     })
                     .build(k),
@@ -719,7 +797,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         Button::new("Logs")
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(
                                     s,
                                     tx,
@@ -735,7 +813,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         Button::new("Inspect")
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(
                                     s,
                                     tx,
@@ -778,7 +856,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     Button::new(tr(lang, "shell.refresh"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::BuildIncidents);
                         })
                         .build(k)
@@ -850,7 +928,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     Button::new(root_label)
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -889,6 +967,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
 
     lower_row = lower_row.child(problem_card).child(incidents_card);
     content = content.child(lower_row);
+
+    // 6. Embedded Cluster Events Feed Card (`Warnings & Errors` vs `All Events`)
+    // Placed below CPU & Memory Utilization Trend, Workload Health & Sanitizer,
+    // Degraded Workloads Triage, and Correlated Incidents (`#109`).
+    let warnings_only = gui.pulse_events_warnings_only;
+    content = content.child(render_cluster_events_card(ctx, cs, warnings_only));
 
     col()
         .key("pulse-view")
@@ -2146,7 +2230,7 @@ fn render_pods_allocation_card<S: GuiHost>(
                 Button::new("→")
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SelectResourceKind(ResourceKindRef::pod()));
                         dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Workloads));
                     })
@@ -2376,7 +2460,7 @@ fn render_cluster_events_card<S: GuiHost>(
                         ButtonVariant::Outline
                     })
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         if !s.gui().pulse_events_warnings_only {
                             dispatch(s, tx, GuiAction::TogglePulseEventsWarningsOnly);
                         }
@@ -2396,7 +2480,7 @@ fn render_cluster_events_card<S: GuiHost>(
                         ButtonVariant::Outline
                     })
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         if s.gui().pulse_events_warnings_only {
                             dispatch(s, tx, GuiAction::TogglePulseEventsWarningsOnly);
                         }
@@ -2405,10 +2489,33 @@ fn render_cluster_events_card<S: GuiHost>(
                     .key("pulse-ev-all-toggle"),
                 )
                 .child(
+                    Button::new(if gui.events_stream_paused {
+                        "Stream"
+                    } else {
+                        "Pause stream"
+                    })
+                    .variant(if gui.events_stream_paused {
+                        ButtonVariant::Outline
+                    } else {
+                        ButtonVariant::Submit
+                    })
+                    .control_size(ControlSize::Small)
+                    .help(if gui.events_stream_paused {
+                        "Event stream paused — click to resume live updates and catch up"
+                    } else {
+                        "Streaming live Kubernetes Events — click to pause updates"
+                    })
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ToggleEventsStreamPaused);
+                    })
+                    .build(k)
+                    .key("pulse-ev-stream-toggle"),
+                )
+                .child(
                     Button::new(format!("{} →", tr(lang, "nav.events")))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::SelectResourceKind(core_events_kind()));
                             dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Workloads));
                         })
@@ -2419,7 +2526,7 @@ fn render_cluster_events_card<S: GuiHost>(
                     Button::new("Timeline")
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Timeline));
                         })
                         .build(k),
@@ -2513,7 +2620,7 @@ fn render_cluster_events_card<S: GuiHost>(
                 .fill(k.c.bg_base)
                 .border(1.0, k.c.border_weak)
                 .hover_fill(k.c.layer_02)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     if let Some(key) = target_key.clone() {
                         dispatch(
                             s,

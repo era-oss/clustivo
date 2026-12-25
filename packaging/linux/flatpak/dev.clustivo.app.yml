@@ -35,10 +35,10 @@ modules:
       - install -Dm644 LICENSE /app/share/licenses/dev.clustivo.app/LICENSE
     sources:
       - type: archive
-        url: https://github.com/era-oss/clustivo/archive/refs/tags/v0.3.2.tar.gz
+        url: https://github.com/era-oss/clustivo/archive/refs/tags/v0.3.3.tar.gz
         sha256: 0000000000000000000000000000000000000000000000000000000000000000
       - type: archive
-        url: https://github.com/era-oss/clustivo/releases/download/v0.3.2/clustivo-v0.3.2-vendor.tar.xz
+        url: https://github.com/era-oss/clustivo/releases/download/v0.3.3/clustivo-v0.3.3-vendor.tar.xz
         sha256: 0000000000000000000000000000000000000000000000000000000000000000
         dest: vendor
       - type: inline
@@ -48,9 +48,9 @@ modules:
           [source.crates-io]
           replace-with = "vendored-sources"
 
-          [source."git+https://github.com/anomalyco/rune?rev=18266e2165cdf532dfdec35de9068624e33abec4"]
+          [source."git+https://github.com/anomalyco/rune?rev=fe9b5cfd5409a32d66958d3ecad4645197ae2c75"]
           git = "https://github.com/anomalyco/rune"
-          rev = "18266e2165cdf532dfdec35de9068624e33abec4"
+          rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75"
           replace-with = "vendored-sources"
 
           [source.vendored-sources]

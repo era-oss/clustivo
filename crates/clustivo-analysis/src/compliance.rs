@@ -944,3 +944,290 @@ fn render_compliance_sarif(
     });
     serde_json::to_string_pretty(&sarif).unwrap_or_else(|_| "{}".to_owned())
 }
+
+/// Summary of workloads classified against Kubernetes Pod Security Standards (PSS).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PodSecurityProfileSummary {
+    pub restricted_count: usize,
+    pub baseline_only_count: usize,
+    pub privileged_count: usize,
+    pub missing_seccomp_count: usize,
+    pub violations: Vec<(ObjectKey, &'static str)>,
+}
+
+/// Computes a resource-weighted compliance percentage across all controls in `scorecard`
+/// (instead of strictly binary per-control pass/fail).
+#[must_use]
+pub fn weighted_compliance_score(scorecard: &ComplianceScorecard) -> f64 {
+    let mut passed = 0usize;
+    let mut total = 0usize;
+    for c in &scorecard.controls {
+        passed = passed.saturating_add(c.passed_count);
+        total = total
+            .saturating_add(c.passed_count)
+            .saturating_add(c.failed_count);
+    }
+    if total == 0 {
+        100.0
+    } else {
+        (passed as f64 / total as f64) * 100.0
+    }
+}
+
+/// Classifies workloads into Kubernetes Pod Security Standards profiles (`Restricted`,
+/// `Baseline`, `Privileged`) and tracks missing `seccompProfile`.
+#[must_use]
+pub fn evaluate_pod_security_profile(
+    snapshot: &ClusterSnapshot,
+    namespace: Option<&str>,
+) -> PodSecurityProfileSummary {
+    let mut summary = PodSecurityProfileSummary::default();
+    for wl in collect_workloads(snapshot, namespace) {
+        let Some(spec) = pod_spec(wl) else {
+            continue;
+        };
+        let cs = containers(spec);
+        let mut is_privileged = json_bool(spec, &["hostNetwork"]).unwrap_or(false)
+            || json_bool(spec, &["hostPID"]).unwrap_or(false)
+            || json_bool(spec, &["hostIPC"]).unwrap_or(false)
+            || json_at(spec, &["volumes"])
+                .and_then(Value::as_array)
+                .is_some_and(|vols| vols.iter().any(|v| v.get("hostPath").is_some()));
+
+        let pod_seccomp = json_str(spec, &["securityContext", "seccompProfile", "type"]);
+        let pod_seccomp_ok = matches!(pod_seccomp, Some("RuntimeDefault" | "Localhost"));
+        let pod_run_as_non_root =
+            json_bool(spec, &["securityContext", "runAsNonRoot"]).unwrap_or(false);
+        let mut any_missing_seccomp = false;
+        let mut non_restricted = false;
+
+        let mut all_containers = Vec::new();
+        if let Some(inits) = json_at(spec, &["initContainers"]).and_then(Value::as_array) {
+            all_containers.extend(inits.iter());
+        }
+        all_containers.extend(cs);
+
+        if all_containers.is_empty() && !pod_seccomp_ok {
+            any_missing_seccomp = true;
+            non_restricted = true;
+        }
+
+        for c in all_containers {
+            if json_bool(c, &["securityContext", "privileged"]).unwrap_or(false) {
+                is_privileged = true;
+            }
+            if json_bool(c, &["securityContext", "allowPrivilegeEscalation"]).unwrap_or(true) {
+                non_restricted = true;
+            }
+            let c_seccomp = json_str(c, &["securityContext", "seccompProfile", "type"]);
+            if !(pod_seccomp_ok || matches!(c_seccomp, Some("RuntimeDefault" | "Localhost"))) {
+                any_missing_seccomp = true;
+                non_restricted = true;
+            }
+            let c_non_root =
+                json_bool(c, &["securityContext", "runAsNonRoot"]).unwrap_or(pod_run_as_non_root);
+            if !c_non_root {
+                non_restricted = true;
+            }
+            let drops_all = json_at(c, &["securityContext", "capabilities", "drop"])
+                .and_then(Value::as_array)
+                .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("ALL")));
+            if !drops_all {
+                non_restricted = true;
+            }
+            if let Some(added) =
+                json_at(c, &["securityContext", "capabilities", "add"]).and_then(Value::as_array)
+                && added.iter().any(|v| {
+                    v.as_str()
+                        .is_some_and(|cap| !cap.eq_ignore_ascii_case("NET_BIND_SERVICE"))
+                })
+            {
+                non_restricted = true;
+            }
+        }
+
+        if any_missing_seccomp {
+            summary.missing_seccomp_count += 1;
+            summary.violations.push((wl.key.clone(), "missing-seccomp"));
+        }
+        if is_privileged {
+            summary.privileged_count += 1;
+            summary.violations.push((wl.key.clone(), "pss-privileged"));
+        } else if non_restricted {
+            summary.baseline_only_count += 1;
+            summary
+                .violations
+                .push((wl.key.clone(), "pss-baseline-only"));
+        } else {
+            summary.restricted_count += 1;
+        }
+    }
+    summary
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clustivo_types::{ClusterId, ResourceCategory, ResourceKindRef, ResourceUid};
+    use std::sync::Arc;
+
+    #[test]
+    fn compliance_evaluates_pss_profiles_seccomp_and_weighted_score() {
+        let mut snap = ClusterSnapshot {
+            cluster_id: ClusterId::new("c1"),
+            ..ClusterSnapshot::default()
+        };
+        let restricted = ResourceRecord {
+            key: ObjectKey {
+                cluster_id: ClusterId::new("c1"),
+                kind: ResourceKindRef {
+                    group: "apps".to_owned(),
+                    version: "v1".to_owned(),
+                    kind: "Deployment".to_owned(),
+                    plural: "deployments".to_owned(),
+                    namespaced: true,
+                    category: ResourceCategory::Custom,
+                    short_names: Vec::new(),
+                },
+                namespace: Some("app".to_owned()),
+                name: "hardened".to_owned(),
+                uid: ResourceUid::new("u1"),
+            },
+            summary_json: Some(Arc::new(json!({
+                "spec": { "template": { "spec": {
+                    "securityContext": { "seccompProfile": { "type": "RuntimeDefault" } },
+                    "containers": [{
+                        "name": "app",
+                        "securityContext": {
+                            "allowPrivilegeEscalation": false,
+                            "capabilities": { "drop": ["ALL"] }
+                        }
+                    }]
+                } } }
+            }))),
+            ..ResourceRecord::default()
+        };
+        let priv_dep = ResourceRecord {
+            key: ObjectKey {
+                name: "priv".to_owned(),
+                uid: ResourceUid::new("u2"),
+                ..restricted.key.clone()
+            },
+            summary_json: Some(Arc::new(json!({
+                "spec": { "template": { "spec": {
+                    "containers": [{ "name": "app", "securityContext": { "privileged": true } }]
+                } } }
+            }))),
+            ..ResourceRecord::default()
+        };
+        let k = restricted.key.kind.canonical_key();
+        snap.kind_records_mut(k).extend([restricted, priv_dep]);
+
+        let pss = evaluate_pod_security_profile(&snap, None);
+        assert_eq!(pss.restricted_count, 0);
+        assert_eq!(pss.baseline_only_count, 1);
+        assert_eq!(pss.privileged_count, 1);
+        assert_eq!(pss.missing_seccomp_count, 1);
+
+        let sc = evaluate_compliance_scorecard(&snap, ComplianceFramework::NsaCisa, None);
+        let weighted = weighted_compliance_score(&sc);
+        assert!(weighted > 0.0 && weighted < 100.0);
+    }
+
+    #[test]
+    fn pss_catches_second_container_missing_seccomp_init_and_forbidden_caps() {
+        let mut snap = ClusterSnapshot {
+            cluster_id: ClusterId::new("c1"),
+            ..ClusterSnapshot::default()
+        };
+        let mk_dep = |name: &str, spec: Value| ResourceRecord {
+            key: ObjectKey {
+                cluster_id: ClusterId::new("c1"),
+                kind: ResourceKindRef {
+                    group: "apps".to_owned(),
+                    version: "v1".to_owned(),
+                    kind: "Deployment".to_owned(),
+                    plural: "deployments".to_owned(),
+                    namespaced: true,
+                    category: ResourceCategory::Custom,
+                    short_names: Vec::new(),
+                },
+                namespace: Some("app".to_owned()),
+                name: name.to_owned(),
+                uid: ResourceUid::new(name),
+            },
+            summary_json: Some(Arc::new(
+                json!({ "spec": { "template": { "spec": spec } } }),
+            )),
+            ..ResourceRecord::default()
+        };
+        // Container 1 has seccomp, container 2 does NOT (must NOT flip missing_seccomp back to false!).
+        let d_mixed = mk_dep(
+            "mixed",
+            json!({
+                "containers": [
+                    {
+                        "name": "c1",
+                        "securityContext": {
+                            "runAsNonRoot": true,
+                            "allowPrivilegeEscalation": false,
+                            "capabilities": { "drop": ["ALL"] },
+                            "seccompProfile": { "type": "RuntimeDefault" }
+                        }
+                    },
+                    {
+                        "name": "c2",
+                        "securityContext": {
+                            "runAsNonRoot": true,
+                            "allowPrivilegeEscalation": false,
+                            "capabilities": { "drop": ["ALL"] }
+                        }
+                    }
+                ]
+            }),
+        );
+        // Adds forbidden cap SYS_TIME and omits runAsNonRoot.
+        let d_cap = mk_dep(
+            "bad-cap",
+            json!({
+                "securityContext": { "seccompProfile": { "type": "RuntimeDefault" } },
+                "containers": [{
+                    "name": "app",
+                    "securityContext": {
+                        "runAsNonRoot": true,
+                        "allowPrivilegeEscalation": false,
+                        "capabilities": { "drop": ["ALL"], "add": ["SYS_TIME"] }
+                    }
+                }]
+            }),
+        );
+        // Valid Restricted (allows NET_BIND_SERVICE + RuntimeDefault + runAsNonRoot + drop ALL).
+        let d_ok = mk_dep(
+            "ok-restricted",
+            json!({
+                "securityContext": { "seccompProfile": { "type": "RuntimeDefault" }, "runAsNonRoot": true },
+                "initContainers": [{
+                    "name": "init",
+                    "securityContext": {
+                        "allowPrivilegeEscalation": false,
+                        "capabilities": { "drop": ["ALL"] }
+                    }
+                }],
+                "containers": [{
+                    "name": "app",
+                    "securityContext": {
+                        "allowPrivilegeEscalation": false,
+                        "capabilities": { "drop": ["ALL"], "add": ["NET_BIND_SERVICE"] }
+                    }
+                }]
+            }),
+        );
+        let k = d_mixed.key.kind.canonical_key();
+        snap.kind_records_mut(k).extend([d_mixed, d_cap, d_ok]);
+
+        let pss = evaluate_pod_security_profile(&snap, None);
+        assert_eq!(pss.missing_seccomp_count, 1);
+        assert_eq!(pss.restricted_count, 1);
+        assert_eq!(pss.baseline_only_count, 2);
+    }
+}

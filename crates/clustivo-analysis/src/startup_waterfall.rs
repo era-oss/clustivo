@@ -524,3 +524,112 @@ fn saturating_delta_ms(start: i64, end: i64) -> u64 {
         u64::try_from(end.saturating_sub(start)).unwrap_or(u64::MAX)
     }
 }
+
+/// Namespace/cohort startup latency summary across a set of [`PodStartupWaterfall`]s.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StartupCohortStats {
+    pub pod_count: usize,
+    pub p50_total_ms: u64,
+    pub p95_total_ms: u64,
+    pub avg_image_pull_ms: u64,
+    pub avg_init_ms: u64,
+    pub avg_scheduling_ms: u64,
+    pub slowest_phase_name: Option<String>,
+}
+
+/// Computes p50/p95 startup latency and phase-level bottleneck averages across `waterfalls`.
+#[must_use]
+pub fn compute_startup_cohort_stats(waterfalls: &[PodStartupWaterfall]) -> StartupCohortStats {
+    if waterfalls.is_empty() {
+        return StartupCohortStats::default();
+    }
+    let mut totals: Vec<u64> = waterfalls.iter().map(|w| w.total_duration_ms).collect();
+    totals.sort_unstable();
+    let pct = |p: usize| -> u64 {
+        let idx = ((totals.len().saturating_sub(1)) * p) / 100;
+        totals.get(idx).copied().unwrap_or(0)
+    };
+    let mut pull_sum = 0u64;
+    let mut init_sum = 0u64;
+    let mut sched_sum = 0u64;
+    let mut phase_totals: std::collections::BTreeMap<String, u64> =
+        std::collections::BTreeMap::new();
+    for wf in waterfalls {
+        for p in &wf.phases {
+            let lower = p.phase_name.to_ascii_lowercase();
+            if lower.contains("pull") || lower.contains("image") {
+                pull_sum = pull_sum.saturating_add(p.duration_ms);
+            } else if lower.contains("init") {
+                init_sum = init_sum.saturating_add(p.duration_ms);
+            } else if lower.contains("sched") || lower.contains("sandbox") {
+                sched_sum = sched_sum.saturating_add(p.duration_ms);
+            }
+            *phase_totals.entry(p.phase_name.clone()).or_insert(0) += p.duration_ms;
+        }
+    }
+    let n = waterfalls.len() as u64;
+    let slowest_phase_name = phase_totals
+        .into_iter()
+        .max_by_key(|(_, total)| *total)
+        .map(|(name, _)| name);
+    StartupCohortStats {
+        pod_count: waterfalls.len(),
+        p50_total_ms: pct(50),
+        p95_total_ms: pct(95),
+        avg_image_pull_ms: pull_sum / n,
+        avg_init_ms: init_sum / n,
+        avg_scheduling_ms: sched_sum / n,
+        slowest_phase_name,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clustivo_types::{ClusterId, ObjectKey, ResourceCategory, ResourceKindRef, ResourceUid};
+
+    #[test]
+    fn startup_cohort_stats_computes_percentiles_and_bottleneck_phase() {
+        let mk_key = |name: &str| ObjectKey {
+            cluster_id: ClusterId::new("c1"),
+            kind: ResourceKindRef {
+                group: String::new(),
+                version: "v1".to_owned(),
+                kind: "Pod".to_owned(),
+                plural: "pods".to_owned(),
+                namespaced: true,
+                category: ResourceCategory::Custom,
+                short_names: Vec::new(),
+            },
+            namespace: Some("app".to_owned()),
+            name: name.to_owned(),
+            uid: ResourceUid::new(name),
+        };
+        let mk_phase = |name: &str, dur: u64| PodStartupPhase {
+            phase_name: name.to_owned(),
+            start_epoch_ms: 0,
+            duration_ms: dur,
+            detail: String::new(),
+            bottleneck: false,
+        };
+        let wfs = vec![
+            PodStartupWaterfall {
+                key: mk_key("p1"),
+                total_duration_ms: 1_000,
+                is_ready: true,
+                phases: vec![mk_phase("Scheduling", 100), mk_phase("Image Pull", 800)],
+            },
+            PodStartupWaterfall {
+                key: mk_key("p2"),
+                total_duration_ms: 5_000,
+                is_ready: true,
+                phases: vec![mk_phase("Scheduling", 200), mk_phase("Image Pull", 4_200)],
+            },
+        ];
+        let stats = compute_startup_cohort_stats(&wfs);
+        assert_eq!(stats.pod_count, 2);
+        assert_eq!(stats.avg_image_pull_ms, 2_500);
+        assert_eq!(stats.avg_scheduling_ms, 150);
+        assert_eq!(stats.slowest_phase_name.as_deref(), Some("Image Pull"));
+    }
+}

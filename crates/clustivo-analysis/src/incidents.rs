@@ -82,6 +82,8 @@ pub fn build_correlated_incidents(
     }
 
     let mut signals: BTreeMap<String, ResourceSignal> = BTreeMap::new();
+    let mut timeline_by_ns: BTreeMap<Option<String>, Vec<clustivo_types::ChangeTimelineEntry>> =
+        BTreeMap::new();
 
     // 1. Collect unhealthy workloads, Pods, and Nodes from `snapshot`.
     for rec in all_resources(snapshot) {
@@ -456,12 +458,45 @@ pub fn build_correlated_incidents(
             &reason_vec,
             affected_resources.len(),
         );
-        let summary = build_incident_summary(
+        let mut summary = build_incident_summary(
             &affected_resources,
             &alert_vec,
             &reason_vec,
             warning_event_count,
         );
+        if let Some(ref rc) = root_candidate {
+            // Reuse the pre-built TopologyGraph once instead of rebuilding petgraph per incident.
+            let blast_count = crate::topology::compute_blast_radius_in_graph(topology, rc).len();
+            if blast_count > 1 {
+                summary.push_str(&format!(" · blast_radius: {blast_count}"));
+            }
+            // Enrich with most recent preceding timeline change (Rollout/Helm/GitOps/Config) in window.
+            let rc_ns = rc.namespace.as_deref();
+            let ns_changes = timeline_by_ns
+                .entry(rc_ns.map(str::to_owned))
+                .or_insert_with(|| {
+                    crate::timeline::build_change_timeline(snapshot, rc_ns, 0)
+                        .into_iter()
+                        .filter(|e| {
+                            matches!(
+                                e.kind,
+                                clustivo_types::ChangeTimelineKind::Rollout
+                                    | clustivo_types::ChangeTimelineKind::HelmRevision
+                                    | clustivo_types::ChangeTimelineKind::ConfigChange
+                            )
+                        })
+                        .collect()
+                });
+            if let Some(change) = ns_changes.iter().rev().find(|c| {
+                c.namespace.as_deref() == rc_ns
+                    && c.timestamp_epoch_ms <= last_seen
+                    && last_seen.saturating_sub(c.timestamp_epoch_ms)
+                        <= INCIDENT_CORRELATION_WINDOW_MS
+            }) {
+                let delta_s = last_seen.saturating_sub(change.timestamp_epoch_ms) / 1_000;
+                summary.push_str(&format!(" · {}s after {}", delta_s, change.summary));
+            }
+        }
 
         incidents.push(CorrelatedIncident {
             id,
@@ -497,6 +532,31 @@ pub fn build_correlated_incidents(
 fn canon_key(key: &ObjectKey) -> String {
     let ns = key.namespace.as_deref().unwrap_or("_cluster");
     format!("{}/{}/{}", key.kind.kind, ns, key.name)
+}
+
+/// Computes a deterministic fingerprint (FNV-1a 64-bit hex) for incident deduplication across refreshes.
+#[must_use]
+pub fn incident_fingerprint(incident: &CorrelatedIncident) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |s: &str| {
+        for b in s.bytes() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        hash ^= 0xFF;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    };
+    mix(&format!("{:?}", incident.severity));
+    if let Some(rc) = &incident.root_candidate {
+        mix(&canon_key(rc));
+    }
+    for a in &incident.alert_names {
+        mix(a);
+    }
+    for r in &incident.affected_resources {
+        mix(&canon_key(r));
+    }
+    format!("{hash:016x}")
 }
 
 fn link_undirected(map: &mut HashMap<String, HashSet<String>>, a: &str, b: &str) {
@@ -736,4 +796,123 @@ fn build_incident_summary(
         parts.push(format!("reasons: {}", preview.join(", ")));
     }
     parts.join(" · ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incident_fingerprint_is_deterministic_and_sensitive_to_root() {
+        let key_a = ObjectKey {
+            cluster_id: ClusterId::new("c1"),
+            kind: ResourceKindRef {
+                group: "apps".to_owned(),
+                version: "v1".to_owned(),
+                kind: "Deployment".to_owned(),
+                plural: "deployments".to_owned(),
+                namespaced: true,
+                category: ResourceCategory::Custom,
+                short_names: Vec::new(),
+            },
+            namespace: Some("app".to_owned()),
+            name: "api".to_owned(),
+            uid: ResourceUid::new("u1"),
+        };
+        let key_b = ObjectKey {
+            name: "worker".to_owned(),
+            ..key_a.clone()
+        };
+        let inc_a = CorrelatedIncident {
+            id: "inc-1".to_owned(),
+            severity: HealthLevel::Error,
+            root_candidate: Some(key_a.clone()),
+            title: "t".to_owned(),
+            first_seen_epoch_ms: 1,
+            last_seen_epoch_ms: 2,
+            affected_resources: vec![key_a],
+            alert_names: vec!["HighErrorRate".to_owned()],
+            warning_event_count: 1,
+            summary: String::new(),
+        };
+        let inc_b = CorrelatedIncident {
+            root_candidate: Some(key_b),
+            ..inc_a.clone()
+        };
+        let fp1 = incident_fingerprint(&inc_a);
+        assert_eq!(fp1, incident_fingerprint(&inc_a));
+        assert_ne!(fp1, incident_fingerprint(&inc_b));
+        assert_eq!(fp1.len(), 16);
+    }
+
+    #[test]
+    fn incidents_reuse_topology_blast_radius_and_filter_timeline_by_root_ns() {
+        let mut snap = ClusterSnapshot {
+            cluster_id: ClusterId::new("c1"),
+            ..ClusterSnapshot::default()
+        };
+        let mk = |kind: &str, ns: &str, name: &str, health: HealthLevel, ts: i64| ResourceRecord {
+            key: ObjectKey {
+                cluster_id: ClusterId::new("c1"),
+                kind: ResourceKindRef {
+                    group: "apps".to_owned(),
+                    version: "v1".to_owned(),
+                    kind: kind.to_owned(),
+                    plural: format!("{}s", kind.to_ascii_lowercase()),
+                    namespaced: true,
+                    category: ResourceCategory::Custom,
+                    short_names: Vec::new(),
+                },
+                namespace: Some(ns.to_owned()),
+                name: name.to_owned(),
+                uid: ResourceUid::new(format!("{ns}-{name}")),
+            },
+            health,
+            created_at_epoch_ms: ts,
+            ..ResourceRecord::default()
+        };
+        let now = 1_700_000_600_000i64;
+        let dep = mk("Deployment", "app", "api", HealthLevel::Error, now - 60_000);
+        let pod = mk("Pod", "app", "api-0", HealthLevel::Error, now - 30_000);
+        let other_dep = mk(
+            "Deployment",
+            "other",
+            "unrelated",
+            HealthLevel::Healthy,
+            now - 20_000,
+        );
+        let dep_key = dep.key.clone();
+        let pod_key = pod.key.clone();
+        for r in [dep, pod, other_dep] {
+            let k = r.key.kind.canonical_key();
+            snap.kind_records_mut(k).push(r);
+        }
+        let mk_node = |key: &ObjectKey| clustivo_types::TopologyNode {
+            id: crate::helpers::object_node_id(key),
+            key: key.clone(),
+            x: 0.0,
+            y: 0.0,
+            w: 100.0,
+            h: 40.0,
+            group_id: None,
+            health: HealthLevel::Error,
+            badges: Vec::new(),
+            in_blast_radius: false,
+        };
+        let topo = TopologyGraph {
+            cluster_id: ClusterId::new("c1"),
+            nodes: vec![mk_node(&dep_key), mk_node(&pod_key)],
+            edges: vec![clustivo_types::TopologyEdge {
+                from: crate::helpers::object_node_id(&dep_key),
+                to: crate::helpers::object_node_id(&pod_key),
+                relation: TopologyRelationKind::Owner,
+                label: None,
+            }],
+            ..TopologyGraph::default()
+        };
+        let incs = build_correlated_incidents(&snap, &topo, &[], &[], now);
+        assert_eq!(incs.len(), 1);
+        assert!(incs[0].summary.contains("blast_radius: 2"));
+        assert!(!incs[0].summary.contains("unrelated"));
+    }
 }

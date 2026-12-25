@@ -664,8 +664,13 @@ fn gui09_catalog_pruning_disconnect_cache_clear_timeline_log_bytes_and_ai_caps()
             resolved_pod_name: None,
             state: PortForwardState::Stopped,
             active_connections: 0,
+            total_connections: 0,
+            failed_dials: 0,
             bytes_in: 0,
             bytes_out: 0,
+            rx_bytes_per_sec: 0,
+            tx_bytes_per_sec: 0,
+            last_error: None,
             started_at_epoch_ms: 1_000 + i as i64,
         })));
     }
@@ -2014,8 +2019,8 @@ fn wave_c1_f19_f20_f23_views_k9s_aliases_events_and_break_glass() {
         YamlBlameReport,
     };
 
-    // 1. All 43 ActiveView variants round-trip via slug & have non-empty EN+VI labels
-    assert_eq!(ActiveView::ALL.len(), 43);
+    // 1. All 44 ActiveView variants round-trip via slug & have non-empty EN+VI labels
+    assert_eq!(ActiveView::ALL.len(), 44);
     for view in ActiveView::ALL {
         let slug = view.as_slug();
         assert_eq!(

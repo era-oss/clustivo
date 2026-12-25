@@ -2408,6 +2408,11 @@ impl MockCoreBackend {
                     bytes_in: 0,
                     bytes_out: 0,
                     started_at_epoch_ms: now_ms,
+                    total_connections: 1,
+                    failed_dials: 0,
+                    tx_bytes_per_sec: 2_048,
+                    rx_bytes_per_sec: 8_192,
+                    last_error: None,
                 };
                 drop(
                     events

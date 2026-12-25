@@ -26,6 +26,32 @@ pub const MAX_BENCHMARK_DURATION: Duration = Duration::from_secs(60);
 const MIN_TIMEOUT_MS: u64 = 100;
 const MAX_TIMEOUT_MS: u64 = 30_000;
 
+/// Categorized failure counters collected during an HTTP benchmark run.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BenchmarkErrorBreakdown {
+    pub timeouts: u32,
+    pub connection_refused: u32,
+    pub http_5xx: u32,
+    pub other_errors: u32,
+}
+
+/// Extended benchmark result pairing the standard [`HttpBenchmarkResult`] with response-byte
+/// throughput and categorized failure counts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DetailedHttpBenchmarkResult {
+    pub summary: HttpBenchmarkResult,
+    pub total_response_bytes: u64,
+    pub throughput_bytes_per_sec: f64,
+    pub error_breakdown: BenchmarkErrorBreakdown,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RequestFailureKind {
+    Timeout,
+    Refused,
+    Other,
+}
+
 /// Runs a bounded `hey`-style HTTP/1.1 burst benchmark against a local port-forward loopback
 /// `(local_host, local_port)` endpoint using parameters from `spec`.
 pub async fn run_http_benchmark_for_endpoint(
@@ -34,6 +60,20 @@ pub async fn run_http_benchmark_for_endpoint(
     spec: &HttpBenchmarkSpec,
     cancel: CancellationToken,
 ) -> Result<HttpBenchmarkResult, AppError> {
+    Ok(
+        run_http_benchmark_detailed(local_host, local_port, spec, cancel)
+            .await?
+            .summary,
+    )
+}
+
+/// Runs a bounded HTTP/1.1 burst benchmark and returns throughput bytes/sec and error breakdown.
+pub async fn run_http_benchmark_detailed(
+    local_host: &str,
+    local_port: u16,
+    spec: &HttpBenchmarkSpec,
+    cancel: CancellationToken,
+) -> Result<DetailedHttpBenchmarkResult, AppError> {
     let host = local_host.trim();
     if local_port == 0 {
         return Err(AppError::validation(
@@ -99,11 +139,12 @@ pub async fn run_http_benchmark_for_endpoint(
             let req_start = Instant::now();
             let outcome = tokio::select! {
                 biased;
-                () = req_cancel.cancelled() => Err(()),
+                () = req_cancel.cancelled() => Err(RequestFailureKind::Other),
                 res = tokio::time::timeout(per_req_timeout, execute_single_http1_request(verified_addr, &req_bytes)) => {
                     match res {
-                        Ok(Ok(code)) => Ok(code),
-                        _ => Err(()),
+                        Ok(Ok(ok)) => Ok(ok),
+                        Ok(Err(kind)) => Err(kind),
+                        Err(_) => Err(RequestFailureKind::Timeout),
                     }
                 }
             };
@@ -116,6 +157,8 @@ pub async fn run_http_benchmark_for_endpoint(
     let mut status_counts: BTreeMap<u16, u32> = BTreeMap::new();
     let mut succeeded: u32 = 0;
     let mut failed: u32 = 0;
+    let mut total_response_bytes: u64 = 0;
+    let mut error_breakdown = BenchmarkErrorBreakdown::default();
 
     while !join_set.is_empty() {
         let next = if run_cancel.is_cancelled() {
@@ -134,13 +177,34 @@ pub async fn run_http_benchmark_for_endpoint(
             break;
         };
         match res {
-            Ok((Ok(code), latency_ms)) => {
+            Ok((Ok((code, resp_bytes)), latency_ms)) => {
                 succeeded = succeeded.saturating_add(1);
+                total_response_bytes = total_response_bytes.saturating_add(resp_bytes);
+                if (500..=599).contains(&code) {
+                    error_breakdown.http_5xx = error_breakdown.http_5xx.saturating_add(1);
+                }
                 *status_counts.entry(code).or_insert(0) += 1;
                 latencies_ms.push(latency_ms);
             }
-            _ => {
+            Ok((Err(kind), _)) => {
                 failed = failed.saturating_add(1);
+                match kind {
+                    RequestFailureKind::Timeout => {
+                        error_breakdown.timeouts = error_breakdown.timeouts.saturating_add(1);
+                    }
+                    RequestFailureKind::Refused => {
+                        error_breakdown.connection_refused =
+                            error_breakdown.connection_refused.saturating_add(1);
+                    }
+                    RequestFailureKind::Other => {
+                        error_breakdown.other_errors =
+                            error_breakdown.other_errors.saturating_add(1);
+                    }
+                }
+            }
+            Err(_) => {
+                failed = failed.saturating_add(1);
+                error_breakdown.other_errors = error_breakdown.other_errors.saturating_add(1);
             }
         }
     }
@@ -150,6 +214,7 @@ pub async fn run_http_benchmark_for_endpoint(
     let secs = elapsed.as_secs_f64().max(0.000_001);
     let completed = succeeded.saturating_add(failed);
     let requests_per_sec = f64::from(completed) / secs;
+    let throughput_bytes_per_sec = total_response_bytes as f64 / secs;
 
     latencies_ms.sort_by(|a, b| a.total_cmp(b));
     let p50_ms = compute_percentile(&latencies_ms, 50.0);
@@ -157,7 +222,7 @@ pub async fn run_http_benchmark_for_endpoint(
     let p99_ms = compute_percentile(&latencies_ms, 99.0);
     let histogram_buckets = build_latency_histogram(&latencies_ms);
 
-    Ok(HttpBenchmarkResult {
+    let summary = HttpBenchmarkResult {
         port_forward_id: spec.port_forward_id.clone(),
         url,
         total_requests: completed,
@@ -170,19 +235,45 @@ pub async fn run_http_benchmark_for_endpoint(
         p99_ms,
         status_counts,
         histogram_buckets,
+    };
+    Ok(DetailedHttpBenchmarkResult {
+        summary,
+        total_response_bytes,
+        throughput_bytes_per_sec,
+        error_breakdown,
     })
 }
 
-async fn execute_single_http1_request(addr: SocketAddr, request_bytes: &[u8]) -> Result<u16, ()> {
-    let mut stream = TcpStream::connect(addr).await.map_err(|_| ())?;
-    stream.write_all(request_bytes).await.map_err(|_| ())?;
-    stream.flush().await.map_err(|_| ())?;
+async fn execute_single_http1_request(
+    addr: SocketAddr,
+    request_bytes: &[u8],
+) -> Result<(u16, u64), RequestFailureKind> {
+    let mut stream = TcpStream::connect(addr).await.map_err(|err| {
+        if err.kind() == std::io::ErrorKind::ConnectionRefused {
+            RequestFailureKind::Refused
+        } else if err.kind() == std::io::ErrorKind::TimedOut {
+            RequestFailureKind::Timeout
+        } else {
+            RequestFailureKind::Other
+        }
+    })?;
+    stream
+        .write_all(request_bytes)
+        .await
+        .map_err(|_| RequestFailureKind::Other)?;
+    stream
+        .flush()
+        .await
+        .map_err(|_| RequestFailureKind::Other)?;
 
     // Read headers (bounded) and parse HTTP status code.
     let mut buf = Vec::with_capacity(2048);
     let mut tmp = [0u8; 4096];
     let header_end = loop {
-        let n = stream.read(&mut tmp).await.map_err(|_| ())?;
+        let n = stream
+            .read(&mut tmp)
+            .await
+            .map_err(|_| RequestFailureKind::Other)?;
         if n == 0 {
             break None;
         }
@@ -191,18 +282,18 @@ async fn execute_single_http1_request(addr: SocketAddr, request_bytes: &[u8]) ->
             break Some(pos);
         }
         if buf.len() > 64 * 1024 {
-            return Err(());
+            return Err(RequestFailureKind::Other);
         }
     };
 
     let header_len = header_end.unwrap_or(buf.len());
     let header_str = String::from_utf8_lossy(&buf[..header_len]);
-    let status_line = header_str.lines().next().ok_or(())?;
+    let status_line = header_str.lines().next().ok_or(RequestFailureKind::Other)?;
     let code = status_line
         .split_whitespace()
         .nth(1)
         .and_then(|s| s.parse::<u16>().ok())
-        .ok_or(())?;
+        .ok_or(RequestFailureKind::Other)?;
 
     // Parse Content-Length to drain remaining body cleanly if known (bounded).
     let content_length = header_str.lines().skip(1).find_map(|line| {
@@ -214,29 +305,38 @@ async fn execute_single_http1_request(addr: SocketAddr, request_bytes: &[u8]) ->
         }
     });
 
+    let mut total_bytes = buf.len() as u64;
     if let Some(expected_body_len) = content_length {
         let body_start = header_end.map_or(buf.len(), |p| p + 4);
         let mut received = buf.len().saturating_sub(body_start);
         while received < expected_body_len {
-            let n = stream.read(&mut tmp).await.map_err(|_| ())?;
+            let n = stream
+                .read(&mut tmp)
+                .await
+                .map_err(|_| RequestFailureKind::Other)?;
             if n == 0 {
                 break;
             }
             received = received.saturating_add(n);
+            total_bytes = total_bytes.saturating_add(n as u64);
         }
     } else if header_end.is_some() {
         // Drain briefly until server closes `Connection: close` response (capped at 1 MiB).
         let mut drained = 0usize;
         while drained < 1024 * 1024 {
-            let n = stream.read(&mut tmp).await.map_err(|_| ())?;
+            let n = stream
+                .read(&mut tmp)
+                .await
+                .map_err(|_| RequestFailureKind::Other)?;
             if n == 0 {
                 break;
             }
             drained = drained.saturating_add(n);
+            total_bytes = total_bytes.saturating_add(n as u64);
         }
     }
 
-    Ok(code)
+    Ok((code, total_bytes))
 }
 
 async fn resolve_verified_loopback_addr(host: &str, port: u16) -> Result<SocketAddr, AppError> {
@@ -748,5 +848,62 @@ mod tests {
 
         srv_cancel.cancel();
         drop(srv_task.await);
+    }
+
+    #[tokio::test]
+    async fn run_http_benchmark_detailed_tracks_bytes_and_5xx_or_refused() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req = [0u8; 512];
+                drop(sock.read(&mut req).await);
+                let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
+                drop(sock.write_all(resp.as_bytes()).await);
+                drop(sock.shutdown().await);
+            }
+        });
+
+        let spec = HttpBenchmarkSpec {
+            port_forward_id: PortForwardId::new("pf-detail"),
+            path: "/fail".to_owned(),
+            method: "GET".to_owned(),
+            total_requests: 2,
+            concurrency: 2,
+            timeout_ms: 2_000,
+            headers: BTreeMap::new(),
+        };
+        let detailed =
+            run_http_benchmark_detailed("127.0.0.1", port, &spec, CancellationToken::new())
+                .await
+                .unwrap();
+        assert_eq!(detailed.summary.succeeded, 2);
+        assert_eq!(detailed.error_breakdown.http_5xx, 2);
+        assert!(detailed.total_response_bytes >= 10);
+        assert!(detailed.throughput_bytes_per_sec > 0.0);
+        drop(srv.await);
+
+        // Connection refused check against closed port.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+        let refused_spec = HttpBenchmarkSpec {
+            total_requests: 1,
+            concurrency: 1,
+            ..spec
+        };
+        let refused = run_http_benchmark_detailed(
+            "127.0.0.1",
+            closed_port,
+            &refused_spec,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(refused.summary.failed, 1);
+        assert_eq!(refused.error_breakdown.connection_refused, 1);
     }
 }

@@ -137,7 +137,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Small)
         .disabled(gui.active_cluster.is_none())
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::InspectAutoScaling);
         })
         .build(k)
@@ -204,7 +204,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         let empty_cta = Button::new(tr(lang, "shell.refresh"))
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::InspectAutoScaling);
             })
             .build(k)
@@ -595,7 +595,7 @@ fn render_node_pool_row<S: GuiHost>(
         Button::new(pool.name.clone())
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(
                     s,
                     tx,
@@ -795,7 +795,7 @@ fn render_needs_attention_section<S: GuiHost>(
             Button::new(label)
                 .variant(variant)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetAutoScalingAttentionFilter(filter_val));
                 })
                 .build(k)
@@ -883,7 +883,7 @@ fn render_attention_row<S: GuiHost>(
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
             .disabled(is_ro)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(
                     s,
                     tx,
@@ -913,7 +913,7 @@ fn render_attention_row<S: GuiHost>(
         Button::new(inspect_label)
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(
                     s,
                     tx,
@@ -1006,7 +1006,7 @@ fn render_recent_activity_section<S: GuiHost>(
         ButtonVariant::Outline
     })
     .control_size(ControlSize::Small)
-    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+    .on_press(move |s: &mut S, tx: &mut Tx| {
         dispatch(s, tx, GuiAction::ToggleAutoScalingWarningsOnly);
     })
     .build(k)
@@ -1093,7 +1093,7 @@ fn render_activity_row<S: GuiHost>(
         Button::new(involved_label)
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(
                     s,
                     tx,

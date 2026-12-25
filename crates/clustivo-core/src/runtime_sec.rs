@@ -260,6 +260,145 @@ pub fn build_runtime_security_report(
     }
 }
 
+/// Aggregated runtime alert group keyed by `(rule, severity, workload/pod)` with optional
+/// resolved [`clustivo_types::ObjectKey`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeAlertGroupSummary {
+    pub rule: String,
+    pub severity: clustivo_types::SecuritySeverity,
+    pub workload: String,
+    pub count: usize,
+    pub latest_epoch_ms: i64,
+    pub object_key: Option<clustivo_types::ObjectKey>,
+}
+
+/// Detected Falco or Tetragon agent Pod readiness & image tag summary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeAgentPodStatus {
+    pub agent: String,
+    pub namespace: Option<String>,
+    pub name: String,
+    pub ready: bool,
+    pub image_tag: Option<String>,
+}
+
+/// Groups runtime security alerts by `(rule, severity, workload/pod)` and attaches matching
+/// [`clustivo_types::ObjectKey`] references from `snapshot` when available.
+#[must_use]
+pub fn aggregate_runtime_alerts(
+    alerts: &[RuntimeSecurityAlert],
+    snapshot: Option<&ClusterSnapshot>,
+) -> Vec<RuntimeAlertGroupSummary> {
+    let mut pod_keys: std::collections::BTreeMap<
+        (Option<String>, String),
+        clustivo_types::ObjectKey,
+    > = std::collections::BTreeMap::new();
+    if let Some(snap) = snapshot {
+        for rec in snap.resources_by_kind.values().flat_map(|v| v.iter()) {
+            if rec.key.kind.kind.eq_ignore_ascii_case("Pod") {
+                pod_keys.insert(
+                    (rec.key.namespace.clone(), rec.key.name.clone()),
+                    rec.key.clone(),
+                );
+            }
+        }
+    }
+
+    let mut groups: std::collections::BTreeMap<(String, String, String), RuntimeAlertGroupSummary> =
+        std::collections::BTreeMap::new();
+    for alert in alerts {
+        let workload = alert
+            .pod_name
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| alert.namespace.clone())
+            .unwrap_or_else(|| "cluster".to_owned());
+        let key = (
+            alert.rule_name.clone(),
+            format!("{:?}", alert.severity),
+            workload.clone(),
+        );
+        let resolved_obj = alert.pod_name.as_ref().and_then(|pod| {
+            pod_keys
+                .get(&(alert.namespace.clone(), pod.clone()))
+                .cloned()
+        });
+        groups
+            .entry(key)
+            .and_modify(|g| {
+                g.count = g.count.saturating_add(1);
+                g.latest_epoch_ms = g.latest_epoch_ms.max(alert.timestamp_epoch_ms);
+                if g.object_key.is_none() {
+                    g.object_key = resolved_obj.clone();
+                }
+            })
+            .or_insert_with(|| RuntimeAlertGroupSummary {
+                rule: alert.rule_name.clone(),
+                severity: alert.severity,
+                workload,
+                count: 1,
+                latest_epoch_ms: alert.timestamp_epoch_ms,
+                object_key: resolved_obj,
+            });
+    }
+
+    let mut out: Vec<RuntimeAlertGroupSummary> = groups.into_values().collect();
+    out.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| b.latest_epoch_ms.cmp(&a.latest_epoch_ms))
+            .then_with(|| a.rule.cmp(&b.rule))
+    });
+    out
+}
+
+/// Detects Falco and Tetragon agent Pods from `snapshot`, reporting readiness and container
+/// image tag (best-effort version extraction).
+#[must_use]
+pub fn detect_runtime_agent_pods(snapshot: &ClusterSnapshot) -> Vec<RuntimeAgentPodStatus> {
+    let mut out = Vec::new();
+    for rec in snapshot.resources_by_kind.values().flat_map(|v| v.iter()) {
+        if !rec.key.kind.kind.eq_ignore_ascii_case("Pod") {
+            continue;
+        }
+        let agent = if is_runtime_agent_pod(rec, "falco") {
+            "falco"
+        } else if is_runtime_agent_pod(rec, "tetragon") {
+            "tetragon"
+        } else {
+            continue;
+        };
+        let ready = rec
+            .summary_json
+            .as_deref()
+            .and_then(|v| v.pointer("/status/conditions"))
+            .and_then(Value::as_array)
+            .map_or_else(
+                || rec.status_phase.eq_ignore_ascii_case("Running"),
+                |conds| {
+                    conds.iter().any(|c| {
+                        c.get("type").and_then(Value::as_str) == Some("Ready")
+                            && c.get("status").and_then(Value::as_str) == Some("True")
+                    })
+                },
+            );
+        let image_tag = rec
+            .summary_json
+            .as_deref()
+            .and_then(|v| v.pointer("/spec/containers/0/image"))
+            .and_then(Value::as_str)
+            .and_then(|img| img.rsplit_once(':').map(|(_, tag)| tag.to_owned()));
+        out.push(RuntimeAgentPodStatus {
+            agent: agent.to_owned(),
+            namespace: rec.key.namespace.clone(),
+            name: rec.key.name.clone(),
+            ready,
+            image_tag,
+        });
+    }
+    out
+}
+
 fn is_runtime_agent_pod(rec: &clustivo_types::ResourceRecord, keyword: &str) -> bool {
     if rec.key.name.to_ascii_lowercase().contains(keyword) {
         return true;
@@ -1560,5 +1699,69 @@ mod tests {
         );
 
         receiver.stop_async().await;
+    }
+
+    #[test]
+    fn aggregate_runtime_alerts_and_detect_agent_pods() {
+        let cid = ClusterId::from("sec-1");
+        let pod_key = clustivo_types::ObjectKey {
+            cluster_id: cid.clone(),
+            kind: clustivo_types::ResourceKindRef::pod(),
+            namespace: Some("payments".to_owned()),
+            name: "api-0".to_owned(),
+            uid: clustivo_types::ResourceUid::from("pod-uid-1"),
+        };
+        let mut snap = ClusterSnapshot {
+            cluster_id: cid.clone(),
+            ..ClusterSnapshot::default()
+        };
+        snap.resources_by_kind.insert(
+            clustivo_types::ResourceKindRef::pod().canonical_key(),
+            Arc::new(vec![
+                clustivo_types::ResourceRecord {
+                    key: pod_key.clone(),
+                    status_phase: "Running".to_owned(),
+                    ..clustivo_types::ResourceRecord::default()
+                },
+                clustivo_types::ResourceRecord {
+                    key: clustivo_types::ObjectKey {
+                        cluster_id: cid.clone(),
+                        kind: clustivo_types::ResourceKindRef::pod(),
+                        namespace: Some("falco".to_owned()),
+                        name: "falco-abc".to_owned(),
+                        uid: clustivo_types::ResourceUid::from("falco-1"),
+                    },
+                    status_phase: "Running".to_owned(),
+                    summary_json: Some(Arc::new(serde_json::json!({
+                        "spec": { "containers": [{ "image": "falcosecurity/falco:0.39.0" }] },
+                        "status": { "conditions": [{ "type": "Ready", "status": "True" }] }
+                    }))),
+                    ..clustivo_types::ResourceRecord::default()
+                },
+            ]),
+        );
+
+        let agents = super::detect_runtime_agent_pods(&snap);
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].agent, "falco");
+        assert!(agents[0].ready);
+        assert_eq!(agents[0].image_tag.as_deref(), Some("0.39.0"));
+
+        let mk_alert = |ts: i64| RuntimeSecurityAlert {
+            id: format!("a-{ts}"),
+            cluster_id: cid.clone(),
+            source: RuntimeSecuritySource::FalcoPodLogs,
+            severity: clustivo_types::SecuritySeverity::Critical,
+            rule_name: "Shell in container".to_owned(),
+            namespace: Some("payments".to_owned()),
+            pod_name: Some("api-0".to_owned()),
+            timestamp_epoch_ms: ts,
+            ..RuntimeSecurityAlert::default()
+        };
+        let grouped = super::aggregate_runtime_alerts(&[mk_alert(10), mk_alert(20)], Some(&snap));
+        assert_eq!(grouped.len(), 1);
+        assert_eq!(grouped[0].count, 2);
+        assert_eq!(grouped[0].latest_epoch_ms, 20);
+        assert_eq!(grouped[0].object_key.as_ref(), Some(&pod_key));
     }
 }

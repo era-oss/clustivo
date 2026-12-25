@@ -543,3 +543,188 @@ async fn list_admission_resource_strict_404(
         )),
     }
 }
+
+/// Risk summary extracted from a single admission webhook entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WebhookRiskSummary {
+    pub config_name: String,
+    pub webhook_name: String,
+    pub kind: String,
+    pub failure_policy: String,
+    pub timeout_seconds: Option<i64>,
+    pub reinvocation_policy: Option<String>,
+    pub side_effects: Option<String>,
+    pub high_blast_radius: bool,
+    pub risk_notes: Vec<String>,
+}
+
+/// Extracts `timeoutSeconds`, `reinvocationPolicy`, `sideEffects`, and `failurePolicy: Fail`
+/// blast-radius risk notes from all mutating and validating webhooks in `snapshot`.
+#[must_use]
+pub fn summarize_webhook_risks(snapshot: &AdmissionWebhookSnapshot) -> Vec<WebhookRiskSummary> {
+    let mut out = Vec::new();
+    collect_webhook_risks(
+        &snapshot.mutating_webhooks,
+        "MutatingWebhookConfiguration",
+        &mut out,
+    );
+    collect_webhook_risks(
+        &snapshot.validating_webhooks,
+        "ValidatingWebhookConfiguration",
+        &mut out,
+    );
+    out
+}
+
+fn collect_webhook_risks(configs: &[Value], kind: &str, out: &mut Vec<WebhookRiskSummary>) {
+    for cfg in configs {
+        let config_name = cfg
+            .pointer("/metadata/name")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_owned();
+        let Some(webhooks) = cfg.get("webhooks").and_then(Value::as_array) else {
+            continue;
+        };
+        for wh in webhooks {
+            let webhook_name = wh
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("unnamed")
+                .to_owned();
+            let failure_policy = wh
+                .get("failurePolicy")
+                .and_then(Value::as_str)
+                .unwrap_or("Fail")
+                .to_owned();
+            let timeout_seconds = wh.get("timeoutSeconds").and_then(Value::as_i64);
+            let reinvocation_policy = wh
+                .get("reinvocationPolicy")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let side_effects = wh
+                .get("sideEffects")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+
+            let empty_ns_selector = match wh.get("namespaceSelector") {
+                None | Some(Value::Null) => true,
+                Some(Value::Object(map)) => {
+                    let no_labels = map
+                        .get("matchLabels")
+                        .and_then(Value::as_object)
+                        .is_none_or(serde_json::Map::is_empty);
+                    let no_exprs = map
+                        .get("matchExpressions")
+                        .and_then(Value::as_array)
+                        .is_none_or(Vec::is_empty);
+                    no_labels && no_exprs
+                }
+                _ => false,
+            };
+            let matches_wildcard_rule =
+                wh.get("rules")
+                    .and_then(Value::as_array)
+                    .is_some_and(|rules| {
+                        rules.iter().any(|r| {
+                            r.get("resources")
+                                .and_then(Value::as_array)
+                                .is_some_and(|res| res.iter().any(|v| v.as_str() == Some("*")))
+                        })
+                    });
+            let is_fail_closed = failure_policy.eq_ignore_ascii_case("Fail");
+            let high_blast_radius = is_fail_closed && (empty_ns_selector || matches_wildcard_rule);
+
+            let mut risk_notes = Vec::new();
+            if is_fail_closed {
+                if high_blast_radius {
+                    risk_notes.push(
+                        "failurePolicy: Fail with broad namespace/resource scope (high blast radius)"
+                            .to_owned(),
+                    );
+                } else {
+                    risk_notes.push(
+                        "failurePolicy: Fail blocks writes when webhook is unavailable".to_owned(),
+                    );
+                }
+            }
+            if let Some(t) = timeout_seconds {
+                if t >= 10 {
+                    risk_notes.push(format!(
+                        "timeoutSeconds={t}s may add significant API write latency"
+                    ));
+                }
+            } else {
+                risk_notes.push("timeoutSeconds unset (defaults to 10s)".to_owned());
+            }
+            if reinvocation_policy.as_deref() == Some("IfNeeded") {
+                risk_notes.push(
+                    "reinvocationPolicy: IfNeeded can re-invoke mutator per request".to_owned(),
+                );
+            }
+            if let Some(se) = side_effects.as_deref()
+                && !matches!(se, "None" | "NoneOnDryRun")
+            {
+                risk_notes.push(format!("sideEffects: {se} is unsafe for dry-run admission"));
+            }
+
+            out.push(WebhookRiskSummary {
+                config_name: config_name.clone(),
+                webhook_name,
+                kind: kind.to_owned(),
+                failure_policy,
+                timeout_seconds,
+                reinvocation_policy,
+                side_effects,
+                high_blast_radius,
+                risk_notes,
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summarize_webhook_risks_flags_fail_closed_broad_scope_timeout_and_reinvocation() {
+        let snapshot = AdmissionWebhookSnapshot {
+            mutating_webhooks: vec![serde_json::json!({
+                "metadata": { "name": "broad-mutator" },
+                "webhooks": [{
+                    "name": "inject.example.io",
+                    "failurePolicy": "Fail",
+                    "timeoutSeconds": 15,
+                    "reinvocationPolicy": "IfNeeded",
+                    "sideEffects": "Some",
+                    "namespaceSelector": {},
+                    "rules": [{ "resources": ["*"] }]
+                }]
+            })],
+            validating_webhooks: vec![serde_json::json!({
+                "metadata": { "name": "scoped-validator" },
+                "webhooks": [{
+                    "name": "check.example.io",
+                    "failurePolicy": "Ignore",
+                    "timeoutSeconds": 3,
+                    "sideEffects": "None",
+                    "namespaceSelector": { "matchLabels": { "env": "prod" } },
+                    "rules": [{ "resources": ["pods"] }]
+                }]
+            })],
+            ..Default::default()
+        };
+
+        let risks = summarize_webhook_risks(&snapshot);
+        assert_eq!(risks.len(), 2);
+        assert!(risks[0].high_blast_radius);
+        assert_eq!(risks[0].timeout_seconds, Some(15));
+        assert_eq!(risks[0].reinvocation_policy.as_deref(), Some("IfNeeded"));
+        assert_eq!(risks[0].side_effects.as_deref(), Some("Some"));
+        assert!(risks[0].risk_notes.len() >= 4);
+
+        assert!(!risks[1].high_blast_radius);
+        assert!(risks[1].risk_notes.is_empty());
+    }
+}

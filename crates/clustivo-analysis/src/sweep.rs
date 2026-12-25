@@ -1633,3 +1633,83 @@ fn format_duration_compact(secs: u64) -> String {
         format!("{}d", secs / 86_400)
     }
 }
+
+/// Summary breakdown of a sweep result set by Kind and Namespace.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SweepBreakdown {
+    pub by_kind: BTreeMap<String, usize>,
+    pub by_namespace: BTreeMap<String, usize>,
+}
+
+/// Computes `by_kind` and `by_namespace` counts over swept [`ResourceRecord`]s.
+#[must_use]
+pub fn summarize_sweep_breakdown(records: &[ResourceRecord]) -> SweepBreakdown {
+    let mut b = SweepBreakdown::default();
+    for rec in records {
+        *b.by_kind.entry(rec.key.kind.kind.clone()).or_insert(0) += 1;
+        let ns = rec.key.namespace.as_deref().unwrap_or("_cluster");
+        *b.by_namespace.entry(ns.to_owned()).or_insert(0) += 1;
+    }
+    b
+}
+
+/// Returns buckets from `hist` whose total event count is a spike (`>= 2x` average and `>= 5`).
+#[must_use]
+pub fn detect_event_burst_spikes(hist: &EventBurstHistogram) -> Vec<EventBurstBucket> {
+    if hist.buckets.is_empty() {
+        return Vec::new();
+    }
+    let total_events = hist.total_normal.saturating_add(hist.total_warning);
+    let avg = total_events as f64 / hist.buckets.len() as f64;
+    let threshold = (avg * 2.0).max(5.0);
+    hist.buckets
+        .iter()
+        .filter(|b| b.total_count as f64 >= threshold)
+        .cloned()
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sweep_breakdown_and_event_spike_detection_work() {
+        let hist = EventBurstHistogram {
+            bucket_width_ms: 60_000,
+            total_normal: 3,
+            total_warning: 9,
+            peak_bucket_index: Some(1),
+            burst_detected: true,
+            buckets: vec![
+                EventBurstBucket {
+                    start_epoch_ms: 0,
+                    end_epoch_ms: 60_000,
+                    total_count: 1,
+                    warning_count: 0,
+                    normal_count: 1,
+                    top_reasons: Vec::new(),
+                },
+                EventBurstBucket {
+                    start_epoch_ms: 60_000,
+                    end_epoch_ms: 120_000,
+                    total_count: 10,
+                    warning_count: 9,
+                    normal_count: 1,
+                    top_reasons: Vec::new(),
+                },
+                EventBurstBucket {
+                    start_epoch_ms: 120_000,
+                    end_epoch_ms: 180_000,
+                    total_count: 1,
+                    warning_count: 0,
+                    normal_count: 1,
+                    top_reasons: Vec::new(),
+                },
+            ],
+        };
+        let spikes = detect_event_burst_spikes(&hist);
+        assert_eq!(spikes.len(), 1);
+        assert_eq!(spikes[0].total_count, 10);
+    }
+}

@@ -42,7 +42,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             Button::new(tr(lang, "security.run_trivy"))
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     let img = s
                         .gui()
                         .widgets
@@ -65,7 +65,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             Button::new(tr(lang, "shell.refresh"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RunSecurityScan);
                 })
                 .build(k)
@@ -75,7 +75,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             Button::new(tr(lang, "security.export_sarif"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ExportSarifPack);
                 })
                 .build(k),
@@ -181,7 +181,7 @@ fn render_reports<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetTrivyScanMode(mode));
                 })
                 .build(k)
@@ -247,7 +247,7 @@ fn render_reports<S: GuiHost>(
                 Button::new(primary_scan_label)
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         let img = s
                             .gui()
                             .widgets
@@ -274,7 +274,7 @@ fn render_reports<S: GuiHost>(
                 })
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     // BUG-13: 1-click CycloneDX SBOM generation with `skip_cve: true`.
                     dispatch(s, tx, GuiAction::SetTrivyScanMode(TrivyScanMode::SbomOnly));
                     let img = s
@@ -406,7 +406,7 @@ fn render_cloud_iam<S: GuiHost>(
     let refresh = Button::new("Analyze Cloud IAM")
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::AnalyzeCloudIam);
         })
         .build(k);
@@ -512,7 +512,7 @@ fn render_policy_sarif<S: GuiHost>(
             Button::new("Run Default Guardrail Pack")
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -526,7 +526,7 @@ fn render_policy_sarif<S: GuiHost>(
             Button::new("Generate SARIF 2.1.0")
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ExportSarifPack);
                 })
                 .build(k),
@@ -535,7 +535,7 @@ fn render_policy_sarif<S: GuiHost>(
             Button::new("Save .sarif.json")
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SaveSarifToFile);
                 })
                 .build(k)
@@ -628,7 +628,7 @@ fn render_policy_sarif<S: GuiHost>(
                             Button::new("Save .sarif.json")
                                 .variant(ButtonVariant::Submit)
                                 .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(s, tx, GuiAction::SaveSarifToFile);
                                 })
                                 .build(k),
@@ -637,7 +637,7 @@ fn render_policy_sarif<S: GuiHost>(
                             Button::new(tr(ctx.lang, "action.copy"))
                                 .variant(ButtonVariant::Outline)
                                 .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(
                                         s,
                                         tx,
@@ -674,7 +674,7 @@ fn sub_tab_btn<S: GuiHost>(label: &str, tab: SecuritySubTab, ctx: &ViewRenderCtx
             ButtonVariant::Outline
         })
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::SetSecuritySubTab(tab));
         })
         .build(&ctx.theme.kit)

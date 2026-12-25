@@ -262,3 +262,110 @@ fn make_info(
         badge_label: badge_label.to_owned(),
     }
 }
+
+/// Readiness checklist for common local development Kubernetes add-ons.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LocalDevAddonReadiness {
+    pub has_default_storage_class: bool,
+    pub has_metrics_server: bool,
+    pub has_ingress_controller: bool,
+    pub has_load_balancer: bool,
+    pub has_local_registry: bool,
+}
+
+/// Detects local-dev add-on readiness (default StorageClass, metrics-server, Ingress/Gateway,
+/// MetalLB/LoadBalancer, local registry) purely from a [`ClusterSnapshot`].
+#[must_use]
+pub fn detect_local_dev_addon_readiness(
+    snapshot: &clustivo_types::ClusterSnapshot,
+) -> LocalDevAddonReadiness {
+    let mut r = LocalDevAddonReadiness::default();
+    for sc in crate::helpers::resources_of_kind(snapshot, "StorageClass") {
+        let is_default = sc
+            .annotations
+            .get("storageclass.kubernetes.io/is-default-class")
+            .or_else(|| {
+                sc.annotations
+                    .get("storageclass.beta.kubernetes.io/is-default-class")
+            })
+            .is_some_and(|v| v == "true");
+        if is_default {
+            r.has_default_storage_class = true;
+        }
+    }
+    for rec in snapshot.resources_by_kind.values().flat_map(|v| v.iter()) {
+        let name = rec.key.name.to_ascii_lowercase();
+        if name.contains("metrics-server") {
+            r.has_metrics_server = true;
+        }
+        if name.contains("ingress-nginx") || name.contains("traefik") || name.contains("contour") {
+            r.has_ingress_controller = true;
+        }
+        if name.contains("metallb")
+            || name.contains("svclb-")
+            || name.contains("cloud-provider-kind")
+        {
+            r.has_load_balancer = true;
+        }
+        if name.contains("registry") && rec.key.kind.kind == "Service" {
+            r.has_local_registry = true;
+        }
+    }
+    r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clustivo_types::{
+        ClusterId, ClusterSnapshot, ObjectKey, ResourceCategory, ResourceKindRef, ResourceRecord,
+        ResourceUid,
+    };
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn local_dev_addon_readiness_detects_installed_components() {
+        let mut snap = ClusterSnapshot::default();
+        let mk = |kind: &str, name: &str, anns: BTreeMap<String, String>| ResourceRecord {
+            key: ObjectKey {
+                cluster_id: ClusterId::new("c1"),
+                kind: ResourceKindRef {
+                    group: String::new(),
+                    version: "v1".to_owned(),
+                    kind: kind.to_owned(),
+                    plural: format!("{}s", kind.to_ascii_lowercase()),
+                    namespaced: kind != "StorageClass",
+                    category: ResourceCategory::Custom,
+                    short_names: Vec::new(),
+                },
+                namespace: (kind != "StorageClass").then(|| "kube-system".to_owned()),
+                name: name.to_owned(),
+                uid: ResourceUid::new(format!("{kind}-{name}")),
+            },
+            annotations: anns,
+            ..ResourceRecord::default()
+        };
+        let sc = mk(
+            "StorageClass",
+            "local-path",
+            BTreeMap::from([(
+                "storageclass.kubernetes.io/is-default-class".to_owned(),
+                "true".to_owned(),
+            )]),
+        );
+        let ms = mk("Deployment", "metrics-server", BTreeMap::new());
+        let ing = mk("Deployment", "ingress-nginx-controller", BTreeMap::new());
+        let lb = mk("DaemonSet", "svclb-traefik", BTreeMap::new());
+        let reg = mk("Service", "k3d-registry", BTreeMap::new());
+        for rec in [sc, ms, ing, lb, reg] {
+            let k = rec.key.kind.canonical_key();
+            snap.kind_records_mut(k).push(rec);
+        }
+        let r = detect_local_dev_addon_readiness(&snap);
+        assert!(r.has_default_storage_class);
+        assert!(r.has_metrics_server);
+        assert!(r.has_ingress_controller);
+        assert!(r.has_load_balancer);
+        assert!(r.has_local_registry);
+    }
+}

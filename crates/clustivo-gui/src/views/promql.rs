@@ -119,7 +119,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     Button::new(tr(lang, "promql.run"))
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             let q = s.gui().widgets.promql_query_edit.text.clone();
                             dispatch(s, tx, GuiAction::RunPromQlQuery(q));
                         })
@@ -133,7 +133,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     })
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::TogglePromQlChartTableView);
                     })
                     .build(k)
@@ -157,7 +157,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             ButtonVariant::Outline
                         })
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -175,7 +175,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             ButtonVariant::Outline
                         })
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -206,7 +206,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         })
                         .control_size(ControlSize::Small)
                         .disabled(!is_range)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::SetPromQlRangeSecs(secs));
                         })
                         .build(k)
@@ -225,7 +225,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         })
                         .control_size(ControlSize::Small)
                         .disabled(!is_range)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::SetPromQlStepSecs(secs));
                         })
                         .build(k)
@@ -279,7 +279,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .disabled(!can_save_snippet)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         let name = s.gui().widgets.promql_snippet_name_edit.text.clone();
                         let query = s.gui().widgets.promql_query_edit.text.clone();
                         if !name.trim().is_empty() && !query.trim().is_empty() {
@@ -348,7 +348,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             Button::new(btn_label)
                                 .variant(ButtonVariant::Ghost)
                                 .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     if let Some(mode) = preserved_mode
                                         && s.gui().promql_window_mode != mode
                                     {
@@ -363,7 +363,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             Button::new("×")
                                 .variant(ButtonVariant::Ghost)
                                 .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     s.gui_mut().view_states.promql.remove_snippet_mode(&del_id);
                                     dispatch(s, tx, GuiAction::DeletePromQlSnippet(del_id.clone()));
                                 })
@@ -585,7 +585,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         Button::new(tr(lang, "promql.refresh_alerts"))
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::RefreshPrometheusAlerts);
                             })
                             .build(k),
@@ -647,7 +647,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         Button::new(format!("Fetch {}", n.key.name))
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(
                                     s,
                                     tx,
@@ -704,6 +704,38 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             &format_optional_psi("io", st.psi_io_some_avg10),
                             theme,
                         ));
+                    if let Some(inode_pct) = st.inode_usage_percent() {
+                        let inode_colors = if inode_pct >= 90.0 {
+                            theme.k8s.failed
+                        } else if inode_pct >= 75.0 {
+                            theme.k8s.pending
+                        } else {
+                            theme.k8s.running
+                        };
+                        header_row = header_row.child(status_pill(
+                            &format!("Inodes {inode_pct:.0}%"),
+                            inode_colors,
+                            theme,
+                        ));
+                    }
+                    if let Some(rlimit_pct) = st.rlimit_usage_percent() {
+                        let rlimit_colors = if rlimit_pct >= 90.0 {
+                            theme.k8s.failed
+                        } else if rlimit_pct >= 75.0 {
+                            theme.k8s.pending
+                        } else {
+                            theme.k8s.neutral
+                        };
+                        header_row = header_row.child(status_pill(
+                            &format!(
+                                "PIDs {}/{} ({rlimit_pct:.0}%)",
+                                st.rlimit_curproc.unwrap_or(0),
+                                st.rlimit_maxproc.unwrap_or(0)
+                            ),
+                            rlimit_colors,
+                            theme,
+                        ));
+                    }
                     if let Some(gpu_util) = dcgm.as_ref().and_then(|d| d.gpu_util_percent) {
                         header_row =
                             header_row.child(chip_pill(&format!("GPU Util {gpu_util:.0}%"), theme));
@@ -724,6 +756,68 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             )
                             .child(Progress::new(Some(fs_pct)).build(k)),
                     );
+                    if st.cpu_psi_full_avg10.is_some()
+                        || st.mem_psi_full_avg10.is_some()
+                        || st.net_rx_bytes.is_some()
+                        || st.net_tx_bytes.is_some()
+                    {
+                        let mut diag_row = row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(6.0)
+                            .flex_wrap()
+                            .shrink()
+                            .center_y();
+                        if let Some(v) = st.cpu_psi_full_avg10 {
+                            let c = if v >= 20.0 {
+                                theme.k8s.failed
+                            } else if v >= 5.0 {
+                                theme.k8s.pending
+                            } else {
+                                theme.k8s.neutral
+                            };
+                            diag_row = diag_row.child(status_pill(
+                                &format!("CPU PSI full {v:.2}%"),
+                                c,
+                                theme,
+                            ));
+                        }
+                        if let Some(v) = st.mem_psi_full_avg10 {
+                            let c = if v >= 20.0 {
+                                theme.k8s.failed
+                            } else if v >= 5.0 {
+                                theme.k8s.pending
+                            } else {
+                                theme.k8s.neutral
+                            };
+                            diag_row = diag_row.child(status_pill(
+                                &format!("MEM PSI full {v:.2}%"),
+                                c,
+                                theme,
+                            ));
+                        }
+                        if st.net_rx_bytes.is_some() || st.net_tx_bytes.is_some() {
+                            let rx = format_bytes(lang, st.net_rx_bytes.unwrap_or(0));
+                            let tx_b = format_bytes(lang, st.net_tx_bytes.unwrap_or(0));
+                            let rx_err = st.net_rx_errors.unwrap_or(0);
+                            let tx_err = st.net_tx_errors.unwrap_or(0);
+                            let net_label = if rx_err > 0 || tx_err > 0 {
+                                format!("Net Rx {rx} / Tx {tx_b} (err {rx_err}/{tx_err})")
+                            } else {
+                                format!("Net Rx {rx} / Tx {tx_b}")
+                            };
+                            if rx_err > 0 || tx_err > 0 {
+                                diag_row = diag_row.child(status_pill(
+                                    &net_label,
+                                    theme.k8s.pending,
+                                    theme,
+                                ));
+                            } else {
+                                diag_row = diag_row.child(chip_pill(&net_label, theme));
+                            }
+                        }
+                        card = card.child(diag_row);
+                    }
                     if let Some(ref gpu) = dcgm
                         && (gpu.fb_used_bytes.is_some() || gpu.fb_free_bytes.is_some())
                     {
@@ -812,7 +906,7 @@ fn sub_tab_btn<S: GuiHost>(label: &str, tab: PromQlSubTab, ctx: &ViewRenderCtx<'
             ButtonVariant::Outline
         })
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::SetPromQlSubTab(tab));
         })
         .build(&ctx.theme.kit)
@@ -867,7 +961,7 @@ fn cursor_btn<S: GuiHost>(label: &str, ts: Option<i64>, ctx: &ViewRenderCtx<'_, 
             ButtonVariant::Ghost
         })
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::SetSyncedTimeCursor(ts));
         })
         .build(&ctx.theme.kit)

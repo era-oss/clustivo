@@ -191,6 +191,89 @@ pub async fn probe_hubble_cli_path_async(path_override: Option<&Path>) -> Option
     None
 }
 
+/// Minimum drop ratio (`0.25` = 25%) triggering a [`HubbleAnomalySummary::drop_surge_warning`].
+pub const HUBBLE_DROP_SURGE_RATIO_THRESHOLD: f64 = 0.25;
+/// Minimum dropped flow count required before emitting a drop-surge warning.
+pub const HUBBLE_DROP_SURGE_MIN_DROPS: usize = 5;
+
+/// Aggregated DNS NXDOMAIN, L7 HTTP `5xx`, and drop-reason surge summary over a slice of
+/// [`HubbleFlowRecord`]s (additive helper preserving [`HubbleFlowBatch`] ABI).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HubbleAnomalySummary {
+    pub total_flows: usize,
+    pub dropped_flows: usize,
+    pub dns_nxdomain_count: usize,
+    pub http_5xx_count: usize,
+    pub top_drop_reasons: Vec<(String, usize)>,
+    pub drop_surge_warning: Option<String>,
+}
+
+/// Computes DNS `NXDOMAIN`, L7 HTTP `5xx`, top drop reasons, and drop-reason surge warnings
+/// from parsed [`HubbleFlowRecord`]s.
+#[must_use]
+pub fn summarize_hubble_anomalies(records: &[HubbleFlowRecord]) -> HubbleAnomalySummary {
+    let mut dropped_flows = 0usize;
+    let mut dns_nxdomain_count = 0usize;
+    let mut http_5xx_count = 0usize;
+    let mut drop_reasons: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+
+    for rec in records {
+        if rec.verdict == HubbleVerdict::Dropped {
+            dropped_flows += 1;
+            let reason = rec
+                .drop_reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("UNKNOWN");
+            *drop_reasons.entry(reason.to_owned()).or_insert(0) += 1;
+        }
+        if rec.protocol == HubbleL7Protocol::Dns
+            && rec
+                .l7_summary
+                .as_deref()
+                .is_some_and(|s| s.to_ascii_uppercase().contains("NXDOMAIN"))
+        {
+            dns_nxdomain_count += 1;
+        }
+        if rec.protocol == HubbleL7Protocol::Http
+            && rec.status_code.is_some_and(|c| (500..600).contains(&c))
+        {
+            http_5xx_count += 1;
+        }
+    }
+
+    let mut top_drop_reasons: Vec<(String, usize)> = drop_reasons.into_iter().collect();
+    top_drop_reasons.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    top_drop_reasons.truncate(5);
+
+    let total_flows = records.len();
+    let drop_surge_warning = if total_flows > 0
+        && dropped_flows >= HUBBLE_DROP_SURGE_MIN_DROPS
+        && (dropped_flows as f64 / total_flows as f64) >= HUBBLE_DROP_SURGE_RATIO_THRESHOLD
+    {
+        let pct = (dropped_flows as f64 / total_flows as f64) * 100.0;
+        let top = top_drop_reasons
+            .first()
+            .map_or("UNKNOWN", |(reason, _)| reason.as_str());
+        Some(format!(
+            "Hubble drop surge: {dropped_flows}/{total_flows} flows dropped ({pct:.1}%), top reason `{top}`"
+        ))
+    } else {
+        None
+    };
+
+    HubbleAnomalySummary {
+        total_flows,
+        dropped_flows,
+        dns_nxdomain_count,
+        http_5xx_count,
+        top_drop_reasons,
+        drop_surge_warning,
+    }
+}
+
 /// Builds a [`HubbleFlowBatch`] synchronously from parsed [`HubbleFlowRecord`]s, enforcing the
 /// [`MAX_HUBBLE_FLOWS`] bound and computing aggregated L7 latency summaries + Topology edges.
 #[must_use]
@@ -336,6 +419,24 @@ pub async fn spawn_hubble_flow_bridge(
                                 filter.cluster_id.clone(),
                                 snapshot_vec,
                             );
+                            let anomalies = summarize_hubble_anomalies(&batch.flows);
+                            if let Some(ref warn_msg) = anomalies.drop_surge_warning {
+                                tracing::warn!(
+                                    cluster = %filter.cluster_id,
+                                    dns_nxdomain = anomalies.dns_nxdomain_count,
+                                    http_5xx = anomalies.http_5xx_count,
+                                    "{warn_msg}"
+                                );
+                            } else if anomalies.dns_nxdomain_count > 0
+                                || anomalies.http_5xx_count > 0
+                            {
+                                tracing::debug!(
+                                    cluster = %filter.cluster_id,
+                                    dns_nxdomain = anomalies.dns_nxdomain_count,
+                                    http_5xx = anomalies.http_5xx_count,
+                                    "Hubble L7 anomalies observed in flow batch"
+                                );
+                            }
                             dirty = false;
                             new_since_emit = 0;
                             last_full_emit = Some(std::time::Instant::now());
@@ -945,5 +1046,53 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(r4, BoundedLineRead::Eof));
+    }
+
+    #[test]
+    fn summarize_hubble_anomalies_counts_nxdomain_http_5xx_and_drop_surge() {
+        let mut records = Vec::new();
+        for i in 0..5 {
+            records.push(HubbleFlowRecord {
+                verdict: HubbleVerdict::Dropped,
+                drop_reason: Some(if i < 4 {
+                    "POLICY_DENIED".to_owned()
+                } else {
+                    "CT_TRUNCATED_OR_INVALID_HEADER".to_owned()
+                }),
+                protocol: HubbleL7Protocol::Tcp,
+                ..HubbleFlowRecord::default()
+            });
+        }
+        records.push(HubbleFlowRecord {
+            verdict: HubbleVerdict::Forwarded,
+            protocol: HubbleL7Protocol::Dns,
+            l7_summary: Some("A missing.internal. -> NXDOMAIN".to_owned()),
+            ..HubbleFlowRecord::default()
+        });
+        records.push(HubbleFlowRecord {
+            verdict: HubbleVerdict::Forwarded,
+            protocol: HubbleL7Protocol::Http,
+            status_code: Some(503),
+            is_error: true,
+            ..HubbleFlowRecord::default()
+        });
+        records.push(HubbleFlowRecord {
+            verdict: HubbleVerdict::Forwarded,
+            protocol: HubbleL7Protocol::Http,
+            status_code: Some(200),
+            ..HubbleFlowRecord::default()
+        });
+
+        let summary = super::summarize_hubble_anomalies(&records);
+        assert_eq!(summary.total_flows, 8);
+        assert_eq!(summary.dropped_flows, 5);
+        assert_eq!(summary.dns_nxdomain_count, 1);
+        assert_eq!(summary.http_5xx_count, 1);
+        assert_eq!(summary.top_drop_reasons[0], ("POLICY_DENIED".to_owned(), 4));
+        let warn = summary
+            .drop_surge_warning
+            .expect("expected drop surge warning");
+        assert!(warn.contains("POLICY_DENIED"), "got: {warn}");
+        assert!(warn.contains("5/8"), "got: {warn}");
     }
 }

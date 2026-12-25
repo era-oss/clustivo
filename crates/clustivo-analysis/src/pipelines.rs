@@ -794,3 +794,131 @@ fn compute_duration_ms(start_ms: i64, finish_ms: Option<i64>, now_ms: i64) -> u6
         0
     }
 }
+
+/// Aggregated reliability and step-bottleneck analytics for [`PipelineHubReport`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PipelineAnalytics {
+    pub total_runs: usize,
+    pub failed_runs: usize,
+    pub failure_rate_pct: f64,
+    pub oom_killed_runs: Vec<String>,
+    pub slowest_step_name: Option<String>,
+    pub slowest_step_duration_ms: u64,
+}
+
+/// Computes failure-rate %, OOMKilled (`exit_code == 137`) run detection, and slowest bottleneck step across runs.
+#[must_use]
+pub fn analyze_pipeline_analytics(report: &PipelineHubReport) -> PipelineAnalytics {
+    let total_runs = report.runs.len();
+    let mut failed_runs = 0usize;
+    let mut oom_killed_runs = Vec::new();
+    let mut slowest: Option<(String, u64)> = None;
+
+    for run in &report.runs {
+        let phase_l = run.phase.to_ascii_lowercase();
+        let failed = phase_l.contains("fail") || phase_l.contains("error");
+        if failed {
+            failed_runs += 1;
+        }
+        if run.steps.iter().any(|s| s.exit_code == Some(137)) {
+            oom_killed_runs.push(run.key.name.clone());
+        }
+        for step in &run.steps {
+            let dur = step.duration_ms;
+            if slowest.as_ref().is_none_or(|(_, best)| dur > *best) {
+                slowest = Some((step.step_name.clone(), dur));
+            }
+        }
+    }
+    let failure_rate_pct = if total_runs == 0 {
+        0.0
+    } else {
+        (failed_runs as f64 / total_runs as f64) * 100.0
+    };
+    PipelineAnalytics {
+        total_runs,
+        failed_runs,
+        failure_rate_pct,
+        oom_killed_runs,
+        slowest_step_name: slowest.as_ref().map(|(n, _)| n.clone()),
+        slowest_step_duration_ms: slowest.map_or(0, |(_, d)| d),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clustivo_types::{ClusterId, ObjectKey};
+
+    #[test]
+    fn pipeline_analytics_reports_failure_rate_oom_and_bottleneck_step() {
+        let k1 = ObjectKey {
+            name: "build-1".to_owned(),
+            ..ObjectKey::default()
+        };
+        let k2 = ObjectKey {
+            name: "build-2".to_owned(),
+            ..ObjectKey::default()
+        };
+        let report = PipelineHubReport {
+            cluster_id: ClusterId::new("c1"),
+            detected_engines: vec![PipelineEngineKind::Tekton],
+            runs: vec![
+                PipelineRunSummary {
+                    engine: PipelineEngineKind::Tekton,
+                    key: k1,
+                    pipeline_name: "app".to_owned(),
+                    phase: "Failed".to_owned(),
+                    health: HealthLevel::Error,
+                    progress_label: "0/1 steps".to_owned(),
+                    started_at_epoch_ms: 0,
+                    duration_ms: 120_000,
+                    git_revision: None,
+                    steps: vec![PipelineStepSpan {
+                        task_name: "build".to_owned(),
+                        step_name: "compile".to_owned(),
+                        phase: "Failed".to_owned(),
+                        started_at_epoch_ms: 0,
+                        finished_at_epoch_ms: Some(110_000),
+                        duration_ms: 110_000,
+                        exit_code: Some(137),
+                        pod_name: None,
+                        container_name: None,
+                        depends_on: Vec::new(),
+                    }],
+                },
+                PipelineRunSummary {
+                    engine: PipelineEngineKind::Tekton,
+                    key: k2,
+                    pipeline_name: "app".to_owned(),
+                    phase: "Succeeded".to_owned(),
+                    health: HealthLevel::Healthy,
+                    progress_label: "1/1 steps".to_owned(),
+                    started_at_epoch_ms: 0,
+                    duration_ms: 40_000,
+                    git_revision: None,
+                    steps: vec![PipelineStepSpan {
+                        task_name: "test".to_owned(),
+                        step_name: "unit".to_owned(),
+                        phase: "Succeeded".to_owned(),
+                        started_at_epoch_ms: 0,
+                        finished_at_epoch_ms: Some(30_000),
+                        duration_ms: 30_000,
+                        exit_code: Some(0),
+                        pod_name: None,
+                        container_name: None,
+                        depends_on: Vec::new(),
+                    }],
+                },
+            ],
+            idp_cards: Vec::new(),
+            scanned_at_epoch_ms: 0,
+        };
+        let a = analyze_pipeline_analytics(&report);
+        assert_eq!(a.total_runs, 2);
+        assert_eq!(a.failed_runs, 1);
+        assert!((a.failure_rate_pct - 50.0).abs() < 0.01);
+        assert_eq!(a.oom_killed_runs, vec!["build-1".to_owned()]);
+        assert_eq!(a.slowest_step_name.as_deref(), Some("compile"));
+    }
+}

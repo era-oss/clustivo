@@ -1301,14 +1301,143 @@ pub fn build_acp_cli_args_with_options(
     }
 }
 
+/// Maximum byte length of an embedded initial prompt forwarded to an interactive AI CLI via argv
+/// (keeps headroom below OS `ARG_MAX` and Windows 32 KiB command-line limits).
+pub const MAX_INTERACTIVE_INITIAL_PROMPT_BYTES: usize = 16 * 1024;
+
+/// RAII guard owning an ephemeral `0o600` redacted AI context file inside a private `0o700`
+/// directory (passed via `CLUSTIVO_AI_CONTEXT_FILE` when prompts exceed the 16 KiB argv cap).
+/// Deleted automatically on drop; `Debug` never prints prompt contents.
+pub struct EphemeralAiContextGuard {
+    path: PathBuf,
+}
+
+impl std::fmt::Debug for EphemeralAiContextGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EphemeralAiContextGuard")
+            .field("path", &self.path)
+            .finish()
+    }
+}
+
+impl Drop for EphemeralAiContextGuard {
+    fn drop(&mut self) {
+        drop(std::fs::remove_file(&self.path));
+        if let Some(parent) = self.path.parent() {
+            // Only removes the per-PID private directory when empty.
+            drop(std::fs::remove_dir(parent));
+        }
+    }
+}
+
+impl EphemeralAiContextGuard {
+    /// Writes a secret-redacted, NUL-stripped AI prompt/context file with `0o600` permissions
+    /// inside a private `0o700` directory using a CSPRNG filename.
+    pub fn for_prompt(raw_prompt: &str) -> Result<Self, AppError> {
+        let dir = std::env::temp_dir().join(format!("clustivo-ai-ctx-{}", std::process::id()));
+        clustivo_platform::ensure_private_dir(&dir)?;
+
+        let mut rand_bytes = [0_u8; 16];
+        clustivo_platform::fill_os_random(&mut rand_bytes)?;
+        let mut rand_hex = String::with_capacity(32);
+        for b in rand_bytes {
+            use std::fmt::Write;
+            let _res = write!(rand_hex, "{b:02x}");
+        }
+        let seq = MCP_CONFIG_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("context-{seq}-{rand_hex}.txt"));
+
+        let no_nul = raw_prompt.replace('\0', "");
+        let redacted = crate::safety::SafetyGuard::redact_text_secrets(&no_nul);
+
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&path).map_err(|e| {
+            AppError::internal(format!("failed creating ephemeral AI context file: {e}"))
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| {
+                    drop(std::fs::remove_file(&path));
+                    AppError::internal(format!(
+                        "failed enforcing 0o600 permissions on ephemeral AI context file: {e}"
+                    ))
+                })?;
+        }
+        file.write_all(redacted.as_bytes())
+            .and_then(|()| file.flush())
+            .map_err(|e| {
+                drop(std::fs::remove_file(&path));
+                AppError::internal(format!("failed writing ephemeral AI context file: {e}"))
+            })?;
+        Ok(Self { path })
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// Returns `true` when the redacted initial prompt exceeds [`MAX_INTERACTIVE_INITIAL_PROMPT_BYTES`]
+/// and should be persisted to an [`EphemeralAiContextGuard`] via `CLUSTIVO_AI_CONTEXT_FILE`.
+#[must_use]
+pub fn prompt_exceeds_argv_cap(raw_prompt: &str) -> bool {
+    let trimmed = raw_prompt.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let no_nul = trimmed.replace('\0', "");
+    crate::safety::SafetyGuard::redact_text_secrets(&no_nul).len()
+        > MAX_INTERACTIVE_INITIAL_PROMPT_BYTES
+}
+
+fn sanitize_interactive_initial_prompt(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let no_nul = trimmed.replace('\0', "");
+    let redacted = crate::safety::SafetyGuard::redact_text_secrets(&no_nul);
+    let capped = if redacted.len() > MAX_INTERACTIVE_INITIAL_PROMPT_BYTES {
+        let mut end = MAX_INTERACTIVE_INITIAL_PROMPT_BYTES;
+        while end > 0 && !redacted.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}…", &redacted[..end])
+    } else {
+        redacted
+    };
+    (!capped.trim().is_empty()).then_some(capped)
+}
+
 /// Builds interactive read-only CLI argv for the Lens-style **Ask AI in Terminal Tab** (`TerminalTarget::AiAgentShell`).
 pub fn build_interactive_ai_terminal_args(
     agent_id: &str,
     opts: &AcpCliLaunchOptions,
 ) -> Result<Vec<String>, AppError> {
+    build_interactive_ai_terminal_args_with_prompt(agent_id, opts, None)
+}
+
+/// Builds interactive read-only CLI argv for `TerminalTarget::AiAgentShell`, optionally embedding
+/// a secret-redacted, NUL-stripped, length-capped `initial_prompt` using each CLI's interactive
+/// initial-prompt flag so users never need to manually copy-paste event/error context.
+pub fn build_interactive_ai_terminal_args_with_prompt(
+    agent_id: &str,
+    opts: &AcpCliLaunchOptions,
+    initial_prompt: Option<&str>,
+) -> Result<Vec<String>, AppError> {
     let clean_model = validate_safe_cli_token("AI model name", opts.model.as_deref())?;
     let clean_resume =
         validate_safe_cli_token("AI session resume ID", opts.session_resume_id.as_deref())?;
+    let safe_prompt = initial_prompt.and_then(sanitize_interactive_initial_prompt);
 
     match agent_id {
         "claude" => {
@@ -1325,6 +1454,10 @@ pub fn build_interactive_ai_terminal_args(
                 args.push("--resume".to_owned());
                 args.push(sid);
             }
+            if let Some(prompt) = safe_prompt {
+                args.push("--".to_owned());
+                args.push(prompt);
+            }
             Ok(args)
         }
         "opencode" => {
@@ -1336,6 +1469,10 @@ pub fn build_interactive_ai_terminal_args(
             if let Some(sid) = clean_resume {
                 args.push("--session".to_owned());
                 args.push(sid);
+            }
+            if let Some(prompt) = safe_prompt {
+                args.push("--prompt".to_owned());
+                args.push(prompt);
             }
             Ok(args)
         }
@@ -1350,6 +1487,10 @@ pub fn build_interactive_ai_terminal_args(
                 args.push("--model".to_owned());
                 args.push(mdl);
             }
+            if let Some(prompt) = safe_prompt {
+                args.push("--".to_owned());
+                args.push(prompt);
+            }
             Ok(args)
         }
         "pi" => {
@@ -1362,6 +1503,10 @@ pub fn build_interactive_ai_terminal_args(
                 args.push("--session".to_owned());
                 args.push(sid);
             }
+            if let Some(prompt) = safe_prompt {
+                args.push("--".to_owned());
+                args.push(prompt);
+            }
             Ok(args)
         }
         "omp" => {
@@ -1373,17 +1518,45 @@ pub fn build_interactive_ai_terminal_args(
             if clean_resume.is_some() {
                 args.push("--resume".to_owned());
             }
+            if let Some(prompt) = safe_prompt {
+                args.push("--".to_owned());
+                args.push(prompt);
+            }
             Ok(args)
         }
         "ollama" => {
+            if safe_prompt.is_some() {
+                tracing::warn!(
+                    "ollama interactive CLI does not accept an initial prompt flag; refusing to silently drop context"
+                );
+                return Err(AppError::validation(
+                    "ollama interactive mode does not support embedded initial prompts; launch without context or select another AI agent",
+                ));
+            }
             let mdl = clean_model.unwrap_or_else(|| "llama3.2".to_owned());
             Ok(vec!["run".to_owned(), mdl])
         }
-        "gemini" | "aider" => {
+        "gemini" => {
             let mut args = Vec::new();
             if let Some(mdl) = clean_model {
                 args.push("--model".to_owned());
                 args.push(mdl);
+            }
+            if let Some(prompt) = safe_prompt {
+                args.push("-i".to_owned());
+                args.push(prompt);
+            }
+            Ok(args)
+        }
+        "aider" => {
+            let mut args = Vec::new();
+            if let Some(mdl) = clean_model {
+                args.push("--model".to_owned());
+                args.push(mdl);
+            }
+            if let Some(prompt) = safe_prompt {
+                args.push("--message".to_owned());
+                args.push(prompt);
             }
             Ok(args)
         }
@@ -2071,6 +2244,37 @@ mod tests {
         .unwrap();
         assert_eq!(term_pi, vec!["--tools", "read"]);
 
+        // 3b. Interactive terminal args embed sanitized, NUL-free initial prompts for Ask AI.
+        let omp_with_prompt = super::build_interactive_ai_terminal_args_with_prompt(
+            "omp",
+            &super::AcpCliLaunchOptions::default(),
+            Some("Investigate event\0 Bearer eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJhIn0.c2lnbmF0dXJl"),
+        )
+        .unwrap();
+        assert_eq!(omp_with_prompt.len(), 4);
+        assert_eq!(omp_with_prompt[2], "--");
+        assert!(!omp_with_prompt[3].contains('\0'));
+        assert!(!omp_with_prompt[3].contains("eyJhbGciOiJSUzI1NiJ9"));
+
+        let gemini_with_prompt = super::build_interactive_ai_terminal_args_with_prompt(
+            "gemini",
+            &super::AcpCliLaunchOptions::default(),
+            Some("Explain OOMKilled event"),
+        )
+        .unwrap();
+        assert_eq!(gemini_with_prompt, vec!["-i", "Explain OOMKilled event"]);
+
+        let opencode_with_prompt = super::build_interactive_ai_terminal_args_with_prompt(
+            "opencode",
+            &super::AcpCliLaunchOptions::default(),
+            Some("Explain BackOff event"),
+        )
+        .unwrap();
+        assert_eq!(
+            opencode_with_prompt,
+            vec!["--agent", "plan", "--prompt", "Explain BackOff event"]
+        );
+
         // 4. Question guard prevents false-positive mutation proposals on innocent questions
         let key = ObjectKey {
             cluster_id: ClusterId::from("prod-eks"),
@@ -2088,6 +2292,54 @@ mod tests {
                 None,
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn ephemeral_ai_context_guard_redacts_sets_0600_and_cleans_up() {
+        let large_prompt = format!(
+            "Investigate pod crash\0 Bearer eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJhIn0.c2lnbmF0dXJl\n{}",
+            "x".repeat(super::MAX_INTERACTIVE_INITIAL_PROMPT_BYTES + 256)
+        );
+        assert!(super::prompt_exceeds_argv_cap(&large_prompt));
+        assert!(!super::prompt_exceeds_argv_cap("short prompt"));
+
+        let guard = super::EphemeralAiContextGuard::for_prompt(&large_prompt).unwrap();
+        let path = guard.path().to_path_buf();
+        assert!(path.exists());
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert!(!contents.contains('\0'));
+        assert!(!contents.contains("eyJhbGciOiJSUzI1NiJ9"));
+        assert!(!format!("{guard:?}").contains("Investigate pod crash"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "expected 0o600 context file perms, got {mode:o}"
+            );
+        }
+        drop(guard);
+        assert!(
+            !path.exists(),
+            "ephemeral AI context file must be removed on drop"
+        );
+        // `ollama` interactive CLI does not accept an initial prompt flag; must fail closed.
+        let ollama_err = super::build_interactive_ai_terminal_args_with_prompt(
+            "ollama",
+            &super::AcpCliLaunchOptions::default(),
+            Some("Investigate crash"),
+        )
+        .unwrap_err();
+        assert!(ollama_err.message.contains("ollama"), "got: {ollama_err}");
+        assert!(
+            super::build_interactive_ai_terminal_args_with_prompt(
+                "ollama",
+                &super::AcpCliLaunchOptions::default(),
+                None,
+            )
+            .is_ok()
         );
     }
 }

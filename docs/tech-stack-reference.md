@@ -38,7 +38,7 @@ components = ["clippy", "rustfmt"]
 Key conventions from Broomie's root `Cargo.toml`:
 - All dependency versions are centralized in `[workspace.dependencies]` and inherited via `{ workspace = true }`.
 - Strict `[workspace.lints]` are inherited by every crate via `[lints] workspace = true`.
-- `[patch.crates-io]` **must** live in the workspace root `Cargo.toml` at the exact same git `rev` as `rune` and `rune-kit` (Cargo does not inherit `[patch.crates-io]` from dependencies).
+- No `[patch.crates-io]` section is required after `rune` `fe9b5cf`'s first-party crate rewrite.
 - `[profile.dev]` uses `debug = "line-tables-only"` with `debug = 0` for external crates to keep link times fast and binaries small.
 
 ```toml
@@ -92,25 +92,13 @@ image = { version = "0.25.10", default-features = false, features = [
 ] }
 
 # GUI (Rune)
-rune = { git = "https://github.com/anomalyco/rune", rev = "18266e2165cdf532dfdec35de9068624e33abec4", default-features = false }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "18266e2165cdf532dfdec35de9068624e33abec4", default-features = false }
+rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = false }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = false }
 winresource = "0.1.34"
 
 # Dev / test
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 tempfile = "3.27.0"
-
-# REQUIRED in workspace root at the EXACT same `rev` and `git` URL as `rune`/`rune-kit`
-[patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "18266e2165cdf532dfdec35de9068624e33abec4" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "18266e2165cdf532dfdec35de9068624e33abec4" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "18266e2165cdf532dfdec35de9068624e33abec4" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "18266e2165cdf532dfdec35de9068624e33abec4" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "18266e2165cdf532dfdec35de9068624e33abec4" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "18266e2165cdf532dfdec35de9068624e33abec4" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "18266e2165cdf532dfdec35de9068624e33abec4" }
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "18266e2165cdf532dfdec35de9068624e33abec4" }
-accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "18266e2165cdf532dfdec35de9068624e33abec4" }
 
 [profile.dev]
 debug = "line-tables-only"
@@ -207,8 +195,8 @@ rustflags = ["-C", "link-arg=/STACK:8388608"]
 ### 2.1 Source & Pinning
 
 - **Repository**: `https://github.com/anomalyco/rune` (MIT license, pre-release, pin immutable `dev` commit SHA)
-- **Pinned Revision**: `18266e2165cdf532dfdec35de9068624e33abec4`
-- **Local Cargo Cache**: Already checked out on this machine at `/home/oo00spy00oo/.cargo/git/checkouts/rune-c9b805e9ed8a3730/18266e2/` (zero-network resolution if Cargo cache is warm).
+- **Pinned Revision**: `fe9b5cfd5409a32d66958d3ecad4645197ae2c75`
+- **Local Cargo Cache**: Already checked out on this machine at `/home/oo00spy00oo/.cargo/git/checkouts/rune-c9b805e9ed8a3730/fe9b5cf/` (zero-network resolution if Cargo cache is warm).
 - **Crates used**: `rune` (core engine: `wgpu`, `winit`, Taffy layout, Parley text, analytic springs, AccessKit, headless `Runtime`, `CpuPainter`) and `rune-kit` (high-level themed component library built on `Kit` tokens).
 
 ### 2.2 GUI Crate `Cargo.toml` Pattern (`crates/broomie-gui/Cargo.toml`)
@@ -286,7 +274,7 @@ patch = [
 
 Optional CLI install (not required for standard `cargo run`, useful for hot-reload dev loop & pin checks):
 ```bash
-cargo install --git https://github.com/anomalyco/rune --rev 18266e2165cdf532dfdec35de9068624e33abec4 rune-cli
+cargo install --git https://github.com/anomalyco/rune --rev fe9b5cfd5409a32d66958d3ecad4645197ae2c75 rune-cli
 # Commands: `rune dev`, `rune check`, `rune doctor`, `rune new <name>`
 ```
 
@@ -776,7 +764,7 @@ Verified via read-only commands on this host (`Linux omarchy 7.3.6-17-omarchy x8
 | :--- | :--- | :--- |
 | `rustc` / `cargo` | Installed in `mise` | `rustc 1.100.1 (20ddd0171 2026-11-25)` / `cargo 1.100.1 (3acc79c0c 2026-11-05)` |
 | Installed Rust targets | Ready | `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-pc-windows-gnu` |
-| `rune` CLI | **Not installed** | Optional; `anomalyco/rune` rev `18266e2` is already cached in `~/.cargo/git/checkouts/rune-c9b805e9ed8a3730/18266e2/` |
+| `rune` CLI | **Not installed** | Optional; `anomalyco/rune` rev `fe9b5cf` is already cached in `~/.cargo/git/checkouts/rune-c9b805e9ed8a3730/fe9b5cf/` |
 | `cargo-nextest` | Installed in `mise` | `0.9.154` (and `0.9.152`) |
 | `cargo-deny` / `cargo-audit` / `cargo-machete` | Installed in `mise` | `0.22.3` / `0.23.0` / `0.10.1` |
 | `cargo-dist` / `cargo-binstall` / `bacon` | Installed in `mise` | `0.34.0` / `1.30.0` / `3.27.0` |
@@ -812,7 +800,7 @@ Verified via read-only commands on this host (`Linux omarchy 7.3.6-17-omarchy x8
 ### 11.4 Immediate First-Step Checklist for Clustivo Scaffolding
 
 1. Create `rust-toolchain.toml` (`1.100.1`), `mise.toml` (pinning `rust = "1.100.1"`, `cargo:cargo-nextest = "0.9.154"`, `cargo:cargo-deny = "0.22.3"`, `taplo = "0.10.0"`, `zig = "0.17.1"`, `helm = "4.3.2"`, `k3d = "5.9.0"`), and run `mise trust` in `/home/oo00spy00oo/Work/Sources/clustivo`.
-2. Add root `Cargo.toml` with `edition = "2024"`, `resolver = "3"`, `rune` + `rune-kit` pinned to `18266e2165cdf532dfdec35de9068624e33abec4`, and all 9 `[patch.crates-io]` entries.
+2. Add root `Cargo.toml` with `edition = "2024"`, `resolver = "3"`, and `rune` + `rune-kit` pinned to `fe9b5cfd5409a32d66958d3ecad4645197ae2c75` (no `[patch.crates-io]` entries needed).
 3. Add `.cargo/config.toml` with the 8 MiB Windows MSVC stack flag (`/STACK:8388608`).
 4. Scaffold layered crates (`clustivo-platform` -> `clustivo-kube` / `clustivo-core` -> `clustivo-i18n` -> `clustivo-gui` with optional `rune-ui` feature + `MockCoreBackend` under `test-support`).
 5. Wire `Runtime::new` layout audits + `CpuPainter` PNG preview example from day one so every view can be verified headlessly with zero GPU.

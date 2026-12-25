@@ -93,6 +93,25 @@ pub fn parse_argo_rollout(cluster_id: &ClusterId, raw: &Value) -> Option<ArgoRol
                         .find_map(|c| str_at(c, "/message").filter(|s| !s.is_empty()))
                 })
                 .map(str::to_owned)
+        })
+        .or_else(|| {
+            let aborted = raw
+                .pointer("/status/abort")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let abort_msg = if aborted {
+                Some("Rollout aborted")
+            } else {
+                str_at(raw, "/status/abort")
+                    .or_else(|| str_at(raw, "/status/blueGreen/activeSelector"))
+            };
+            let stable_rs = str_at(raw, "/status/stableRS");
+            let cur_hash = str_at(raw, "/status/currentPodHash");
+            match (stable_rs, cur_hash, abort_msg) {
+                (Some(s), Some(c), _) if s != c => Some(format!("RS {s} -> {c}")),
+                (_, _, Some(m)) if !m.is_empty() => Some(m.to_owned()),
+                _ => None,
+            }
         });
 
     let replicas_desired = u32_at(raw, "/spec/replicas")
@@ -963,4 +982,38 @@ fn u32_at(val: &Value, pointer: &str) -> Option<u32> {
     val.pointer(pointer)
         .and_then(Value::as_u64)
         .and_then(|v| u32::try_from(v).ok())
+}
+
+#[cfg(test)]
+mod phase1_tests {
+    use super::*;
+
+    #[test]
+    fn parse_argo_rollout_populates_rs_transition_fallback_message() {
+        let raw = json!({
+            "apiVersion": "argoproj.io/v1alpha1",
+            "kind": "Rollout",
+            "metadata": { "name": "api", "namespace": "prod" },
+            "spec": { "replicas": 4, "strategy": { "canary": { "steps": [{ "setWeight": 25 }] } } },
+            "status": {
+                "phase": "Progressing",
+                "stableRS": "6c4f9b7",
+                "currentPodHash": "8d12aa4",
+                "canary": { "weights": { "canary": { "weight": 25 } } }
+            }
+        });
+        let summary = parse_argo_rollout(&ClusterId::from("c1"), &raw).unwrap();
+        assert_eq!(summary.message.as_deref(), Some("RS 6c4f9b7 -> 8d12aa4"));
+        assert_eq!(summary.canary_weight, Some(25));
+
+        let aborted = json!({
+            "apiVersion": "argoproj.io/v1alpha1",
+            "kind": "Rollout",
+            "metadata": { "name": "api", "namespace": "prod" },
+            "spec": { "replicas": 4 },
+            "status": { "phase": "Degraded", "abort": true }
+        });
+        let aborted_summary = parse_argo_rollout(&ClusterId::from("c1"), &aborted).unwrap();
+        assert_eq!(aborted_summary.message.as_deref(), Some("Rollout aborted"));
+    }
 }

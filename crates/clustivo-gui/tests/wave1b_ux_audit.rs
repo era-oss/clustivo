@@ -324,8 +324,13 @@ fn port_forward_primary_url_is_loopback_and_stopped_rows_are_removable() {
                 resolved_pod_name: Some("apprise-service-0".to_owned()),
                 state: PortForwardState::Stopped,
                 active_connections: 0,
+                total_connections: 0,
+                failed_dials: 0,
                 bytes_in: 0,
                 bytes_out: 0,
+                rx_bytes_per_sec: 0,
+                tx_bytes_per_sec: 0,
+                last_error: None,
                 started_at_epoch_ms: 1_750_000_000_000,
             },
         );

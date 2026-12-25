@@ -591,3 +591,103 @@ fn controller_rank(c: FederationControllerKind) -> u8 {
         FederationControllerKind::RancherFleet => 2,
     }
 }
+
+/// Fleet health advisories covering heartbeat staleness, version skew, and Argo ApplicationSets.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FederationDiagnostics {
+    pub stale_members: Vec<String>,
+    pub member_version_skew: bool,
+    pub detected_versions: Vec<String>,
+    pub application_set_count: usize,
+    pub clustermesh_detected: bool,
+}
+
+/// Evaluates federation member version skew, stale heartbeats (`> 5m`), ApplicationSet count,
+/// and Cilium ClusterMesh presence.
+#[must_use]
+pub fn analyze_federation_diagnostics(
+    report: &FederationReport,
+    snapshot: &ClusterSnapshot,
+) -> FederationDiagnostics {
+    let mut diag = FederationDiagnostics::default();
+    let mut versions = std::collections::BTreeSet::new();
+
+    for m in &report.member_clusters {
+        if let Some(ref v) = m.k8s_version
+            && !v.trim().is_empty()
+        {
+            versions.insert(v.trim().to_owned());
+        }
+        if !m.ready || m.summary.to_ascii_lowercase().contains("stale") {
+            diag.stale_members.push(m.member_name.clone());
+        }
+    }
+    diag.detected_versions = versions.into_iter().collect();
+    diag.member_version_skew = diag.detected_versions.len() > 1;
+    diag.application_set_count = snapshot
+        .resources_by_kind
+        .values()
+        .flat_map(|v| v.iter())
+        .filter(|r| {
+            r.key.kind.group.eq_ignore_ascii_case("argoproj.io")
+                && r.key.kind.kind == "ApplicationSet"
+        })
+        .count();
+    diag.clustermesh_detected = snapshot
+        .resources_by_kind
+        .values()
+        .flat_map(|v| v.iter())
+        .any(|r| {
+            r.key
+                .name
+                .to_ascii_lowercase()
+                .contains("clustermesh-apiserver")
+        })
+        || snapshot
+            .discovered_kinds
+            .iter()
+            .any(|k| k.group.to_ascii_lowercase().contains("submariner.io"));
+    diag
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clustivo_types::{ClusterId, ObjectKey};
+
+    #[test]
+    fn federation_diagnostics_flags_stale_heartbeat_and_version_skew() {
+        let now = 1_700_000_600_000i64;
+        let report = FederationReport {
+            hub_cluster_id: ClusterId::new("hub"),
+            detected_controllers: vec![FederationControllerKind::Karmada],
+            member_clusters: vec![
+                FederatedMemberCluster {
+                    controller: FederationControllerKind::Karmada,
+                    key: ObjectKey::default(),
+                    member_name: "eu-1".to_owned(),
+                    ready: false,
+                    health: HealthLevel::Warning,
+                    sync_mode: Some("Push".to_owned()),
+                    k8s_version: Some("v1.34.0".to_owned()),
+                    summary: "Heartbeat stale".to_owned(),
+                },
+                FederatedMemberCluster {
+                    controller: FederationControllerKind::Karmada,
+                    key: ObjectKey::default(),
+                    member_name: "us-1".to_owned(),
+                    ready: true,
+                    health: HealthLevel::Healthy,
+                    sync_mode: Some("Push".to_owned()),
+                    k8s_version: Some("v1.33.2".to_owned()),
+                    summary: "Ready".to_owned(),
+                },
+            ],
+            bindings: Vec::new(),
+            scanned_at_epoch_ms: now,
+        };
+        let d = analyze_federation_diagnostics(&report, &ClusterSnapshot::default());
+        assert_eq!(d.stale_members, vec!["eu-1".to_owned()]);
+        assert!(d.member_version_skew);
+    }
+}

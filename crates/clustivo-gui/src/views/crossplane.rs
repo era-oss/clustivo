@@ -170,7 +170,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             Button::new(tr(lang, "shell.refresh"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::InspectCrossplane);
                 })
                 .build(k)
@@ -346,7 +346,7 @@ fn tab_btn<S: GuiHost>(
             ButtonVariant::Outline
         })
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::SetCrossplaneSubTab(tab));
         })
         .build(k)
@@ -395,7 +395,7 @@ fn render_dag_tab<S: GuiHost>(report: &CrossplaneReport, ctx: &ViewRenderCtx<'_,
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetCrossplaneReadinessFilter(rf));
                 })
                 .build(k)
@@ -426,7 +426,7 @@ fn render_dag_tab<S: GuiHost>(report: &CrossplaneReport, ctx: &ViewRenderCtx<'_,
                     ButtonVariant::Ghost
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetCrossplaneScopeFilter(None));
                 })
                 .build(k),
@@ -442,7 +442,7 @@ fn render_dag_tab<S: GuiHost>(report: &CrossplaneReport, ctx: &ViewRenderCtx<'_,
                         ButtonVariant::Ghost
                     })
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -465,7 +465,7 @@ fn render_dag_tab<S: GuiHost>(report: &CrossplaneReport, ctx: &ViewRenderCtx<'_,
                 Button::new("-")
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         s.gui_mut().widgets.crossplane_zoom.zoom_by(0.85, tx);
                     })
                     .build(k)
@@ -480,7 +480,7 @@ fn render_dag_tab<S: GuiHost>(report: &CrossplaneReport, ctx: &ViewRenderCtx<'_,
                 Button::new("+")
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         s.gui_mut().widgets.crossplane_zoom.zoom_by(1.18, tx);
                     })
                     .build(k)
@@ -490,7 +490,7 @@ fn render_dag_tab<S: GuiHost>(report: &CrossplaneReport, ctx: &ViewRenderCtx<'_,
                 Button::new("Fit")
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         s.gui_mut().widgets.crossplane_zoom.fit(tx);
                     })
                     .build(k)
@@ -745,7 +745,7 @@ fn build_crossplane_canvas<S: GuiHost>(
                 },
             )
             .opacity(if vis { 1.0 } else { 0.22 })
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::SelectCrossplaneNode(Some(nid.clone())));
             })
             .child(
@@ -855,7 +855,7 @@ fn render_selected_node_drilldown<S: GuiHost>(
             Button::new("Jump to Inspect")
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -887,7 +887,7 @@ fn render_selected_node_drilldown<S: GuiHost>(
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .disabled(read_only)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -906,7 +906,7 @@ fn render_selected_node_drilldown<S: GuiHost>(
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .disabled(read_only)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -1214,7 +1214,7 @@ fn render_pkg_card<S: GuiHost>(
                 Button::new("Inspect")
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -1327,7 +1327,7 @@ fn render_xrd_row<S: GuiHost>(
             Button::new("Inspect")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -1382,7 +1382,7 @@ fn render_comp_row<S: GuiHost>(
             Button::new("Inspect")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,

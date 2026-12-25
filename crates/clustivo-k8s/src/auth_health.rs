@@ -45,6 +45,28 @@ pub fn inspect_kubeconfig_auth_health(
     inspect_kubeconfig_files(&files, now_epoch_ms)
 }
 
+/// Groups distinct kubeconfig contexts that point at the same normalized API server URL
+/// (e.g. multiple RBAC roles or duplicate imports targeting one cluster).
+#[must_use]
+pub fn find_shared_server_urls(report: &KubeconfigAuthHealthReport) -> Vec<(String, Vec<String>)> {
+    let mut by_url: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for row in &report.contexts {
+        if let Some(url) = row.server_url.as_deref() {
+            let norm = url.trim().trim_end_matches('/').to_ascii_lowercase();
+            if !norm.is_empty() {
+                by_url
+                    .entry(norm)
+                    .or_default()
+                    .push(row.context_name.clone());
+            }
+        }
+    }
+    by_url
+        .into_iter()
+        .filter(|(_, ctxs)| ctxs.len() > 1)
+        .collect()
+}
+
 /// Inspects a specific ordered list of kubeconfig file paths completely offline.
 #[must_use]
 pub fn inspect_kubeconfig_files(
@@ -533,6 +555,20 @@ fn analyze_single_context(
                         title: format!("Missing tokenFile `{token_file}`"),
                         detail: format!(
                             "Referenced `tokenFile` path `{}` does not exist.",
+                            resolved.display()
+                        ),
+                        remediation_command: Some(format!(
+                            "kubectl config set-credentials '{}' --token=<new-token>",
+                            sanitize_shell_arg(uname)
+                        )),
+                    });
+                } else if std::fs::metadata(&resolved).is_ok_and(|m| m.len() == 0) {
+                    issues.push(AuthHygieneIssue {
+                        kind: AuthIssueKind::MissingTokenFile,
+                        severity: AuthHealthSeverity::Warning,
+                        title: format!("Empty tokenFile `{token_file}`"),
+                        detail: format!(
+                            "Referenced `tokenFile` path `{}` is 0 bytes; API requests will fail with 401 Unauthorized.",
                             resolved.display()
                         ),
                         remediation_command: Some(format!(
@@ -1201,5 +1237,33 @@ contexts:
         let payload = base64_encode(br#"{"sub":"user","exp":1700000000}"#);
         let jwt = format!("{header}.{payload}.sig");
         assert_eq!(extract_jwt_exp_epoch_ms(&jwt), Some(1_700_000_000_000));
+    }
+
+    #[test]
+    fn find_shared_server_urls_groups_duplicate_endpoints() {
+        let report = KubeconfigAuthHealthReport {
+            contexts: vec![
+                AuthContextHealthRow {
+                    context_name: "prod-admin".to_owned(),
+                    server_url: Some("https://k8s.example.com:6443/".to_owned()),
+                    ..AuthContextHealthRow::default()
+                },
+                AuthContextHealthRow {
+                    context_name: "prod-ro".to_owned(),
+                    server_url: Some("https://K8S.EXAMPLE.COM:6443".to_owned()),
+                    ..AuthContextHealthRow::default()
+                },
+                AuthContextHealthRow {
+                    context_name: "dev".to_owned(),
+                    server_url: Some("https://dev.example.com:6443".to_owned()),
+                    ..AuthContextHealthRow::default()
+                },
+            ],
+            ..KubeconfigAuthHealthReport::default()
+        };
+        let shared = find_shared_server_urls(&report);
+        assert_eq!(shared.len(), 1);
+        assert_eq!(shared[0].0, "https://k8s.example.com:6443");
+        assert_eq!(shared[0].1, vec!["prod-admin", "prod-ro"]);
     }
 }

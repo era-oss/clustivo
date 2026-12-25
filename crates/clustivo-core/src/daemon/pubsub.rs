@@ -49,6 +49,7 @@ pub struct DaemonEventBus {
     retained_clusters: StdMutex<BTreeMap<ClusterId, DaemonEventEnvelope>>,
     retained_port_forwards: StdMutex<BTreeMap<PortForwardId, PortForwardStatus>>,
     retained_pf_seq: AtomicU64,
+    total_dropped: AtomicU64,
     subscribers_changed: Notify,
 }
 
@@ -80,6 +81,7 @@ impl DaemonEventBus {
             retained_clusters: StdMutex::new(BTreeMap::new()),
             retained_port_forwards: StdMutex::new(BTreeMap::new()),
             retained_pf_seq: AtomicU64::new(0),
+            total_dropped: AtomicU64::new(0),
             subscribers_changed: Notify::new(),
         }
     }
@@ -158,6 +160,43 @@ impl DaemonEventBus {
     #[must_use]
     pub fn subscribe_raw(&self) -> broadcast::Receiver<DaemonEventEnvelope> {
         self.tx.subscribe()
+    }
+
+    /// Records `count` events skipped by a lagging subscriber.
+    pub fn record_dropped(&self, count: u64) {
+        if count > 0 {
+            self.total_dropped.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    /// Cumulative count of push events dropped across all lagging subscribers.
+    #[must_use]
+    pub fn total_dropped(&self) -> u64 {
+        self.total_dropped.load(Ordering::Relaxed)
+    }
+
+    /// Sum of active topic subscriptions across all [`DaemonTopic`] variants.
+    #[must_use]
+    pub fn active_topic_subscriber_total(&self) -> usize {
+        DaemonTopic::ALL
+            .iter()
+            .map(|t| self.subscriber_count(*t))
+            .sum()
+    }
+
+    /// Number of clusters currently held in the retained cluster-state cache.
+    #[must_use]
+    pub fn retained_cluster_count(&self) -> usize {
+        self.retained_clusters.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    /// Number of non-stopped port-forwards currently held in the retained cache.
+    #[must_use]
+    pub fn retained_port_forward_count(&self) -> usize {
+        self.retained_port_forwards
+            .lock()
+            .map(|g| g.len())
+            .unwrap_or(0)
     }
 
     /// Number of active broadcast receivers (one per subscribed connection).
@@ -388,7 +427,14 @@ impl ConnectionSubscription {
             let topics_rx = self.topics_tx.subscribe();
             let out = out_tx.clone();
             let cancel = self.cancel.child_token();
-            self.forwarder = Some(tokio::spawn(run_push_forwarder(rx, topics_rx, out, cancel)));
+            let bus = Arc::clone(&self.bus);
+            self.forwarder = Some(tokio::spawn(run_push_forwarder_with_bus(
+                rx,
+                topics_rx,
+                out,
+                cancel,
+                Some(bus),
+            )));
         }
     }
 
@@ -412,10 +458,22 @@ impl Drop for ConnectionSubscription {
 /// Forwards published events matching `topics_rx` into the client's outbound queue using
 /// drop-oldest lag accounting (`PushEvent.dropped`).
 pub async fn run_push_forwarder(
+    rx: broadcast::Receiver<DaemonEventEnvelope>,
+    topics_rx: watch::Receiver<DaemonTopicSet>,
+    out_tx: mpsc::Sender<ServerFrame>,
+    cancel: CancellationToken,
+) {
+    run_push_forwarder_with_bus(rx, topics_rx, out_tx, cancel, None).await;
+}
+
+/// Variant of [`run_push_forwarder`] that additionally aggregates lag counts into
+/// [`DaemonEventBus::total_dropped`] for daemon runtime diagnostics.
+pub async fn run_push_forwarder_with_bus(
     mut rx: broadcast::Receiver<DaemonEventEnvelope>,
     topics_rx: watch::Receiver<DaemonTopicSet>,
     out_tx: mpsc::Sender<ServerFrame>,
     cancel: CancellationToken,
+    bus: Option<Arc<DaemonEventBus>>,
 ) {
     let mut dropped: u64 = 0;
     loop {
@@ -445,6 +503,14 @@ pub async fn run_push_forwarder(
             }
             Err(broadcast::error::RecvError::Lagged(skipped)) => {
                 dropped = dropped.saturating_add(skipped);
+                if let Some(ref b) = bus {
+                    b.record_dropped(skipped);
+                    tracing::debug!(
+                        skipped,
+                        total_dropped = b.total_dropped(),
+                        "daemon Pub/Sub subscriber lagged; dropping oldest events"
+                    );
+                }
             }
             Err(broadcast::error::RecvError::Closed) => break,
         }
@@ -486,6 +552,11 @@ mod tests {
             bytes_in: 128,
             bytes_out: 256,
             started_at_epoch_ms: 1_766_000_000_000,
+            total_connections: 1,
+            failed_dials: 0,
+            tx_bytes_per_sec: 0,
+            rx_bytes_per_sec: 0,
+            last_error: None,
         }
     }
 
@@ -620,7 +691,13 @@ mod tests {
             }));
         }
 
-        let fwd = tokio::spawn(run_push_forwarder(rx, topics_rx, out_tx, cancel.clone()));
+        let fwd = tokio::spawn(run_push_forwarder_with_bus(
+            rx,
+            topics_rx,
+            out_tx,
+            cancel.clone(),
+            Some(Arc::clone(&bus)),
+        ));
         let first = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
             .await
             .expect("recv timed out")
@@ -633,6 +710,7 @@ mod tests {
                 payload,
             } => {
                 assert!(dropped >= 4, "expected >=4 dropped events, got {dropped}");
+                assert_eq!(bus.total_dropped(), dropped);
                 assert!(seq >= 5, "expected latest sequence, got {seq}");
                 assert!(matches!(
                     *payload,

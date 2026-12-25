@@ -3,8 +3,8 @@
 
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use clustivo_types::{
     AppError, ErrorKind, PortForwardId, PortForwardSpec, PortForwardState, PortForwardStatus,
@@ -38,12 +38,88 @@ struct ActiveForward {
     listener_dropped_rx: watch::Receiver<bool>,
 }
 
+/// Rolling throughput rate window for a single port-forward listener.
+#[derive(Debug)]
+struct RateWindow {
+    last_instant: Instant,
+    last_bytes_in: u64,
+    last_bytes_out: u64,
+    last_rx_bps: u64,
+    last_tx_bps: u64,
+}
+
 /// Shared live atomic statistics for a single port-forward listener.
 #[derive(Debug, Default)]
 struct ForwardStats {
     active_connections: AtomicU32,
+    total_connections: AtomicU64,
+    failed_dials: AtomicU64,
     bytes_in: AtomicU64,
     bytes_out: AtomicU64,
+    last_error: RwLock<Option<String>>,
+    rate: Mutex<Option<RateWindow>>,
+}
+
+impl ForwardStats {
+    fn set_last_error(&self, err: Option<String>) {
+        if let Ok(mut guard) = self.last_error.write() {
+            *guard = err;
+        }
+    }
+
+    fn last_error(&self) -> Option<String> {
+        self.last_error.read().ok().and_then(|g| g.clone())
+    }
+
+    /// Samples `(rx_bytes_per_sec, tx_bytes_per_sec)` from cumulative `(bytes_in, bytes_out)`
+    /// counters, holding the prior rate across sub-100ms intervals to avoid division jitter and
+    /// decaying to `(0, 0)` when idle with no active connections or byte deltas.
+    fn sample_rates(
+        &self,
+        bytes_in: u64,
+        bytes_out: u64,
+        active_connections: u32,
+        now: Instant,
+    ) -> (u64, u64) {
+        let Ok(mut guard) = self.rate.lock() else {
+            return (0, 0);
+        };
+        let Some(win) = guard.as_mut() else {
+            *guard = Some(RateWindow {
+                last_instant: now,
+                last_bytes_in: bytes_in,
+                last_bytes_out: bytes_out,
+                last_rx_bps: 0,
+                last_tx_bps: 0,
+            });
+            return (0, 0);
+        };
+        let no_delta = bytes_in == win.last_bytes_in && bytes_out == win.last_bytes_out;
+        let elapsed = now.saturating_duration_since(win.last_instant);
+        if elapsed < Duration::from_millis(100) {
+            if active_connections == 0 && no_delta {
+                win.last_rx_bps = 0;
+                win.last_tx_bps = 0;
+                return (0, 0);
+            }
+            return (win.last_rx_bps, win.last_tx_bps);
+        }
+        if active_connections == 0 && no_delta {
+            win.last_instant = now;
+            win.last_rx_bps = 0;
+            win.last_tx_bps = 0;
+            return (0, 0);
+        }
+        let secs = elapsed.as_secs_f64();
+        let rx_bps = (bytes_in.saturating_sub(win.last_bytes_in) as f64 / secs) as u64;
+        let tx_bps = (bytes_out.saturating_sub(win.last_bytes_out) as f64 / secs) as u64;
+        win.last_instant = now;
+        win.last_bytes_in = bytes_in;
+        win.last_bytes_out = bytes_out;
+        win.last_rx_bps = rx_bps;
+        win.last_tx_bps = tx_bps;
+        (rx_bps, tx_bps)
+    }
 }
 
 /// Guarantees listener-release signaling, generation-checked map cleanup, and cancellation bridge
@@ -227,8 +303,13 @@ impl PortForwardManager {
             resolved_pod_name: Some(resolved_pod.clone()),
             state: PortForwardState::Active,
             active_connections: 0,
+            total_connections: 0,
+            failed_dials: 0,
             bytes_in: 0,
             bytes_out: 0,
+            tx_bytes_per_sec: 0,
+            rx_bytes_per_sec: 0,
+            last_error: None,
             started_at_epoch_ms,
         };
         let _ = send_status_cancellable(&updates, initial_status, &cancel).await;
@@ -357,6 +438,7 @@ async fn run_accept_loop(
             break;
         };
 
+        stats.total_connections.fetch_add(1, Ordering::Relaxed);
         while conn_tasks.try_join_next().is_some() {}
 
         let conn_client = client.clone();
@@ -432,6 +514,8 @@ async fn run_accept_loop(
                             ),
                             &err,
                         );
+                        conn_stats.failed_dials.fetch_add(1, Ordering::Relaxed);
+                        conn_stats.set_last_error(Some(app_err.message.clone()));
                         let _ = send_status_cancellable(
                             &conn_updates,
                             snapshot_status(
@@ -517,11 +601,17 @@ async fn run_accept_loop(
                 .fetch_sub(1, Ordering::Relaxed);
             if !conn_cancel.is_cancelled() {
                 let next_state = match pod_err {
-                    Some(msg) => PortForwardState::Error(format!(
-                        "{}/{pod_name}:{remote_port}: {msg}",
-                        conn_spec.namespace
-                    )),
-                    None => PortForwardState::Active,
+                    Some(msg) => {
+                        let formatted =
+                            format!("{}/{pod_name}:{remote_port}: {msg}", conn_spec.namespace);
+                        conn_stats.failed_dials.fetch_add(1, Ordering::Relaxed);
+                        conn_stats.set_last_error(Some(formatted.clone()));
+                        PortForwardState::Error(formatted)
+                    }
+                    None => {
+                        conn_stats.set_last_error(None);
+                        PortForwardState::Active
+                    }
                 };
                 let _ = send_status_cancellable(
                     &conn_updates,
@@ -641,14 +731,24 @@ fn snapshot_status(
     stats: &ForwardStats,
     started_at_epoch_ms: i64,
 ) -> PortForwardStatus {
+    let active_connections = stats.active_connections.load(Ordering::Relaxed);
+    let bytes_in = stats.bytes_in.load(Ordering::Relaxed);
+    let bytes_out = stats.bytes_out.load(Ordering::Relaxed);
+    let (rx_bytes_per_sec, tx_bytes_per_sec) =
+        stats.sample_rates(bytes_in, bytes_out, active_connections, Instant::now());
     PortForwardStatus {
         spec: spec.clone(),
         bound_local_port,
         resolved_pod_name,
         state,
-        active_connections: stats.active_connections.load(Ordering::Relaxed),
-        bytes_in: stats.bytes_in.load(Ordering::Relaxed),
-        bytes_out: stats.bytes_out.load(Ordering::Relaxed),
+        active_connections,
+        total_connections: stats.total_connections.load(Ordering::Relaxed),
+        failed_dials: stats.failed_dials.load(Ordering::Relaxed),
+        bytes_in,
+        bytes_out,
+        tx_bytes_per_sec,
+        rx_bytes_per_sec,
+        last_error: stats.last_error(),
         started_at_epoch_ms,
     }
 }
@@ -1210,5 +1310,67 @@ mod tests {
         assert_eq!(eff, 8000);
 
         server.shutdown();
+    }
+
+    #[test]
+    fn forward_stats_tracks_totals_errors_and_throughput_rates() {
+        let stats = ForwardStats::default();
+        let t0 = Instant::now();
+        stats.total_connections.fetch_add(3, Ordering::Relaxed);
+        stats.failed_dials.fetch_add(1, Ordering::Relaxed);
+        stats.set_last_error(Some("connection refused".to_owned()));
+
+        assert_eq!(stats.sample_rates(0, 0, 1, t0), (0, 0));
+        // Sub-100ms window retains previous rate while active.
+        assert_eq!(
+            stats.sample_rates(100, 200, 1, t0 + Duration::from_millis(50)),
+            (0, 0)
+        );
+        // 2-second window computes bytes/sec accurately (bytes_in -> rx, bytes_out -> tx).
+        assert_eq!(
+            stats.sample_rates(2000, 6000, 1, t0 + Duration::from_secs(2)),
+            (1000, 3000)
+        );
+        // Idle with no active connections and no byte delta decays back to (0, 0).
+        assert_eq!(
+            stats.sample_rates(2000, 6000, 0, t0 + Duration::from_secs(3)),
+            (0, 0)
+        );
+        // Restore active rate for snapshot check.
+        assert_eq!(
+            stats.sample_rates(3000, 9000, 1, t0 + Duration::from_secs(4)),
+            (1000, 3000)
+        );
+
+        let spec = PortForwardSpec {
+            id: PortForwardId::new("pf-stats"),
+            cluster_id: ClusterId::from("test"),
+            namespace: "default".to_owned(),
+            target: PortForwardTarget::Pod {
+                name: "web-0".to_owned(),
+                remote_port: 8080,
+            },
+            local_host: "127.0.0.1".to_owned(),
+            local_port: 8080,
+            friendly_alias: None,
+            auto_reconnect: false,
+            allow_non_loopback: false,
+        };
+        let status = snapshot_status(
+            &spec,
+            8080,
+            Some("web-0".to_owned()),
+            PortForwardState::Active,
+            &stats,
+            1000,
+        );
+        assert_eq!(status.total_connections, 3);
+        assert_eq!(status.failed_dials, 1);
+        assert_eq!(status.rx_bytes_per_sec, 1000);
+        assert_eq!(status.tx_bytes_per_sec, 3000);
+        assert_eq!(status.last_error.as_deref(), Some("connection refused"));
+
+        stats.set_last_error(None);
+        assert_eq!(stats.last_error(), None);
     }
 }

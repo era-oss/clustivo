@@ -1169,6 +1169,56 @@ fn project_pod(obj: &DynamicObject, data: &Value, record: &mut ResourceRecord) {
             .extra_columns
             .insert("QoS".to_owned(), qos.to_owned());
     }
+    if let Some(node_name) = data
+        .pointer("/spec/nodeName")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        record
+            .extra_columns
+            .insert("Node".to_owned(), node_name.to_owned());
+    }
+    if let Some(pod_ip) = data
+        .pointer("/status/podIP")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        record
+            .extra_columns
+            .insert("IP".to_owned(), pod_ip.to_owned());
+    }
+    if let Some(ephem_count) = data
+        .pointer("/status/ephemeralContainerStatuses")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .filter(|&n| n > 0)
+    {
+        record
+            .extra_columns
+            .insert("Ephemeral".to_owned(), ephem_count.to_string());
+    }
+    if restarts > 0
+        && let Some(last_term) = container_statuses.and_then(|statuses| {
+            statuses.iter().find_map(|st| {
+                let term = st.pointer("/lastState/terminated")?;
+                let exit_code = term.get("exitCode").and_then(Value::as_i64).unwrap_or(0);
+                let reason = term
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .filter(|r| !r.is_empty())
+                    .unwrap_or("Terminated");
+                if exit_code != 0 || reason != "Completed" {
+                    Some(format!("{reason} (exit={exit_code})"))
+                } else {
+                    None
+                }
+            })
+        })
+    {
+        record
+            .extra_columns
+            .insert("LastExit".to_owned(), last_term);
+    }
 }
 
 fn project_node(data: &Value, record: &mut ResourceRecord) {
@@ -1184,7 +1234,9 @@ fn project_node(data: &Value, record: &mut ResourceRecord) {
                     "False" => "NotReady",
                     _ => "Unknown",
                 };
-            } else if status == "True" && ctype.ends_with("Pressure") {
+            } else if status == "True"
+                && (ctype.ends_with("Pressure") || ctype == "NetworkUnavailable")
+            {
                 pressure_flags.push(ctype.to_owned());
             }
         }
@@ -1233,6 +1285,24 @@ fn project_node(data: &Value, record: &mut ResourceRecord) {
         record
             .extra_columns
             .insert("Version".to_owned(), ver.to_owned());
+    }
+    if let Some(runtime) = data
+        .pointer("/status/nodeInfo/containerRuntimeVersion")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        record
+            .extra_columns
+            .insert("Runtime".to_owned(), runtime.to_owned());
+    }
+    if let Some(os_img) = data
+        .pointer("/status/nodeInfo/osImage")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        record
+            .extra_columns
+            .insert("OS".to_owned(), os_img.to_owned());
     }
     if let Some(accel_summary) = format_node_accelerators(data) {
         record
@@ -3246,6 +3316,91 @@ mod tests {
                 .pointer("/spec/provider/webhook/headers/X-ApiKey")
                 .and_then(Value::as_str),
             Some("[REDACTED]")
+        );
+    }
+
+    #[test]
+    fn project_pod_and_node_extract_extended_diagnostic_columns() {
+        let cid = ClusterId::from("c-proj");
+        let pod_obj = DynamicObject {
+            types: None,
+            metadata: kube::api::ObjectMeta {
+                name: Some("api-0".to_owned()),
+                namespace: Some("prod".to_owned()),
+                uid: Some("p-uid".to_owned()),
+                ..Default::default()
+            },
+            data: serde_json::json!({
+                "spec": {
+                    "nodeName": "worker-1",
+                    "containers": [{ "name": "api", "image": "app:1" }]
+                },
+                "status": {
+                    "phase": "Running",
+                    "podIP": "10.0.0.42",
+                    "qosClass": "Burstable",
+                    "ephemeralContainerStatuses": [{ "name": "dbg-1" }],
+                    "containerStatuses": [{
+                        "name": "api",
+                        "ready": true,
+                        "restartCount": 2,
+                        "lastState": { "terminated": { "reason": "Error", "exitCode": 137 } }
+                    }]
+                }
+            }),
+        };
+        let pod_rec = project_dynamic_object(&cid, &ResourceKindRef::pod(), &pod_obj, &[]);
+        assert_eq!(
+            pod_rec.extra_columns.get("Node").map(String::as_str),
+            Some("worker-1")
+        );
+        assert_eq!(
+            pod_rec.extra_columns.get("IP").map(String::as_str),
+            Some("10.0.0.42")
+        );
+        assert_eq!(
+            pod_rec.extra_columns.get("Ephemeral").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            pod_rec.extra_columns.get("LastExit").map(String::as_str),
+            Some("Error (exit=137)")
+        );
+
+        let node_obj = DynamicObject {
+            types: None,
+            metadata: kube::api::ObjectMeta {
+                name: Some("worker-1".to_owned()),
+                uid: Some("n-uid".to_owned()),
+                ..Default::default()
+            },
+            data: serde_json::json!({
+                "status": {
+                    "conditions": [
+                        { "type": "Ready", "status": "True" },
+                        { "type": "NetworkUnavailable", "status": "True" }
+                    ],
+                    "nodeInfo": {
+                        "kubeletVersion": "v1.34.0",
+                        "containerRuntimeVersion": "containerd://2.0.0",
+                        "osImage": "Talos v1.9"
+                    }
+                }
+            }),
+        };
+        let node_rec = project_dynamic_object(&cid, &ResourceKindRef::node(), &node_obj, &[]);
+        assert_eq!(node_rec.health, HealthLevel::Warning);
+        assert_eq!(
+            node_rec.extra_columns.get("Conditions").map(String::as_str),
+            Some("NetworkUnavailable")
+        );
+        assert_eq!(
+            node_rec.extra_columns.get("Runtime").map(String::as_str),
+            Some("containerd://2.0.0")
+        );
+        assert_eq!(
+            node_rec.extra_columns.get("OS").map(String::as_str),
+            Some("Talos v1.9")
         );
     }
 }

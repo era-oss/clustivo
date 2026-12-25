@@ -154,6 +154,49 @@ pub fn orchestrate_optimization_plan(
     )
 }
 
+/// Line-count diff summary (`+added / -removed`) plus optional source-repo provenance hint.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GitOpsDiffLineStats {
+    pub added_lines: usize,
+    pub removed_lines: usize,
+    pub source_repo_hint: Option<String>,
+}
+
+/// Computes compact added/removed line counts between `before_yaml` and `after_yaml` using
+/// line-frequency delta accounting (deterministic, `O(N)` memory/time) with optional source repo
+/// provenance hint.
+#[must_use]
+pub fn compute_diff_line_stats(
+    before_yaml: &str,
+    after_yaml: &str,
+    source_repo_hint: Option<&str>,
+) -> GitOpsDiffLineStats {
+    let mut before_counts: std::collections::BTreeMap<&str, usize> =
+        std::collections::BTreeMap::new();
+    for line in before_yaml.lines() {
+        *before_counts.entry(line).or_insert(0) += 1;
+    }
+    let mut added_lines = 0usize;
+    for line in after_yaml.lines() {
+        if let Some(cnt) = before_counts.get_mut(line)
+            && *cnt > 0
+        {
+            *cnt -= 1;
+        } else {
+            added_lines += 1;
+        }
+    }
+    let removed_lines: usize = before_counts.values().sum();
+    GitOpsDiffLineStats {
+        added_lines,
+        removed_lines,
+        source_repo_hint: source_repo_hint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+    }
+}
+
 /// Validates a [`GitOpsPrRequest`] against `plan` and produces a deterministic dry-run preview
 /// (`dry_run: true`) without modifying any files or running external Git/forge commands.
 pub fn preview_gitops_pr(
@@ -1178,6 +1221,21 @@ mod tests {
         assert_eq!(
             extract_first_https_url("Opened https://github.com/org/repo/pull/42 successfully"),
             Some("https://github.com/org/repo/pull/42".to_owned())
+        );
+    }
+
+    #[test]
+    fn compute_diff_line_stats_counts_added_removed_and_provenance() {
+        let stats = super::compute_diff_line_stats(
+            "replicas: 2\nimage: app:v1\n",
+            "replicas: 4\nimage: app:v1\nenv: []\n",
+            Some("https://github.com/org/gitops-repo"),
+        );
+        assert_eq!(stats.added_lines, 2);
+        assert_eq!(stats.removed_lines, 1);
+        assert_eq!(
+            stats.source_repo_hint.as_deref(),
+            Some("https://github.com/org/gitops-repo")
         );
     }
 }

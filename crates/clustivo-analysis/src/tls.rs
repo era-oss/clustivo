@@ -85,6 +85,113 @@ impl ParsedX509Certificate {
     }
 }
 
+/// Minimum recommended RSA modulus length in bits.
+pub const MIN_RECOMMENDED_RSA_KEY_BITS: usize = 2048;
+
+/// Extracts `(rsa_key_bits_if_rsa, is_weak_sha1_or_md5)` from raw DER/PEM certificate bytes.
+#[must_use]
+pub fn inspect_cert_strength(raw: &[u8]) -> (Option<usize>, bool) {
+    let Ok(certs) = extract_der_certificates(raw) else {
+        return (None, false);
+    };
+    let Some(leaf) = certs.first() else {
+        return (None, false);
+    };
+    let Some((0x30, cert_content, _)) = read_der_tlv(leaf) else {
+        return (None, false);
+    };
+    let Some((0x30, tbs_content, _)) = read_der_tlv(cert_content) else {
+        return (None, false);
+    };
+    let mut rest = tbs_content;
+    if let Some((0xA0, _, next)) = read_der_tlv(rest) {
+        rest = next;
+    }
+    let Some((_, _, rest)) = read_der_tlv(rest) else {
+        return (None, false);
+    };
+    // signature AlgorithmIdentifier
+    let Some((0x30, sig_alg_bytes, rest)) = read_der_tlv(rest) else {
+        return (None, false);
+    };
+    const OID_SHA1_RSA: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x05];
+    const OID_MD5_RSA: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x04];
+    const OID_ECDSA_SHA1: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x01];
+    let weak_sig = read_der_tlv(sig_alg_bytes).is_some_and(|(tag, oid, _)| {
+        tag == 0x06 && (oid == OID_SHA1_RSA || oid == OID_MD5_RSA || oid == OID_ECDSA_SHA1)
+    });
+    // Skip issuer, validity, subject
+    let Some((_, _, rest)) = read_der_tlv(rest) else {
+        return (None, weak_sig);
+    };
+    let Some((_, _, rest)) = read_der_tlv(rest) else {
+        return (None, weak_sig);
+    };
+    let Some((_, _, rest)) = read_der_tlv(rest) else {
+        return (None, weak_sig);
+    };
+    // subjectPublicKeyInfo
+    let Some((0x30, spki, _)) = read_der_tlv(rest) else {
+        return (None, weak_sig);
+    };
+    let Some((0x30, alg, after_alg)) = read_der_tlv(spki) else {
+        return (None, weak_sig);
+    };
+    const OID_RSA_ENC: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01];
+    let is_rsa = read_der_tlv(alg).is_some_and(|(t, o, _)| t == 0x06 && o == OID_RSA_ENC);
+    if !is_rsa {
+        return (None, weak_sig);
+    }
+    let rsa_bits = read_der_tlv(after_alg).and_then(|(tag, bitstr, _)| {
+        if tag != 0x03 || bitstr.is_empty() {
+            return None;
+        }
+        let (seq_tag, rsa_seq, _) = read_der_tlv(&bitstr[1..])?;
+        if seq_tag != 0x30 {
+            return None;
+        }
+        let (mod_tag, modulus, _) = read_der_tlv(rsa_seq)?;
+        if mod_tag != 0x02 {
+            return None;
+        }
+        let trimmed = modulus
+            .iter()
+            .position(|&b| b != 0)
+            .map_or(&[][..], |i| &modulus[i..]);
+        if trimmed.is_empty() {
+            return Some(0);
+        }
+        Some((trimmed.len() - 1) * 8 + (8 - trimmed[0].leading_zeros() as usize))
+    });
+    (rsa_bits, weak_sig)
+}
+
+/// Checks whether a certificate's `subject_cn` is missing from its DNS SANs (RFC 6125 single-label wildcard matching).
+#[must_use]
+pub fn has_cn_san_mismatch(cert: &ParsedX509Certificate) -> bool {
+    let Some(cn) = cert.subject_cn.as_deref() else {
+        return false;
+    };
+    if cert.dns_sans.is_empty() || !cn.contains('.') || cn.contains(' ') {
+        return false;
+    }
+    let cn_lower = cn.to_ascii_lowercase();
+    !cert.dns_sans.iter().any(|san| {
+        let san_lower = san.to_ascii_lowercase();
+        if san_lower == cn_lower {
+            return true;
+        }
+        if let Some(rest) = san_lower.strip_prefix("*.") {
+            // Require leading dot boundary and exactly one non-empty label on the left.
+            let dot_suffix = format!(".{rest}");
+            if let Some(prefix) = cn_lower.strip_suffix(&dot_suffix) {
+                return !prefix.is_empty() && !prefix.contains('.');
+            }
+        }
+        false
+    })
+}
+
 /// Parses a DER-encoded, PEM-encoded, or Base64-wrapped PEM/DER X.509 certificate.
 ///
 /// When a PEM bundle contains multiple certificates (leaf + intermediates), parses the leaf
@@ -234,6 +341,35 @@ pub fn inspect_tls_certs(
                         {
                             error = Some(iss_err);
                         }
+                    }
+
+                    let (rsa_bits, weak_sig) = inspect_cert_strength(&raw_bytes);
+                    if let Some(bits) = rsa_bits
+                        && bits < MIN_RECOMMENDED_RSA_KEY_BITS
+                    {
+                        let note =
+                            format!("Weak RSA key ({bits} bits < {MIN_RECOMMENDED_RSA_KEY_BITS})");
+                        error = Some(match error {
+                            Some(prev) => format!("{prev}; {note}"),
+                            None => note,
+                        });
+                    }
+                    if weak_sig {
+                        let note = "Weak certificate signature algorithm (SHA-1/MD5)".to_owned();
+                        error = Some(match error {
+                            Some(prev) => format!("{prev}; {note}"),
+                            None => note,
+                        });
+                    }
+                    if has_cn_san_mismatch(&parsed) {
+                        let note = format!(
+                            "CN '{}' is not covered by DNS SANs",
+                            parsed.subject_cn.as_deref().unwrap_or("")
+                        );
+                        error = Some(match error {
+                            Some(prev) => format!("{prev}; {note}"),
+                            None => note,
+                        });
                     }
 
                     let issuer_display = if parsed.is_self_signed && !parsed.issuer_dn.is_empty() {
@@ -817,7 +953,18 @@ mod tests {
     use super::*;
 
     fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
-        let mut out = vec![tag, content.len() as u8];
+        let mut out = vec![tag];
+        let len = content.len();
+        if len < 0x80 {
+            out.push(len as u8);
+        } else if len <= 0xFF {
+            out.push(0x81);
+            out.push(len as u8);
+        } else {
+            out.push(0x82);
+            out.push((len >> 8) as u8);
+            out.push((len & 0xFF) as u8);
+        }
         out.extend_from_slice(content);
         out
     }
@@ -833,5 +980,90 @@ mod tests {
         let parsed = parse_x509_name(&rdn);
         assert_eq!(parsed.cn.as_deref(), Some("corp-ca"));
         assert_eq!(parsed.dn, "CN=corp-ca");
+    }
+
+    #[test]
+    fn cert_strength_detects_weak_rsa_sha1_and_cn_san_mismatch() {
+        let mut cert = ParsedX509Certificate {
+            subject_cn: Some("api.internal.example".to_owned()),
+            dns_sans: vec!["other.example".to_owned()],
+            ..ParsedX509Certificate::default()
+        };
+        assert!(has_cn_san_mismatch(&cert));
+        cert.dns_sans = vec!["*.example.com".to_owned()];
+        cert.subject_cn = Some("evil-example.com".to_owned());
+        assert!(has_cn_san_mismatch(&cert));
+        cert.subject_cn = Some("a.b.example.com".to_owned());
+        assert!(has_cn_san_mismatch(&cert));
+        cert.subject_cn = Some("API.Example.com".to_owned());
+        assert!(!has_cn_san_mismatch(&cert));
+
+        // Synthetic minimal DER cert with SHA-1-with-RSA and 1024-bit (128-byte, MSB 0x80) RSA modulus
+        let mut modulus = vec![0x00, 0x80];
+        modulus.resize(130, 0xAB); // 129 significant bytes starting with 0x80 => 1032 bits
+        // Trim to exact 128 significant bytes = 1024 bits (leading 0x00 sign pad + 128 bytes starting 0x80)
+        modulus.truncate(129);
+        let rsa_pub = tlv(
+            0x30,
+            &[tlv(0x02, &modulus), tlv(0x02, &[0x01, 0x00, 0x01])].concat(),
+        );
+        let mut bitstr = vec![0x00];
+        bitstr.extend_from_slice(&rsa_pub);
+        let spki = tlv(
+            0x30,
+            &[
+                tlv(
+                    0x30,
+                    &tlv(
+                        0x06,
+                        &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01],
+                    ),
+                ),
+                tlv(0x03, &bitstr),
+            ]
+            .concat(),
+        );
+        let sig_alg = tlv(
+            0x30,
+            &tlv(
+                0x06,
+                &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x05],
+            ),
+        );
+        let tbs = tlv(
+            0x30,
+            &[
+                tlv(0x02, &[0x01]),
+                sig_alg,
+                tlv(0x30, &[]),
+                tlv(0x30, &[]),
+                tlv(0x30, &[]),
+                spki,
+            ]
+            .concat(),
+        );
+        let full = tlv(0x30, &tbs);
+        let (bits, weak_sig) = inspect_cert_strength(&full);
+        assert_eq!(bits, Some(1024));
+        assert!(weak_sig);
+
+        // ecdsa-with-SHA1 (1.2.840.10045.4.1) also detected as weak signature
+        let ecdsa_sig = tlv(
+            0x30,
+            &tlv(0x06, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x01]),
+        );
+        let tbs_ec = tlv(
+            0x30,
+            &[
+                tlv(0x02, &[0x01]),
+                ecdsa_sig,
+                tlv(0x30, &[]),
+                tlv(0x30, &[]),
+                tlv(0x30, &[]),
+                tlv(0x30, &[]),
+            ]
+            .concat(),
+        );
+        assert!(inspect_cert_strength(&tlv(0x30, &tbs_ec)).1);
     }
 }

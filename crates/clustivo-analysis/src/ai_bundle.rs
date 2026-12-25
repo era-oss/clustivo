@@ -295,6 +295,113 @@ pub fn build_diagnostic_bundle(input: &DiagnosticBundleInput<'_>) -> AiDiagnosti
         ));
     }
 
+    // 8b. GitOps provenance, SSA/dual-owner drift, PolicyReports, and Node pressure context.
+    if let Some(rec) = target_rec {
+        let prov = crate::gitops_trace::trace_gitops_provenance(
+            snap,
+            &rec.key,
+            rec.summary_json.as_deref(),
+        );
+        if !prov.unmanaged
+            && let Some(ref rk) = prov.reconciler_key
+        {
+            sections.push((
+                "GitOps Provenance".to_owned(),
+                format!(
+                    "- tool: `{:?}`\n- reconciler: `{}` `{}` (ns: `{}`)\n- source: `{}`\n- revision: `{}`",
+                    prov.tool,
+                    rk.kind.kind,
+                    rk.name,
+                    rk.namespace.as_deref().unwrap_or("_cluster"),
+                    prov.source_label.as_deref().unwrap_or("unknown"),
+                    prov.revision.as_deref().unwrap_or("unknown")
+                ),
+            ));
+        }
+        if let Some(raw) = rec.summary_json.as_deref()
+            && raw
+                .pointer("/metadata/managedFields")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+        {
+            let blame = crate::blame::compute_yaml_blame(&rec.key, raw);
+            if !blame.conflict_paths.is_empty() {
+                let mgrs = crate::blame::summarize_gitops_drift_managers(&blame);
+                let sample: Vec<&str> = blame
+                    .conflict_paths
+                    .iter()
+                    .take(8)
+                    .map(String::as_str)
+                    .collect();
+                sections.push((
+                    "Field Ownership Drift (managedFields)".to_owned(),
+                    format!(
+                        "- conflicting_paths ({}): `{}`\n- drift_managers: `{}`",
+                        blame.conflict_paths.len(),
+                        sample.join("`, `"),
+                        mgrs.join("`, `")
+                    ),
+                ));
+            }
+        }
+        if let Some(node_name) = rec.node_name.as_deref()
+            && let Some(node_rec) = resources_of_kind(snap, "Node")
+                .into_iter()
+                .find(|n| n.key.name == node_name)
+            && let Some(conds) = node_rec
+                .summary_json
+                .as_deref()
+                .and_then(|j| json_at(j, &["status", "conditions"]))
+                .and_then(Value::as_array)
+        {
+            let bad: Vec<String> = conds
+                .iter()
+                .filter_map(|c| {
+                    let t = c.get("type").and_then(Value::as_str)?;
+                    let s = c.get("status").and_then(Value::as_str)?;
+                    let is_bad = (t == "Ready" && s != "True")
+                        || (matches!(
+                            t,
+                            "DiskPressure"
+                                | "MemoryPressure"
+                                | "PIDPressure"
+                                | "NetworkUnavailable"
+                        ) && s == "True");
+                    is_bad.then(|| format!("{t}={s}"))
+                })
+                .collect();
+            if !bad.is_empty() {
+                sections.push((
+                    "Node Pressure".to_owned(),
+                    format!("- node `{node_name}` conditions: {}", bad.join(", ")),
+                ));
+            }
+        }
+        let policy_summary =
+            crate::policy_reports::parse_policy_reports(snap, &[], input.now_epoch_ms);
+        let matching_policy: Vec<String> = policy_summary
+            .findings
+            .iter()
+            .filter(|f| {
+                f.target
+                    .as_ref()
+                    .is_some_and(|t| t.name == rec.key.name && t.namespace == rec.key.namespace)
+            })
+            .take(8)
+            .map(|f| {
+                format!(
+                    "- [{:?}] `{}`: {}",
+                    f.severity,
+                    f.policy,
+                    redact_bundle_text(&f.message)
+                )
+            })
+            .collect();
+        if !matching_policy.is_empty() {
+            sections.push(("Policy Reports".to_owned(), matching_policy.join("\n")));
+        }
+    }
+
     // Assemble Markdown strictly within `max_bytes`, preserving priority order.
     let (rendered_markdown, truncated) = assemble_budgeted_markdown(&sections, max_bytes);
     let rendered_markdown = redact_bundle_text(&rendered_markdown);
@@ -318,6 +425,21 @@ pub fn build_diagnostic_bundle(input: &DiagnosticBundleInput<'_>) -> AiDiagnosti
         truncated,
         secrets_redacted: true,
     }
+}
+
+/// Estimates approximate LLM token count for a diagnostic bundle (~4 bytes per token).
+#[must_use]
+pub const fn estimate_bundle_tokens(bundle: &AiDiagnosticBundle) -> usize {
+    bundle.byte_len.div_ceil(4)
+}
+
+/// Counts how many [`BUNDLE_REDACTED_MARKER`] placeholders appear in the rendered bundle.
+#[must_use]
+pub fn count_bundle_redactions(bundle: &AiDiagnosticBundle) -> usize {
+    bundle
+        .rendered_markdown
+        .matches(BUNDLE_REDACTED_MARKER)
+        .count()
 }
 
 /// Builds a strictly redacted diagnostic prompt for an in-app Clustivo [`AppErrorLogEntry`]
@@ -1354,5 +1476,20 @@ mod tests {
         assert!(!prompt.contains("MIIEowIBAAKCAQEA"));
         assert!(!prompt.contains("secretval"));
         assert!(prompt.contains(BUNDLE_REDACTED_MARKER));
+    }
+
+    #[test]
+    fn bundle_token_and_redaction_helpers_count_accurately() {
+        let snap = ClusterSnapshot::default();
+        let input = DiagnosticBundleInput::new(&snap, 0);
+        let mut bundle = build_diagnostic_bundle(&input);
+        bundle.rendered_markdown =
+            format!("a {} b {}", BUNDLE_REDACTED_MARKER, BUNDLE_REDACTED_MARKER);
+        bundle.byte_len = bundle.rendered_markdown.len();
+        assert_eq!(super::count_bundle_redactions(&bundle), 2);
+        assert_eq!(
+            super::estimate_bundle_tokens(&bundle),
+            bundle.byte_len.div_ceil(4)
+        );
     }
 }

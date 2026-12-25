@@ -272,6 +272,74 @@ impl PodExecOptions {
     }
 }
 
+/// Enriches exec/attach errors with actionable guidance:
+/// - `container not found`: best-effort single `GET` listing available containers (or deleted pod).
+/// - distroless / missing shell (`executable file not found`, `OCI runtime exec failed`):
+///   suggests launching an ephemeral debug container.
+async fn enrich_container_not_found_error(
+    pods: &Api<Pod>,
+    namespace: &str,
+    pod_name: &str,
+    mut err: AppError,
+) -> AppError {
+    let lower_msg = err.message.to_ascii_lowercase();
+    let lower_detail = err
+        .detail
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if (lower_msg.contains("executable file not found")
+        || lower_detail.contains("executable file not found")
+        || lower_msg.contains("oci runtime exec failed")
+        || lower_detail.contains("oci runtime exec failed"))
+        && !lower_detail.contains("ephemeral debug container")
+    {
+        let hint = format!(
+            "The container image may be distroless or missing a shell. Try an ephemeral debug container: kubectl debug -it {pod_name} -n {namespace} --image=busybox"
+        );
+        let detail = match err.detail.take() {
+            Some(existing) if !existing.trim().is_empty() => format!("{existing}\n{hint}"),
+            _ => hint,
+        };
+        return err.with_detail(detail);
+    }
+    if err.kind != ErrorKind::NotFound || !crate::error::is_container_not_found_message(&lower_msg)
+    {
+        return err;
+    }
+    let hint = match pods.get(pod_name).await {
+        Ok(pod) => {
+            let mut names = Vec::new();
+            if let Some(spec) = pod.spec {
+                names.extend(spec.containers.into_iter().map(|c| c.name));
+                if let Some(inits) = spec.init_containers {
+                    names.extend(inits.into_iter().map(|c| c.name));
+                }
+                if let Some(ephem) = spec.ephemeral_containers {
+                    names.extend(ephem.into_iter().map(|c| c.name));
+                }
+            }
+            if names.is_empty() {
+                None
+            } else {
+                Some(format!("Available containers: {}", names.join(", ")))
+            }
+        }
+        Err(kube::Error::Api(status)) if status.code == 404 => Some(format!(
+            "Pod {namespace}/{pod_name} no longer exists (it may have been restarted or evicted)."
+        )),
+        Err(_) => None,
+    };
+    if let Some(hint) = hint {
+        let detail = match err.detail.take() {
+            Some(existing) if !existing.trim().is_empty() => format!("{existing}\n{hint}"),
+            _ => hint,
+        };
+        err = err.with_detail(detail);
+    }
+    err
+}
+
 /// Opens a Kubernetes WebSocket `exec` session against a container inside a Pod.
 pub async fn exec_pod(
     client: &Client,
@@ -292,12 +360,20 @@ pub async fn exec_pod(
         ..AttachParams::default()
     };
 
-    let attached = pods
-        .exec(&options.pod, options.command.clone(), &ap)
-        .await
-        .map_err(|err| {
-            map_kube_error(&format!("exec {}/{}", options.namespace, options.pod), &err)
-        })?;
+    let attached = match pods.exec(&options.pod, options.command.clone(), &ap).await {
+        Ok(a) => a,
+        Err(err) => {
+            let mapped =
+                map_kube_error(&format!("exec {}/{}", options.namespace, options.pod), &err);
+            return Err(enrich_container_not_found_error(
+                &pods,
+                &options.namespace,
+                &options.pod,
+                mapped,
+            )
+            .await);
+        }
+    };
     Ok(PodExecSession::from_attached(attached))
 }
 
@@ -318,10 +394,13 @@ pub async fn attach_pod(
         tty,
         ..AttachParams::default()
     };
-    let attached = pods
-        .attach(pod, &ap)
-        .await
-        .map_err(|err| map_kube_error(&format!("attach {namespace}/{pod}"), &err))?;
+    let attached = match pods.attach(pod, &ap).await {
+        Ok(a) => a,
+        Err(err) => {
+            let mapped = map_kube_error(&format!("attach {namespace}/{pod}"), &err);
+            return Err(enrich_container_not_found_error(&pods, namespace, pod, mapped).await);
+        }
+    };
     Ok(PodExecSession::from_attached(attached))
 }
 
@@ -659,5 +738,102 @@ mod tests {
             json["metadata"]["labels"][DEBUG_POD_MANAGED_LABEL_KEY],
             DEBUG_POD_MANAGED_LABEL_VALUE
         );
+    }
+
+    #[tokio::test]
+    async fn enrich_container_not_found_error_lists_available_containers_and_handles_deleted_pod() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                drop(stream.read(&mut buf).await);
+                let req = String::from_utf8_lossy(&buf);
+                let (status, body) = if req.contains("/pods/alive-pod") {
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"alive-pod","namespace":"dev"},"spec":{"containers":[{"name":"worker","image":"app:1"}],"initContainers":[{"name":"init-cfg","image":"busybox"}]}}"#,
+                    )
+                } else {
+                    (
+                        "HTTP/1.1 404 Not Found",
+                        r#"{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404}"#,
+                    )
+                };
+                let resp = format!(
+                    "{status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                drop(stream.write_all(resp.as_bytes()).await);
+                drop(stream.flush().await);
+            }
+        });
+
+        let client =
+            Client::try_from(kube::Config::new(format!("http://{addr}").parse().unwrap())).unwrap();
+        let pods: Api<Pod> = Api::namespaced(client, "dev");
+
+        let base = AppError::new(
+            ErrorKind::NotFound,
+            r#"exec dev/alive-pod: container not found ("wrong") (500)"#,
+        )
+        .with_detail(r#"container not found ("wrong")"#);
+        let enriched = enrich_container_not_found_error(&pods, "dev", "alive-pod", base).await;
+        assert_eq!(enriched.kind, ErrorKind::NotFound);
+        let detail = enriched.detail.as_deref().unwrap_or_default();
+        assert!(
+            detail.contains("Available containers: worker, init-cfg"),
+            "expected available containers hint, got: {detail}"
+        );
+
+        let gone = AppError::new(
+            ErrorKind::NotFound,
+            r#"exec dev/gone-pod: container not found ("worker") (500)"#,
+        );
+        let enriched_gone = enrich_container_not_found_error(&pods, "dev", "gone-pod", gone).await;
+        assert!(
+            enriched_gone
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("no longer exists")),
+            "expected deleted-pod hint, got: {:?}",
+            enriched_gone.detail
+        );
+
+        let invalid = AppError::new(
+            ErrorKind::NotFound,
+            "exec dev/alive-pod: container bogus is not valid for pod alive-pod (400)",
+        );
+        let enriched_invalid =
+            enrich_container_not_found_error(&pods, "dev", "alive-pod", invalid).await;
+        assert!(
+            enriched_invalid
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("Available containers:")),
+            "expected available containers hint for 'is not valid for pod', got: {:?}",
+            enriched_invalid.detail
+        );
+
+        let distroless = AppError::new(
+            ErrorKind::Internal,
+            "exec dev/alive-pod: OCI runtime exec failed: executable file not found in $PATH",
+        );
+        let enriched_distroless =
+            enrich_container_not_found_error(&pods, "dev", "alive-pod", distroless).await;
+        assert!(
+            enriched_distroless.detail.as_deref().is_some_and(|d| d
+                .contains("ephemeral debug container")
+                && d.contains("kubectl debug")),
+            "expected distroless debug hint, got: {:?}",
+            enriched_distroless.detail
+        );
+        srv.abort();
     }
 }
