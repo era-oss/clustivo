@@ -93,7 +93,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
             ButtonVariant::Ghost
         })
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::ToggleFilterSuggest);
         })
         .build(k)
@@ -111,7 +111,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
         ButtonVariant::Outline
     })
     .control_size(ControlSize::Small)
-    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+    .on_press(move |s: &mut S, tx: &mut Tx| {
         dispatch(s, tx, GuiAction::ToggleSweepAllMode);
     })
     .build(k)
@@ -128,7 +128,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
         ButtonVariant::Ghost
     })
     .control_size(ControlSize::Small)
-    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+    .on_press(move |s: &mut S, tx: &mut Tx| {
         dispatch(s, tx, GuiAction::ToggleJsonPathBar);
     })
     .build(k)
@@ -145,7 +145,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
         ButtonVariant::Outline
     })
     .control_size(ControlSize::Small)
-    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+    .on_press(move |s: &mut S, tx: &mut Tx| {
         dispatch(s, tx, GuiAction::ToggleErrorZoom);
     })
     .build(k)
@@ -154,7 +154,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
     let autofit_btn = Button::new(tr(lang, "table.auto_fit"))
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::AutoFitTableColumns);
         })
         .build(k)
@@ -171,7 +171,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
         ButtonVariant::Ghost
     })
     .control_size(ControlSize::Small)
-    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+    .on_press(move |s: &mut S, tx: &mut Tx| {
         dispatch(s, tx, GuiAction::ToggleWebhooksPanel);
     })
     .build(k)
@@ -184,7 +184,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
             ButtonVariant::Ghost
         })
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::InspectOperators);
         })
         .build(k)
@@ -201,7 +201,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
         ButtonVariant::Ghost
     })
     .control_size(ControlSize::Small)
-    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+    .on_press(move |s: &mut S, tx: &mut Tx| {
         dispatch(s, tx, GuiAction::ToggleTableWideMode);
     })
     .build(k)
@@ -211,7 +211,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
     let export_gitops_btn = Button::new(tr(lang, "slice.export_action"))
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(
                 s,
                 tx,
@@ -248,7 +248,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
         .help(
             "Keep newest Pods/Deployments at the top without stealing scroll when you scroll down",
         )
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             let currently_newest = s.gui().sort_column == "age"
                 && s.gui().sort_dir == crate::state::TableSortDir::Descending;
             if currently_newest {
@@ -292,7 +292,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
             Button::new(tr(lang, "table.clear"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ClearFilter);
                 })
                 .build(k)
@@ -323,6 +323,31 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
         .child(error_zoom_btn)
         .child(sweep_btn);
 
+    let events_stream_btn = (gui.active_kind.kind == "Event" && !sweep_mode).then(|| {
+        let paused = gui.events_stream_paused;
+        Button::new(if paused { "Stream" } else { "Pause stream" })
+            .variant(if paused {
+                ButtonVariant::Outline
+            } else {
+                ButtonVariant::Submit
+            })
+            .control_size(ControlSize::Small)
+            .help(if paused {
+                "Event stream paused — click to resume live updates and catch up"
+            } else {
+                "Streaming live Kubernetes Events — click to pause updates"
+            })
+            .on_press(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ToggleEventsStreamPaused);
+            })
+            .build(k)
+            .key("table-events-stream-toggle-btn")
+    });
+
+    if let Some(btn) = events_stream_btn {
+        filter_primary = filter_primary.child(btn);
+    }
+
     if let Some(btn) = live_newest_btn {
         filter_primary = filter_primary.child(btn);
     }
@@ -344,7 +369,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
     } else {
         "Sticky-top paused after scrolling down — click to jump back to top & resume"
     })
-    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+    .on_press(move |s: &mut S, tx: &mut Tx| {
         dispatch(s, tx, GuiAction::JumpTableToTop);
         tx.scroll_to_y(TABLE_VIEWPORT_KEY, 0.0);
     })
@@ -371,7 +396,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
             Button::new(tr(lang, "ai.diagnose_selected"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -407,7 +432,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
             Button::new(tr(lang, "table.reset_cols"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ResetTableColumnWidths);
                 })
                 .build(k)
@@ -499,7 +524,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                 Button::new(format!("{chip} ×"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::RemoveFilterChip(idx));
                     })
                     .build(k),
@@ -520,7 +545,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                 Button::new(chip_label)
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::RemoveCustomLabelColumn(lbl_rm.clone()));
                     })
                     .build(k),
@@ -543,7 +568,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
             Button::new("+ Col")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     let k_val = s.gui().widgets.custom_label_col_edit.text.clone();
                     dispatch(s, tx, GuiAction::AddCustomLabelColumn(k_val));
                 })
@@ -604,7 +629,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                 Button::new(tok)
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::AppendFilterToken(tok_click.clone()));
                     })
                     .build(k),
@@ -656,7 +681,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                         ButtonVariant::Ghost
                     })
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SetSweepAllSince(s_val));
                     })
                     .build(k),
@@ -686,7 +711,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ToggleSweepExcludeKind(ex_str.clone()));
                 })
                 .build(k),
@@ -733,7 +758,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                         Button::new(tr(lang, "table.run"))
                             .variant(ButtonVariant::Submit)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 let expr = s.gui().widgets.jsonpath_edit.text.clone();
                                 dispatch(s, tx, GuiAction::RunJsonPathQuery(expr));
                             })
@@ -744,7 +769,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Small)
                             .disabled(gui.jsonpath_bar.result.is_none())
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::ExportJsonPath { csv: true });
                             })
                             .build(k),
@@ -754,7 +779,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
                             .disabled(gui.jsonpath_bar.result.is_none())
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::ExportJsonPath { csv: false });
                             })
                             .build(k),
@@ -888,7 +913,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                 Button::new(tr(lang, "inspector.overview"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -905,7 +930,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                 Button::new(tr(lang, "inspector.yaml"))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -922,7 +947,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                 Button::new(tr(lang, "action.logs"))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -1169,7 +1194,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                 })
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ToggleTableSelectAllVisible);
                 })
                 .build(k)
@@ -1179,7 +1204,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                 Button::new("Clear")
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::ClearTableSelection);
                     })
                     .build(k)
@@ -1192,7 +1217,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .disabled(restart_gate.is_some())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -1211,7 +1236,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
             .variant(ButtonVariant::Danger)
             .control_size(ControlSize::Small)
             .disabled(delete_gate.is_some())
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(
                     s,
                     tx,
@@ -1326,7 +1351,24 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                             .flex(1.1)
                             .min(100.0)
                             .sortable(),
+                    )
+                    .column(
+                        TableColumn::new("pod_last_exit", "LastExit")
+                            .width(116.0)
+                            .min(84.0),
                     );
+                if rec_refs.iter().any(|r| {
+                    r.extra_columns
+                        .get("Ephemeral")
+                        .is_some_and(|v| !v.is_empty() && v != "0")
+                }) {
+                    table = table.column(
+                        TableColumn::new("pod_ephemeral", "Ephemeral")
+                            .width(82.0)
+                            .min(64.0)
+                            .align(Align::End),
+                    );
+                }
             }
             "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" | "Job" => {
                 table = table
@@ -1389,7 +1431,13 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                             .width(142.0)
                             .min(112.0)
                             .sortable(),
-                    );
+                    )
+                    .column(
+                        TableColumn::new("node_runtime", "Runtime")
+                            .width(132.0)
+                            .min(92.0),
+                    )
+                    .column(TableColumn::new("node_os", "OS").width(136.0).min(92.0));
             }
             "Service" => {
                 table = table
@@ -1402,6 +1450,30 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                         TableColumn::new("svc_endpoints", "Endpoints")
                             .width(126.0)
                             .min(96.0),
+                    );
+            }
+            "Event" => {
+                table = table
+                    .column(
+                        TableColumn::new("event_reason", "Reason")
+                            .width(124.0)
+                            .min(88.0),
+                    )
+                    .column(
+                        TableColumn::new("event_object", "Object")
+                            .width(156.0)
+                            .min(100.0),
+                    )
+                    .column(
+                        TableColumn::new("event_count", "Count")
+                            .width(62.0)
+                            .min(48.0)
+                            .align(Align::End),
+                    )
+                    .column(
+                        TableColumn::new("event_message", "Message")
+                            .flex(2.5)
+                            .min(180.0),
                     );
             }
             _ => {}
@@ -1458,7 +1530,16 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                 .min(52.0)
                 .align(Align::End)
                 .sortable(),
-        )
+        );
+    if !sweep_mode && kind_name == "Event" {
+        table = table.column(
+            TableColumn::new("event_actions", "")
+                .width(124.0)
+                .min(108.0)
+                .align(Align::End),
+        );
+    }
+    table = table
         .style(TableStyle {
             row_height: theme.row_height,
             header_height: theme.header_height,
@@ -1502,7 +1583,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                     .size(24.0, 22.0)
                     .center()
                     .cursor(Cursor::Pointer)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::ToggleTableSelectAllVisible);
                     })
                     .child(
@@ -1541,7 +1622,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                         .size(24.0, 22.0)
                         .center()
                         .cursor(Cursor::Pointer)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             let mods = tx.mods();
                             dispatch(
                                 s,
@@ -1918,7 +1999,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                             .role("button")
                             .label(format!("Inspect {}", tooltip_text))
                             .cursor(Cursor::Pointer)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(
                                     s,
                                     tx,
@@ -1977,6 +2058,119 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                 }
                 "node" => {
                     Cell::text(rec.node_name.clone().unwrap_or_else(|| "—".to_owned())).muted()
+                }
+                "pod_last_exit" => {
+                    match rec
+                        .extra_columns
+                        .get("LastExit")
+                        .map(String::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(v) => Cell::el(
+                            row().w_full().min_w(0.0).center_y().child(
+                                status_pill(v, theme_cloned.k8s.pending, &theme_cloned)
+                                    .shrink()
+                                    .min_w(0.0),
+                            ),
+                        ),
+                        None => Cell::text("—").muted(),
+                    }
+                }
+                "pod_ephemeral" => {
+                    let val = rec
+                        .extra_columns
+                        .get("Ephemeral")
+                        .map(String::as_str)
+                        .filter(|s| !s.is_empty() && *s != "0");
+                    match val {
+                        Some(v) => Cell::el(chip_pill(v, &theme_cloned)),
+                        None => Cell::text("—").muted(),
+                    }
+                }
+                "node_runtime" => {
+                    let val = rec
+                        .extra_columns
+                        .get("Runtime")
+                        .cloned()
+                        .unwrap_or_else(|| "—".to_owned());
+                    Cell::text(val).mono()
+                }
+                "node_os" => {
+                    let val = rec
+                        .extra_columns
+                        .get("OS")
+                        .cloned()
+                        .unwrap_or_else(|| "—".to_owned());
+                    Cell::text(val).muted()
+                }
+                "event_reason" => {
+                    let reason = rec
+                        .extra_columns
+                        .get("Reason")
+                        .or_else(|| rec.extra_columns.get("reason"))
+                        .cloned()
+                        .unwrap_or_else(|| "—".to_owned());
+                    Cell::text(reason).mono()
+                }
+                "event_object" => {
+                    let obj = rec
+                        .extra_columns
+                        .get("Object")
+                        .or_else(|| rec.extra_columns.get("InvolvedObject"))
+                        .or_else(|| rec.extra_columns.get("object"))
+                        .or_else(|| rec.extra_columns.get("involvedObject"))
+                        .or_else(|| rec.extra_columns.get("regarding"))
+                        .cloned()
+                        .unwrap_or_else(|| "—".to_owned());
+                    Cell::text(obj).mono()
+                }
+                "event_count" => {
+                    let cnt = rec
+                        .extra_columns
+                        .get("Count")
+                        .or_else(|| rec.extra_columns.get("count"))
+                        .cloned()
+                        .unwrap_or_else(|| "1".to_owned());
+                    Cell::text(cnt).mono()
+                }
+                "event_message" => {
+                    let msg = rec
+                        .extra_columns
+                        .get("Message")
+                        .or_else(|| rec.extra_columns.get("message"))
+                        .or_else(|| rec.extra_columns.get("note"))
+                        .cloned()
+                        .unwrap_or_default();
+                    Cell::text(msg)
+                }
+                "event_actions" => {
+                    let event_md = crate::state::format_event_context_markdown(rec);
+                    let row_key = if !rec.key.uid.0.is_empty() {
+                        format!("table-copy-event-{}", rec.key.uid.0)
+                    } else {
+                        let ns = rec.key.namespace.as_deref().unwrap_or("_cluster");
+                        format!("table-copy-event-{ns}/{}", rec.key.name)
+                    };
+                    Cell::el(
+                        Button::new("Copy Event")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::CopyText {
+                                        label: "Event".to_owned(),
+                                        text: event_md.clone(),
+                                        sensitive: false,
+                                    },
+                                );
+                            })
+                            .build(&theme_cloned.kit)
+                            .key(row_key)
+                            .shrink()
+                            .min_w(0.0),
+                    )
                 }
                 "age" => {
                     Cell::text(format_record_age(lang, rec.created_at_epoch_ms, now_ms)).mono()
@@ -2152,7 +2346,7 @@ fn gated_button<S: GuiHost>(
         .variant(variant)
         .control_size(ControlSize::Small)
         .disabled(gate_reason.is_some())
-        .on_press_tx(on_press)
+        .on_press(on_press)
         .build(k)
         .key(key_id.to_owned());
 
@@ -2241,7 +2435,7 @@ fn render_webhooks_audit_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option
             Button::new(tr(lang, "webhooks.inspect"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::InspectWebhooks);
                 })
                 .build(k)
@@ -2255,7 +2449,7 @@ fn render_webhooks_audit_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option
             })
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ToggleWebhooksPanel);
             })
             .build(k),
@@ -2391,7 +2585,7 @@ fn render_operators_microview_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> O
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SelectOperatorMicroView(Some(op)));
                 })
                 .build(k)
@@ -2403,7 +2597,7 @@ fn render_operators_microview_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> O
         Button::new(tr(lang, "operators.inspect"))
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::InspectOperators);
             })
             .build(k)
@@ -2490,7 +2684,7 @@ fn render_operators_microview_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> O
                 Button::new(tr(lang, "table.inspect"))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -2517,7 +2711,7 @@ fn render_operators_microview_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> O
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .disabled(disabled)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -3037,7 +3231,7 @@ fn mount_bulk_table_modal<S: GuiHost>(
             .child(
                 Button::new("Cancel")
                     .variant(ButtonVariant::Outline)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::DismissBulkTableModal);
                     })
                     .build(k)
@@ -3051,7 +3245,7 @@ fn mount_bulk_table_modal<S: GuiHost>(
                         ButtonVariant::Submit
                     })
                     .disabled(!can_submit)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SubmitBulkTableModal);
                     })
                     .build(k)
@@ -3065,7 +3259,7 @@ fn mount_bulk_table_modal<S: GuiHost>(
             .w_full()
             .h_full()
             .fill(rune::Color::BLACK.alpha(0.55))
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::DismissBulkTableModal);
             })
             .a11y_hidden(),

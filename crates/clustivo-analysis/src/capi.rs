@@ -310,3 +310,162 @@ fn condition_is_true(root: Option<&Value>, cond_type: &str) -> Option<bool> {
     }
     None
 }
+
+/// Diagnostic advisories extracted from Cluster API resources (skew, zone balance, paused, orphans).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CapiDiagnostics {
+    pub paused_clusters: Vec<String>,
+    pub version_skewed_machines: Vec<String>,
+    pub orphan_machines: Vec<String>,
+    pub zone_counts: std::collections::BTreeMap<String, usize>,
+}
+
+/// Evaluates Cluster API version skew, paused clusters, failure-domain distribution, and orphan Machines.
+#[must_use]
+pub fn analyze_capi_diagnostics(snapshot: &ClusterSnapshot) -> CapiDiagnostics {
+    let mut diag = CapiDiagnostics::default();
+    let mut known_clusters = std::collections::BTreeSet::new();
+    let mut cp_versions: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+
+    for rec in crate::helpers::resources_of_kind(snapshot, "Cluster") {
+        if !rec
+            .key
+            .kind
+            .group
+            .to_ascii_lowercase()
+            .contains("cluster.x-k8s.io")
+        {
+            continue;
+        }
+        known_clusters.insert(rec.key.name.clone());
+        if let Some(j) = rec.summary_json.as_deref()
+            && json_at(j, &["spec", "paused"]).and_then(Value::as_bool) == Some(true)
+        {
+            diag.paused_clusters.push(rec.key.name.clone());
+        }
+    }
+    for kcp in crate::helpers::resources_of_kind(snapshot, "KubeadmControlPlane") {
+        let cname = extract_capi_cluster_name(kcp);
+        if !cname.is_empty()
+            && let Some(ver) = kcp
+                .summary_json
+                .as_deref()
+                .and_then(|j| json_str(j, &["spec", "version"]))
+        {
+            cp_versions.insert(cname, ver.to_owned());
+        }
+    }
+    for m in crate::helpers::resources_of_kind(snapshot, "Machine") {
+        if !m
+            .key
+            .kind
+            .group
+            .to_ascii_lowercase()
+            .contains("cluster.x-k8s.io")
+        {
+            continue;
+        }
+        let cname = extract_capi_cluster_name(m);
+        if !cname.is_empty() {
+            if !known_clusters.is_empty() && !known_clusters.contains(&cname) {
+                diag.orphan_machines.push(m.key.name.clone());
+            }
+            if let Some(cp_ver) = cp_versions.get(&cname)
+                && let Some(m_ver) = m
+                    .summary_json
+                    .as_deref()
+                    .and_then(|j| json_str(j, &["spec", "version"]))
+                && m_ver != cp_ver
+            {
+                diag.version_skewed_machines
+                    .push(format!("{} ({m_ver} vs CP {cp_ver})", m.key.name));
+            }
+        } else {
+            diag.orphan_machines.push(m.key.name.clone());
+        }
+        if let Some(fd) = m
+            .summary_json
+            .as_deref()
+            .and_then(|j| json_str(j, &["spec", "failureDomain"]))
+        {
+            *diag.zone_counts.entry(fd.to_owned()).or_insert(0) += 1;
+        }
+    }
+    diag
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clustivo_types::{ClusterId, ObjectKey, ResourceCategory, ResourceKindRef, ResourceUid};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    #[test]
+    fn capi_diagnostics_detects_paused_skew_zones_and_orphan_machines() {
+        let mut snap = ClusterSnapshot::default();
+        let mk = |group: &str, kind: &str, name: &str, labels: &[(&str, &str)], summary: Value| {
+            ResourceRecord {
+                key: ObjectKey {
+                    cluster_id: ClusterId::new("c1"),
+                    kind: ResourceKindRef {
+                        group: group.to_owned(),
+                        version: "v1beta1".to_owned(),
+                        kind: kind.to_owned(),
+                        plural: format!("{}s", kind.to_ascii_lowercase()),
+                        namespaced: true,
+                        category: ResourceCategory::Custom,
+                        short_names: Vec::new(),
+                    },
+                    namespace: Some("default".to_owned()),
+                    name: name.to_owned(),
+                    uid: ResourceUid::new(format!("{kind}-{name}")),
+                },
+                labels: labels
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                summary_json: Some(Arc::new(summary)),
+                ..ResourceRecord::default()
+            }
+        };
+        let c = mk(
+            "cluster.x-k8s.io",
+            "Cluster",
+            "prod",
+            &[],
+            json!({ "spec": { "paused": true } }),
+        );
+        let kcp = mk(
+            "controlplane.cluster.x-k8s.io",
+            "KubeadmControlPlane",
+            "prod-cp",
+            &[("cluster.x-k8s.io/cluster-name", "prod")],
+            json!({ "spec": { "version": "v1.34.0" } }),
+        );
+        let m1 = mk(
+            "cluster.x-k8s.io",
+            "Machine",
+            "w1",
+            &[("cluster.x-k8s.io/cluster-name", "prod")],
+            json!({ "spec": { "version": "v1.33.1", "failureDomain": "us-east-1a" } }),
+        );
+        let m2 = mk(
+            "cluster.x-k8s.io",
+            "Machine",
+            "orphan",
+            &[("cluster.x-k8s.io/cluster-name", "deleted-cluster")],
+            json!({}),
+        );
+        for r in [c, kcp, m1, m2] {
+            let k = r.key.kind.canonical_key();
+            snap.kind_records_mut(k).push(r);
+        }
+        let d = analyze_capi_diagnostics(&snap);
+        assert_eq!(d.paused_clusters, vec!["prod".to_owned()]);
+        assert_eq!(d.version_skewed_machines.len(), 1);
+        assert_eq!(d.orphan_machines, vec!["orphan".to_owned()]);
+        assert_eq!(d.zone_counts.get("us-east-1a"), Some(&1));
+    }
+}

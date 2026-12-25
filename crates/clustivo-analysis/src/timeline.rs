@@ -74,8 +74,13 @@ pub fn build_change_timeline(
         });
     }
 
-    // 2. Rollout revisions (ReplicaSets / ControllerRevisions / Deployments)
-    for kind in ["ReplicaSet", "ControllerRevision", "Deployment"] {
+    // 2. Rollout revisions (ReplicaSets / ControllerRevisions / Deployments / StatefulSets)
+    for kind in [
+        "ReplicaSet",
+        "ControllerRevision",
+        "Deployment",
+        "StatefulSet",
+    ] {
         for rec in resources_of_kind(snapshot, kind) {
             if let Some(ns) = namespace
                 && rec.key.namespace.as_deref() != Some(ns)
@@ -86,14 +91,7 @@ pub fn build_change_timeline(
                 .annotations
                 .get("deployment.kubernetes.io/revision")
                 .cloned();
-            let image_hint = rec
-                .summary_json
-                .as_ref()
-                .and_then(|j| {
-                    j.pointer("/spec/template/spec/containers/0/image")
-                        .and_then(|v| v.as_str())
-                })
-                .map(str::to_owned);
+            let image_hint = extract_all_container_images(rec.summary_json.as_deref());
 
             let summary = match (&rev, &image_hint) {
                 (Some(r), Some(img)) => format!("{kind} {} rollout rev {r} ({img})", rec.key.name),
@@ -114,6 +112,137 @@ pub fn build_change_timeline(
                 detail: image_hint,
                 health: rec.health,
             });
+        }
+    }
+
+    // 2b. GitOps controllers (Flux Kustomization / HelmRelease, Argo CD Application)
+    for kind in ["Kustomization", "HelmRelease", "Application"] {
+        for rec in resources_of_kind(snapshot, kind) {
+            if let Some(ns) = namespace
+                && rec.key.namespace.as_deref() != Some(ns)
+            {
+                continue;
+            }
+            let j = rec.summary_json.as_deref();
+            let rev = j.and_then(|v| {
+                json_str(v, &["status", "lastAppliedRevision"])
+                    .or_else(|| json_str(v, &["status", "lastAttemptedRevision"]))
+                    .or_else(|| json_str(v, &["status", "sync", "revision"]))
+            });
+            let sync_status = j.and_then(|v| json_str(v, &["status", "sync", "status"]));
+            let suspended = j
+                .and_then(|v| v.pointer("/spec/suspend"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let detail = match (rev, sync_status, suspended) {
+                (Some(r), Some(s), true) => Some(format!("rev {r} · {s} · suspended")),
+                (Some(r), Some(s), false) => Some(format!("rev {r} · {s}")),
+                (Some(r), None, true) => Some(format!("rev {r} · suspended")),
+                (Some(r), None, false) => Some(format!("rev {r}")),
+                (None, Some(s), true) => Some(format!("{s} · suspended")),
+                (None, Some(s), false) => Some(s.to_owned()),
+                (None, None, true) => Some("suspended".to_owned()),
+                (None, None, false) => None,
+            };
+            entries.push(ChangeTimelineEntry {
+                id: format!("gitops:{}:{}", kind, rec.key.uid),
+                cluster_id: snapshot.cluster_id.clone(),
+                namespace: rec.key.namespace.clone(),
+                target_uid: Some(rec.key.uid.clone()),
+                target_name: rec.key.name.clone(),
+                kind: ChangeTimelineKind::Rollout,
+                timestamp_epoch_ms: rec.created_at_epoch_ms,
+                summary: match rev {
+                    Some(r) => format!("GitOps {kind} '{}' reconciled ({r})", rec.key.name),
+                    None => format!("GitOps {kind} '{}' updated", rec.key.name),
+                },
+                detail,
+                health: rec.health,
+            });
+        }
+    }
+
+    // 4b. Scaling, availability & network policy config changes
+    for kind in [
+        "HorizontalPodAutoscaler",
+        "PodDisruptionBudget",
+        "NetworkPolicy",
+    ] {
+        for rec in resources_of_kind(snapshot, kind) {
+            if let Some(ns) = namespace
+                && rec.key.namespace.as_deref() != Some(ns)
+            {
+                continue;
+            }
+            entries.push(ChangeTimelineEntry {
+                id: format!("policy:{}:{}", kind, rec.key.uid),
+                cluster_id: snapshot.cluster_id.clone(),
+                namespace: rec.key.namespace.clone(),
+                target_uid: Some(rec.key.uid.clone()),
+                target_name: rec.key.name.clone(),
+                kind: ChangeTimelineKind::ConfigChange,
+                timestamp_epoch_ms: rec.created_at_epoch_ms,
+                summary: format!("{kind} '{}' updated", rec.key.name),
+                detail: None,
+                health: rec.health,
+            });
+        }
+    }
+
+    // 4c. Node pressure / readiness condition transitions (cluster-scoped)
+    if namespace.is_none() {
+        for node in resources_of_kind(snapshot, "Node") {
+            let Some(conds) = node
+                .summary_json
+                .as_deref()
+                .and_then(|v| v.pointer("/status/conditions"))
+                .and_then(serde_json::Value::as_array)
+            else {
+                continue;
+            };
+            for cond in conds {
+                let ctype = cond
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                let status = cond
+                    .get("status")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                let degraded = (ctype == "Ready" && status != "True")
+                    || (matches!(
+                        ctype,
+                        "DiskPressure" | "MemoryPressure" | "PIDPressure" | "NetworkUnavailable"
+                    ) && status == "True");
+                if !degraded {
+                    continue;
+                }
+                let ts = cond
+                    .get("lastTransitionTime")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(parse_rfc3339_epoch_ms)
+                    .unwrap_or(node.created_at_epoch_ms);
+                let msg = cond
+                    .get("message")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                entries.push(ChangeTimelineEntry {
+                    id: format!("node:{}:{ctype}", node.key.uid),
+                    cluster_id: snapshot.cluster_id.clone(),
+                    namespace: None,
+                    target_uid: Some(node.key.uid.clone()),
+                    target_name: node.key.name.clone(),
+                    kind: ChangeTimelineKind::KubernetesEvent,
+                    timestamp_epoch_ms: ts,
+                    summary: format!("Node {} condition {ctype}={status}", node.key.name),
+                    detail: (!msg.is_empty()).then(|| msg.to_owned()),
+                    health: if ctype == "Ready" {
+                        HealthLevel::Error
+                    } else {
+                        HealthLevel::Warning
+                    },
+                });
+            }
         }
     }
 
@@ -319,4 +448,159 @@ pub fn correlate_timeline(
     }
 
     items
+}
+
+fn extract_all_container_images(json: Option<&serde_json::Value>) -> Option<String> {
+    let j = json?;
+    let mut images = Vec::new();
+    for field in ["initContainers", "containers"] {
+        if let Some(arr) = j
+            .pointer(&format!("/spec/template/spec/{field}"))
+            .and_then(serde_json::Value::as_array)
+        {
+            for c in arr {
+                if let Some(img) = c.get("image").and_then(serde_json::Value::as_str)
+                    && !img.is_empty()
+                {
+                    images.push(img);
+                }
+            }
+        }
+    }
+    if images.is_empty() {
+        return None;
+    }
+    if images.len() <= 3 {
+        Some(images.join(", "))
+    } else {
+        Some(format!(
+            "{}, +{} more",
+            images[..3].join(", "),
+            images.len() - 3
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    use clustivo_types::{
+        ClusterId, ObjectKey, ResourceCategory, ResourceKindRef, ResourceRecord, ResourceUid,
+    };
+    use serde_json::json;
+
+    fn mk(
+        group: &str,
+        version: &str,
+        kind: &str,
+        ns: Option<&str>,
+        name: &str,
+        ts: i64,
+        json: serde_json::Value,
+    ) -> ResourceRecord {
+        ResourceRecord {
+            key: ObjectKey {
+                cluster_id: ClusterId::new("c1"),
+                kind: ResourceKindRef {
+                    group: group.to_owned(),
+                    version: version.to_owned(),
+                    kind: kind.to_owned(),
+                    plural: format!("{}s", kind.to_ascii_lowercase()),
+                    namespaced: ns.is_some(),
+                    category: ResourceCategory::Custom,
+                    short_names: Vec::new(),
+                },
+                namespace: ns.map(str::to_owned),
+                name: name.to_owned(),
+                uid: ResourceUid::new(format!("{kind}-{name}")),
+            },
+            created_at_epoch_ms: ts,
+            summary_json: Some(Arc::new(json)),
+            ..ResourceRecord::default()
+        }
+    }
+
+    #[test]
+    fn timeline_includes_gitops_statefulset_multi_container_and_node_conditions() {
+        let mut snap = ClusterSnapshot {
+            cluster_id: ClusterId::new("c1"),
+            ..ClusterSnapshot::default()
+        };
+        let sts = mk(
+            "apps",
+            "v1",
+            "StatefulSet",
+            Some("app"),
+            "db",
+            1000,
+            json!({
+                "spec": { "template": { "spec": {
+                    "initContainers": [{ "image": "init:v1" }],
+                    "containers": [{ "image": "db:16" }, { "image": "exporter:2" }]
+                } } }
+            }),
+        );
+        let ks = mk(
+            "kustomize.toolkit.fluxcd.io",
+            "v1",
+            "Kustomization",
+            Some("flux-system"),
+            "apps",
+            2000,
+            json!({ "status": { "lastAppliedRevision": "main@sha1:abc" }, "spec": { "suspend": true } }),
+        );
+        let np = mk(
+            "networking.k8s.io",
+            "v1",
+            "NetworkPolicy",
+            Some("app"),
+            "deny",
+            2500,
+            json!({}),
+        );
+        let node = mk(
+            "",
+            "v1",
+            "Node",
+            None,
+            "worker-1",
+            3000,
+            json!({ "status": { "conditions": [{
+                "type": "MemoryPressure",
+                "status": "True",
+                "lastTransitionTime": "2024-01-01T00:00:00Z",
+                "message": "kubelet has insufficient memory"
+            }] } }),
+        );
+        for rec in [sts, ks, np, node] {
+            let key = rec.key.kind.canonical_key();
+            snap.kind_records_mut(key).push(rec);
+        }
+
+        let entries = build_change_timeline(&snap, None, 0);
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.summary.contains("init:v1, db:16, exporter:2"))
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.summary.contains("GitOps Kustomization")
+                    && e.detail.as_deref().is_some_and(|d| d.contains("suspended")))
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.summary.contains("NetworkPolicy 'deny'"))
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.summary.contains("MemoryPressure=True")
+                    && e.health == HealthLevel::Warning)
+        );
+    }
 }

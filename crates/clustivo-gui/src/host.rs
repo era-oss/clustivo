@@ -66,7 +66,7 @@ pub(crate) const WAKE_METRICS_POLL: WakeKey = WakeKey::new(5);
 const WAKE_TERMINAL_RESIZE: WakeKey = WakeKey::new(6);
 #[cfg(feature = "rune-ui")]
 pub(crate) const UPDATE_CHECK_INTERVAL_SECS: u64 = 12 * 60 * 60;
-#[cfg(feature = "rune-ui")]
+#[cfg(all(test, feature = "rune-ui"))]
 const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(UPDATE_CHECK_INTERVAL_SECS);
 #[cfg(feature = "rune-ui")]
 const METRICS_POLL_INTERVAL: Duration = Duration::from_secs(20);
@@ -76,24 +76,41 @@ const YAML_VALIDATE_DEBOUNCE: Duration = Duration::from_millis(500);
 const TERMINAL_RESIZE_DEBOUNCE: Duration = Duration::from_millis(40);
 
 /// Computes the remaining delay before the next periodic update check using monotonic [`Instant`]
-/// clocks so 5 s `WAKE_AGE_TICK` polls never push `WAKE_UPDATE_CHECK` forward by a full 12 hours
+/// clocks so 5 s `WAKE_AGE_TICK` polls never push `WAKE_UPDATE_CHECK` forward by a full interval
 /// (`CONC-20`). Returns `None` when an update check is due immediately.
 #[cfg(feature = "rune-ui")]
+#[must_use]
+pub(crate) fn compute_next_update_check_delay_for_interval(
+    last_check: Option<Instant>,
+    now: Instant,
+    interval: Duration,
+) -> Option<Duration> {
+    let Some(last) = last_check else {
+        return Some(interval);
+    };
+    let elapsed = now.saturating_duration_since(last);
+    if elapsed >= interval {
+        None
+    } else {
+        let remaining = interval.saturating_sub(elapsed);
+        Some(remaining.max(Duration::from_secs(1)))
+    }
+}
+
+#[cfg(all(test, feature = "rune-ui"))]
 #[must_use]
 pub(crate) fn compute_next_update_check_delay(
     last_check: Option<Instant>,
     now: Instant,
 ) -> Option<Duration> {
-    let Some(last) = last_check else {
-        return Some(UPDATE_CHECK_INTERVAL);
-    };
-    let elapsed = now.saturating_duration_since(last);
-    if elapsed >= UPDATE_CHECK_INTERVAL {
-        None
-    } else {
-        let remaining = UPDATE_CHECK_INTERVAL.saturating_sub(elapsed);
-        Some(remaining.max(Duration::from_secs(1)))
-    }
+    compute_next_update_check_delay_for_interval(last_check, now, UPDATE_CHECK_INTERVAL)
+}
+
+#[cfg(feature = "rune-ui")]
+fn update_check_env_disabled() -> bool {
+    std::env::var("CLUSTIVO_NO_UPDATE_CHECK")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
 /// Blocking OS side-effect queued from the Rune UI thread for execution on Tokio
@@ -116,6 +133,13 @@ pub(crate) enum PendingOsIo {
     ImportPresetFile {
         path: PathBuf,
     },
+    DesktopNotify {
+        title: String,
+        body: String,
+    },
+    LoadTrampolineLogTail,
+    LoadDbStorageStats,
+    LoadErrorLogSummary24h,
     ReloadPlugins,
 }
 
@@ -226,7 +250,7 @@ pub fn view_tray_quick_switcher(
             rune_kit::Button::new(format!("{dot} {name}"))
                 .variant(rune_kit::ButtonVariant::Ghost)
                 .control_size(rune_kit::ControlSize::Small)
-                .on_press_tx(move |_s: &mut TrayQuickSwitcherState, _tx: &mut Tx| {
+                .on_press(move |_s: &mut TrayQuickSwitcherState, _tx: &mut Tx| {
                     if let Some(h) = &handle {
                         let cid_inner = target_cid.clone();
                         h.update(move |app_state, app_tx| {
@@ -249,7 +273,7 @@ pub fn view_tray_quick_switcher(
             rune_kit::Button::new(format!("⇄ {label}"))
                 .variant(rune_kit::ButtonVariant::Outline)
                 .control_size(rune_kit::ControlSize::Small)
-                .on_press_tx(move |_s: &mut TrayQuickSwitcherState, _tx: &mut Tx| {
+                .on_press(move |_s: &mut TrayQuickSwitcherState, _tx: &mut Tx| {
                     if let Some(h) = &handle {
                         let u = target_url.clone();
                         h.update(move |app_state, app_tx| {
@@ -721,7 +745,7 @@ impl RuneAppState {
                 filter: self.gui.current_error_log_filter(),
             }],
         );
-        if self.gui.config.update_settings.auto_check {
+        if self.gui.config.update_settings.auto_check && !update_check_env_disabled() {
             self.gui.last_periodic_update_check_ms = now_epoch_ms();
             self.gui.last_periodic_update_check_instant = Some(Instant::now());
             self.tasks.spawn_commands(
@@ -1517,6 +1541,9 @@ fn apply_action_local_inner(
             if view == ActiveView::ErrorLogs {
                 gui.mark_app_errors_read();
                 let _ = gui.drain_global_live_diagnostics();
+                gui.request_error_log_summary_refresh();
+            } else if view == ActiveView::Updates {
+                gui.request_updates_diagnostics_refresh();
             }
             gui.sync_active_tab();
             gui.bump_revision();
@@ -2149,7 +2176,10 @@ fn apply_action_local_inner(
                     .clone()
                     .unwrap_or_else(|| "default".to_owned());
                 let rec = gui.find_record(&key);
-                let containers = extract_pod_containers(rec, gui.inspector.raw_json.as_ref());
+                let inspector_json = (gui.inspector.key.as_ref() == Some(&key))
+                    .then_some(gui.inspector.raw_json.as_ref())
+                    .flatten();
+                let containers = extract_pod_containers(rec, inspector_json);
                 let container = gui
                     .terminal
                     .selected_container
@@ -2301,7 +2331,9 @@ fn apply_action_local_inner(
             gui.bump_revision();
         }
         GuiAction::SendTerminalCommand(line) => {
-            if let Some(session_id) = gui.terminal.active_session_id.clone() {
+            if let Some(session_id) = gui.terminal.active_session_id.clone()
+                && !gui.terminal.is_session_closed(&session_id)
+            {
                 let mut bytes = line.into_bytes();
                 bytes.push(b'\r');
                 gui.terminal.input_draft.clear();
@@ -2317,7 +2349,9 @@ fn apply_action_local_inner(
             }
         }
         GuiAction::SendTerminalControl(byte) => {
-            if let Some(session_id) = gui.terminal.active_session_id.clone() {
+            if let Some(session_id) = gui.terminal.active_session_id.clone()
+                && !gui.terminal.is_session_closed(&session_id)
+            {
                 cmds.push((
                     TaskSlot::Mutation,
                     SpawnPolicy::AlwaysRun,
@@ -2344,14 +2378,16 @@ fn apply_action_local_inner(
                     snap.cursor.row = 0;
                     snap.cursor.col = 0;
                 }
-                cmds.push((
-                    TaskSlot::Mutation,
-                    SpawnPolicy::AlwaysRun,
-                    CoreCommand::TerminalInput {
-                        session_id,
-                        data: vec![0x0c],
-                    },
-                ));
+                if !gui.terminal.is_session_closed(&session_id) {
+                    cmds.push((
+                        TaskSlot::Mutation,
+                        SpawnPolicy::AlwaysRun,
+                        CoreCommand::TerminalInput {
+                            session_id,
+                            data: vec![0x0c],
+                        },
+                    ));
+                }
             }
             gui.bump_revision();
         }
@@ -4010,7 +4046,10 @@ fn apply_action_local_inner(
                     .clone()
                     .unwrap_or_else(|| "default".to_owned());
                 let rec = gui.find_record(&key);
-                let containers = extract_pod_containers(rec, gui.inspector.raw_json.as_ref());
+                let inspector_json = (gui.inspector.key.as_ref() == Some(&key))
+                    .then_some(gui.inspector.raw_json.as_ref())
+                    .flatten();
+                let containers = extract_pod_containers(rec, inspector_json);
                 let container = gui
                     .terminal
                     .selected_container
@@ -4083,7 +4122,9 @@ fn apply_action_local_inner(
             gui.terminal.cols = next_cols;
             gui.terminal.rows = next_rows;
             gui.bump_revision();
-            if let Some(session_id) = gui.terminal.active_session_id.clone() {
+            if let Some(session_id) = gui.terminal.active_session_id.clone()
+                && !gui.terminal.is_session_closed(&session_id)
+            {
                 cmds.push((
                     TaskSlot::Mutation,
                     SpawnPolicy::AlwaysRun,
@@ -4100,6 +4141,7 @@ fn apply_action_local_inner(
         GuiAction::SendTerminalRawBytes(data) => {
             if let Some(session_id) = gui.terminal.active_session_id.clone()
                 && !data.is_empty()
+                && !gui.terminal.is_session_closed(&session_id)
             {
                 cmds.push((
                     TaskSlot::Mutation,
@@ -4460,13 +4502,23 @@ fn apply_action_local_inner(
             }
         }
         GuiAction::AskAiAboutTarget { key, prompt_prefix } => {
-            let prompt = format!(
-                "{} {} `{}` (namespace: {}). Explain the root cause and propose a minimal Ask-First YAML diff only if a change is required.",
-                prompt_prefix,
-                key.kind.kind,
-                key.name,
-                key.namespace.as_deref().unwrap_or("cluster-scoped")
-            );
+            let embedded_event = (key.kind.kind == "Event")
+                .then(|| gui.find_record(&key))
+                .flatten()
+                .map(crate::state::format_event_context_markdown);
+            let prompt = if let Some(ev_md) = embedded_event {
+                format!(
+                    "{prompt_prefix}\n\n{ev_md}\n\nExplain the root cause and propose next diagnostic or remediation steps."
+                )
+            } else {
+                format!(
+                    "{} {} `{}` (namespace: {}). Explain the root cause and propose a minimal Ask-First YAML diff only if a change is required.",
+                    prompt_prefix,
+                    key.kind.kind,
+                    key.name,
+                    key.namespace.as_deref().unwrap_or("cluster-scoped")
+                )
+            };
             gui.inspector.key = Some(key);
             if gui.config.ai_config.prefer_terminal_tab && gui.active_cluster.is_some() {
                 let seq = gui.next_local_shell_seq;
@@ -4476,6 +4528,13 @@ fn apply_action_local_inner(
                     .ai_selected_agent_id
                     .clone()
                     .or_else(|| gui.config.ai_config.acp_agent_id.clone())
+                    .or_else(|| {
+                        gui.ai_agents
+                            .iter()
+                            .find(|a| a.available)
+                            .map(|a| a.id.clone())
+                    })
+                    .or_else(|| gui.ai_agents.first().map(|a| a.id.clone()))
                     .unwrap_or_else(|| "claude".to_owned());
                 let session_id = TerminalSessionId::new(format!("ai:{chosen_agent}:{cid}:{seq}"));
                 let ns = gui.selected_single_namespace();
@@ -4790,6 +4849,25 @@ fn apply_action_local_inner(
         GuiAction::TogglePulseEventsWarningsOnly => {
             gui.pulse_events_warnings_only = !gui.pulse_events_warnings_only;
             gui.bump_revision();
+        }
+        GuiAction::ToggleEventsStreamPaused => {
+            gui.events_stream_paused = !gui.events_stream_paused;
+            gui.bump_revision();
+            if !gui.events_stream_paused {
+                let connected = gui.connected_table_clusters();
+                if !connected.is_empty() {
+                    let event_kind = ResourceKindRef::event();
+                    cmds.push((
+                        TaskSlot::ActiveTableWatch(event_kind.canonical_key()),
+                        SpawnPolicy::ReplacePrevious,
+                        CoreCommand::WatchResourceKind {
+                            cluster_ids: connected,
+                            kind: event_kind,
+                            namespace: gui.selected_single_namespace(),
+                        },
+                    ));
+                }
+            }
         }
         GuiAction::TogglePulseChartTableView => {
             gui.pulse_chart_table_view = !gui.pulse_chart_table_view;
@@ -5880,6 +5958,18 @@ fn apply_action_local_inner(
                 },
             ));
         }
+        GuiAction::SetUpdateCheckIntervalHours(hours) => {
+            let clamped = hours.clamp(1, 168);
+            gui.config.update_settings.check_interval_hours = clamped;
+            gui.bump_revision();
+            cmds.push((
+                TaskSlot::Updater,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::SetUpdateSettings {
+                    settings: gui.config.update_settings.clone(),
+                },
+            ));
+        }
 
         // Round 2 Closure Actions
         GuiAction::CloseTerminalTab(session_id) => {
@@ -5950,6 +6040,78 @@ fn apply_action_local_inner(
         }
         GuiAction::AskAiAboutResource => {
             if let Some(key) = gui.inspector.key.clone() {
+                if key.kind.kind == "Event"
+                    && let Some(rec) = gui.find_record(&key)
+                {
+                    let ev_md = crate::state::format_event_context_markdown(rec);
+                    let prompt = format!(
+                        "Explain this Kubernetes Event:\n\n{ev_md}\n\nExplain the root cause and propose next diagnostic or remediation steps."
+                    );
+                    if gui.config.ai_config.prefer_terminal_tab && gui.active_cluster.is_some() {
+                        let seq = gui.next_local_shell_seq;
+                        gui.next_local_shell_seq =
+                            gui.next_local_shell_seq.saturating_add(1).max(1);
+                        let cid = gui.active_cluster.clone().unwrap_or_default();
+                        let chosen_agent = gui
+                            .ai_selected_agent_id
+                            .clone()
+                            .or_else(|| gui.config.ai_config.acp_agent_id.clone())
+                            .or_else(|| {
+                                gui.ai_agents
+                                    .iter()
+                                    .find(|a| a.available)
+                                    .map(|a| a.id.clone())
+                            })
+                            .or_else(|| gui.ai_agents.first().map(|a| a.id.clone()))
+                            .unwrap_or_else(|| "claude".to_owned());
+                        let session_id =
+                            TerminalSessionId::new(format!("ai:{chosen_agent}:{cid}:{seq}"));
+                        let ns = gui.selected_single_namespace();
+                        gui.terminal.register_tab(
+                            session_id.clone(),
+                            format!("AI {chosen_agent} [RO] ({cid})"),
+                            "ai".to_owned(),
+                            Some(cid.clone()),
+                            ns.clone(),
+                        );
+                        gui.terminal.active_session_id = Some(session_id.clone());
+                        gui.terminal.target_label = format!("AI {chosen_agent} [RO] ({cid})");
+                        gui.bottom_dock_open = true;
+                        gui.bottom_dock_tab = BottomDockTab::Terminal;
+                        cmds.push((
+                            TaskSlot::Terminal(session_id.clone()),
+                            SpawnPolicy::ReplacePrevious,
+                            CoreCommand::OpenTerminal {
+                                session_id,
+                                target: TerminalTarget::AiAgentShell {
+                                    cluster_id: cid,
+                                    namespace: ns,
+                                    agent_id: chosen_agent,
+                                    model: gui.config.ai_config.model.clone(),
+                                    initial_prompt: Some(prompt),
+                                    session_resume_id: None,
+                                },
+                                size: TerminalSize {
+                                    cols: gui.terminal.cols,
+                                    rows: gui.terminal.rows,
+                                },
+                            },
+                        ));
+                    } else {
+                        gui.widgets.ai_prompt_edit = rune::TextEdit::new(prompt);
+                        gui.active_view = ActiveView::AiPanel;
+                        gui.sync_active_tab();
+                        if gui.config.ai_config.enabled && gui.ai_agents.is_empty() {
+                            cmds.push((
+                                TaskSlot::AiSession,
+                                SpawnPolicy::IgnoreIfRunning,
+                                CoreCommand::ListAiAgents,
+                            ));
+                        }
+                    }
+                    gui.bump_revision();
+                    return cmds;
+                }
                 let raw_yaml = if gui.inspector.yaml_editing {
                     gui.widgets.yaml_editor_edit.text.clone()
                 } else {
@@ -6875,6 +7037,7 @@ fn apply_action_local_inner(
         }
         GuiAction::ReloadAppErrorLogs => {
             let _ = gui.drain_global_live_diagnostics();
+            gui.request_error_log_summary_refresh();
             cmds.push((
                 TaskSlot::ErrorLogs,
                 SpawnPolicy::ReplacePrevious,
@@ -6889,6 +7052,9 @@ fn apply_action_local_inner(
             let now = gui.reference_now_ms.unwrap_or_else(now_epoch_ms);
             let cleared_count = gui.app_error_logs.len();
             gui.apply_app_error_logs_cleared(cleared_count, now);
+            gui.error_log_summary_24h =
+                Some(clustivo_platform::store::AppErrorLogSummary::default());
+            gui.request_error_log_summary_refresh();
             cmds.push((
                 TaskSlot::ErrorLogs,
                 SpawnPolicy::ReplacePrevious,
@@ -9212,6 +9378,9 @@ fn apply_action_local_inner(
             if target == ActiveView::ErrorLogs {
                 gui.mark_app_errors_read();
                 let _ = gui.drain_global_live_diagnostics();
+                gui.request_error_log_summary_refresh();
+            } else if target == ActiveView::Updates {
+                gui.request_updates_diagnostics_refresh();
             }
             gui.sync_active_tab();
             gui.bump_revision();
@@ -10187,6 +10356,7 @@ fn enqueue_view_refresh(gui: &GuiState, cmds: &mut Vec<(TaskSlot, SpawnPolicy, C
         | ActiveView::LocalClusters
         | ActiveView::AiPanel
         | ActiveView::ErrorLogs
+        | ActiveView::Updates
         | ActiveView::Settings
         | ActiveView::TemplatesPreview => {}
         ActiveView::Fleet => {
@@ -10725,7 +10895,9 @@ pub fn dispatch_live(state: &mut RuneAppState, tx: &mut Tx, action: GuiAction) {
             state.gui.terminal.cols != next_cols || state.gui.terminal.rows != next_rows;
         state.gui.terminal.cols = next_cols;
         state.gui.terminal.rows = next_rows;
-        if let Some(session_id) = state.gui.terminal.active_session_id.clone() {
+        if let Some(session_id) = state.gui.terminal.active_session_id.clone()
+            && !state.gui.terminal.is_session_closed(&session_id)
+        {
             let already_sent =
                 state.last_sent_terminal_dims.get(&session_id) == Some(&(next_cols, next_rows));
             let already_pending = state
@@ -10776,10 +10948,11 @@ pub fn dispatch_live(state: &mut RuneAppState, tx: &mut Tx, action: GuiAction) {
         }
     }
 
-    // Offload OS clipboard, browser, preset import, and atomic file export off the Rune UI thread (`CONC-07`, `GUI-18`).
+    // Offload OS clipboard, browser, preset import, desktop notifications, and atomic file export off the Rune UI thread (`CONC-07`, `GUI-18`).
     for io_item in pending_os_io {
         state.tasks.spawn_os_io(io_item);
     }
+    state.tasks.drain_pending_gui_os_io(&mut state.gui);
 
     // Group consecutive commands sharing `(slot, policy)` when `policy != AlwaysRun` into a
     // single sequential `spawn_commands` batch (`CONC-03`, `CONC-04`), route terminal keystrokes
@@ -10820,6 +10993,10 @@ pub fn dispatch_live(state: &mut RuneAppState, tx: &mut Tx, action: GuiAction) {
                 state
                     .tasks
                     .cancel_cluster_slots(cluster_id, cancel_active_tables, cancel_metrics);
+            }
+            CoreCommand::OpenTerminal { session_id, .. } => {
+                state.pending_terminal_resizes.remove(session_id);
+                state.last_sent_terminal_dims.remove(session_id);
             }
             CoreCommand::CloseTerminal { session_id } => {
                 state.pending_terminal_resizes.remove(session_id);
@@ -11033,6 +11210,9 @@ pub fn dispatch_custom_keymap_action<S: GuiHost>(
             host.dispatch_action(tx, GuiAction::ExecuteK9sCommand(":ctx -".to_owned()))
         }
         "check_updates" => host.dispatch_action(tx, GuiAction::OpenUpdateModal),
+        "open_updates" => {
+            host.dispatch_action(tx, GuiAction::EnterGlobalScope(ActiveView::Updates))
+        }
         "open_settings" => host.dispatch_action(tx, GuiAction::SetActiveView(ActiveView::Settings)),
         "open_error_logs" => {
             host.dispatch_action(tx, GuiAction::SetActiveView(ActiveView::ErrorLogs))
@@ -11592,10 +11772,12 @@ pub fn apply_visibility_transition(
         if gui.inspector.yaml_validation_deferred {
             tx.wake_after_key(WAKE_YAML_VALIDATE, Duration::from_millis(100));
         }
-        if gui.config.update_settings.auto_check {
-            let delay = compute_next_update_check_delay(
+        if gui.config.update_settings.auto_check && !update_check_env_disabled() {
+            let interval = Duration::from_secs(gui.config.update_settings.check_interval_secs());
+            let delay = compute_next_update_check_delay_for_interval(
                 gui.last_periodic_update_check_instant,
                 Instant::now(),
+                interval,
             )
             .unwrap_or_else(|| Duration::from_secs(1));
             tx.wake_after_key(WAKE_UPDATE_CHECK, delay);
@@ -11633,17 +11815,20 @@ pub(crate) fn poll_app_state(state: &mut RuneAppState, _elapsed_secs: f64, tx: &
     let now_instant = Instant::now();
     let mut changed = false;
 
-    // Periodic 12-hour F-17 background update check timer using monotonic `Instant` (`CONC-20`).
-    if state.gui.config.update_settings.auto_check {
+    // Periodic F-17 background update check timer (default 12h; honors check_interval_hours &
+    // CLUSTIVO_NO_UPDATE_CHECK) using monotonic `Instant` (`CONC-20`).
+    if state.gui.config.update_settings.auto_check && !update_check_env_disabled() {
+        let interval = Duration::from_secs(state.gui.config.update_settings.check_interval_secs());
         if state.gui.last_periodic_update_check_instant.is_none() {
             state.gui.last_periodic_update_check_instant = Some(now_instant);
             if state.gui.last_periodic_update_check_ms == 0 {
                 state.gui.last_periodic_update_check_ms = now_ms;
             }
         }
-        match compute_next_update_check_delay(
+        match compute_next_update_check_delay_for_interval(
             state.gui.last_periodic_update_check_instant,
             now_instant,
+            interval,
         ) {
             None => {
                 state.gui.last_periodic_update_check_ms = now_ms;
@@ -11655,7 +11840,7 @@ pub(crate) fn poll_app_state(state: &mut RuneAppState, _elapsed_secs: f64, tx: &
                 );
                 state.gui.active_task_count = state.tasks.active_count();
                 changed = true;
-                tx.wake_after_key(WAKE_UPDATE_CHECK, UPDATE_CHECK_INTERVAL);
+                tx.wake_after_key(WAKE_UPDATE_CHECK, interval);
             }
             Some(remaining) => {
                 tx.wake_after_key(WAKE_UPDATE_CHECK, remaining);
@@ -11712,6 +11897,9 @@ pub(crate) fn poll_app_state(state: &mut RuneAppState, _elapsed_secs: f64, tx: &
                 }
             });
         for (sid, cols, rows) in ready {
+            if state.gui.terminal.is_session_closed(&sid) {
+                continue;
+            }
             state
                 .last_sent_terminal_dims
                 .insert(sid.clone(), (cols, rows));
@@ -12575,5 +12763,404 @@ mod diag_bugfix_regression_tests {
             "mod+shift+t must open a new shell instead of being swallowed by raw TTY: {:?}",
             host.actions
         );
+    }
+
+    #[test]
+    fn closed_terminal_stops_resize_and_input_and_event_ask_ai_embeds_full_details() {
+        let mut gui = gui_with_clusters(&[("dev", ClusterConnectionState::Connected)]);
+        let cid = ClusterId::from("dev");
+        let mut tx = rune::Tx::default();
+
+        // 1. Once a terminal tab is marked closed, ResizeTerminal / SendTerminalCommand /
+        //    SendTerminalRawBytes / SendTerminalControl / ClearTerminalView emit no PTY commands.
+        let sid = TerminalSessionId::new("ai:omp:dev:1");
+        gui.terminal.register_tab(
+            sid.clone(),
+            "AI omp [RO] (dev)".to_owned(),
+            "ai".to_owned(),
+            Some(cid.clone()),
+            None,
+        );
+        gui.terminal.active_session_id = Some(sid.clone());
+        gui.apply_core_event(CoreEvent::TerminalClosed {
+            session_id: sid.clone(),
+            exit_reason: "exited (0)".to_owned(),
+        });
+        assert!(gui.terminal.is_session_closed(&sid));
+        assert!(
+            apply_action_local(
+                &mut gui,
+                &mut tx,
+                GuiAction::ResizeTerminal {
+                    cols: 140,
+                    rows: 45
+                },
+            )
+            .is_empty()
+        );
+        assert!(
+            apply_action_local(
+                &mut gui,
+                &mut tx,
+                GuiAction::SendTerminalCommand("hi".to_owned()),
+            )
+            .is_empty()
+        );
+        assert!(
+            apply_action_local(
+                &mut gui,
+                &mut tx,
+                GuiAction::SendTerminalRawBytes(b"abc".to_vec()),
+            )
+            .is_empty()
+        );
+        assert!(
+            apply_action_local(&mut gui, &mut tx, GuiAction::SendTerminalControl(0x03)).is_empty()
+        );
+        assert!(apply_action_local(&mut gui, &mut tx, GuiAction::ClearTerminalView).is_empty());
+
+        // 2. AskAiAboutTarget for a Kubernetes Event embeds full formatted Event details
+        //    (and redacts Bearer tokens) directly into the AI prompt / CLI initial_prompt.
+        let ev_key = clustivo_types::ObjectKey {
+            cluster_id: cid.clone(),
+            kind: ResourceKindRef::event(),
+            namespace: Some("payments".to_owned()),
+            name: "api-0.oom".to_owned(),
+            uid: clustivo_types::ResourceUid::from("ev-1"),
+        };
+        let mut extra = std::collections::BTreeMap::new();
+        extra.insert("Type".to_owned(), "Warning".to_owned());
+        extra.insert("Reason".to_owned(), "BackOff".to_owned());
+        extra.insert("Object".to_owned(), "Pod/api-0".to_owned());
+        extra.insert("Count".to_owned(), "7".to_owned());
+        extra.insert("Source".to_owned(), "kubelet".to_owned());
+        extra.insert(
+            "Message".to_owned(),
+            "Back-off restarting container Bearer sk-secret-123456".to_owned(),
+        );
+        let ev_rec = clustivo_types::ResourceRecord {
+            key: ev_key.clone(),
+            status_phase: "Warning".to_owned(),
+            extra_columns: extra,
+            ..Default::default()
+        };
+        gui.clusters
+            .entry(cid)
+            .or_default()
+            .resources_by_kind
+            .entry(ev_key.kind.canonical_key())
+            .or_default()
+            .push(ev_rec);
+
+        gui.config.ai_config.prefer_terminal_tab = false;
+        let _ = apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::AskAiAboutTarget {
+                key: ev_key.clone(),
+                prompt_prefix: "Explain this Event".to_owned(),
+            },
+        );
+        assert!(gui.widgets.ai_prompt_edit.text.contains("BackOff"));
+        assert!(gui.widgets.ai_prompt_edit.text.contains("Pod/api-0"));
+        assert!(
+            gui.widgets
+                .ai_prompt_edit
+                .text
+                .contains("Back-off restarting container")
+        );
+        assert!(!gui.widgets.ai_prompt_edit.text.contains("sk-secret-123456"));
+
+        gui.config.ai_config.prefer_terminal_tab = true;
+        let cli_cmds = apply_action_local(&mut gui, &mut tx, GuiAction::AskAiAboutResource);
+        assert!(cli_cmds.iter().any(|(_, _, c)| matches!(
+            c,
+            CoreCommand::OpenTerminal {
+                target: TerminalTarget::AiAgentShell {
+                    initial_prompt: Some(p),
+                    ..
+                },
+                ..
+            } if p.contains("BackOff") && p.contains("Pod/api-0") && !p.contains("sk-secret-123456")
+        )));
+
+        // 3. ToggleEventsStreamPaused freezes incoming Event batches and re-syncs on resume.
+        let _ = apply_action_local(&mut gui, &mut tx, GuiAction::ToggleEventsStreamPaused);
+        assert!(gui.events_stream_paused);
+        let ev2_key = clustivo_types::ObjectKey {
+            cluster_id: ClusterId::from("dev"),
+            kind: ResourceKindRef::event(),
+            namespace: Some("payments".to_owned()),
+            name: "api-0.paused".to_owned(),
+            uid: clustivo_types::ResourceUid::from("ev-2"),
+        };
+        let paused_changed = gui.apply_core_event(CoreEvent::ResourceBatch {
+            cluster_id: ClusterId::from("dev"),
+            kind: ResourceKindRef::event(),
+            is_reset: false,
+            upserts: vec![clustivo_types::ResourceRecord {
+                key: ev2_key.clone(),
+                ..Default::default()
+            }],
+            deletes: Vec::new(),
+        });
+        assert!(!paused_changed);
+        assert!(gui.find_record(&ev2_key).is_none());
+        let resume_cmds =
+            apply_action_local(&mut gui, &mut tx, GuiAction::ToggleEventsStreamPaused);
+        assert!(!gui.events_stream_paused);
+        assert!(resume_cmds.iter().any(|(_, _, c)| matches!(
+            c,
+            CoreCommand::WatchResourceKind { kind, .. } if kind.kind == "Event"
+        )));
+    }
+
+    #[test]
+    fn updates_tab_placement_interval_clamp_and_one_shot_notification_work() {
+        let updates_idx = ActiveView::ALL
+            .iter()
+            .position(|v| *v == ActiveView::Updates)
+            .expect("Updates in ActiveView::ALL");
+        let settings_idx = ActiveView::ALL
+            .iter()
+            .position(|v| *v == ActiveView::Settings)
+            .expect("Settings in ActiveView::ALL");
+        assert_eq!(
+            updates_idx + 1,
+            settings_idx,
+            "ActiveView::Updates must sit immediately above ActiveView::Settings"
+        );
+        assert_eq!(ActiveView::Updates.scope(), ViewScope::Global);
+        assert_eq!(ActiveView::Updates.as_slug(), "updates");
+        assert_eq!(ActiveView::from_slug("about"), Some(ActiveView::Updates));
+        assert_eq!(ActiveView::from_slug("update"), Some(ActiveView::Updates));
+
+        let mut gui = GuiState::new(PlatformProfile::default(), AppConfig::default());
+        assert_eq!(gui.config.update_settings.check_interval_hours, 12);
+        let mut tx = rune::Tx::default();
+
+        // Clamps interval into 1..=168 and persists SetUpdateSettings.
+        let low = apply_action_local(&mut gui, &mut tx, GuiAction::SetUpdateCheckIntervalHours(0));
+        assert_eq!(gui.config.update_settings.check_interval_hours, 1);
+        assert!(low.iter().any(|(_, _, c)| matches!(
+            c,
+            CoreCommand::SetUpdateSettings { settings } if settings.check_interval_hours == 1
+        )));
+        let _ = apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::SetUpdateCheckIntervalHours(500),
+        );
+        assert_eq!(gui.config.update_settings.check_interval_hours, 168);
+
+        // One-shot notify per non-skipped available version (toast + OS desktop notification).
+        let release = clustivo_types::UpdateReleaseInfo {
+            current_version: "0.3.2".to_owned(),
+            latest_version: "0.4.0".to_owned(),
+            update_available: true,
+            channel: clustivo_types::UpdateChannel::Stable,
+            release_url: "https://example.invalid/releases/v0.4.0".to_owned(),
+            asset_name: None,
+            asset_url: None,
+            sha256_url: None,
+            minisig_url: None,
+            asset_size: None,
+            notes_excerpt: None,
+            checked_at_epoch_ms: None,
+            next_check_at_epoch_ms: None,
+            etag: None,
+            from_cache: false,
+            assets: Vec::new(),
+        };
+        gui.toasts.clear();
+        gui.config.desktop_notifications.enabled = false;
+        gui.apply_core_event(CoreEvent::UpdateStateChanged(Box::new(
+            clustivo_types::UpdateState::Available(Box::new(release.clone())),
+        )));
+        assert!(gui.has_actionable_update());
+        assert_eq!(gui.toasts.len(), 1);
+        assert!(
+            gui.pending_desktop_notification.is_none(),
+            "OS desktop notification must respect desktop_notifications.enabled = false"
+        );
+
+        // When desktop_notifications.enabled = true, a new version emits both toast & OS notify.
+        gui.config.desktop_notifications.enabled = true;
+        let mut release_next = release.clone();
+        release_next.latest_version = "0.4.1".to_owned();
+        gui.apply_core_event(CoreEvent::UpdateStateChanged(Box::new(
+            clustivo_types::UpdateState::Available(Box::new(release_next.clone())),
+        )));
+        assert_eq!(gui.toasts.len(), 2);
+        assert!(
+            gui.pending_desktop_notification
+                .take()
+                .is_some_and(|(_, b)| b.contains("0.4.1"))
+        );
+
+        // Duplicate Available event for the same version must NOT notify again.
+        gui.apply_core_event(CoreEvent::UpdateStateChanged(Box::new(
+            clustivo_types::UpdateState::Available(Box::new(release_next)),
+        )));
+        assert_eq!(gui.toasts.len(), 2);
+        assert!(gui.pending_desktop_notification.is_none());
+
+        // Skipped version must NOT notify or count as actionable.
+        gui.config.update_settings.skipped_version = Some("0.5.0".to_owned());
+        let mut skipped = release;
+        skipped.latest_version = "0.5.0".to_owned();
+        gui.apply_core_event(CoreEvent::UpdateStateChanged(Box::new(
+            clustivo_types::UpdateState::Available(Box::new(skipped)),
+        )));
+        assert!(!gui.has_actionable_update());
+        assert_eq!(gui.toasts.len(), 2);
+        assert!(gui.pending_desktop_notification.is_none());
+
+        // Custom interval delay helper respects configured duration.
+        let now = Instant::now();
+        let six_h = Duration::from_secs(6 * 3600);
+        let delay = compute_next_update_check_delay_for_interval(Some(now), now, six_h);
+        assert_eq!(delay, Some(six_h));
+    }
+
+    #[test]
+    fn phase2_diagnostics_refresh_flags_set_on_navigation_and_update_error() {
+        let mut gui = GuiState::new(PlatformProfile::default(), AppConfig::default());
+        let mut tx = rune::Tx::default();
+        assert!(!gui.pending_trampoline_log_refresh);
+        assert!(!gui.pending_db_storage_stats_refresh);
+        assert!(!gui.pending_error_log_summary_refresh);
+
+        let _ = apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::EnterGlobalScope(ActiveView::Updates),
+        );
+        assert!(gui.pending_trampoline_log_refresh);
+        assert!(gui.pending_db_storage_stats_refresh);
+        assert!(!gui.pending_error_log_summary_refresh);
+
+        gui.pending_trampoline_log_refresh = false;
+        gui.pending_db_storage_stats_refresh = false;
+        let _ = apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::SetActiveView(ActiveView::ErrorLogs),
+        );
+        assert!(gui.pending_error_log_summary_refresh);
+
+        gui.pending_error_log_summary_refresh = false;
+        let _ = apply_action_local(&mut gui, &mut tx, GuiAction::ReloadAppErrorLogs);
+        assert!(gui.pending_error_log_summary_refresh);
+
+        gui.pending_trampoline_log_refresh = false;
+        gui.apply_core_event(CoreEvent::UpdateStateChanged(Box::new(
+            clustivo_types::UpdateState::Error {
+                message: "swap failed".to_owned(),
+            },
+        )));
+        assert!(gui.pending_trampoline_log_refresh);
+    }
+
+    #[test]
+    fn event_markdown_reads_involved_object_and_redacts_all_fields() {
+        let mut extra = std::collections::BTreeMap::new();
+        extra.insert("Type".to_owned(), "Warning".to_owned());
+        extra.insert(
+            "Reason".to_owned(),
+            "FailedBearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc123token".to_owned(),
+        );
+        extra.insert(
+            "InvolvedObject".to_owned(),
+            "Secret/token=super-secret-value".to_owned(),
+        );
+        extra.insert(
+            "Source".to_owned(),
+            "kubelet Bearer sk-live-1234567890abcdef".to_owned(),
+        );
+        extra.insert(
+            "Message".to_owned(),
+            "password=hunter2 failed connecting".to_owned(),
+        );
+        let rec = clustivo_types::ResourceRecord {
+            key: clustivo_types::ObjectKey {
+                cluster_id: ClusterId::from("prod"),
+                kind: ResourceKindRef::event(),
+                namespace: Some("payments".to_owned()),
+                name: "ev-1".to_owned(),
+                uid: clustivo_types::ResourceUid::from("uid-ev-1"),
+            },
+            status_phase: "Warning".to_owned(),
+            health: clustivo_types::HealthLevel::Warning,
+            extra_columns: extra,
+            created_at_epoch_ms: 1_700_000_000_000,
+            resource_version: "1".to_owned(),
+            ..Default::default()
+        };
+        let md = crate::state::format_event_context_markdown(&rec);
+        assert!(md.contains("Involved Object:"));
+        assert!(md.contains("Secret/"));
+        assert!(!md.contains("super-secret-value"));
+        assert!(!md.contains("sk-live-1234567890abcdef"));
+        assert!(!md.contains("hunter2"));
+    }
+
+    #[test]
+    fn paused_events_stream_still_accepts_reset_and_timeline_updates() {
+        let mut gui = GuiState::new(PlatformProfile::default(), AppConfig::default());
+        let cid = ClusterId::from("dev");
+        let ev_kind = ResourceKindRef::event();
+        gui.events_stream_paused = true;
+
+        let make_ev = |name: &str, uid: &str| clustivo_types::ResourceRecord {
+            key: clustivo_types::ObjectKey {
+                cluster_id: cid.clone(),
+                kind: ev_kind.clone(),
+                namespace: Some("default".to_owned()),
+                name: name.to_owned(),
+                uid: clustivo_types::ResourceUid::from(uid),
+            },
+            status_phase: "Warning".to_owned(),
+            health: clustivo_types::HealthLevel::Warning,
+            created_at_epoch_ms: 1_700_000_000_000,
+            resource_version: "1".to_owned(),
+            ..Default::default()
+        };
+
+        // Reset snapshot must still hydrate Events table across cluster switches.
+        let _ = gui.apply_core_event(CoreEvent::ResourceBatch {
+            cluster_id: cid.clone(),
+            kind: ev_kind.clone(),
+            is_reset: true,
+            upserts: vec![make_ev("ev-reset", "u-1")],
+            deletes: Vec::new(),
+        });
+        let cs = gui.clusters.get(&cid).expect("cluster state");
+        let bucket = cs
+            .resources_by_kind
+            .get(&ev_kind.canonical_key())
+            .expect("events bucket");
+        assert_eq!(bucket.len(), 1);
+        assert_eq!(cs.timeline_entries.len(), 1);
+
+        // Incremental upsert while paused freezes Events table but still updates Timeline.
+        let _ = gui.apply_core_event(CoreEvent::ResourceBatch {
+            cluster_id: cid.clone(),
+            kind: ev_kind.clone(),
+            is_reset: false,
+            upserts: vec![make_ev("ev-live", "u-2")],
+            deletes: Vec::new(),
+        });
+        let cs = gui.clusters.get(&cid).expect("cluster state");
+        let bucket = cs
+            .resources_by_kind
+            .get(&ev_kind.canonical_key())
+            .expect("events bucket");
+        assert_eq!(
+            bucket.len(),
+            1,
+            "Events table must stay paused on live delta"
+        );
+        assert_eq!(cs.timeline_entries.len(), 2, "Timeline must keep updating");
     }
 }

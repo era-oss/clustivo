@@ -1,7 +1,7 @@
 # Clustivo — Master Technical Architecture & Implementation Blueprint
 
 > **Target Repository:** `/home/oo00spy00oo/Work/Sources/clustivo`
-> **Toolchain Baseline:** Rust `1.100.1` · Edition `2024` · Cargo `resolver = "3"` · `rune` / `rune-kit` rev `18266e2165cdf532dfdec35de9068624e33abec4`
+> **Toolchain Baseline:** Rust `1.100.1` · Edition `2024` · Cargo `resolver = "3"` · `rune` / `rune-kit` rev `fe9b5cfd5409a32d66958d3ecad4645197ae2c75`
 > **Reference Conventions:** Modeled strictly on `/home/oo00spy00oo/Work/Sources/broomie` (read-only) for workspace hygiene, layered DAG isolation, headless GUI verification, and cross-platform rigor.
 > **Companion Specification:** [FEATURES.md](file:///home/oo00spy00oo/Work/Sources/clustivo/docs/FEATURES.md)
 
@@ -94,7 +94,7 @@ flowchart TD
 
 ```text
 clustivo/
-├── Cargo.toml                       # Workspace root, [workspace.dependencies], [patch.crates-io], lints
+├── Cargo.toml                       # Workspace root, [workspace.dependencies], lints
 ├── rust-toolchain.toml              # channel = "1.100.1", components = ["clippy", "rustfmt"]
 ├── mise.toml                        # rust 1.100.1, nextest, deny, audit, machete, taplo, zig, helm, k3d
 ├── rune.toml                        # `rune dev` hot-patch globs for clustivo-gui
@@ -121,8 +121,8 @@ clustivo/
 
 ### 2.1 Critical Build & Dependency Rules
 
-1. **Exact Rune Pin & Patches:** Root `Cargo.toml` pins `rune` and `rune-kit` to `git = "https://github.com/anomalyco/rune", rev = "18266e2165cdf532dfdec35de9068624e33abec4", default-features = false`, and includes **all 9** `[patch.crates-io]` entries (`winit`, `sctk-adwaita`, `parley_engine`, `wgpu-hal`, `naga`, `accesskit_windows`, `accesskit_macos`, `accesskit_atspi_common`, `accesskit_unix`) at the exact same URL and `rev`.
-2. **`rune-kit` Features for Clustivo:** Enable `features = ["syntax", "markdown", "serde"]` on `rune-kit` in `clustivo-gui` (gated behind `rune-ui`):
+1. **Exact Rune Pin:** Root `Cargo.toml` pins `rune` and `rune-kit` to `git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = false` (no `[patch.crates-io]` overrides are needed after the first-party rewrite).
+2. **`rune-kit` Features for Clustivo:** Enable `features = ["chart", "code-editor", "markdown", "menu", "serde", "shell-layout", "syntax", "table", "zoom-pan"]` on `rune-kit` in `clustivo-gui` (gated behind `rune-ui`):
    - `syntax`: built-in 80-language highlighting (`rune-highlights`) for YAML/JSON/Shell/Logs.
    - `markdown`: safe CommonMark/GFM rendering for Helm READMEs, OpenAPI descriptions, and triage notes.
    - `serde`: `Serialize`/`Deserialize` persistence for `rune_kit::shell::DockLayout`.
@@ -673,7 +673,7 @@ Mirroring Broomie's exact pattern:
 
 ### 4.3 `rune-kit` Widget Mapping Matrix
 
-Every UI surface maps directly to verified `rune-kit` rev `18266e2` primitives:
+Every UI surface maps directly to verified `rune-kit` rev `fe9b5cf` primitives:
 
 | Clustivo UI Surface | Exact `rune` / `rune-kit` Primitives | Notes |
 | :--- | :--- | :--- |

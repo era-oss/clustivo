@@ -100,7 +100,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     let render_btn = Button::new(tr(lang, "templates_preview.render_btn"))
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::RenderTemplatePreview(render_req.clone()));
         })
         .build(k)
@@ -170,7 +170,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .disabled(gui.active_cluster.is_none())
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::RenderTemplatePreview(drift_req.clone()));
                         })
                         .build(k)

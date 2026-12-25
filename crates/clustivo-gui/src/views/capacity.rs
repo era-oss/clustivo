@@ -65,7 +65,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             Button::new("CSV")
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ExportCapacity { json: false });
                 })
                 .build(k),
@@ -74,7 +74,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             Button::new("JSON")
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ExportCapacity { json: true });
                 })
                 .build(k),
@@ -83,7 +83,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             Button::new(tr(lang, "shell.refresh"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RefreshCapacity);
                 })
                 .build(k),
@@ -141,7 +141,7 @@ fn sub_tab_btn<S: GuiHost>(label: &str, tab: CapacitySubTab, ctx: &ViewRenderCtx
             ButtonVariant::Outline
         })
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::SetCapacitySubTab(tab));
         })
         .build(&ctx.theme.kit)
@@ -255,7 +255,7 @@ fn render_matrix<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>) -> El 
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetCapacityLevelFilter(lvl));
                 })
                 .build(k),
@@ -278,7 +278,7 @@ fn render_matrix<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>) -> El 
             Button::new("Expand All")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                .on_press(move |s: &mut S, _tx: &mut Tx| {
                     s.gui_mut().capacity_collapsed_ids.clear();
                     s.gui_mut().bump_revision();
                 })
@@ -290,7 +290,7 @@ fn render_matrix<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>) -> El 
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .disabled(collapsible_parent_ids.is_empty())
-                .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                .on_press(move |s: &mut S, _tx: &mut Tx| {
                     let set = &mut s.gui_mut().capacity_collapsed_ids;
                     set.clear();
                     for id in &collapse_ids_click {
@@ -368,7 +368,7 @@ fn render_matrix<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>) -> El 
                 Button::new(if collapsed { "▸" } else { "▾" })
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::ToggleCapacityCollapsed(toggle_id.clone()));
                     })
                     .build(k)
@@ -499,7 +499,7 @@ fn render_rightsizing<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>) -
                 Button::new("Compute Rightsizing")
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::ComputeRightsizing);
                     })
                     .build(k),
@@ -574,7 +574,7 @@ fn render_rightsizing<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>) -
                     Button::new("Preview Patch")
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -587,7 +587,7 @@ fn render_rightsizing<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>) -
                     Button::new(tr(ctx.lang, "rightsizing.copy_patch"))
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -691,7 +691,7 @@ fn render_opencost<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>) -> E
                 Button::new("Fetch OpenCost")
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::FetchOpenCostAllocation);
                     })
                     .build(k),
@@ -906,7 +906,7 @@ fn render_stranded_capacity_card<S: GuiHost>(content: El, ctx: &ViewRenderCtx<'_
                     Button::new("Analyze")
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::AnalyzeStrandedCapacity);
                         })
                         .build(k)
@@ -1104,7 +1104,7 @@ fn render_ai_workloads_card<S: GuiHost>(content: El, ctx: &ViewRenderCtx<'_, S>)
                     Button::new("Inspect AI Workloads")
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::InspectAiWorkloads);
                         })
                         .build(k)

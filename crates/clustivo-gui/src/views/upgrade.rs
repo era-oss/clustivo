@@ -29,7 +29,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     let trailing = Button::new(tr(lang, "upgrade.run_scan"))
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::RunUpgradeScan(target_ver.clone()));
         })
         .build(k);
@@ -63,7 +63,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetUpgradeTargetVersion(v.to_owned()));
                 })
                 .build(k),

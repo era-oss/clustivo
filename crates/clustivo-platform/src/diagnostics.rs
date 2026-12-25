@@ -2039,6 +2039,115 @@ pub fn read_recent_log_files_after(
     merged
 }
 
+/// Optional platform-level diagnostics appended to exported diagnostic bundles.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlatformBundleExtras {
+    pub storage_stats: Option<crate::store::LocalStoreStorageStats>,
+    pub storage_summary: Option<String>,
+    pub trampoline_log_tail: Option<String>,
+}
+
+/// Formats a [`crate::store::LocalStoreStorageStats`] snapshot as a concise diagnostic summary.
+#[must_use]
+pub fn format_storage_stats_summary(stats: &crate::store::LocalStoreStorageStats) -> String {
+    format!(
+        "db_bytes={} wal_bytes={} audit_logs={} timeline_events={} error_logs={} snapshots={} favorites={}",
+        stats.db_bytes,
+        stats.wal_bytes,
+        stats.audit_log_rows,
+        stats.timeline_event_rows,
+        stats.app_error_log_rows,
+        stats.config_snapshot_rows,
+        stats.favorite_rows
+    )
+}
+
+/// Collects local SQLite storage stats and a redacted trampoline log tail for diagnostic bundles.
+#[must_use]
+pub fn collect_platform_bundle_extras(
+    paths: &StandardPaths,
+    store: Option<&crate::store::LocalStore>,
+    max_trampoline_lines: usize,
+) -> PlatformBundleExtras {
+    let storage_stats = store.and_then(|s| s.storage_stats().ok());
+    let storage_summary = storage_stats.as_ref().map(format_storage_stats_summary);
+    let trampoline_log_tail = read_trampoline_log_tail(paths, max_trampoline_lines);
+    PlatformBundleExtras {
+        storage_stats,
+        storage_summary,
+        trampoline_log_tail,
+    }
+}
+
+#[cfg(unix)]
+fn open_regular_file_no_follow(path: &Path) -> Option<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.len() == 0 {
+        return None;
+    }
+    Some(file)
+}
+
+#[cfg(not(unix))]
+fn open_regular_file_no_follow(path: &Path) -> Option<File> {
+    let link_meta = fs::symlink_metadata(path).ok()?;
+    if link_meta.file_type().is_symlink()
+        || !link_meta.file_type().is_file()
+        || link_meta.len() == 0
+    {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.len() == 0 {
+        return None;
+    }
+    Some(file)
+}
+
+/// Reads and secret-scrubs the newest `max_lines` lines from `<state_dir>/update-trampoline.log`
+/// (refusing symlinks and bounding reads to 64 KiB) for diagnostic bundle inclusion.
+#[must_use]
+pub fn read_trampoline_log_tail(paths: &StandardPaths, max_lines: usize) -> Option<String> {
+    if max_lines == 0 {
+        return None;
+    }
+    let log_path = crate::updater::trampoline::trampoline_log_path(&paths.state_dir);
+    let mut file = open_regular_file_no_follow(&log_path)?;
+    let len = file.metadata().ok()?.len();
+    const MAX_TAIL_BYTES: u64 = 64 * 1024;
+    let truncated_head = len > MAX_TAIL_BYTES;
+    if truncated_head {
+        file.seek(SeekFrom::Start(len - MAX_TAIL_BYTES)).ok()?;
+    }
+    let mut bytes = Vec::with_capacity(len.min(MAX_TAIL_BYTES) as usize);
+    file.read_to_end(&mut bytes).ok()?;
+    let slice = if truncated_head {
+        // Discard partial leading line so secret redaction never misses a split prefix
+        // (e.g. `Bearer ` or `token=`) and UTF-8 decoding starts on a line boundary.
+        let nl_pos = bytes.iter().position(|&b| b == b'\n')?;
+        &bytes[nl_pos + 1..]
+    } else {
+        &bytes[..]
+    };
+    let text = String::from_utf8_lossy(slice);
+    let mut lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.is_empty() {
+        return None;
+    }
+    if lines.len() > max_lines {
+        lines = lines.split_off(lines.len() - max_lines);
+    }
+    let joined = lines.join("\n");
+    Some(redact_home_path_segments(&scrub_platform_secrets(&joined)))
+}
+
 /// Reads and parses the newest `256 KiB` tail of `clustivo.log` without creating or mutating
 /// the file, returning parsed `>= Warn` / `Panic` entries newer than `cleared_after_epoch_ms`.
 #[must_use]
@@ -3035,6 +3144,74 @@ data:
                 (DiagnosticBreadcrumbKind::Action, "clear_app_error_logs"),
             ]
         );
+    }
+
+    #[test]
+    fn read_trampoline_log_tail_redacts_secrets_and_caps_lines() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        std::fs::create_dir_all(&paths.state_dir).unwrap();
+        let log_path = crate::updater::trampoline::trampoline_log_path(&paths.state_dir);
+        std::fs::write(
+            &log_path,
+            "line-1\nline-2\nline-3\nline-4 Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxIn0.abc\n",
+        )
+        .unwrap();
+        let tail = read_trampoline_log_tail(&paths, 2).expect("tail should exist");
+        assert!(!tail.contains("line-1"));
+        assert!(!tail.contains("line-2"));
+        assert!(tail.contains("line-3"));
+        assert!(!tail.contains("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"));
+    }
+
+    #[test]
+    fn read_trampoline_log_tail_discards_partial_first_line_after_seek() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        std::fs::create_dir_all(&paths.state_dir).unwrap();
+        let log_path = crate::updater::trampoline::trampoline_log_path(&paths.state_dir);
+        let padding = "x".repeat(64 * 1024);
+        // Secret placed so `len - 64 KiB` cuts right after `Bearer `.
+        let secret_fragment = "SUPER_SECRET_TAIL_VALUE_987654";
+        let content = format!("header Bearer {secret_fragment}\n{padding}\nfinal clean line\n");
+        std::fs::write(&log_path, content).unwrap();
+
+        let tail = read_trampoline_log_tail(&paths, 100).expect("tail should exist");
+        assert!(tail.contains("final clean line"));
+        assert!(!tail.contains(secret_fragment));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_trampoline_log_tail_rejects_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        std::fs::create_dir_all(&paths.state_dir).unwrap();
+        let target = tmp.path().join("outside-secret.log");
+        std::fs::write(&target, "top-secret-line\n").unwrap();
+        let log_path = crate::updater::trampoline::trampoline_log_path(&paths.state_dir);
+        std::os::unix::fs::symlink(&target, &log_path).unwrap();
+
+        assert!(read_trampoline_log_tail(&paths, 10).is_none());
+    }
+
+    #[test]
+    fn collect_platform_bundle_extras_includes_storage_stats_and_redacted_trampoline_tail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        paths.ensure_private_dirs().unwrap();
+        let store = crate::store::LocalStore::open(&paths).unwrap();
+        let log_path = crate::updater::trampoline::trampoline_log_path(&paths.state_dir);
+        std::fs::write(&log_path, "swap ok\nBearer secret-token-value-123456\n").unwrap();
+
+        let extras = collect_platform_bundle_extras(&paths, Some(&store), 10);
+        let summary = extras.storage_summary.expect("storage summary");
+        assert!(summary.contains("db_bytes="));
+        assert!(summary.contains("wal_bytes="));
+        assert!(summary.contains("error_logs="));
+        let tail = extras.trampoline_log_tail.expect("trampoline tail");
+        assert!(tail.contains("swap ok"));
+        assert!(!tail.contains("secret-token-value-123456"));
     }
 
     #[test]

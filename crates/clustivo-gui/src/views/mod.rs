@@ -49,6 +49,7 @@ pub mod terminal;
 pub mod timeline;
 pub mod topology;
 pub mod traces;
+pub mod updates;
 pub mod upgrade;
 pub mod what_if;
 pub mod xray;
@@ -139,6 +140,7 @@ pub fn render_view_by_kind<S: GuiHost>(
         ActiveView::LocalClusters => local_clusters::render(ctx, layer),
         ActiveView::AiPanel => ai_panel::render(ctx, layer),
         ActiveView::ErrorLogs => error_logs::render(ctx, layer),
+        ActiveView::Updates => updates::render(ctx),
         ActiveView::Settings => settings::render(ctx, layer),
         ActiveView::AutoScaling => autoscaling::render(ctx, layer),
         ActiveView::DeviceResources => device_resources::render(ctx, layer),
@@ -204,7 +206,7 @@ pub fn resource_jump_chip<S: GuiHost>(
     Button::new(label)
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(
                 s,
                 tx,
@@ -228,7 +230,7 @@ pub fn resource_ego_map_button<S: GuiHost>(
     Button::new("Ego Map")
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(
                 s,
                 tx,

@@ -311,3 +311,89 @@ fn unquote_yaml_scalar(raw: &str) -> String {
         s.to_owned()
     }
 }
+
+/// Canonical Kubernetes apply-order rank (`Namespace -> CRD -> RBAC -> Config -> Storage -> Workload -> Service -> Ingress`).
+#[must_use]
+pub fn apply_order_rank(kind: &str) -> u8 {
+    match kind.to_ascii_lowercase().as_str() {
+        "namespace" => 0,
+        "customresourcedefinition" => 1,
+        "serviceaccount" | "role" | "clusterrole" | "rolebinding" | "clusterrolebinding" => 2,
+        "configmap" | "secret" | "externalsecret" => 3,
+        "storageclass" | "persistentvolume" | "persistentvolumeclaim" => 4,
+        "service" => 5,
+        "deployment" | "statefulset" | "daemonset" | "job" | "cronjob" | "pod" => 6,
+        "horizontalpodautoscaler" | "poddisruptionbudget" | "networkpolicy" => 7,
+        "ingress" | "gateway" | "httproute" => 8,
+        _ => 9,
+    }
+}
+
+/// Dependency-ordered `(path, yaml)` entries paired with any duplicate output paths.
+pub type SlicedManifestResult = (Vec<(String, String)>, Vec<String>);
+
+/// Slices multi-document YAML into dependency-ordered `(path, yaml)` pairs and reports any duplicate output paths.
+pub fn slice_manifests_ordered(yaml: &str) -> Result<SlicedManifestResult, String> {
+    let mut entries = slice_manifests_to_paths(yaml)?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut duplicates = Vec::new();
+    for (path, _) in &entries {
+        if !seen.insert(path.clone()) {
+            duplicates.push(path.clone());
+        }
+    }
+    entries.sort_by(|a, b| {
+        let rank_a = apply_order_rank(a.0.split('/').nth(1).unwrap_or(""));
+        let rank_b = apply_order_rank(b.0.split('/').nth(1).unwrap_or(""));
+        rank_a.cmp(&rank_b).then_with(|| a.0.cmp(&b.0))
+    });
+    Ok((entries, duplicates))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slice_manifests_ordered_sorts_by_apply_order_and_rejects_duplicates() {
+        let multi = r#"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  namespace: app
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: app
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cfg
+  namespace: app
+"#;
+        let (ordered, dups) = slice_manifests_ordered(multi).unwrap();
+        assert!(ordered[0].0.contains("namespace"));
+        assert!(ordered[1].0.contains("configmap"));
+        assert!(ordered.last().unwrap().0.contains("deployment"));
+        assert!(dups.is_empty());
+
+        let dup_yaml = r#"
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cfg
+  namespace: app
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cfg
+  namespace: app
+"#;
+        let err = slice_manifests_ordered(dup_yaml).unwrap_err();
+        assert!(err.contains("Duplicate manifest output path collision"));
+    }
+}

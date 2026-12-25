@@ -477,6 +477,28 @@ pub fn network_troubleshooting_hint(error_chain: &str) -> Option<&'static str> {
     None
 }
 
+/// Returns `true` when a Kubernetes API `Status` represents a missing/invalid container error
+/// (kubelet `/exec` and `/attach` frequently return plain-text HTTP `500` with synthetic reason
+/// `"Failed to parse error data"` and message `container not found ("...")`).
+pub(crate) fn is_container_not_found_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("container not found") || lower.contains("is not valid for pod")
+}
+
+/// Formats a clean error detail for a Kubernetes API `Status`, suppressing `kube-client`'s
+/// synthetic `"Failed to parse error data"` reason emitted for plain-text error bodies.
+fn format_api_status_detail(status: &kube::core::Status) -> String {
+    let reason = status.reason.trim();
+    let msg = status.message.trim();
+    if reason.is_empty() || reason.eq_ignore_ascii_case("Failed to parse error data") {
+        msg.to_owned()
+    } else if msg.is_empty() {
+        reason.to_owned()
+    } else {
+        format!("{reason}: {msg}")
+    }
+}
+
 /// Classifies a [`kube::Error`] into a structured [`AppError`] preserving HTTP status semantics,
 /// full underlying error source chains, and surfacing `401` / exec-plugin failures as
 /// [`ErrorKind::SignInNeeded`].
@@ -485,16 +507,22 @@ pub fn map_kube_error(context: &str, err: &kube::Error) -> AppError {
     match err {
         kube::Error::Api(status) => {
             let msg = format!("{context}: {} ({})", status.message, status.code);
-            let kind = match status.code {
-                401 => ErrorKind::SignInNeeded,
-                403 => ErrorKind::Forbidden,
-                404 => ErrorKind::NotFound,
-                409 => ErrorKind::Conflict,
-                422 | 400 => ErrorKind::Validation,
-                429 => ErrorKind::Conflict,
-                _ => ErrorKind::Internal,
+            let kind = if matches!(status.code, 400 | 404 | 500)
+                && is_container_not_found_message(&status.message)
+            {
+                ErrorKind::NotFound
+            } else {
+                match status.code {
+                    401 => ErrorKind::SignInNeeded,
+                    403 => ErrorKind::Forbidden,
+                    404 => ErrorKind::NotFound,
+                    409 => ErrorKind::Conflict,
+                    422 | 400 => ErrorKind::Validation,
+                    429 => ErrorKind::Conflict,
+                    _ => ErrorKind::Internal,
+                }
             };
-            AppError::new(kind, msg).with_detail(format!("{}: {}", status.reason, status.message))
+            AppError::new(kind, msg).with_detail(format_api_status_detail(status))
         }
         kube::Error::Auth(auth_err) => {
             let chain = format_error_chain(auth_err);
@@ -842,5 +870,55 @@ mod tests {
 
         let h2 = network_troubleshooting_hint("h2 protocol error: GOAWAY received");
         assert!(h2.is_some_and(|h| h.contains("refused or dropped")));
+    }
+
+    #[test]
+    fn map_kube_error_classifies_exec_container_not_found_and_strips_parse_reason() {
+        let status = kube::core::Status::failure(
+            r#"container not found ("passiontech-conductor-worker")"#,
+            "Failed to parse error data",
+        )
+        .with_code(500);
+        let mapped = map_kube_error(
+            "exec passiontech-dev/passiontech-conductor-worker-6d56db978d-k64rx",
+            &kube::Error::Api(status.boxed()),
+        );
+        assert_eq!(mapped.kind, ErrorKind::NotFound);
+        assert!(mapped.message.contains("container not found"));
+        let detail = mapped.detail.as_deref().unwrap_or_default();
+        assert!(
+            !detail.contains("Failed to parse error data"),
+            "synthetic kube-client reason must not leak into detail: {detail}"
+        );
+        assert!(detail.contains("container not found"));
+
+        // Plain-text 500 that is NOT container-not-found stays Internal, still stripping reason.
+        let other_500 =
+            kube::core::Status::failure("upstream gateway crash", "Failed to parse error data")
+                .with_code(500);
+        let mapped_other = map_kube_error("exec ns/pod", &kube::Error::Api(other_500.boxed()));
+        assert_eq!(mapped_other.kind, ErrorKind::Internal);
+        assert_eq!(
+            mapped_other.detail.as_deref(),
+            Some("upstream gateway crash")
+        );
+
+        // Pod-validation variant ("container X is not valid for pod Y") also maps to NotFound.
+        let invalid_container = kube::core::Status::failure(
+            "container missing is not valid for pod api-0",
+            "BadRequest",
+        )
+        .with_code(400);
+        let mapped_invalid = map_kube_error(
+            "exec default/api-0",
+            &kube::Error::Api(invalid_container.boxed()),
+        );
+        assert_eq!(mapped_invalid.kind, ErrorKind::NotFound);
+        assert!(
+            mapped_invalid
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.starts_with("BadRequest: "))
+        );
     }
 }

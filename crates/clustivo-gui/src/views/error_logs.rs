@@ -283,7 +283,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
             Button::new("×")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     apply_search_text(s, tx, String::new(), dispatch);
                 })
                 .build(k)
@@ -305,7 +305,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .disabled(filtered_count == 0)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::CopyAllErrorBugReports);
                 })
                 .build(k)
@@ -315,7 +315,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
             Button::new(tr(lang, "error_logs.btn_export_md"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -329,7 +329,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
             Button::new(tr(lang, "error_logs.btn_export_json"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -343,7 +343,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
             Button::new(tr(lang, "error_logs.btn_open_file"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::OpenAppLogFile);
                 })
                 .build(k)
@@ -353,7 +353,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
             Button::new(tr(lang, "error_logs.btn_reload"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ReloadAppErrorLogs);
                 })
                 .build(k)
@@ -364,7 +364,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                 .variant(ButtonVariant::Danger)
                 .control_size(ControlSize::Small)
                 .disabled(total_loaded == 0)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ClearAppErrorLogs);
                 })
                 .build(k)
@@ -472,7 +472,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
             Button::new("Reset")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     reset_all_filters(s, tx, dispatch);
                 })
                 .build(k)
@@ -521,7 +521,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                     ButtonVariant::Ghost
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetErrorLogSourceFilter(None));
                     dispatch(s, tx, GuiAction::SetErrorLogPage(0));
                 })
@@ -544,7 +544,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                     ButtonVariant::Ghost
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetErrorLogSourceFilter(Some(src)));
                     dispatch(s, tx, GuiAction::SetErrorLogPage(0));
                 })
@@ -593,7 +593,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                     Button::new("Clear Filters")
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             reset_all_filters(s, tx, dispatch);
                         })
                         .build(k)
@@ -642,7 +642,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .disabled(page == 0)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SetErrorLogPage(prev_page));
                     })
                     .build(k)
@@ -654,7 +654,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .disabled(page + 1 >= total_pages)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SetErrorLogPage(next_page));
                     })
                     .build(k)
@@ -681,7 +681,77 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
         mount_error_log_detail_modal(ctx, selected_entry, layer);
     }
 
-    col()
+    let summary_24h_strip = gui
+        .error_log_summary_24h
+        .as_ref()
+        .filter(|s| s.total > 0)
+        .map(|sum| {
+            let mut s_row = row()
+                .key("error-logs-24h-summary-strip")
+                .w_full()
+                .min_w(0.0)
+                .px(10.0)
+                .py(6.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .radius(6.0)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_weak)
+                .child(
+                    text("Last 24h")
+                        .font(theme.ty_overline)
+                        .color(k.c.text_muted)
+                        .shrink_by(0.0),
+                )
+                .child(chip_pill(&format!("{} total", sum.total), theme));
+            if sum.panic_count > 0 {
+                s_row = s_row.child(status_pill(
+                    &format!("{} panic", sum.panic_count),
+                    theme.k8s.failed,
+                    theme,
+                ));
+            }
+            if sum.error_count > 0 {
+                s_row = s_row.child(status_pill(
+                    &format!("{} error", sum.error_count),
+                    theme.k8s.failed,
+                    theme,
+                ));
+            }
+            if sum.warn_count > 0 {
+                s_row = s_row.child(status_pill(
+                    &format!("{} warn", sum.warn_count),
+                    theme.k8s.pending,
+                    theme,
+                ));
+            }
+            for (cid, cnt) in sum.top_clusters.iter().take(4) {
+                let cid_query = cid.clone();
+                s_row = s_row.child(
+                    Button::new(format!("{cid} ({cnt})"))
+                        .variant(if gui.app_error_search.trim() == cid {
+                            ButtonVariant::Submit
+                        } else {
+                            ButtonVariant::Ghost
+                        })
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            let next = if s.gui().app_error_search.trim() == cid_query {
+                                String::new()
+                            } else {
+                                cid_query.clone()
+                            };
+                            apply_search_text(s, tx, next, dispatch);
+                        })
+                        .build(k),
+                );
+            }
+            s_row
+        });
+
+    let mut page = col()
         .key("error-logs-view")
         .w_full()
         .h_full()
@@ -695,8 +765,11 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
             Some(header_trailing),
             theme,
         ))
-        .child(kpi_strip)
-        .child(toolbar_card)
+        .child(kpi_strip);
+    if let Some(strip) = summary_24h_strip {
+        page = page.child(strip);
+    }
+    page.child(toolbar_card)
         .child(h_divider(k.c.border_weak))
         .child(list_body)
 }
@@ -721,7 +794,7 @@ fn kpi_filter_pill<S: GuiHost>(
         .radius(6.0)
         .fill(if active { k.c.layer_02 } else { k.c.layer_01 })
         .border(1.0, if active { accent } else { k.c.border_weak })
-        .on_press_tx(on_press)
+        .on_press(on_press)
         .child(el().w_full().h(2.0).radius(1.0).fill(accent).a11y_hidden())
         .child(
             row()
@@ -767,7 +840,7 @@ fn severity_filter_btn<S: GuiHost>(
             ButtonVariant::Ghost
         })
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::SetErrorLogSeverityFilter(sev));
             dispatch(s, tx, GuiAction::SetErrorLogPage(0));
         })
@@ -790,7 +863,7 @@ fn session_filter_btn<S: GuiHost>(
             ButtonVariant::Ghost
         })
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::SetErrorLogSessionFilter(session));
             dispatch(s, tx, GuiAction::SetErrorLogPage(0));
         })
@@ -829,7 +902,7 @@ fn render_error_log_row<S: GuiHost>(
             Button::new(cid.0.clone())
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     apply_search_text(s, tx, cid_query.clone(), dispatch);
                 })
                 .build(k)
@@ -879,7 +952,7 @@ fn render_error_log_row<S: GuiHost>(
             Button::new("Copy")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     let Some(found) = s
                         .gui()
                         .app_error_logs
@@ -908,7 +981,7 @@ fn render_error_log_row<S: GuiHost>(
             Button::new("Ask AI")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::AskAiAboutErrorLog(entry_id));
                 })
                 .build(k)
@@ -925,7 +998,7 @@ fn render_error_log_row<S: GuiHost>(
         ))
         .w_full()
         .min_w(0.0)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::SelectErrorLog(entry_id));
         })
         .child(
@@ -1028,7 +1101,7 @@ fn mount_error_log_detail_modal<S: GuiHost>(
             Button::new("Copy Message")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     let Some(found) = s.gui().app_error_logs.iter().find(|e| e.id == entry_id)
                     else {
                         return;
@@ -1151,7 +1224,7 @@ fn mount_error_log_detail_modal<S: GuiHost>(
                     Button::new("Copy")
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             let Some(cs) = s
                                 .gui()
                                 .app_error_logs
@@ -1263,7 +1336,7 @@ fn mount_error_log_detail_modal<S: GuiHost>(
                         Button::new(tr(lang, "error_logs.btn_copy_raw"))
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::CopyErrorRawDetail(entry_id));
                             })
                             .build(k)
@@ -1352,7 +1425,7 @@ fn mount_error_log_detail_modal<S: GuiHost>(
             Button::new(tr(lang, "ai.explain_error"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::AskAiAboutErrorLog(entry_id));
                 })
                 .build(k)
@@ -1362,7 +1435,7 @@ fn mount_error_log_detail_modal<S: GuiHost>(
             Button::new(tr(lang, "error_logs.btn_github_issue"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::OpenPrefilledGithubIssue);
                 })
                 .build(k)
@@ -1372,7 +1445,7 @@ fn mount_error_log_detail_modal<S: GuiHost>(
             Button::new(tr(lang, "error_logs.btn_copy_report"))
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::CopyErrorBugReport);
                 })
                 .build(k)
@@ -1382,7 +1455,7 @@ fn mount_error_log_detail_modal<S: GuiHost>(
             Button::new(tr(lang, "action.close"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::CloseErrorLogDetailModal);
                 })
                 .build(k)

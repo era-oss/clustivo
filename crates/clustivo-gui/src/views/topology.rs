@@ -42,7 +42,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ToggleTopologyHubbleTab(false));
                     dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Topology));
                 })
@@ -57,7 +57,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ToggleTopologyHubbleTab(true));
                     if let Some(cid) = s.gui().active_cluster.clone() {
                         dispatch(
@@ -78,7 +78,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             Button::new(tr(lang, "nav.node_topology"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ToggleTopologyHubbleTab(false));
                     dispatch(s, tx, GuiAction::SetActiveView(ActiveView::NodeTopology));
                 })
@@ -150,7 +150,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetTopologyLayout(lk));
                 })
                 .build(k),
@@ -171,7 +171,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 ButtonVariant::Outline
             })
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ToggleTopologyKindBridging);
             })
             .build(k)
@@ -192,7 +192,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     ButtonVariant::Ghost
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetTopologyEgoHops(hops));
                 })
                 .build(k),
@@ -213,7 +213,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 ButtonVariant::Outline
             })
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ToggleTopologyBlastRadius);
             })
             .build(k)
@@ -231,7 +231,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 ButtonVariant::Outline
             })
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 let next =
                     if s.gui().topology_overlay_mode == TopologyOverlayMode::DevSecAttackSurface {
                         TopologyOverlayMode::Standard
@@ -258,7 +258,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 ButtonVariant::Outline
             })
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ToggleTopologyTrafficOverlay);
             })
             .build(k)
@@ -268,7 +268,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             Button::new("Kubeshark")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::LaunchKubeshark);
                 })
                 .build(k),
@@ -277,7 +277,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             Button::new(tr(lang, "topology.export_pdf"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ExportTopologyPdf);
                 })
                 .build(k)
@@ -287,7 +287,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             Button::new(tr(lang, "topology.export_svg"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ExportTopologySvg);
                 })
                 .build(k)
@@ -297,7 +297,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             Button::new(tr(lang, "topology.export_png"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ExportTopologyPng);
                 })
                 .build(k)
@@ -313,7 +313,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     Button::new("−")
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(|s: &mut S, tx: &mut Tx| {
+                        .on_press(|s: &mut S, tx: &mut Tx| {
                             s.gui_mut().widgets.topology_zoom.zoom_by(0.8, tx);
                         })
                         .build(k)
@@ -330,7 +330,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     Button::new("Fit")
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(|s: &mut S, tx: &mut Tx| {
+                        .on_press(|s: &mut S, tx: &mut Tx| {
                             s.gui_mut().widgets.topology_zoom.fit(tx);
                         })
                         .build(k)
@@ -340,7 +340,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     Button::new("+")
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(|s: &mut S, tx: &mut Tx| {
+                        .on_press(|s: &mut S, tx: &mut Tx| {
                             s.gui_mut().widgets.topology_zoom.zoom_by(1.25, tx);
                         })
                         .build(k)
@@ -396,7 +396,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 Button::new(format!("{ns_name} ({count})"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -410,7 +410,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             Button::new("Hide Pods & ReplicaSets")
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     if !s.gui().topology_kind_bridging {
                         dispatch(s, tx, GuiAction::ToggleTopologyKindBridging);
                     }
@@ -897,7 +897,7 @@ fn build_topology_canvas<S: GuiHost>(graph: &TopologyGraph, ctx: &ViewRenderCtx<
                 };
                 dispatch(s, tx, GuiAction::HoverTopologyNode(target));
             })
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(
                     s,
                     tx,
@@ -919,7 +919,7 @@ fn build_topology_canvas<S: GuiHost>(graph: &TopologyGraph, ctx: &ViewRenderCtx<
                     },
                 );
             })
-            .on_double_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_double_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::OpenTopologyNodeInNewTab(dbl_key.clone()));
             })
             .on_key(move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
@@ -1236,7 +1236,7 @@ fn render_hubble_l7_inspector<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             Button::new(tr(lang, "shell.refresh"))
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     if let Some(cid) = s.gui().active_cluster.clone() {
                         dispatch(
                             s,
@@ -1256,7 +1256,7 @@ fn render_hubble_l7_inspector<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             Button::new(tr(lang, "hubble.start_stream"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     if let Some(cid) = s.gui().active_cluster.clone() {
                         dispatch(
                             s,
@@ -1276,7 +1276,7 @@ fn render_hubble_l7_inspector<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             Button::new(tr(lang, "hubble.stop_stream"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::StopHubbleFlowStream);
                 })
                 .build(k)
@@ -1295,7 +1295,7 @@ fn render_hubble_l7_inspector<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 ButtonVariant::Outline
             })
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ToggleTopologyTrafficOverlay);
             })
             .build(k),
@@ -1526,7 +1526,7 @@ pub fn render_node_topology<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut
             Button::new(tr(lang, "nav.topology"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ToggleTopologyHubbleTab(false));
                     dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Topology));
                 })
@@ -1536,7 +1536,7 @@ pub fn render_node_topology<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut
             Button::new(tr(lang, "hubble.nav"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ToggleTopologyHubbleTab(true));
                     dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Topology));
                 })
@@ -1546,7 +1546,7 @@ pub fn render_node_topology<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut
             Button::new(tr(lang, "nav.node_topology"))
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetActiveView(ActiveView::NodeTopology));
                 })
                 .build(k),
@@ -1780,7 +1780,7 @@ pub fn render_node_topology<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut
                                 .size(11.0, 11.0)
                                 .radius(2.5)
                                 .fill(sq_col)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(
                                         s,
                                         tx,
@@ -1848,7 +1848,7 @@ pub fn render_node_topology<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut
                         .radius(8.0)
                         .fill(k.c.layer_01)
                         .border(1.0, colors.border)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -2088,7 +2088,7 @@ fn render_node_topology_card<S: GuiHost>(
                     .size(11.0, 11.0)
                     .radius(2.5)
                     .fill(sq_col)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -2117,7 +2117,7 @@ fn render_node_topology_card<S: GuiHost>(
         .radius(8.0)
         .fill(k.c.layer_01)
         .border(1.0, colors.border)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(
                 s,
                 tx,

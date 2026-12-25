@@ -129,7 +129,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             Button::new(tr(lang, "pf.clear_stopped"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ClearStoppedPortForwards);
                 })
                 .build(k)
@@ -155,7 +155,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             })
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::TogglePfTargetKind);
             })
             .build(k),
@@ -177,7 +177,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     ButtonVariant::Ghost
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                .on_press(move |s: &mut S, _tx: &mut Tx| {
                     let st = &mut s.gui_mut().view_states.port_forward;
                     st.ipv6_bind = !st.ipv6_bind;
                     s.gui_mut().bump_revision();
@@ -198,7 +198,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .control_size(ControlSize::Small)
                 .disabled(pf_gate.is_some())
                 .help(pf_gate.unwrap_or(tr(lang, "action.port_forward")))
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     if s.gui().view_states.port_forward.ipv6_bind {
                         let raw_target = s.gui().widgets.pf_target_edit.text.trim().to_owned();
                         if !raw_target.is_empty()
@@ -303,7 +303,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         Button::new(format!("▶ {label}"))
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(
                                     s,
                                     tx,
@@ -316,7 +316,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         Button::new("×")
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::DeletePortForwardPreset(del_id.clone()));
                             })
                             .build(k)
@@ -457,7 +457,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             );
             let error_detail = match &status.state {
                 PortForwardState::Error(msg) => Some(msg.clone()),
-                _ => None,
+                _ => status.last_error.clone().filter(|s| !s.trim().is_empty()),
             };
             let (state_label, health) = match &status.state {
                 PortForwardState::Active => ("Active".to_owned(), HealthLevel::Healthy),
@@ -482,7 +482,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             let stop_id = status.spec.id.clone();
             let remove_id = status.spec.id.clone();
 
-            let top_row = row()
+            let mut top_row = row()
                 .w_full()
                 .min_w(0.0)
                 .gap(8.0)
@@ -516,17 +516,36 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 )
                 .child(status_pill(&state_label, colors, theme))
                 .child(chip_pill(
-                    &format!("{} conn", status.active_connections),
-                    theme,
-                ))
-                .child(chip_pill(
                     &format!(
-                        "Rx {} / Tx {}",
-                        format_bytes(lang, status.bytes_in),
-                        format_bytes(lang, status.bytes_out)
+                        "{} active / {} total",
+                        status.active_connections, status.total_connections
                     ),
                     theme,
                 ));
+            if status.failed_dials > 0 {
+                top_row = top_row.child(status_pill(
+                    &format!("{} failed dials", status.failed_dials),
+                    theme.k8s.failed,
+                    theme,
+                ));
+            }
+            let rate_suffix = if status.rx_bytes_per_sec > 0 || status.tx_bytes_per_sec > 0 {
+                format!(
+                    " ({}/s · {}/s)",
+                    format_bytes(lang, status.rx_bytes_per_sec),
+                    format_bytes(lang, status.tx_bytes_per_sec)
+                )
+            } else {
+                String::new()
+            };
+            top_row = top_row.child(chip_pill(
+                &format!(
+                    "Rx {} / Tx {}{rate_suffix}",
+                    format_bytes(lang, status.bytes_in),
+                    format_bytes(lang, status.bytes_out)
+                ),
+                theme,
+            ));
 
             let mut action_row = row()
                 .w_full()
@@ -540,7 +559,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .disabled(is_stopped_or_err)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::OpenPortForwardBrowser(open_url.clone()));
                         })
                         .build(k)
@@ -550,7 +569,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     Button::new(tr(lang, "action.copy"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::CopyPortForwardUrl(copy_url.clone()));
                         })
                         .build(k),
@@ -560,7 +579,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     Button::new(format!("Copy {alias_url}"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::CopyPortForwardUrl(copy_alias_url.clone()));
                         })
                         .build(k),
@@ -578,7 +597,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     Button::new("Restart")
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -592,7 +611,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     Button::new("Save Preset")
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::SavePortForwardPreset(save_spec.clone()));
                         })
                         .build(k),
@@ -602,7 +621,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .disabled(is_stopped_or_err)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::RunPortForwardBenchmark(bench_id.clone()));
                         })
                         .build(k)
@@ -614,7 +633,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .variant(ButtonVariant::Danger)
                         .control_size(ControlSize::Small)
                         .disabled(is_stopped_or_err)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::StopPortForward(stop_id.clone()));
                         })
                         .build(k)
@@ -626,7 +645,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     Button::new(format!("× {}", tr(lang, "pf.remove")))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::DismissPortForward(remove_id.clone()));
                         })
                         .build(k)

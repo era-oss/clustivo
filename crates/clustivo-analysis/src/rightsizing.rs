@@ -867,3 +867,189 @@ fn count_schedulable_nodes(snapshot: &ClusterSnapshot, exclude_node: Option<&str
         })
         .count()
 }
+
+/// Returns `true` when proposed requests/limits would downgrade a `Guaranteed` QoS container
+/// (where requests must equal non-zero limits for both CPU and memory) to `Burstable`.
+#[must_use]
+pub const fn would_downgrade_guaranteed_qos(
+    cpu_request_m: u64,
+    mem_request_bytes: u64,
+    cpu_limit_m: Option<u64>,
+    mem_limit_bytes: Option<u64>,
+) -> bool {
+    let cpu_ok = matches!(cpu_limit_m, Some(lim) if lim > 0 && lim == cpu_request_m);
+    let mem_ok = matches!(mem_limit_bytes, Some(lim) if lim > 0 && lim == mem_request_bytes);
+    !(cpu_ok && mem_ok)
+}
+
+/// Detects workloads targeted by BOTH a `VerticalPodAutoscaler` (non-`Off` mode) AND a
+/// CPU/memory-based `HorizontalPodAutoscaler` or KEDA `ScaledObject` (classic thrashing conflict).
+#[must_use]
+pub fn detect_hpa_keda_vpa_conflicts(snapshot: &ClusterSnapshot) -> Vec<String> {
+    let vpas = parse_vpa_recommendations(snapshot);
+    let mut active_vpa_targets: HashMap<(String, String, String), String> = HashMap::new();
+    for vpa in vpas {
+        if vpa.update_mode.eq_ignore_ascii_case("Off") {
+            continue;
+        }
+        active_vpa_targets.insert(
+            (
+                vpa.namespace,
+                vpa.target_kind.to_ascii_lowercase(),
+                vpa.target_name,
+            ),
+            vpa.name,
+        );
+    }
+    if active_vpa_targets.is_empty() {
+        return Vec::new();
+    }
+
+    let mut warnings = Vec::new();
+    for hpa in resources_of_kind(snapshot, "HorizontalPodAutoscaler") {
+        let Some(j) = hpa.summary_json.as_deref() else {
+            continue;
+        };
+        let ns = hpa.key.namespace.as_deref().unwrap_or("default");
+        let Some(tk) = json_str(j, &["spec", "scaleTargetRef", "kind"]) else {
+            continue;
+        };
+        let Some(tn) = json_str(j, &["spec", "scaleTargetRef", "name"]) else {
+            continue;
+        };
+        let uses_cpu_mem = json_at(j, &["spec", "metrics"])
+            .and_then(Value::as_array)
+            .is_some_and(|metrics| {
+                metrics
+                    .iter()
+                    .any(|m| matches!(json_str(m, &["resource", "name"]), Some("cpu" | "memory")))
+            })
+            || json_i64(j, &["spec", "targetCPUUtilizationPercentage"]).is_some();
+
+        if uses_cpu_mem
+            && let Some(vpa_name) =
+                active_vpa_targets.get(&(ns.to_owned(), tk.to_ascii_lowercase(), tn.to_owned()))
+        {
+            warnings.push(format!(
+                "VPA '{vpa_name}' conflicts with CPU/memory HPA '{}' on {ns}/{tk}/{tn} (disable VPA Auto/Recreate or switch to Off)",
+                hpa.key.name
+            ));
+        }
+    }
+
+    for so in resources_of_kind(snapshot, "ScaledObject") {
+        let Some(j) = so.summary_json.as_deref() else {
+            continue;
+        };
+        let ns = so.key.namespace.as_deref().unwrap_or("default");
+        let tk = json_str(j, &["spec", "scaleTargetRef", "kind"]).unwrap_or("Deployment");
+        let Some(tn) = json_str(j, &["spec", "scaleTargetRef", "name"]) else {
+            continue;
+        };
+        let uses_cpu_mem = json_at(j, &["spec", "triggers"])
+            .and_then(Value::as_array)
+            .is_some_and(|triggers| {
+                triggers.iter().any(|t| {
+                    matches!(
+                        t.get("type")
+                            .and_then(Value::as_str)
+                            .map(|s| s.to_ascii_lowercase())
+                            .as_deref(),
+                        Some("cpu" | "memory")
+                    )
+                })
+            });
+        if uses_cpu_mem
+            && let Some(vpa_name) =
+                active_vpa_targets.get(&(ns.to_owned(), tk.to_ascii_lowercase(), tn.to_owned()))
+        {
+            warnings.push(format!(
+                "VPA '{vpa_name}' conflicts with CPU/memory KEDA ScaledObject '{}' on {ns}/{tk}/{tn}",
+                so.key.name
+            ));
+        }
+    }
+    warnings.sort();
+    warnings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clustivo_types::{ClusterId, ObjectKey, ResourceCategory, ResourceKindRef, ResourceUid};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    fn mk(group: &str, kind: &str, name: &str, summary: Value) -> ResourceRecord {
+        ResourceRecord {
+            key: ObjectKey {
+                cluster_id: ClusterId::new("c1"),
+                kind: ResourceKindRef {
+                    group: group.to_owned(),
+                    version: "v1".to_owned(),
+                    kind: kind.to_owned(),
+                    plural: format!("{}s", kind.to_ascii_lowercase()),
+                    namespaced: true,
+                    category: ResourceCategory::Custom,
+                    short_names: Vec::new(),
+                },
+                namespace: Some("app".to_owned()),
+                name: name.to_owned(),
+                uid: ResourceUid::new(format!("{kind}-{name}")),
+            },
+            summary_json: Some(Arc::new(summary)),
+            ..ResourceRecord::default()
+        }
+    }
+
+    #[test]
+    fn rightsizing_detects_hpa_vpa_conflict_and_qos_downgrade() {
+        assert!(!would_downgrade_guaranteed_qos(
+            500,
+            1024,
+            Some(500),
+            Some(1024)
+        ));
+        assert!(would_downgrade_guaranteed_qos(
+            500,
+            1024,
+            Some(1000),
+            Some(1024)
+        ));
+        assert!(would_downgrade_guaranteed_qos(500, 1024, None, Some(1024)));
+
+        let mut snap = ClusterSnapshot {
+            cluster_id: ClusterId::new("c1"),
+            ..ClusterSnapshot::default()
+        };
+        let vpa = mk(
+            "autoscaling.k8s.io",
+            "VerticalPodAutoscaler",
+            "api-vpa",
+            json!({
+                "spec": {
+                    "targetRef": { "kind": "Deployment", "name": "api" },
+                    "updatePolicy": { "updateMode": "Auto" }
+                }
+            }),
+        );
+        let hpa = mk(
+            "autoscaling",
+            "HorizontalPodAutoscaler",
+            "api-hpa",
+            json!({
+                "spec": {
+                    "scaleTargetRef": { "kind": "Deployment", "name": "api" },
+                    "metrics": [{ "type": "Resource", "resource": { "name": "cpu" } }]
+                }
+            }),
+        );
+        for rec in [vpa, hpa] {
+            let k = rec.key.kind.canonical_key();
+            snap.kind_records_mut(k).push(rec);
+        }
+        let conflicts = detect_hpa_keda_vpa_conflicts(&snap);
+        assert_eq!(conflicts.len(), 1);
+        assert!(conflicts[0].contains("api-vpa") && conflicts[0].contains("api-hpa"));
+    }
+}

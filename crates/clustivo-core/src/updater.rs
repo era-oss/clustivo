@@ -57,6 +57,74 @@ const MAX_TRANSIENT_HTTP_RETRIES: usize = 2;
 const RETRY_BACKOFF_MS: [u64; MAX_TRANSIENT_HTTP_RETRIES] = [250, 750];
 const MAX_RETRY_AFTER_WAIT_SECS: u64 = 5;
 
+/// Reads the last `max_lines` lines of the self-update trampoline log (secret-redacted,
+/// symlink-safe, capped at 64 KiB via `clustivo-platform`).
+#[must_use]
+pub fn read_trampoline_log_tail(paths: &StandardPaths, max_lines: usize) -> Option<String> {
+    clustivo_platform::diagnostics::read_trampoline_log_tail(paths, max_lines)
+}
+
+/// Checks available free disk space on the filesystem hosting `dir` before downloading a release
+/// archive or installer.
+///
+/// Returns:
+/// - `Ok(Some(available_bytes))` when free space was queried and meets `required_bytes`.
+/// - `Ok(None)` when the platform does not expose a POSIX `df -kP` check or querying failed
+///   benignly (never falsely blocks legitimate updates).
+/// - `Err(AppError::validation)` when free space is confirmed below `required_bytes`.
+pub fn check_free_disk_space_for_update(
+    dir: &Path,
+    required_bytes: u64,
+) -> Result<Option<u64>, AppError> {
+    let available = probe_available_disk_bytes(dir);
+    if let Some(avail) = available
+        && required_bytes > 0
+        && avail < required_bytes
+    {
+        let need_mib = required_bytes.div_ceil(1024 * 1024).max(1);
+        let avail_mib = avail / (1024 * 1024);
+        return Err(AppError::validation(format!(
+            "insufficient free disk space for update in `{}`: need ~{need_mib} MiB, only {avail_mib} MiB available",
+            dir.display()
+        )));
+    }
+    Ok(available)
+}
+
+#[cfg(unix)]
+fn probe_available_disk_bytes(dir: &Path) -> Option<u64> {
+    let dir_owned = dir.to_path_buf();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let res = clustivo_platform::process::std_command_no_window("df")
+            .arg("-kP")
+            .arg("--")
+            .arg(&dir_owned)
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let data_line = text.lines().nth(1)?;
+                let cols: Vec<&str> = data_line.split_whitespace().collect();
+                // Anchor on `<Capacity%>` so spaces in either `<fs>` or `<Mounted on>` never shift columns.
+                let pct_idx = cols.iter().rposition(|c| c.ends_with('%'))?;
+                if pct_idx < 1 {
+                    return None;
+                }
+                let avail_kib = cols[pct_idx - 1].parse::<u64>().ok()?;
+                Some(avail_kib.saturating_mul(1024))
+            });
+        let _res = tx.send(res);
+    });
+    rx.recv_timeout(Duration::from_secs(3)).ok().flatten()
+}
+
+#[cfg(not(unix))]
+fn probe_available_disk_bytes(_dir: &Path) -> Option<u64> {
+    None
+}
+
 /// Strips a single leading `v`/`V` prefix and outer whitespace from a version string.
 #[must_use]
 pub fn strip_v_prefix(raw: &str) -> &str {
@@ -2150,6 +2218,9 @@ impl UpdateEngine {
 
         let staging_root = paths.cache_dir.join("updates");
         ensure_private_dir(&staging_root)?;
+        // Require ~2x asset size headroom (download + extraction/staging) before streaming bytes.
+        let required_bytes = plan.asset_size.unwrap_or(0).saturating_mul(2);
+        let _ = check_free_disk_space_for_update(&staging_root, required_bytes)?;
         let stage_dir = create_unique_private_stage_dir(&staging_root)?;
         let mut stage_guard = StageDirGuard::new(stage_dir.clone());
         let download_path = stage_dir.join(&plan.asset_name);
@@ -3577,5 +3648,34 @@ mod tests {
         std::fs::remove_file(&staged_bin).unwrap();
         let err = engine.validate_staged_update(&paths).unwrap_err();
         assert!(err.message.contains("staged_binary"), "got: {err}");
+    }
+
+    #[test]
+    fn check_free_disk_space_and_trampoline_log_tail_helpers() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Tiny requirement passes on all platforms.
+        let avail = super::check_free_disk_space_for_update(tmp.path(), 1024).unwrap();
+        #[cfg(unix)]
+        {
+            assert!(avail.is_some_and(|b| b > 0));
+            let err =
+                super::check_free_disk_space_for_update(tmp.path(), u64::MAX / 2).unwrap_err();
+            assert!(
+                err.message.contains("insufficient free disk space"),
+                "got: {err}"
+            );
+        }
+        #[cfg(not(unix))]
+        let _ = avail;
+
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        assert!(super::read_trampoline_log_tail(&paths, 20).is_none());
+        let log_path =
+            clustivo_platform::updater::trampoline::trampoline_log_path(&paths.state_dir);
+        std::fs::create_dir_all(log_path.parent().unwrap()).unwrap();
+        std::fs::write(&log_path, "line-1\nline-2\nline-3\n").unwrap();
+        let tail = super::read_trampoline_log_tail(&paths, 2).expect("expected trampoline tail");
+        assert!(tail.contains("line-2"));
+        assert!(tail.contains("line-3"));
     }
 }

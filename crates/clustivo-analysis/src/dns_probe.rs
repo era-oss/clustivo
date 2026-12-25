@@ -1041,6 +1041,134 @@ fn find_closest_pod_hint(
     best.map(|(_, s)| s)
 }
 
+/// Evaluates CoreDNS high-availability posture (replicas, PDB, anti-affinity, HPA) and
+/// `ExternalName` / headless Service edge cases.
+#[must_use]
+pub fn evaluate_coredns_ha_and_service_edge_cases(
+    snapshot: &ClusterSnapshot,
+) -> Vec<DnsDiagnosticFinding> {
+    let mut findings = Vec::new();
+    let pdbs = resources_of_kind(snapshot, "PodDisruptionBudget");
+    let hpas = resources_of_kind(snapshot, "HorizontalPodAutoscaler");
+
+    for dep in resources_of_kind(snapshot, "Deployment") {
+        let is_kube_sys = dep.key.namespace.as_deref() == Some("kube-system");
+        let is_coredns = dep.key.name.to_ascii_lowercase().contains("coredns")
+            || dep.key.name.eq_ignore_ascii_case("kube-dns");
+        if !(is_kube_sys && is_coredns) {
+            continue;
+        }
+        let Some(j) = dep.summary_json.as_deref() else {
+            continue;
+        };
+        let replicas = json_at(j, &["spec", "replicas"])
+            .and_then(Value::as_i64)
+            .unwrap_or(1);
+        if replicas < 2 {
+            findings.push(DnsDiagnosticFinding {
+                id: format!("coredns-ha-replicas:{}", dep.key.name),
+                severity: DnsProbeSeverity::Warning,
+                category: "CoreDNS HA".to_owned(),
+                namespace: dep.key.namespace.clone(),
+                resource_name: dep.key.name.clone(),
+                title: format!("CoreDNS '{}' runs with single replica ({replicas})", dep.key.name),
+                detail: "A single CoreDNS replica causes cluster-wide DNS outage during restarts or node drains.".to_owned(),
+                remediation: "Scale CoreDNS to >= 2 replicas with podAntiAffinity across nodes/zones.".to_owned(),
+            });
+        }
+        let has_anti_affinity = json_at(
+            j,
+            &["spec", "template", "spec", "affinity", "podAntiAffinity"],
+        )
+        .is_some();
+        if !has_anti_affinity {
+            findings.push(DnsDiagnosticFinding {
+                id: format!("coredns-ha-antiaffinity:{}", dep.key.name),
+                severity: DnsProbeSeverity::Warning,
+                category: "CoreDNS HA".to_owned(),
+                namespace: dep.key.namespace.clone(),
+                resource_name: dep.key.name.clone(),
+                title: format!("CoreDNS '{}' lacks podAntiAffinity", dep.key.name),
+                detail: "All CoreDNS replicas may co-locate on a single worker node.".to_owned(),
+                remediation: "Add podAntiAffinity or topologySpreadConstraints for CoreDNS."
+                    .to_owned(),
+            });
+        }
+        let has_pdb = pdbs.iter().any(|p| {
+            let name_l = p.key.name.to_ascii_lowercase();
+            p.key.namespace.as_deref() == Some("kube-system")
+                && (name_l.contains("coredns") || name_l.contains("kube-dns"))
+        });
+        if !has_pdb {
+            findings.push(DnsDiagnosticFinding {
+                id: format!("coredns-ha-pdb:{}", dep.key.name),
+                severity: DnsProbeSeverity::Warning,
+                category: "CoreDNS HA".to_owned(),
+                namespace: Some("kube-system".to_owned()),
+                resource_name: dep.key.name.clone(),
+                title: "No PodDisruptionBudget detected for CoreDNS".to_owned(),
+                detail: "Voluntary disruptions could evict all CoreDNS pods simultaneously."
+                    .to_owned(),
+                remediation: "Create a PodDisruptionBudget with minAvailable: 1 in kube-system."
+                    .to_owned(),
+            });
+        }
+        let has_hpa = hpas.iter().any(|h| {
+            h.key.namespace.as_deref() == Some("kube-system")
+                && h.summary_json
+                    .as_deref()
+                    .and_then(|hj| json_str(hj, &["spec", "scaleTargetRef", "name"]))
+                    == Some(dep.key.name.as_str())
+        });
+        if !has_hpa {
+            findings.push(DnsDiagnosticFinding {
+                id: format!("coredns-ha-hpa:{}", dep.key.name),
+                severity: DnsProbeSeverity::Warning,
+                category: "CoreDNS HA".to_owned(),
+                namespace: dep.key.namespace.clone(),
+                resource_name: dep.key.name.clone(),
+                title: format!("CoreDNS '{}' has no autoscaler (HPA)", dep.key.name),
+                detail: "DNS query bursts cannot automatically scale CoreDNS replicas.".to_owned(),
+                remediation:
+                    "Consider configuring cluster-proportional-autoscaler or an HPA for CoreDNS."
+                        .to_owned(),
+            });
+        }
+    }
+
+    for svc in resources_of_kind(snapshot, "Service") {
+        let Some(j) = svc.summary_json.as_deref() else {
+            continue;
+        };
+        let svc_type = json_str(j, &["spec", "type"]).unwrap_or("ClusterIP");
+        if svc_type.eq_ignore_ascii_case("ExternalName") {
+            let target = json_str(j, &["spec", "externalName"]).unwrap_or("<unset>");
+            findings.push(DnsDiagnosticFinding {
+                id: format!("svc-external-name:{}:{}", svc.key.namespace.as_deref().unwrap_or("default"), svc.key.name),
+                severity: DnsProbeSeverity::Healthy,
+                category: "Service Edge Case".to_owned(),
+                namespace: svc.key.namespace.clone(),
+                resource_name: svc.key.name.clone(),
+                title: format!("ExternalName Service '{}' -> {target}", svc.key.name),
+                detail: "CNAME redirection bypasses kube-proxy ClusterIP and can complicate NetworkPolicy egress rules.".to_owned(),
+                remediation: "Verify upstream DNS reachability and egress NetworkPolicies for the external target.".to_owned(),
+            });
+        } else if json_str(j, &["spec", "clusterIP"]) == Some("None") {
+            findings.push(DnsDiagnosticFinding {
+                id: format!("svc-headless:{}:{}", svc.key.namespace.as_deref().unwrap_or("default"), svc.key.name),
+                severity: DnsProbeSeverity::Healthy,
+                category: "Service Edge Case".to_owned(),
+                namespace: svc.key.namespace.clone(),
+                resource_name: svc.key.name.clone(),
+                title: format!("Headless Service '{}' (clusterIP: None)", svc.key.name),
+                detail: "Clients receive direct Pod A/AAAA records; short DNS TTLs and stale client caches affect failover.".to_owned(),
+                remediation: "Confirm clients re-resolve DNS periodically when StatefulSet/Pod IPs change.".to_owned(),
+            });
+        }
+    }
+    findings
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1257,5 +1385,68 @@ mod tests {
         assert_eq!(dns_ms, Some(7));
         assert_eq!(tcp_ok, Some(true));
         assert_eq!(tcp_ms, Some(3));
+    }
+
+    #[test]
+    fn coredns_ha_and_service_edge_case_advisories_detect_single_replica_and_external_name() {
+        use clustivo_types::{
+            ClusterId, ObjectKey, ResourceCategory, ResourceKindRef, ResourceUid,
+        };
+        use serde_json::json;
+        use std::sync::Arc;
+
+        let mut snap = ClusterSnapshot {
+            cluster_id: ClusterId::new("c1"),
+            ..ClusterSnapshot::default()
+        };
+        let mk = |kind: &str, ns: &str, name: &str, summary: Value| ResourceRecord {
+            key: ObjectKey {
+                cluster_id: ClusterId::new("c1"),
+                kind: ResourceKindRef {
+                    group: if kind == "Deployment" { "apps" } else { "" }.to_owned(),
+                    version: "v1".to_owned(),
+                    kind: kind.to_owned(),
+                    plural: format!("{}s", kind.to_ascii_lowercase()),
+                    namespaced: true,
+                    category: ResourceCategory::Custom,
+                    short_names: Vec::new(),
+                },
+                namespace: Some(ns.to_owned()),
+                name: name.to_owned(),
+                uid: ResourceUid::new(format!("{kind}-{name}")),
+            },
+            summary_json: Some(Arc::new(summary)),
+            ..ResourceRecord::default()
+        };
+        let coredns = mk(
+            "Deployment",
+            "kube-system",
+            "coredns",
+            json!({ "spec": { "replicas": 1, "template": { "spec": {} } } }),
+        );
+        let ext_svc = mk(
+            "Service",
+            "app",
+            "legacy-db",
+            json!({ "spec": { "type": "ExternalName", "externalName": "db.corp.local" } }),
+        );
+        let hl_svc = mk(
+            "Service",
+            "app",
+            "kafka-headless",
+            json!({ "spec": { "clusterIP": "None" } }),
+        );
+        for r in [coredns, ext_svc, hl_svc] {
+            let k = r.key.kind.canonical_key();
+            snap.kind_records_mut(k).push(r);
+        }
+        let advisories = evaluate_coredns_ha_and_service_edge_cases(&snap);
+        assert!(
+            advisories
+                .iter()
+                .any(|f| f.title.contains("single replica"))
+        );
+        assert!(advisories.iter().any(|f| f.title.contains("ExternalName")));
+        assert!(advisories.iter().any(|f| f.title.contains("Headless")));
     }
 }

@@ -262,13 +262,18 @@ pub fn format_single_error_markdown(
 
 /// Formats a filtered collection of [`AppErrorLogEntry`] records into a redacted Markdown bundle.
 ///
+/// Formats a sanitized Markdown diagnostic bundle, optionally embedding local DB/WAL storage
+/// stats and redacted `update-trampoline.log` tail collected via
+/// [`clustivo_platform::diagnostics::collect_platform_bundle_extras`].
+///
 /// Returns `(redacted_markdown, redacted_line_count)`.
 #[must_use]
-pub fn format_bundle_markdown(
+pub fn format_bundle_markdown_with_extras(
     entries: &[AppErrorLogEntry],
     profile: &PlatformProfile,
     env: &ClustivoDiagnosticEnv,
     filter_summary: &str,
+    extras: Option<&clustivo_platform::diagnostics::PlatformBundleExtras>,
 ) -> (String, usize) {
     let mut raw = String::with_capacity(2048);
     raw.push_str("## Clustivo Diagnostic Bundle\n\n");
@@ -277,6 +282,27 @@ pub fn format_bundle_markdown(
         let _ = writeln!(raw, "- **Filter:** `{}`", filter_summary.trim()).ok();
     }
     write_env_markdown(&mut raw, profile, env);
+
+    if let Some(ext) = extras
+        && (ext.storage_stats.is_some() || ext.trampoline_log_tail.is_some())
+    {
+        raw.push_str("### Local Storage & Updater Diagnostics\n");
+        if let Some(ref st) = ext.storage_stats {
+            let summary = clustivo_platform::diagnostics::format_storage_stats_summary(st);
+            let _ = writeln!(raw, "- **Storage:** `{summary}`").ok();
+        }
+        if let Some(ref tail) = ext.trampoline_log_tail
+            && !tail.trim().is_empty()
+        {
+            raw.push_str("- **update-trampoline.log (tail):**\n\n```text\n");
+            raw.push_str(tail);
+            if !tail.ends_with('\n') {
+                raw.push('\n');
+            }
+            raw.push_str("```\n");
+        }
+        raw.push('\n');
+    }
 
     raw.push_str("### Captured Entries\n\n");
     if entries.is_empty() {
@@ -329,6 +355,17 @@ pub fn format_bundle_markdown(
     redact_diagnostic_text(&raw, true)
 }
 
+/// Returns `(redacted_markdown, redacted_line_count)`.
+#[must_use]
+pub fn format_bundle_markdown(
+    entries: &[AppErrorLogEntry],
+    profile: &PlatformProfile,
+    env: &ClustivoDiagnosticEnv,
+    filter_summary: &str,
+) -> (String, usize) {
+    format_bundle_markdown_with_extras(entries, profile, env, filter_summary, None)
+}
+
 /// Formats a sanitized JSON diagnostic bundle (`version: 1`) where every string field has passed
 /// [`redact_diagnostic_text`] with home-path scrubbing enabled.
 ///
@@ -339,6 +376,26 @@ pub fn format_bundle_json(
     env: &ClustivoDiagnosticEnv,
     filter_summary: &str,
     generated_at_epoch_ms: i64,
+) -> Result<(String, usize), AppError> {
+    format_bundle_json_with_extras(
+        entries,
+        profile,
+        env,
+        filter_summary,
+        generated_at_epoch_ms,
+        None,
+    )
+}
+
+/// Variant of [`format_bundle_json`] that additionally embeds `storage_stats` and redacted
+/// `trampoline_log_tail` from [`clustivo_platform::diagnostics::PlatformBundleExtras`].
+pub fn format_bundle_json_with_extras(
+    entries: &[AppErrorLogEntry],
+    profile: &PlatformProfile,
+    env: &ClustivoDiagnosticEnv,
+    filter_summary: &str,
+    generated_at_epoch_ms: i64,
+    extras: Option<&clustivo_platform::diagnostics::PlatformBundleExtras>,
 ) -> Result<(String, usize), AppError> {
     let mut total_redacted = 0_usize;
 
@@ -412,6 +469,24 @@ pub fn format_bundle_json(
     let (clean_filter, r_filter) = redact_diagnostic_text(filter_summary, true);
     total_redacted += r_filter;
 
+    let mut clean_trampoline_tail: Option<String> = None;
+    let storage_stats_json = extras.and_then(|e| e.storage_stats.as_ref()).map(|st| {
+        json!({
+            "db_bytes": st.db_bytes,
+            "wal_bytes": st.wal_bytes,
+            "app_error_log_rows": st.app_error_log_rows,
+            "audit_log_rows": st.audit_log_rows,
+            "summary": clustivo_platform::diagnostics::format_storage_stats_summary(st),
+        })
+    });
+    if let Some(tail) = extras.and_then(|e| e.trampoline_log_tail.as_deref()) {
+        let (clean_tail, r_tail) = redact_diagnostic_text(tail, true);
+        total_redacted += r_tail;
+        if !clean_tail.trim().is_empty() {
+            clean_trampoline_tail = Some(clean_tail);
+        }
+    }
+
     let doc = json!({
         "version": 1,
         "generated_at_epoch_ms": generated_at_epoch_ms,
@@ -437,6 +512,8 @@ pub fn format_bundle_json(
             "active_view": clean_env.active_view,
             "breadcrumbs": clean_env.breadcrumbs,
         },
+        "storage_stats": storage_stats_json,
+        "trampoline_log_tail": clean_trampoline_tail,
         "entries": clean_entries,
     });
 
@@ -1142,5 +1219,41 @@ mod tests {
         assert!(!md_str.contains("/Users/alice"));
         assert!(!md_str.contains("superpass"));
         assert!(!md_str.contains("secret_tok_123456"));
+    }
+
+    #[test]
+    fn format_bundle_with_extras_includes_storage_stats_and_redacted_trampoline_tail() {
+        let profile = PlatformProfile::default();
+        let env = ClustivoDiagnosticEnv::default();
+        let extras = clustivo_platform::diagnostics::PlatformBundleExtras {
+            storage_stats: Some(clustivo_platform::store::LocalStoreStorageStats {
+                db_bytes: 2 * 1024 * 1024,
+                wal_bytes: 64 * 1024,
+                app_error_log_rows: 12,
+                audit_log_rows: 5,
+                ..clustivo_platform::store::LocalStoreStorageStats::default()
+            }),
+            storage_summary: Some("db=2.0 MiB".to_owned()),
+            trampoline_log_tail: Some(
+                "ok step\nBearer eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJhIn0.c2ln\n".to_owned(),
+            ),
+        };
+
+        let (md, _) = format_bundle_markdown_with_extras(&[], &profile, &env, "", Some(&extras));
+        assert!(md.contains("Local Storage & Updater Diagnostics"));
+        assert!(md.contains("update-trampoline.log"));
+        assert!(!md.contains("eyJhbGciOiJSUzI1NiJ9"));
+
+        let (json_str, _) = format_bundle_json_with_extras(
+            &[],
+            &profile,
+            &env,
+            "",
+            1_750_000_000_000,
+            Some(&extras),
+        )
+        .unwrap();
+        assert!(json_str.contains("\"app_error_log_rows\": 12"));
+        assert!(!json_str.contains("eyJhbGciOiJSUzI1NiJ9"));
     }
 }

@@ -654,7 +654,7 @@ pub fn triage_pod_with_events(
                         explanation: if waiting_msg.is_empty() {
                             "A referenced ConfigMap, Secret, or envFrom key is missing or malformed.".to_owned()
                         } else {
-                            waiting_msg.to_owned()
+                            crate::ai_bundle::redact_bundle_text(waiting_msg)
                         },
                         exit_code: None,
                         container_name: cname,
@@ -669,6 +669,7 @@ pub fn triage_pod_with_events(
                 if waiting_reason == Some("CrashLoopBackOff") {
                     let exit_diag = exit_code_diagnosis(term_exit);
                     let container_label = cname.as_deref().unwrap_or("container");
+                    let term_snippet = format_term_msg_snippet(term_msg);
                     let mut actions = vec![
                         "Open previous container logs (shortcut: p) to read the crash stack trace".to_owned(),
                         "Inspect startup/liveness probes to ensure the app is not killed prematurely".to_owned(),
@@ -676,7 +677,7 @@ pub fn triage_pod_with_events(
                     if let Some(hint) = exit_diag.action_hint {
                         actions.insert(0, hint.to_owned());
                     }
-                    return Some(PodTriageCard {
+                    let mut card = PodTriageCard {
                         cause: PodTriageCause::CrashLoopBackOff,
                         headline: match term_exit {
                             Some(code) => {
@@ -685,33 +686,38 @@ pub fn triage_pod_with_events(
                             None => format!("CrashLoopBackOff ({restarts} restarts)"),
                         },
                         explanation: format!(
-                            "Container '{container_label}' repeatedly crashes after startup ({restarts} restarts). {}",
-                            exit_diag.explanation
+                            "Container '{container_label}' repeatedly crashes after startup ({restarts} restarts). {}{}",
+                            exit_diag.explanation, term_snippet
                         ),
                         exit_code: term_exit,
                         container_name: cname,
                         suggested_actions: actions,
-                    });
+                    };
+                    append_pod_spec_advisories(&mut card, j);
+                    return Some(card);
                 }
 
                 // Notable terminated exit codes (139, 143, 126, 127)
                 if let Some(code @ (139 | 143 | 126 | 127)) = term_exit {
                     let exit_diag = exit_code_diagnosis(Some(code));
                     let container_label = cname.as_deref().unwrap_or("container");
-                    return Some(PodTriageCard {
+                    let term_snippet = format_term_msg_snippet(term_msg);
+                    let mut card = PodTriageCard {
                         cause: PodTriageCause::UnknownFailure,
                         headline: format!(
                             "Container exited {code} ({}) — {container_label}",
                             exit_diag.label
                         ),
-                        explanation: exit_diag.explanation.to_owned(),
+                        explanation: format!("{}{}", exit_diag.explanation, term_snippet),
                         exit_code: Some(code),
                         container_name: cname,
                         suggested_actions: exit_diag
                             .action_hint
                             .map(|h| vec![h.to_owned()])
                             .unwrap_or_default(),
-                    });
+                    };
+                    append_pod_spec_advisories(&mut card, j);
+                    return Some(card);
                 }
             }
         }
@@ -741,7 +747,63 @@ pub fn triage_pod_with_events(
             }
         }
 
-        // 3b. Kubernetes 1.33-1.35 In-Place Pod Vertical Resize diagnostics (`F-20.5`).
+        // 3b. Eviction / ephemeral-storage pressure check.
+        if json_str(j, &["status", "reason"]) == Some("Evicted") {
+            let status_msg = json_str(j, &["status", "message"]).unwrap_or("");
+            let lower = status_msg.to_ascii_lowercase();
+            let (headline, mut actions) = if lower.contains("ephemeral-storage")
+                || lower.contains("ephemeral local storage")
+            {
+                (
+                    "Evicted — ephemeral-storage limit exceeded".to_owned(),
+                    vec![
+                        "Set explicit resources.limits.ephemeral-storage and check /tmp or log growth".to_owned(),
+                        "Inspect writable layers / emptyDir volumes for unbounded files".to_owned(),
+                    ],
+                )
+            } else if lower.contains("disk") {
+                (
+                    "Evicted — node DiskPressure".to_owned(),
+                    vec!["Check node disk/inode usage and prune unused images or logs".to_owned()],
+                )
+            } else if lower.contains("memory") {
+                (
+                    "Evicted — node MemoryPressure".to_owned(),
+                    vec![
+                        "Set accurate memory requests/limits so QoS protects critical pods"
+                            .to_owned(),
+                    ],
+                )
+            } else {
+                (
+                    "Pod evicted by kubelet".to_owned(),
+                    vec![
+                        "Inspect node conditions (MemoryPressure, DiskPressure, PIDPressure)"
+                            .to_owned(),
+                    ],
+                )
+            };
+            if json_str(j, &["status", "qosClass"]) == Some("BestEffort") {
+                actions.push(
+                    "QoS class is BestEffort — add CPU/memory requests to avoid being evicted first"
+                        .to_owned(),
+                );
+            }
+            return Some(PodTriageCard {
+                cause: PodTriageCause::UnknownFailure,
+                headline,
+                explanation: if status_msg.is_empty() {
+                    "Kubelet evicted this Pod due to node resource pressure.".to_owned()
+                } else {
+                    crate::ai_bundle::redact_bundle_text(status_msg)
+                },
+                exit_code: None,
+                container_name: None,
+                suggested_actions: actions,
+            });
+        }
+
+        // 3c. Kubernetes 1.33-1.35 In-Place Pod Vertical Resize diagnostics (`F-20.5`).
         if let Some(card) = detect_pod_resize_triage(j) {
             return Some(card);
         }
@@ -1070,5 +1132,175 @@ fn detect_pod_resize_triage(pod_json: &Value) -> Option<PodTriageCard> {
             ],
         }),
         _ => None,
+    }
+}
+
+fn format_term_msg_snippet(msg: &str) -> String {
+    let trimmed = msg.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let redacted = crate::ai_bundle::redact_bundle_text(trimmed);
+    let clipped: String = redacted.chars().take(200).collect();
+    if redacted.chars().count() > 200 {
+        format!(" Termination message: \"{clipped}…\"")
+    } else {
+        format!(" Termination message: \"{clipped}\"")
+    }
+}
+
+fn append_pod_spec_advisories(card: &mut PodTriageCard, pod_json: &Value) {
+    if json_str(pod_json, &["status", "qosClass"]) == Some("BestEffort") {
+        card.suggested_actions.push(
+            "QoS class is BestEffort (no CPU/memory requests) — first evicted under node pressure"
+                .to_owned(),
+        );
+    }
+    if let Some(cname) = card.container_name.as_deref()
+        && let Some(containers) =
+            json_at(pod_json, &["spec", "containers"]).and_then(Value::as_array)
+        && let Some(c) = containers
+            .iter()
+            .find(|c| c.get("name").and_then(Value::as_str) == Some(cname))
+    {
+        if c.get("readinessProbe").is_none() && c.get("startupProbe").is_none() {
+            card.suggested_actions.push(format!(
+                "Container '{cname}' has no readinessProbe or startupProbe configured"
+            ));
+        }
+        if json_str(c, &["resources", "limits", "ephemeral-storage"]).is_none()
+            && json_str(c, &["resources", "requests", "ephemeral-storage"]).is_none()
+        {
+            // Keep advisory concise; only mention missing ephemeral-storage on pods with emptyDir volumes.
+            if json_at(pod_json, &["spec", "volumes"])
+                .and_then(Value::as_array)
+                .is_some_and(|vols| vols.iter().any(|v| v.get("emptyDir").is_some()))
+            {
+                card.suggested_actions.push(format!(
+                    "Container '{cname}' mounts emptyDir with no ephemeral-storage request/limit"
+                ));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clustivo_types::{ClusterId, ObjectKey, ResourceCategory, ResourceKindRef, ResourceUid};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    fn mk_pod(summary: Value) -> ResourceRecord {
+        ResourceRecord {
+            key: ObjectKey {
+                cluster_id: ClusterId::new("c1"),
+                kind: ResourceKindRef {
+                    group: String::new(),
+                    version: "v1".to_owned(),
+                    kind: "Pod".to_owned(),
+                    plural: "pods".to_owned(),
+                    namespaced: true,
+                    category: ResourceCategory::Custom,
+                    short_names: Vec::new(),
+                },
+                namespace: Some("app".to_owned()),
+                name: "web-0".to_owned(),
+                uid: ResourceUid::new("pod-0"),
+            },
+            summary_json: Some(Arc::new(summary)),
+            ..ResourceRecord::default()
+        }
+    }
+
+    #[test]
+    fn triage_surfaces_termination_message_qos_probes_and_ephemeral_eviction() {
+        let crash = mk_pod(json!({
+            "spec": {
+                "volumes": [{ "name": "tmp", "emptyDir": {} }],
+                "containers": [{ "name": "app", "image": "app:1" }]
+            },
+            "status": {
+                "qosClass": "BestEffort",
+                "containerStatuses": [{
+                    "name": "app",
+                    "ready": false,
+                    "restartCount": 5,
+                    "state": { "waiting": { "reason": "CrashLoopBackOff" } },
+                    "lastState": { "terminated": { "exitCode": 1, "message": "panic: missing DATABASE_URL" } }
+                }]
+            }
+        }));
+        let card = triage_pod(&crash).unwrap();
+        assert!(card.explanation.contains("panic: missing DATABASE_URL"));
+        assert!(
+            card.suggested_actions
+                .iter()
+                .any(|a| a.contains("BestEffort"))
+        );
+        assert!(
+            card.suggested_actions
+                .iter()
+                .any(|a| a.contains("readinessProbe"))
+        );
+        assert!(
+            card.suggested_actions
+                .iter()
+                .any(|a| a.contains("ephemeral-storage"))
+        );
+
+        let evicted = mk_pod(json!({
+            "status": {
+                "reason": "Evicted",
+                "qosClass": "BestEffort",
+                "message": "Pod ephemeral local storage usage exceeds the total limit of containers 500Mi."
+            }
+        }));
+        let ev_card = triage_pod(&evicted).unwrap();
+        assert!(ev_card.headline.contains("ephemeral-storage"));
+        assert!(
+            ev_card
+                .suggested_actions
+                .iter()
+                .any(|a| a.contains("BestEffort"))
+        );
+    }
+
+    #[test]
+    fn triage_redacts_secrets_in_termination_and_eviction_messages() {
+        let crash = mk_pod(json!({
+            "status": {
+                "containerStatuses": [{
+                    "name": "app",
+                    "ready": false,
+                    "restartCount": 2,
+                    "state": { "waiting": { "reason": "CrashLoopBackOff" } },
+                    "lastState": { "terminated": {
+                        "exitCode": 1,
+                        "message": "auth failed: Bearer sk-live-secret-1234567890"
+                    } }
+                }]
+            }
+        }));
+        let card = triage_pod(&crash).unwrap();
+        assert!(!card.explanation.contains("sk-live-secret-1234567890"));
+        assert!(
+            card.explanation
+                .contains(crate::ai_bundle::BUNDLE_REDACTED_MARKER)
+        );
+
+        let evicted = mk_pod(json!({
+            "status": {
+                "reason": "Evicted",
+                "message": "evicted while dumping token=supersecretvalue123"
+            }
+        }));
+        let ev_card = triage_pod(&evicted).unwrap();
+        assert!(!ev_card.explanation.contains("supersecretvalue123"));
+        assert!(
+            ev_card
+                .explanation
+                .contains(crate::ai_bundle::BUNDLE_REDACTED_MARKER)
+        );
     }
 }

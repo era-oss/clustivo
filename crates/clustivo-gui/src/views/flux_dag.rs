@@ -428,7 +428,7 @@ pub fn render_controller_health_strip<S: GuiHost>(
             .center_y()
             .fill(k.c.layer_02)
             .border(1.0, k.c.border_weak)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(
                     s,
                     tx,
@@ -690,14 +690,14 @@ pub fn render_flux_dag_canvas<S: GuiHost>(
                 };
                 dispatch(s, tx, GuiAction::SetFluxDagHoveredNode(target));
             })
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(
                     s,
                     tx,
                     GuiAction::SetFluxDagSelectedNode(Some(sel_id.clone())),
                 );
             })
-            .on_double_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_double_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(
                     s,
                     tx,
@@ -741,7 +741,7 @@ pub fn render_flux_dag_canvas<S: GuiHost>(
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .help("Inspect resource")
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -799,7 +799,7 @@ pub fn render_flux_dag_canvas<S: GuiHost>(
             Button::new("Reset View")
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ResetFluxDagZoom);
                 })
                 .build(k)
@@ -809,7 +809,7 @@ pub fn render_flux_dag_canvas<S: GuiHost>(
             Button::new("Open Full Map")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Topology));
                 })
                 .build(k)

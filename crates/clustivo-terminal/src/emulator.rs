@@ -9,7 +9,7 @@ use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags as CellFlags;
 use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
-use alacritty_terminal::vte::ansi::{Color as AlacColor, CursorShape, Processor};
+use alacritty_terminal::vte::ansi::{Color as AlacColor, CursorShape, NamedColor, Processor};
 use clustivo_types::{TerminalSize, VtCell, VtCellFlags, VtColor, VtCursor, VtGridSnapshot};
 
 /// Default scrollback history lines retained per terminal session.
@@ -558,7 +558,7 @@ impl TerminalSession {
                     ch: cell.c,
                     fg: map_color(cell.fg, true),
                     bg: map_color(cell.bg, false),
-                    flags: map_flags(cell.flags),
+                    flags: map_flags(cell.flags, cell.fg),
                 });
             }
             rows.push(row);
@@ -644,7 +644,7 @@ impl TerminalSession {
                         ch: cell.c,
                         fg: map_color(cell.fg, true),
                         bg: map_color(cell.bg, false),
-                        flags: map_flags(cell.flags),
+                        flags: map_flags(cell.flags, cell.fg),
                     });
                 }
             }
@@ -682,27 +682,65 @@ impl TerminalSession {
     }
 }
 
-fn map_color(color: AlacColor, is_fg: bool) -> VtColor {
+fn map_color(color: AlacColor, _is_fg: bool) -> VtColor {
     match color {
-        AlacColor::Named(named) => {
-            let idx = named as u8;
-            if idx < 16 {
-                VtColor::Indexed(idx)
-            } else if is_fg {
-                VtColor::DefaultFg
-            } else {
-                VtColor::DefaultBg
-            }
-        }
+        AlacColor::Named(named) => match named {
+            NamedColor::Black => VtColor::Indexed(0),
+            NamedColor::Red => VtColor::Indexed(1),
+            NamedColor::Green => VtColor::Indexed(2),
+            NamedColor::Yellow => VtColor::Indexed(3),
+            NamedColor::Blue => VtColor::Indexed(4),
+            NamedColor::Magenta => VtColor::Indexed(5),
+            NamedColor::Cyan => VtColor::Indexed(6),
+            NamedColor::White => VtColor::Indexed(7),
+            NamedColor::BrightBlack => VtColor::Indexed(8),
+            NamedColor::BrightRed => VtColor::Indexed(9),
+            NamedColor::BrightGreen => VtColor::Indexed(10),
+            NamedColor::BrightYellow => VtColor::Indexed(11),
+            NamedColor::BrightBlue => VtColor::Indexed(12),
+            NamedColor::BrightMagenta => VtColor::Indexed(13),
+            NamedColor::BrightCyan => VtColor::Indexed(14),
+            NamedColor::BrightWhite => VtColor::Indexed(15),
+            NamedColor::DimBlack => VtColor::Indexed(0),
+            NamedColor::DimRed => VtColor::Indexed(1),
+            NamedColor::DimGreen => VtColor::Indexed(2),
+            NamedColor::DimYellow => VtColor::Indexed(3),
+            NamedColor::DimBlue => VtColor::Indexed(4),
+            NamedColor::DimMagenta => VtColor::Indexed(5),
+            NamedColor::DimCyan => VtColor::Indexed(6),
+            NamedColor::DimWhite => VtColor::Indexed(7),
+            NamedColor::Foreground
+            | NamedColor::Cursor
+            | NamedColor::BrightForeground
+            | NamedColor::DimForeground => VtColor::DefaultFg,
+            NamedColor::Background => VtColor::DefaultBg,
+        },
         AlacColor::Indexed(idx) => VtColor::Indexed(idx),
         AlacColor::Spec(rgb) => VtColor::Rgb([rgb.r, rgb.g, rgb.b]),
     }
 }
 
-fn map_flags(flags: CellFlags) -> VtCellFlags {
+fn is_dim_named_color(color: AlacColor) -> bool {
+    matches!(
+        color,
+        AlacColor::Named(
+            NamedColor::DimBlack
+                | NamedColor::DimRed
+                | NamedColor::DimGreen
+                | NamedColor::DimYellow
+                | NamedColor::DimBlue
+                | NamedColor::DimMagenta
+                | NamedColor::DimCyan
+                | NamedColor::DimWhite
+                | NamedColor::DimForeground
+        )
+    )
+}
+
+fn map_flags(flags: CellFlags, fg: AlacColor) -> VtCellFlags {
     VtCellFlags::from_bools(
         flags.contains(CellFlags::BOLD),
-        flags.contains(CellFlags::DIM),
+        flags.contains(CellFlags::DIM) || is_dim_named_color(fg),
         flags.contains(CellFlags::ITALIC),
         flags.intersects(
             CellFlags::UNDERLINE
@@ -726,5 +764,138 @@ fn map_cursor_shape(shape: CursorShape) -> TerminalCursorShape {
         CursorShape::Beam => TerminalCursorShape::Beam,
         CursorShape::HollowBlock => TerminalCursorShape::HollowBlock,
         CursorShape::Hidden => TerminalCursorShape::Hidden,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alacritty_terminal::vte::ansi::Rgb;
+
+    #[test]
+    fn map_color_handles_all_named_colors_without_u8_truncation() {
+        // Default / semantic colors (discriminants 256..=268 must never truncate via `as u8`).
+        for is_fg in [true, false] {
+            assert_eq!(
+                map_color(AlacColor::Named(NamedColor::Foreground), is_fg),
+                VtColor::DefaultFg
+            );
+            assert_eq!(
+                map_color(AlacColor::Named(NamedColor::Background), is_fg),
+                VtColor::DefaultBg
+            );
+            assert_eq!(
+                map_color(AlacColor::Named(NamedColor::Cursor), is_fg),
+                VtColor::DefaultFg
+            );
+            assert_eq!(
+                map_color(AlacColor::Named(NamedColor::BrightForeground), is_fg),
+                VtColor::DefaultFg
+            );
+            assert_eq!(
+                map_color(AlacColor::Named(NamedColor::DimForeground), is_fg),
+                VtColor::DefaultFg
+            );
+        }
+
+        // All 16 standard + bright ANSI colors.
+        let ansi16 = [
+            NamedColor::Black,
+            NamedColor::Red,
+            NamedColor::Green,
+            NamedColor::Yellow,
+            NamedColor::Blue,
+            NamedColor::Magenta,
+            NamedColor::Cyan,
+            NamedColor::White,
+            NamedColor::BrightBlack,
+            NamedColor::BrightRed,
+            NamedColor::BrightGreen,
+            NamedColor::BrightYellow,
+            NamedColor::BrightBlue,
+            NamedColor::BrightMagenta,
+            NamedColor::BrightCyan,
+            NamedColor::BrightWhite,
+        ];
+        for (idx, color) in ansi16.into_iter().enumerate() {
+            assert_eq!(
+                map_color(AlacColor::Named(color), true),
+                VtColor::Indexed(idx as u8)
+            );
+            assert_eq!(
+                map_color(AlacColor::Named(color), false),
+                VtColor::Indexed(idx as u8)
+            );
+        }
+
+        // Dim ANSI variants map to base ANSI 0..=7 rather than truncating into bright slots.
+        let dim8 = [
+            NamedColor::DimBlack,
+            NamedColor::DimRed,
+            NamedColor::DimGreen,
+            NamedColor::DimYellow,
+            NamedColor::DimBlue,
+            NamedColor::DimMagenta,
+            NamedColor::DimCyan,
+            NamedColor::DimWhite,
+        ];
+        for (idx, color) in dim8.into_iter().enumerate() {
+            assert_eq!(
+                map_color(AlacColor::Named(color), true),
+                VtColor::Indexed(idx as u8)
+            );
+            assert!(
+                map_flags(CellFlags::empty(), AlacColor::Named(color)).dim(),
+                "Dim ANSI color {color:?} must preserve VtCellFlags::DIM"
+            );
+        }
+        assert!(
+            map_flags(
+                CellFlags::empty(),
+                AlacColor::Named(NamedColor::DimForeground)
+            )
+            .dim(),
+            "DimForeground must preserve VtCellFlags::DIM"
+        );
+        assert!(
+            !map_flags(CellFlags::empty(), AlacColor::Named(NamedColor::Red)).dim(),
+            "regular ANSI color without CellFlags::DIM must not set DIM"
+        );
+
+        assert_eq!(
+            map_color(AlacColor::Indexed(196), true),
+            VtColor::Indexed(196)
+        );
+        assert_eq!(
+            map_color(
+                AlacColor::Spec(Rgb {
+                    r: 12,
+                    g: 34,
+                    b: 56
+                }),
+                false
+            ),
+            VtColor::Rgb([12, 34, 56])
+        );
+    }
+
+    #[test]
+    fn default_terminal_cells_keep_default_fg_and_bg() {
+        let session = TerminalSession::new(TerminalSize { cols: 20, rows: 4 });
+        session.process_bytes(b"hello\x1b[31m!\x1b[0m ");
+        let snap = session.vt_snapshot();
+        let h = snap.cell(0, 0).expect("h cell");
+        assert_eq!(h.ch, 'h');
+        assert_eq!(h.fg, VtColor::DefaultFg);
+        assert_eq!(h.bg, VtColor::DefaultBg);
+
+        let bang = snap.cell(0, 5).expect("! cell");
+        assert_eq!(bang.ch, '!');
+        assert_eq!(bang.fg, VtColor::Indexed(1));
+        assert_eq!(bang.bg, VtColor::DefaultBg);
+
+        let blank = snap.cell(2, 10).expect("blank cell");
+        assert_eq!(blank.fg, VtColor::DefaultFg);
+        assert_eq!(blank.bg, VtColor::DefaultBg);
     }
 }

@@ -2465,6 +2465,7 @@ impl RealCoreBackend {
         // session lifetime (dropped cleanly on terminal close or cancellation).
         let mut _ai_ro_proxy_guard: Option<crate::k8s_ro_proxy::K8sReadOnlyProxyHandle> = None;
         let mut _ai_mcp_cfg_guard: Option<crate::ai_acp::EphemeralMcpConfigGuard> = None;
+        let mut _ai_context_file_guard: Option<crate::ai_acp::EphemeralAiContextGuard> = None;
 
         let snapshot = match target {
             TerminalTarget::AiAgentShell {
@@ -2472,7 +2473,7 @@ impl RealCoreBackend {
                 namespace,
                 agent_id,
                 model,
-                initial_prompt: _,
+                initial_prompt,
                 session_resume_id,
             } => {
                 let login_path = resolve_login_shell_path().await;
@@ -2541,10 +2542,34 @@ impl RealCoreBackend {
                     session_resume_id,
                 };
                 let resolved_bin = crate::ai_acp::resolve_ai_cli_binary(&agent_id).await;
+                let has_initial_prompt = initial_prompt
+                    .as_deref()
+                    .is_some_and(|p| !p.trim().is_empty());
                 let (shell_bin, args) = if let Some(bin) = resolved_bin {
-                    let cli_args =
-                        crate::ai_acp::build_interactive_ai_terminal_args(&agent_id, &opts)
-                            .unwrap_or_default();
+                    let mut effective_prompt = initial_prompt.clone();
+                    if let Some(raw_prompt) = initial_prompt.as_deref()
+                        && crate::ai_acp::prompt_exceeds_argv_cap(raw_prompt)
+                    {
+                        let owned = raw_prompt.to_owned();
+                        let guard = tokio::task::spawn_blocking(move || {
+                            crate::ai_acp::EphemeralAiContextGuard::for_prompt(&owned)
+                        })
+                        .await
+                        .map_err(|e| {
+                            AppError::internal(format!("ephemeral AI context task failed: {e}"))
+                        })??;
+                        let pointer = format!(
+                            "Read the redacted Kubernetes diagnostic context from file: {}",
+                            guard.path().display()
+                        );
+                        _ai_context_file_guard = Some(guard);
+                        effective_prompt = Some(pointer);
+                    }
+                    let cli_args = crate::ai_acp::build_interactive_ai_terminal_args_with_prompt(
+                        &agent_id,
+                        &opts,
+                        effective_prompt.as_deref(),
+                    )?;
                     (Some(bin.display().to_string()), cli_args)
                 } else {
                     // Honest fallback to context-scoped shell if the requested CLI isn't installed
@@ -2554,6 +2579,15 @@ impl RealCoreBackend {
                 let mut pty_env = BTreeMap::new();
                 pty_env.insert("CLUSTIVO_AI_READ_ONLY".to_owned(), "1".to_owned());
                 pty_env.insert("CLUSTIVO_AI_AGENT".to_owned(), agent_id);
+                if has_initial_prompt {
+                    pty_env.insert("CLUSTIVO_AI_HAS_CONTEXT".to_owned(), "1".to_owned());
+                }
+                if let Some(ref ctx_g) = _ai_context_file_guard {
+                    pty_env.insert(
+                        "CLUSTIVO_AI_CONTEXT_FILE".to_owned(),
+                        ctx_g.path().display().to_string(),
+                    );
+                }
                 if let Some(ref mcp_g) = _ai_mcp_cfg_guard {
                     pty_env.insert(
                         "CLUSTIVO_MCP_CONFIG".to_owned(),
@@ -2628,14 +2662,14 @@ impl RealCoreBackend {
                 container,
                 command,
             } => {
+                // Validate requested container name against cached Pod spec so stale/wrong names
+                // fail immediately with the available container list instead of a raw 500 error.
+                let validated_container =
+                    self.resolve_pod_exec_container(&cluster_id, &namespace, &pod, &container)?;
                 // Use `PodExecOptions::interactive_shell` so default `"auto"` (`command: []`)
                 // probes `bash -> ash -> sh` instead of failing empty-command validation (`BUG-P2-02`).
-                let opts = PodExecOptions::interactive_shell(
-                    namespace,
-                    pod,
-                    (!container.is_empty()).then_some(container),
-                    command,
-                );
+                let opts =
+                    PodExecOptions::interactive_shell(namespace, pod, validated_container, command);
                 let exec = self.pool.exec_pod(&cluster_id, &opts).await?;
                 let parts = exec.into_io_parts();
                 let (Some(stdout), Some(stdin)) = (parts.stdout, parts.stdin) else {
@@ -3016,6 +3050,75 @@ impl RealCoreBackend {
         })
         .await
         .map_err(|e| AppError::internal(format!("ephemeral kubeconfig task failed: {e}")))?
+    }
+
+    /// Validates `requested_container` against the cached Pod spec (when available), returning
+    /// an actionable `ErrorKind::NotFound` listing available containers instead of forwarding a
+    /// stale container name to the Kubernetes exec API (`#109` Bug #1).
+    pub(crate) fn resolve_pod_exec_container(
+        &self,
+        cluster_id: &ClusterId,
+        namespace: &str,
+        pod: &str,
+        requested_container: &str,
+    ) -> Result<Option<String>, AppError> {
+        let trimmed = requested_container.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let available: Vec<String> = self.with_snapshot(cluster_id, |snap| {
+            let pod_kind = ResourceKindRef::pod().canonical_key();
+            let Some(records) = snap.resources_by_kind.get(&pod_kind) else {
+                return Vec::new();
+            };
+            let Some(rec) = records
+                .iter()
+                .find(|r| r.key.namespace.as_deref() == Some(namespace) && r.key.name == pod)
+            else {
+                return Vec::new();
+            };
+            let Some(spec) = rec
+                .summary_json
+                .as_ref()
+                .and_then(|j| j.get("spec"))
+                .and_then(Value::as_object)
+            else {
+                return Vec::new();
+            };
+            let mut names = Vec::new();
+            for field in ["containers", "initContainers", "ephemeralContainers"] {
+                if let Some(arr) = spec.get(field).and_then(Value::as_array) {
+                    for c in arr {
+                        if let Some(name) = c.get("name").and_then(Value::as_str)
+                            && !name.is_empty()
+                        {
+                            names.push(name.to_owned());
+                        }
+                    }
+                }
+            }
+            names
+        });
+        if !available.is_empty() && !available.iter().any(|name| name == trimmed) {
+            // Newly attached ephemeral debug containers may not yet appear in the watch cache.
+            let likely_ephemeral = trimmed.starts_with("debugger-")
+                || trimmed.starts_with("clustivo-debug")
+                || trimmed.starts_with("debug-");
+            if !likely_ephemeral {
+                return Err(AppError::not_found(format!(
+                    "container `{trimmed}` not found in pod `{namespace}/{pod}` (available: {})",
+                    available.join(", ")
+                )));
+            }
+            tracing::debug!(
+                cluster = %cluster_id,
+                namespace,
+                pod,
+                container = trimmed,
+                "allowing likely newly attached ephemeral container despite stale pod cache"
+            );
+        }
+        Ok(Some(trimmed.to_owned()))
     }
 
     /// Runs a local PTY session inside `self.terminals` (shared by `OpenTerminal` and
@@ -4209,21 +4312,60 @@ impl RealCoreBackend {
                     .await
             }
             CoreCommand::TerminalInput { session_id, data } => {
-                self.terminals.write_input(&session_id, &data).await
+                match self.terminals.write_input(&session_id, &data).await {
+                    Ok(()) => Ok(()),
+                    Err(err) if Self::is_inactive_terminal_session_error(&err) => {
+                        tracing::debug!(
+                            session = %session_id.0,
+                            message = %err.message,
+                            "ignoring TerminalInput for inactive terminal session"
+                        );
+                        drop(
+                            events
+                                .send(CoreEvent::TerminalClosed {
+                                    session_id,
+                                    exit_reason: "session no longer active".to_owned(),
+                                })
+                                .await,
+                        );
+                        Ok(())
+                    }
+                    Err(err) => Err(err),
+                }
             }
             CoreCommand::TerminalResize { session_id, size } => {
-                self.terminals.resize(&session_id, size).await?;
-                if let Some(snapshot) = self.terminals.snapshot(&session_id) {
-                    drop(
-                        events
-                            .send(CoreEvent::TerminalFrameUpdated {
-                                session_id,
-                                snapshot,
-                            })
-                            .await,
-                    );
+                match self.terminals.resize(&session_id, size).await {
+                    Ok(()) => {
+                        if let Some(snapshot) = self.terminals.snapshot(&session_id) {
+                            drop(
+                                events
+                                    .send(CoreEvent::TerminalFrameUpdated {
+                                        session_id,
+                                        snapshot,
+                                    })
+                                    .await,
+                            );
+                        }
+                        Ok(())
+                    }
+                    Err(err) if Self::is_inactive_terminal_session_error(&err) => {
+                        tracing::debug!(
+                            session = %session_id.0,
+                            message = %err.message,
+                            "ignoring TerminalResize for inactive terminal session"
+                        );
+                        drop(
+                            events
+                                .send(CoreEvent::TerminalClosed {
+                                    session_id,
+                                    exit_reason: "session no longer active".to_owned(),
+                                })
+                                .await,
+                        );
+                        Ok(())
+                    }
+                    Err(err) => Err(err),
                 }
-                Ok(())
             }
             CoreCommand::CloseTerminal { session_id } => {
                 if let Ok(mut guard) = self.term_cancels.write()
@@ -4231,7 +4373,17 @@ impl RealCoreBackend {
                 {
                     tok.cancel();
                 }
-                self.terminals.close(&session_id).await?;
+                if let Err(err) = self.terminals.close(&session_id).await {
+                    if Self::is_inactive_terminal_session_error(&err) {
+                        tracing::debug!(
+                            session = %session_id.0,
+                            message = %err.message,
+                            "CloseTerminal on already-inactive terminal session"
+                        );
+                    } else {
+                        return Err(err);
+                    }
+                }
                 self.teardown_debug_pod_any(&session_id).await;
                 drop(
                     events
@@ -4372,6 +4524,11 @@ impl RealCoreBackend {
                         bytes_in: 0,
                         bytes_out: 0,
                         started_at_epoch_ms: current_epoch_ms(),
+                        total_connections: 0,
+                        failed_dials: 0,
+                        tx_bytes_per_sec: 0,
+                        rx_bytes_per_sec: 0,
+                        last_error: None,
                     })
                 });
                 if let Some(mut status) = stopped_status {

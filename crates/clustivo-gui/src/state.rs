@@ -336,6 +336,7 @@ pub enum ActiveView {
     LocalClusters,
     AiPanel,
     ErrorLogs,
+    Updates,
     Settings,
     AutoScaling,
     DeviceResources,
@@ -350,7 +351,7 @@ pub enum ActiveView {
 }
 
 impl ActiveView {
-    pub const ALL: [Self; 43] = [
+    pub const ALL: [Self; 44] = [
         Self::Catalog,
         Self::Fleet,
         Self::Pulse,
@@ -383,6 +384,7 @@ impl ActiveView {
         Self::LocalClusters,
         Self::AiPanel,
         Self::ErrorLogs,
+        Self::Updates,
         Self::Settings,
         Self::AutoScaling,
         Self::DeviceResources,
@@ -407,6 +409,7 @@ impl ActiveView {
             | Self::TemplatesPreview
             | Self::AiPanel
             | Self::ErrorLogs
+            | Self::Updates
             | Self::Settings
             | Self::Traces
             | Self::AuthHealth => ViewScope::Global,
@@ -480,6 +483,7 @@ impl ActiveView {
             Self::LocalClusters => "nav.local_clusters",
             Self::AiPanel => "nav.ai_agent",
             Self::ErrorLogs => "nav.error_logs",
+            Self::Updates => "nav.updates",
             Self::Settings => "nav.settings",
             Self::AutoScaling => "nav.autoscaling",
             Self::DeviceResources => "nav.device_resources",
@@ -544,6 +548,7 @@ impl ActiveView {
             Self::LocalClusters => "Local Clusters & CAPI",
             Self::AiPanel => "AI Agent",
             Self::ErrorLogs => "Error Logs",
+            Self::Updates => "Updates & About",
             Self::Settings => "Settings",
             Self::AutoScaling => "Auto Scaling",
             Self::DeviceResources => "Device Resources",
@@ -1906,6 +1911,72 @@ impl TerminalDockState {
         }
         self.closed_reason = None;
     }
+
+    /// Returns `true` when `session_id` has been recorded as closed/inactive.
+    #[must_use]
+    pub fn is_session_closed(&self, session_id: &TerminalSessionId) -> bool {
+        if let Some(meta) = self.sessions.iter().find(|s| s.session_id == *session_id) {
+            return meta.closed_reason.is_some();
+        }
+        self.active_session_id.as_ref() == Some(session_id) && self.closed_reason.is_some()
+    }
+
+    /// Marks `session_id` as closed (updating both per-tab metadata and active banner if active).
+    pub fn mark_session_closed(&mut self, session_id: &TerminalSessionId, reason: String) {
+        if let Some(meta) = self
+            .sessions
+            .iter_mut()
+            .find(|s| s.session_id == *session_id)
+        {
+            meta.closed_reason = Some(reason.clone());
+        }
+        if self.active_session_id.as_ref() == Some(session_id) {
+            self.closed_reason = Some(reason);
+        }
+    }
+}
+
+/// Formats a Kubernetes `Event` [`ResourceRecord`] into structured, secret-redacted Markdown
+/// shared by **Copy Event** and **Ask AI** (`#109`).
+#[must_use]
+pub fn format_event_context_markdown(rec: &ResourceRecord) -> String {
+    let get_col = |keys: &[&str]| -> Option<&str> {
+        keys.iter()
+            .find_map(|k| rec.extra_columns.get(*k).map(String::as_str))
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    };
+    let ev_type = get_col(&["Type", "type"]).unwrap_or(rec.status_phase.as_str());
+    let reason = get_col(&["Reason", "reason"]).unwrap_or("—");
+    let object = get_col(&[
+        "Object",
+        "InvolvedObject",
+        "object",
+        "involvedObject",
+        "regarding",
+    ])
+    .unwrap_or("—");
+    let ns = rec.key.namespace.as_deref().unwrap_or("cluster-scoped");
+    let count = get_col(&["Count", "count"]).unwrap_or("1");
+    let source = get_col(&["Source", "source", "reportingComponent"]).unwrap_or("—");
+    let first_seen = get_col(&["FirstSeen", "firstSeen", "firstTimestamp"]).unwrap_or("—");
+    let last_seen = get_col(&["LastSeen", "lastSeen", "lastTimestamp"]).unwrap_or("—");
+    let msg = get_col(&["Message", "message", "note"]).unwrap_or("");
+
+    let raw = format!(
+        "### Kubernetes Event: {reason} ({ev_type})\n\
+         - **Name:** `{}`\n\
+         - **Namespace:** `{ns}`\n\
+         - **Involved Object:** `{object}`\n\
+         - **Count:** `{count}`\n\
+         - **Source:** `{source}`\n\
+         - **First Seen:** `{first_seen}`\n\
+         - **Last Seen:** `{last_seen}`\n\
+         - **Message:** {msg}",
+        rec.key.name
+    );
+    let (redacted, _) = clustivo_core::redact_diagnostic_text(&raw, true);
+    redacted
 }
 
 impl Default for TerminalDockState {
@@ -2243,6 +2314,7 @@ pub enum GuiAction {
     SubmitArgoSync(ObjectKey),
     BuildGitOpsFleetMatrix,
     TogglePulseEventsWarningsOnly,
+    ToggleEventsStreamPaused,
     TogglePulseChartTableView,
     SetPromQlSubTab(PromQlSubTab),
     TogglePromQlChartTableView,
@@ -2327,6 +2399,7 @@ pub enum GuiAction {
     CancelUpdate,
     CancelUpdateRestartConfirm,
     SkipUpdateVersion(String),
+    SetUpdateCheckIntervalHours(u32),
     SetUpdateChannel(UpdateChannel),
     ToggleAutoCheckUpdates,
 
@@ -2950,6 +3023,14 @@ pub struct GuiState {
     pub quitting_for_update: bool,
     pub last_periodic_update_check_ms: i64,
     pub last_periodic_update_check_instant: Option<Instant>,
+    pub last_notified_update_version: Option<String>,
+    pub pending_desktop_notification: Option<(String, String)>,
+    pub last_trampoline_log_tail: Option<String>,
+    pub db_storage_stats: Option<clustivo_platform::store::LocalStoreStorageStats>,
+    pub error_log_summary_24h: Option<clustivo_platform::store::AppErrorLogSummary>,
+    pub pending_trampoline_log_refresh: bool,
+    pub pending_db_storage_stats_refresh: bool,
+    pub pending_error_log_summary_refresh: bool,
 
     // Round 2 Closure States (Keymaps, WASM, Watches, Inspector Cards, Column Widths, Webhooks/Operators)
     pub keymaps: Vec<KeymapBinding>,
@@ -3015,6 +3096,7 @@ pub struct GuiState {
     pub next_proxy_profile_id: u64,
     pub next_external_link_id: u64,
     pub pulse_events_warnings_only: bool,
+    pub events_stream_paused: bool,
     pub pulse_chart_table_view: bool,
     pub promql_sub_tab: PromQlSubTab,
     pub promql_chart_table_view: bool,
@@ -3295,6 +3377,14 @@ impl GuiState {
             quitting_for_update: false,
             last_periodic_update_check_ms: 0,
             last_periodic_update_check_instant: None,
+            last_notified_update_version: None,
+            pending_desktop_notification: None,
+            last_trampoline_log_tail: None,
+            db_storage_stats: None,
+            error_log_summary_24h: None,
+            pending_trampoline_log_refresh: false,
+            pending_db_storage_stats_refresh: false,
+            pending_error_log_summary_refresh: false,
             keymaps: Vec::new(),
             wasm_extensions: Vec::new(),
             watched_kinds: Vec::new(),
@@ -3354,6 +3444,7 @@ impl GuiState {
             next_proxy_profile_id,
             next_external_link_id,
             pulse_events_warnings_only: false,
+            events_stream_paused: false,
             pulse_chart_table_view: false,
             promql_sub_tab: PromQlSubTab::Explorer,
             promql_chart_table_view: false,
@@ -7310,6 +7401,23 @@ impl GuiState {
                 action: GuiAction::ToggleErrorZoom,
             });
             items.push(CommandPaletteItem {
+                id: "act:updates".to_owned(),
+                title: "Open Updates & About".to_owned(),
+                subtitle: "Check for new versions, release notes, schedule, and system info"
+                    .to_owned(),
+                badge: "view".to_owned(),
+                shortcut: None,
+                action: GuiAction::EnterGlobalScope(ActiveView::Updates),
+            });
+            items.push(CommandPaletteItem {
+                id: "act:check-updates".to_owned(),
+                title: "Check for Updates".to_owned(),
+                subtitle: "Query releases now for a newer version of Clustivo".to_owned(),
+                badge: "update".to_owned(),
+                shortcut: None,
+                action: GuiAction::CheckForUpdates { force: true },
+            });
+            items.push(CommandPaletteItem {
                 id: "act:settings".to_owned(),
                 title: "Open Settings".to_owned(),
                 subtitle: "Themes, EN/VI Language, Font Scale, SafetyGuard".to_owned(),
@@ -7701,13 +7809,16 @@ impl GuiState {
             } => {
                 let canonical = kind.canonical_key();
                 let is_event_kind = kind.kind == "Event";
+                let pause_event_table = is_event_kind && self.events_stream_paused && !is_reset;
                 let cs = self.clusters.entry(cluster_id.clone()).or_default();
-                cs.resources_revision = cs.resources_revision.wrapping_add(1).max(1);
+                if !pause_event_table {
+                    cs.resources_revision = cs.resources_revision.wrapping_add(1).max(1);
+                }
                 let bucket = cs.resources_by_kind.entry(canonical.clone()).or_default();
                 let idx_map = cs.resource_uid_index.entry(canonical).or_default();
 
                 // Resync UID index defensively if records were seeded directly without batches.
-                if idx_map.len() != bucket.len() {
+                if !pause_event_table && idx_map.len() != bucket.len() {
                     idx_map.clear();
                     idx_map.reserve(bucket.len());
                     for (pos, rec) in bucket.iter().enumerate() {
@@ -7769,7 +7880,7 @@ impl GuiState {
                         }
                     }
                     for del_uid in &deletes {
-                        if let Some(pos) = idx_map.remove(del_uid) {
+                        if !pause_event_table && let Some(pos) = idx_map.remove(del_uid) {
                             bucket.swap_remove(pos);
                             if pos < bucket.len() {
                                 idx_map.insert(bucket[pos].key.uid.clone(), pos);
@@ -7795,12 +7906,14 @@ impl GuiState {
                                 cs.timeline_entries.push(entry);
                             }
                         }
-                        if let Some(&pos) = idx_map.get(&rec.key.uid) {
-                            bucket[pos] = rec;
-                        } else {
-                            let pos = bucket.len();
-                            idx_map.insert(rec.key.uid.clone(), pos);
-                            bucket.push(rec);
+                        if !pause_event_table {
+                            if let Some(&pos) = idx_map.get(&rec.key.uid) {
+                                bucket[pos] = rec;
+                            } else {
+                                let pos = bucket.len();
+                                idx_map.insert(rec.key.uid.clone(), pos);
+                                bucket.push(rec);
+                            }
                         }
                     }
                     if is_event_kind
@@ -7809,6 +7922,9 @@ impl GuiState {
                     {
                         cs.trim_timeline_entries();
                     }
+                }
+                if pause_event_table {
+                    return self.active_view == ActiveView::Timeline;
                 }
                 if kind.kind == "Pod" || kind.kind == "Node" {
                     if let Some(dirty) = metrics_dirty_clusters {
@@ -8069,17 +8185,7 @@ impl GuiState {
                 session_id,
                 exit_reason,
             } => {
-                if let Some(meta) = self
-                    .terminal
-                    .sessions
-                    .iter_mut()
-                    .find(|s| s.session_id == session_id)
-                {
-                    meta.closed_reason = Some(exit_reason.clone());
-                }
-                if self.terminal.active_session_id.as_ref() == Some(&session_id) {
-                    self.terminal.closed_reason = Some(exit_reason);
-                }
+                self.terminal.mark_session_closed(&session_id, exit_reason);
             }
             CoreEvent::PortForwardUpdated(status) => {
                 let status = *status;
@@ -8609,13 +8715,17 @@ impl GuiState {
                     self.quitting_for_update = false;
                     self.update_restart_confirm_armed = false;
                 }
+                if matches!(next, clustivo_types::UpdateState::Error { .. }) {
+                    self.pending_trampoline_log_refresh = true;
+                }
                 if !matches!(next, clustivo_types::UpdateState::Downloading(_))
                     && !matches!(next, clustivo_types::UpdateState::Verifying { .. })
                 {
                     self.update_progress = None;
                 }
                 self.update_state = next.clone();
-                self.update_status.state = next;
+                self.update_status.state = next.clone();
+                self.maybe_notify_update_available(&next);
             }
             CoreEvent::UpdateStatusSnapshot(snap) => {
                 let snap = *snap;
@@ -8628,13 +8738,18 @@ impl GuiState {
                     self.quitting_for_update = false;
                     self.update_restart_confirm_armed = false;
                 }
+                if matches!(snap.state, clustivo_types::UpdateState::Error { .. }) {
+                    self.pending_trampoline_log_refresh = true;
+                }
                 if !matches!(snap.state, clustivo_types::UpdateState::Downloading(_))
                     && !matches!(snap.state, clustivo_types::UpdateState::Verifying { .. })
                 {
                     self.update_progress = None;
                 }
-                self.update_state = snap.state.clone();
+                let next = snap.state.clone();
+                self.update_state = next.clone();
                 self.update_status = snap;
+                self.maybe_notify_update_available(&next);
             }
             CoreEvent::UpdateDownloadProgress(progress) => {
                 // The backend streams progress frames without a separate `UpdateStateChanged`
@@ -9836,6 +9951,69 @@ impl GuiState {
                 break;
             }
         }
+    }
+
+    /// Returns `true` when an update is available or staged and not skipped by the user.
+    #[must_use]
+    pub fn has_actionable_update(&self) -> bool {
+        match &self.update_state {
+            clustivo_types::UpdateState::Available(info)
+            | clustivo_types::UpdateState::ExternallyManaged {
+                release: Some(info),
+                ..
+            } => !self
+                .config
+                .update_settings
+                .is_version_skipped(&info.latest_version),
+            clustivo_types::UpdateState::StagedReady { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// Emits a one-shot in-app toast + queued OS desktop notification per newly discovered
+    /// non-skipped update version.
+    pub fn maybe_notify_update_available(&mut self, state: &clustivo_types::UpdateState) {
+        let info = match state {
+            clustivo_types::UpdateState::Available(info)
+            | clustivo_types::UpdateState::ExternallyManaged {
+                release: Some(info),
+                ..
+            } => info,
+            _ => return,
+        };
+        if self
+            .config
+            .update_settings
+            .is_version_skipped(&info.latest_version)
+        {
+            return;
+        }
+        if self.last_notified_update_version.as_deref() == Some(info.latest_version.as_str()) {
+            return;
+        }
+        self.last_notified_update_version = Some(info.latest_version.clone());
+        let lang = self.config.language;
+        let title = clustivo_i18n::tr(lang, "updates.title").to_owned();
+        let body = clustivo_i18n::tr_fmt(
+            lang,
+            "updates.notify_available",
+            &[("version", info.latest_version.as_str())],
+        );
+        self.push_toast(GuiToastLevel::Info, title.clone(), body.clone());
+        if self.config.desktop_notifications.enabled {
+            self.pending_desktop_notification = Some((title, body));
+        }
+    }
+
+    /// Requests off-thread refresh of `update-trampoline.log` tail and SQLite DB/WAL stats.
+    pub fn request_updates_diagnostics_refresh(&mut self) {
+        self.pending_trampoline_log_refresh = true;
+        self.pending_db_storage_stats_refresh = true;
+    }
+
+    /// Requests off-thread refresh of the 24-hour `app_error_logs` severity & top-cluster summary.
+    pub fn request_error_log_summary_refresh(&mut self) {
+        self.pending_error_log_summary_refresh = true;
     }
 
     /// Updates cached daemon status and emits transition toasts once status changes (`DR-38`).

@@ -216,6 +216,13 @@ pub static ICON_ERRORS: Icon = Icon {
     body: r#"<path d="M8 2.2L13.9 13H2.1L8 2.2Z" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M8 6.2V9.3M8 11.1V11.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
 
+/// Updates & About / circular refresh-download arrow.
+pub static ICON_UPDATES: Icon = Icon {
+    name: "clustivo-sidebar-updates",
+    view: 16.0,
+    body: r#"<path d="M8 2.2V9.8M5.2 7.2L8 10L10.8 7.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M2.6 10.6V12.2C2.6 12.9 3.1 13.4 3.8 13.4H12.2C12.9 13.4 13.4 12.9 13.4 12.2V10.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
 /// Settings cog wheel.
 pub static ICON_SETTINGS: Icon = Icon {
     name: "clustivo-sidebar-settings",

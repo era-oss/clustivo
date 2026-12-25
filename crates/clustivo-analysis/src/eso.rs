@@ -86,6 +86,7 @@ pub fn analyze_external_secrets(
         &push_secrets,
         &generators,
         extra_ns_filter,
+        snapshot.captured_at_epoch_ms,
     )
 }
 
@@ -114,6 +115,7 @@ pub fn analyze_external_secrets_raw(
         push_secrets,
         generators,
         None,
+        0,
     )
 }
 
@@ -129,6 +131,7 @@ fn analyze_external_secrets_impl(
     push_secrets: &[Value],
     generators: &[Value],
     extra_ns_filter: Option<&NamespaceScope>,
+    now_epoch_ms: i64,
 ) -> EsoDashboardReport {
     let matches_ns = |ns: Option<&str>| -> bool {
         if let Some(target) = namespace
@@ -255,22 +258,42 @@ fn analyze_external_secrets_impl(
         let last_sync_time = json_str(es, &["status", "refreshTime"]).map(str::to_owned);
 
         let ready_cond = find_condition(es, "Ready");
-        let (status, health) = match ready_cond.and_then(|(s, _, _)| s) {
-            Some("True") => {
-                es_synced += 1;
-                ("Synced".to_owned(), HealthLevel::Healthy)
-            }
-            Some("False") => {
-                es_error += 1;
-                ("SyncError".to_owned(), HealthLevel::Error)
-            }
-            _ => {
-                es_pending += 1;
-                ("Pending".to_owned(), HealthLevel::Pending)
-            }
+        let (mut status, mut health) = match ready_cond.and_then(|(s, _, _)| s) {
+            Some("True") => ("Synced".to_owned(), HealthLevel::Healthy),
+            Some("False") => ("SyncError".to_owned(), HealthLevel::Error),
+            _ => ("Pending".to_owned(), HealthLevel::Pending),
         };
         let reason = ready_cond.and_then(|(_, r, _)| r).map(redact_message);
-        let message = ready_cond.and_then(|(_, _, m)| m).map(redact_message);
+        let mut message = ready_cond.and_then(|(_, _, m)| m).map(redact_message);
+
+        if is_rate_limit_signal(reason.as_deref(), message.as_deref()) {
+            if health == HealthLevel::Pending || health == HealthLevel::Healthy {
+                health = HealthLevel::Warning;
+            }
+            message = Some(match message {
+                Some(m) => format!("{m} [rate-limited]"),
+                None => "[rate-limited]".to_owned(),
+            });
+        }
+        if let Some(stale_note) = stale_sync_note(
+            last_sync_time.as_deref(),
+            refresh_interval.as_deref(),
+            now_epoch_ms,
+        ) {
+            if health == HealthLevel::Healthy {
+                health = HealthLevel::Warning;
+                status = "Stale".to_owned();
+            }
+            message = Some(match message {
+                Some(m) => format!("{m} [{stale_note}]"),
+                None => format!("[{stale_note}]"),
+            });
+        }
+        match health {
+            HealthLevel::Healthy => es_synced += 1,
+            HealthLevel::Error => es_error += 1,
+            HealthLevel::Warning | HealthLevel::Pending | HealthLevel::Unknown => es_pending += 1,
+        }
 
         es_rows.push(EsoExternalSecretRow {
             key: make_eso_key(
@@ -875,5 +898,156 @@ fn health_rank(health: HealthLevel) -> u8 {
         HealthLevel::Pending => 2,
         HealthLevel::Unknown => 1,
         HealthLevel::Healthy => 0,
+    }
+}
+
+fn is_rate_limit_signal(reason: Option<&str>, message: Option<&str>) -> bool {
+    let check = |s: &str| {
+        let lower = s.to_ascii_lowercase();
+        lower.contains("429")
+            || lower.contains("rate limit")
+            || lower.contains("ratelimit")
+            || lower.contains("throttl")
+            || lower.contains("too many requests")
+            || lower.contains("quota exceeded")
+    };
+    reason.is_some_and(check) || message.is_some_and(check)
+}
+
+/// Parses simple Go duration strings (`"1h"`, `"30m"`, `"15s"`, `"1h30m"`, `"2d"`) to seconds.
+fn parse_refresh_interval_secs(s: &str) -> Option<u64> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() || trimmed == "0" || trimmed.starts_with('-') {
+        return None;
+    }
+    let mut total = 0u64;
+    let mut num_buf = String::new();
+    let mut chars = trimmed.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch.is_ascii_digit() {
+            num_buf.push(ch);
+            continue;
+        }
+        let val: u64 = num_buf.parse().ok()?;
+        num_buf.clear();
+        let mult = match ch {
+            'd' => 86_400u64,
+            'h' => 3_600u64,
+            'm' => {
+                if chars.peek() == Some(&'s') {
+                    chars.next();
+                    // milliseconds — too small to trigger stale alerts meaningfully here
+                    continue;
+                }
+                60u64
+            }
+            's' => 1u64,
+            _ => return None,
+        };
+        total = total.saturating_add(val.saturating_mul(mult));
+    }
+    if !num_buf.is_empty() || total == 0 {
+        return None;
+    }
+    Some(total)
+}
+
+fn stale_sync_note(
+    last_sync_rfc3339: Option<&str>,
+    refresh_interval: Option<&str>,
+    now_epoch_ms: i64,
+) -> Option<String> {
+    if now_epoch_ms <= 0 {
+        return None;
+    }
+    let last_ms = crate::helpers::parse_rfc3339_epoch_ms(last_sync_rfc3339?)?;
+    let interval_secs = parse_refresh_interval_secs(refresh_interval?)?;
+    let threshold_ms = interval_secs.saturating_mul(2_000);
+    let age_ms = now_epoch_ms.checked_sub(last_ms)?;
+    if age_ms <= 0 {
+        return None;
+    }
+    let age_u64 = u64::try_from(age_ms).ok()?;
+    if age_u64 > threshold_ms {
+        let age_mins = age_u64 / 60_000;
+        Some(format!(
+            "stale sync: last synced {age_mins}m ago (> 2x {})",
+            refresh_interval.unwrap_or_default()
+        ))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn eso_flags_stale_sync_and_rate_limit_errors() {
+        let cluster_id = ClusterId::new("c1");
+        let es_stale = json!({
+            "apiVersion": "external-secrets.io/v1beta1",
+            "metadata": { "namespace": "app", "name": "db-creds", "uid": "u1" },
+            "spec": {
+                "refreshInterval": "10m",
+                "secretStoreRef": { "name": "vault", "kind": "SecretStore" }
+            },
+            "status": {
+                "refreshTime": "2024-01-01T00:00:00Z",
+                "conditions": [{ "type": "Ready", "status": "True", "reason": "SecretSynced", "message": "Secret was synced" }]
+            }
+        });
+        let es_rl = json!({
+            "apiVersion": "external-secrets.io/v1beta1",
+            "metadata": { "namespace": "app", "name": "api-key", "uid": "u2" },
+            "spec": {
+                "refreshInterval": "1h",
+                "secretStoreRef": { "name": "vault", "kind": "SecretStore" }
+            },
+            "status": {
+                "conditions": [{ "type": "Ready", "status": "Unknown", "reason": "SyncPending", "message": "Vault returned HTTP 429 Too Many Requests" }]
+            }
+        });
+
+        let now_ms = crate::helpers::parse_rfc3339_epoch_ms("2024-01-01T01:00:00Z").unwrap();
+        let report = analyze_external_secrets_impl(
+            &cluster_id,
+            None,
+            None,
+            &[es_stale, es_rl],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            now_ms,
+        );
+        let stale_row = report
+            .external_secrets
+            .iter()
+            .find(|r| r.name == "db-creds")
+            .unwrap();
+        assert_eq!(stale_row.status, "Stale");
+        assert_eq!(stale_row.health, HealthLevel::Warning);
+        assert!(stale_row.message.as_deref().unwrap().contains("stale sync"));
+
+        let rl_row = report
+            .external_secrets
+            .iter()
+            .find(|r| r.name == "api-key")
+            .unwrap();
+        assert_eq!(rl_row.health, HealthLevel::Warning);
+        assert!(
+            rl_row
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("[rate-limited]")
+        );
+        assert_eq!(report.kpis.external_secrets_error, 0);
+        assert_eq!(report.kpis.external_secrets_pending, 2);
     }
 }

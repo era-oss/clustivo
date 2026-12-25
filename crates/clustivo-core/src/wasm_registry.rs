@@ -387,6 +387,59 @@ pub fn remove_wasm_extension(
 }
 
 /// Executes a strictly bounded, read-only ABI v1 host dispatch against an installed and enabled
+/// Per-extension last-execution telemetry stored in memory (bounded, zero persistence).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WasmExtensionRunStats {
+    pub last_duration_ms: u64,
+    pub last_ok: bool,
+    pub last_fuel_used: Option<u64>,
+    pub last_run_epoch_ms: i64,
+    pub last_error: Option<String>,
+}
+
+const MAX_WASM_RUN_STATS_ENTRIES: usize = 128;
+
+fn wasm_run_stats_map()
+-> &'static std::sync::RwLock<std::collections::BTreeMap<String, WasmExtensionRunStats>> {
+    static STATS: std::sync::OnceLock<
+        std::sync::RwLock<std::collections::BTreeMap<String, WasmExtensionRunStats>>,
+    > = std::sync::OnceLock::new();
+    STATS.get_or_init(|| std::sync::RwLock::new(std::collections::BTreeMap::new()))
+}
+
+fn record_wasm_run_stats(extension_id: &str, stats: WasmExtensionRunStats) {
+    if let Ok(mut guard) = wasm_run_stats_map().write() {
+        if !guard.contains_key(extension_id)
+            && guard.len() >= MAX_WASM_RUN_STATS_ENTRIES
+            && let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, v)| v.last_run_epoch_ms)
+                .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest_key);
+        }
+        guard.insert(extension_id.to_owned(), stats);
+    }
+}
+
+/// Returns the most recent execution stats recorded for `extension_id`.
+#[must_use]
+pub fn wasm_extension_last_run_stats(extension_id: &str) -> Option<WasmExtensionRunStats> {
+    wasm_run_stats_map()
+        .read()
+        .ok()
+        .and_then(|g| g.get(extension_id).cloned())
+}
+
+/// Returns a snapshot of last-run execution stats across all dispatched WASM extensions.
+#[must_use]
+pub fn all_wasm_extension_run_stats() -> std::collections::BTreeMap<String, WasmExtensionRunStats> {
+    wasm_run_stats_map()
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
 /// WASM extension (`F-23.10`):
 /// - Rejects input payloads `> 64 KiB` and outputs `> 256 KiB`.
 /// - Rejects disabled, invalid, or ungranted capabilities (strictly read-only allowlist).
@@ -448,15 +501,41 @@ pub fn dispatch_wasm_extension_readonly(
         max_fuel: DEFAULT_WASM_FUEL,
         max_memory_bytes: MAX_WASM_MEMORY_BYTES,
     };
-    if let Some(outcome) = execute_wasm_sandbox(&wasm_bytes, &sandbox_opts)? {
-        return Ok(WasmHostDispatchResult {
-            extension_id: ext_id.to_owned(),
-            capability: requested_cap.as_str().to_owned(),
-            ok: true,
-            output_json: outcome.output_json,
-            duration_ms: outcome.duration_ms,
-            error: None,
-        });
+    match execute_wasm_sandbox(&wasm_bytes, &sandbox_opts) {
+        Ok(Some(outcome)) => {
+            record_wasm_run_stats(
+                ext_id,
+                WasmExtensionRunStats {
+                    last_duration_ms: outcome.duration_ms,
+                    last_ok: true,
+                    last_fuel_used: Some(outcome.fuel_consumed),
+                    last_run_epoch_ms: crate::real_helpers::current_epoch_ms(),
+                    last_error: None,
+                },
+            );
+            return Ok(WasmHostDispatchResult {
+                extension_id: ext_id.to_owned(),
+                capability: requested_cap.as_str().to_owned(),
+                ok: true,
+                output_json: outcome.output_json,
+                duration_ms: outcome.duration_ms,
+                error: None,
+            });
+        }
+        Ok(None) => {}
+        Err(err) => {
+            record_wasm_run_stats(
+                ext_id,
+                WasmExtensionRunStats {
+                    last_duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(0),
+                    last_ok: false,
+                    last_fuel_used: None,
+                    last_run_epoch_ms: crate::real_helpers::current_epoch_ms(),
+                    last_error: Some(SafetyGuard::redact_text_secrets(&err.message)),
+                },
+            );
+            return Err(err);
+        }
     }
 
     let result_value = if let Some(ref desc_json) = loaded.binary_info.abi_v1_descriptor_json {
@@ -488,6 +567,17 @@ pub fn dispatch_wasm_extension_readonly(
         )));
     }
 
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
+    record_wasm_run_stats(
+        ext_id,
+        WasmExtensionRunStats {
+            last_duration_ms: duration_ms,
+            last_ok: true,
+            last_fuel_used: None,
+            last_run_epoch_ms: crate::real_helpers::current_epoch_ms(),
+            last_error: None,
+        },
+    );
     Ok(WasmHostDispatchResult {
         extension_id: ext_id.to_owned(),
         capability: requested_cap.as_str().to_owned(),
@@ -843,5 +933,25 @@ capabilities = ["custom_column", "sanitizer_rule"]
         std::fs::write(&path, b"\x00asm\x01\x00\x00\x00\x00").unwrap();
         let err = super::read_verified_wasm_bytes(&path, &expected_sha).unwrap_err();
         assert!(err.message.contains("SHA-256 mismatch"));
+    }
+
+    #[test]
+    fn wasm_extension_run_stats_records_and_snapshots() {
+        let key = "acme.stats-unit-test";
+        super::record_wasm_run_stats(
+            key,
+            super::WasmExtensionRunStats {
+                last_duration_ms: 42,
+                last_ok: true,
+                last_fuel_used: Some(12_345),
+                last_run_epoch_ms: 1_760_000_000_000,
+                last_error: None,
+            },
+        );
+        let got = super::wasm_extension_last_run_stats(key).expect("expected recorded stats");
+        assert_eq!(got.last_duration_ms, 42);
+        assert!(got.last_ok);
+        assert_eq!(got.last_fuel_used, Some(12_345));
+        assert!(super::all_wasm_extension_run_stats().contains_key(key));
     }
 }

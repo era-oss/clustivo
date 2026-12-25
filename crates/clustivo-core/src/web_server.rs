@@ -498,6 +498,7 @@ pub struct WebConsoleServer {
     listen_url: RwLock<Option<String>>,
     active_connections: Arc<AtomicU32>,
     request_count: Arc<AtomicU64>,
+    auth_reject_count: Arc<AtomicU64>,
     last_error: RwLock<Option<String>>,
     auth_token: RwLock<Option<RedactedSecret>>,
     cancel: RwLock<Option<CancellationToken>>,
@@ -540,6 +541,7 @@ impl WebConsoleServer {
             listen_url: RwLock::new(None),
             active_connections: Arc::new(AtomicU32::new(0)),
             request_count: Arc::new(AtomicU64::new(0)),
+            auth_reject_count: Arc::new(AtomicU64::new(0)),
             last_error: RwLock::new(None),
             auth_token: RwLock::new(None),
             cancel: RwLock::new(None),
@@ -552,6 +554,18 @@ impl WebConsoleServer {
     #[must_use]
     pub fn active_listener_count(&self) -> usize {
         self.active_listeners.load(Ordering::Acquire)
+    }
+
+    /// Returns the number of currently active HTTP/HTTPS client connections.
+    #[must_use]
+    pub fn active_connection_count(&self) -> u32 {
+        self.active_connections.load(Ordering::Relaxed)
+    }
+
+    /// Returns the cumulative count of rejected authentication attempts (`401`/`403`).
+    #[must_use]
+    pub fn auth_reject_count(&self) -> u64 {
+        self.auth_reject_count.load(Ordering::Relaxed)
     }
 
     /// Returns the active Bearer authentication token (never emitted to `clustivo.log`).
@@ -700,6 +714,7 @@ impl WebConsoleServer {
             trusted_cidrs,
             backend,
             request_count: Arc::clone(&self.request_count),
+            auth_reject_count: Arc::clone(&self.auth_reject_count),
             catalog_loaded: Arc::new(AtomicBool::new(false)),
             catalog_load_lock: Arc::new(AsyncMutex::new(())),
             connected_clusters: Arc::new(RwLock::new(HashSet::new())),
@@ -867,6 +882,7 @@ struct WebRequestContext {
     trusted_cidrs: Vec<CidrNet>,
     backend: Arc<dyn CoreBackend>,
     request_count: Arc<AtomicU64>,
+    auth_reject_count: Arc<AtomicU64>,
     catalog_loaded: Arc<AtomicBool>,
     catalog_load_lock: Arc<AsyncMutex<()>>,
     connected_clusters: Arc<RwLock<HashSet<ClusterId>>>,
@@ -1460,6 +1476,7 @@ async fn handle_web_connection(
     let identity = match evaluate_auth(&req, peer_addr.ip(), &ctx) {
         AuthVerdict::Authenticated(id) => id,
         AuthVerdict::UntrustedProxyHeader => {
+            ctx.auth_reject_count.fetch_add(1, Ordering::Relaxed);
             return write_json_response(
                 &mut stream,
                 "403 Forbidden",
@@ -1470,6 +1487,7 @@ async fn handle_web_connection(
             .await;
         }
         AuthVerdict::Unauthorized => {
+            ctx.auth_reject_count.fetch_add(1, Ordering::Relaxed);
             return write_json_response(
                 &mut stream,
                 "401 Unauthorized",
@@ -1529,6 +1547,16 @@ async fn run_backend_collect_events(
     cmd: CoreCommand,
     cancel: &CancellationToken,
 ) -> Result<Vec<CoreEvent>, AppError> {
+    run_backend_collect_events_with_truncation(backend, cmd, cancel)
+        .await
+        .map(|(events, _truncated)| events)
+}
+
+async fn run_backend_collect_events_with_truncation(
+    backend: &Arc<dyn CoreBackend>,
+    cmd: CoreCommand,
+    cancel: &CancellationToken,
+) -> Result<(Vec<CoreEvent>, bool), AppError> {
     let (tx, mut rx) = mpsc::channel(128);
     let collector = tokio::spawn(async move {
         let mut events = Vec::new();
@@ -1550,7 +1578,7 @@ async fn run_backend_collect_events(
                 "web backend event collector truncated excess events"
             );
         }
-        events
+        (events, dropped > 0)
     });
     let child_cancel = cancel.child_token();
     let exec_res = match tokio::time::timeout(
@@ -1566,11 +1594,11 @@ async fn run_backend_collect_events(
             return Err(AppError::internal("web backend command timed out"));
         }
     };
-    let events = collector
+    let (events, truncated) = collector
         .await
         .map_err(|e| AppError::internal(format!("web backend event collector failed: {e}")))?;
     exec_res?;
-    Ok(events)
+    Ok((events, truncated))
 }
 
 /// Ensures the requested cluster has an active session in `ctx.backend` before live cluster
@@ -1798,7 +1826,7 @@ async fn route_api_json(
             return map_connect_error_status(&err);
         }
 
-        let events = match run_backend_collect_events(
+        let (events, truncated) = match run_backend_collect_events_with_truncation(
             &ctx.backend,
             CoreCommand::SweepAllResources {
                 filter: SweepAllFilter {
@@ -1811,7 +1839,7 @@ async fn route_api_json(
         )
         .await
         {
-            Ok(evs) => evs,
+            Ok(res) => res,
             Err(err) => {
                 return (
                     "500 Internal Server Error",
@@ -1859,6 +1887,7 @@ async fn route_api_json(
                 "cluster_id": cid.as_str(),
                 "kind": kind_filter,
                 "count": rows.len(),
+                "truncated": truncated,
                 "resources": rows,
             }),
         );
@@ -3066,5 +3095,55 @@ mod tests {
         assert_eq!(backend.connect_calls.load(Ordering::SeqCst), 1);
 
         server.stop_async().await;
+    }
+
+    #[tokio::test]
+    async fn web_event_collector_reports_truncated_when_cap_exceeded() {
+        use async_trait::async_trait;
+        use clustivo_types::{AppError, CoreCommand, CoreEvent};
+        use tokio::sync::mpsc;
+        use tokio_util::sync::CancellationToken;
+
+        use crate::CoreBackend;
+
+        struct FloodBackend;
+
+        #[async_trait]
+        impl CoreBackend for FloodBackend {
+            async fn execute(
+                &self,
+                _cmd: CoreCommand,
+                events: mpsc::Sender<CoreEvent>,
+                _cancel: CancellationToken,
+            ) -> Result<(), AppError> {
+                for _ in 0..(super::WEB_MAX_COLLECTED_EVENTS + 5) {
+                    drop(events.send(CoreEvent::CatalogUpdated(Vec::new())).await);
+                }
+                Ok(())
+            }
+
+            fn profile(&self) -> clustivo_types::PlatformProfile {
+                clustivo_types::PlatformProfile::default()
+            }
+
+            fn config(&self) -> clustivo_types::AppConfig {
+                clustivo_types::AppConfig::default()
+            }
+
+            fn paths(&self) -> clustivo_platform::StandardPaths {
+                clustivo_platform::StandardPaths::for_home(std::env::temp_dir())
+            }
+        }
+
+        let backend: Arc<dyn CoreBackend> = Arc::new(FloodBackend);
+        let (evs, truncated) = super::run_backend_collect_events_with_truncation(
+            &backend,
+            CoreCommand::ReloadKubeconfigs,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(truncated);
+        assert_eq!(evs.len(), super::WEB_MAX_COLLECTED_EVENTS);
     }
 }

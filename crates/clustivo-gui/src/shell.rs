@@ -212,7 +212,7 @@ pub fn render_shell<S: GuiHost>(
     // Click-outside Inspector Drawer close when unpinned (`F-06.1`).
     // Child interactive controls (table rows, buttons) consume clicks before bubbling here.
     if gui.inspector.open && gui.inspector_click_outside_close {
-        main_content_el = main_content_el.on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        main_content_el = main_content_el.on_press(move |s: &mut S, tx: &mut Tx| {
             if s.gui().inspector.open && s.gui().inspector_click_outside_close {
                 dispatch(s, tx, GuiAction::CloseInspector);
             }
@@ -416,7 +416,7 @@ fn render_update_banner<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option<El> {
                     Button::new(tr(lang, "action.close"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::DismissRollbackNotice);
                         })
                         .build(k),
@@ -460,7 +460,7 @@ fn render_update_banner<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option<El> {
                         Button::new(tr(lang, "shell.whats_new_update"))
                             .variant(ButtonVariant::Submit)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::OpenUpdateModal);
                             })
                             .build(k)
@@ -470,7 +470,7 @@ fn render_update_banner<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option<El> {
                         Button::new(tr(lang, "update.remind_later_btn"))
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::DismissUpdateBanner);
                             })
                             .build(k),
@@ -513,7 +513,7 @@ fn render_update_banner<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option<El> {
                     Button::new(tr(lang, "update.open_modal_btn"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::OpenUpdateModal);
                         })
                         .build(k),
@@ -523,7 +523,7 @@ fn render_update_banner<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option<El> {
                     Button::new(tr(lang, "update.cancel_download_btn"))
                         .variant(ButtonVariant::Danger)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::CancelUpdate);
                         })
                         .build(k)
@@ -561,7 +561,7 @@ fn render_update_banner<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option<El> {
                     Button::new(tr(lang, "update.cancel_download_btn"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::CancelUpdate);
                         })
                         .build(k)
@@ -601,7 +601,7 @@ fn render_update_banner<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option<El> {
                     Button::new(tr(lang, "update.restart_now_btn"))
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::OpenUpdateModal);
                         })
                         .build(k),
@@ -648,7 +648,7 @@ fn render_update_banner<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option<El> {
                         Button::new(tr(lang, "update.copy_command_btn"))
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::CopyExternalUpgradeCommand);
                             })
                             .build(k)
@@ -658,7 +658,7 @@ fn render_update_banner<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option<El> {
                         Button::new("×")
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::DismissUpdateBanner);
                             })
                             .build(k)
@@ -715,7 +715,7 @@ fn render_sign_in_banner<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option<El> {
             Button::new(format!("Copy Code: {code}"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -735,7 +735,7 @@ fn render_sign_in_banner<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option<El> {
             Button::new(tr(lang, "shell.open_sign_in_page"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::OpenExternalUrl(url.clone()));
                 })
                 .build(k),
@@ -746,7 +746,7 @@ fn render_sign_in_banner<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option<El> {
         Button::new(tr(lang, "cluster.reauth"))
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ReauthCluster(cid.clone()));
             })
             .build(k)
@@ -802,7 +802,7 @@ fn render_workspace_tab_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     .label(format!("Tab {}", tab.title))
                     .gap(5.0)
                     .center_y()
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SelectWorkspaceTab(sel_id.clone()));
                     })
                     .child(
@@ -840,7 +840,7 @@ fn render_workspace_tab_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     .font(k.ty.small)
                     .color(k.c.text_faint)
                     .px(3.0)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::CloseWorkspaceTab(close_id.clone()));
                     }),
             );
@@ -853,7 +853,7 @@ fn render_workspace_tab_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             Button::new("+")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::NewWorkspaceTab);
                 })
                 .build(k)
@@ -873,7 +873,7 @@ fn render_workspace_tab_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 ButtonVariant::Ghost
             })
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ToggleSplitPane);
             })
             .build(k)
@@ -921,7 +921,7 @@ fn render_split_secondary_header<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     ButtonVariant::Ghost
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetSplitSecondaryView(v));
                 })
                 .build(k),
@@ -931,7 +931,7 @@ fn render_split_secondary_header<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         Button::new("×")
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ToggleSplitPane);
             })
             .build(k)
@@ -967,7 +967,7 @@ fn render_icon_rail<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>)
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .help(tr(lang, "shell.icon_rail"))
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ToggleSidebarIconRail);
                 })
                 .build(k)
@@ -1030,7 +1030,7 @@ fn render_icon_rail<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>)
                     Color::TRANSPARENT
                 },
             )
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| on_press(s, tx))
+            .on_press(move |s: &mut S, tx: &mut Tx| on_press(s, tx))
             .child(icon(svg, 16.0).color(icon_ink).a11y_hidden());
         if active {
             btn = btn.child(
@@ -1214,7 +1214,7 @@ fn render_icon_rail<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>)
                         ))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::SelectResourceKind(rk_click.clone()));
                             dispatch(s, tx, GuiAction::SetSidebarFlyout(None));
                         })
@@ -1241,7 +1241,7 @@ fn render_icon_rail<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>)
                                 ButtonVariant::Ghost
                             })
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::SetActiveView(v));
                                 dispatch(s, tx, GuiAction::SetSidebarFlyout(None));
                             })
@@ -1271,7 +1271,7 @@ fn render_icon_rail<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>)
                 Button::new("×")
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SetSidebarFlyout(None));
                     })
                     .build(k)
@@ -1311,7 +1311,7 @@ fn render_icon_rail<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>)
                 .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetSidebarFlyout(None));
                 })
                 .a11y_hidden(),
@@ -1453,7 +1453,7 @@ fn render_hotbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) ->
                 k.c.layer_01
             })
             .border(if is_active || is_prod { 1.5 } else { 1.0 }, border_col)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 // T4-06: Shift+Click opens split pane; Alt+Click toggles merged multi-cluster view.
                 if tx.mods().shift {
                     dispatch(s, tx, GuiAction::OpenClusterInSplitPane(click_cid.clone()));
@@ -1532,7 +1532,7 @@ fn render_hotbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) ->
                 .radius(9.0)
                 .fill(brand_bg)
                 .border(1.0, brand_border)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::EnterGlobalScope(ActiveView::Fleet));
                 })
                 .child(icon(brand_icon, 24.0).a11y_hidden()),
@@ -1563,7 +1563,7 @@ fn render_hotbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) ->
                         k.c.border_weak
                     },
                 )
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     let target = s.gui().last_global_view;
                     dispatch(s, tx, GuiAction::EnterGlobalScope(target));
                 })
@@ -1610,7 +1610,7 @@ fn render_hotbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) ->
                     k.c.layer_01
                 })
                 .border(1.0, k.c.border_weak)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::EnterGlobalScope(ActiveView::Catalog));
                 })
                 .child(
@@ -1646,7 +1646,7 @@ fn render_hotbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) ->
                         k.c.border_weak
                     },
                 )
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ToggleShortcutsHelp);
                 })
                 .child(
@@ -1675,7 +1675,7 @@ fn render_hotbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) ->
                     k.c.layer_01
                 })
                 .border(1.0, k.c.border_weak)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Settings));
                 })
                 .child(
@@ -1778,7 +1778,7 @@ fn mount_hotbar_quick_menu<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut V
                     Button::new("×")
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::ToggleHotbarMenu(None));
                         })
                         .build(k)
@@ -1795,7 +1795,7 @@ fn mount_hotbar_quick_menu<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut V
                 Button::new(tr(lang, "cluster.disconnect"))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::DisconnectCluster(cid_disc.clone()));
                         dispatch(s, tx, GuiAction::ToggleHotbarMenu(None));
                     })
@@ -1807,7 +1807,7 @@ fn mount_hotbar_quick_menu<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut V
                 Button::new(tr(lang, "cluster.reauth"))
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::ReauthCluster(cid_reauth.clone()));
                         dispatch(s, tx, GuiAction::ToggleHotbarMenu(None));
                     })
@@ -1819,7 +1819,7 @@ fn mount_hotbar_quick_menu<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut V
                 Button::new(tr(lang, "cluster.connect"))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::ConnectCluster(cid_conn.clone()));
                         dispatch(s, tx, GuiAction::ToggleHotbarMenu(None));
                     })
@@ -1833,7 +1833,7 @@ fn mount_hotbar_quick_menu<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut V
             Button::new(tr(lang, "break_glass.unlock_btn"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::OpenBreakGlassModal(cid_bg.clone()));
                     dispatch(s, tx, GuiAction::ToggleHotbarMenu(None));
                 })
@@ -1847,7 +1847,7 @@ fn mount_hotbar_quick_menu<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut V
             Button::new(format!(">_ {}", tr(lang, "nav.terminal")))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     let switching_cluster = s.gui().active_cluster.as_ref() != Some(&cid_terminal);
                     dispatch(s, tx, GuiAction::SelectCluster(cid_terminal.clone()));
                     if switching_cluster {
@@ -1879,7 +1879,7 @@ fn mount_hotbar_quick_menu<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut V
             })
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ToggleClusterReadOnly(cid_ro.clone()));
                 dispatch(s, tx, GuiAction::ToggleHotbarMenu(None));
             })
@@ -1893,7 +1893,7 @@ fn mount_hotbar_quick_menu<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut V
             })
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 // T4-06: Close menu immediately after Pin/Unpin.
                 dispatch(s, tx, GuiAction::TogglePinHotbar(cid_pin.clone()));
                 dispatch(s, tx, GuiAction::ToggleHotbarMenu(None));
@@ -1904,7 +1904,7 @@ fn mount_hotbar_quick_menu<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut V
             Button::new(tr(lang, "nav.settings"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Settings));
                     dispatch(s, tx, GuiAction::ToggleHotbarMenu(None));
                 })
@@ -1918,7 +1918,7 @@ fn mount_hotbar_quick_menu<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut V
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ToggleHotbarMenu(None));
             })
             .a11y_hidden(),
@@ -1963,7 +1963,7 @@ fn mount_namespace_picker_popover<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer:
                     ButtonVariant::Ghost
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SelectNamespace(NamespaceScope::All));
                 })
                 .build(k),
@@ -1972,7 +1972,7 @@ fn mount_namespace_picker_popover<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer:
             Button::new(tr(lang, "shell.prev_namespace"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::TogglePreviousNamespace);
                     dispatch(s, tx, GuiAction::ToggleNamespacePicker);
                 })
@@ -2001,7 +2001,7 @@ fn mount_namespace_picker_popover<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer:
                     Button::new(if is_checked { "☑" } else { "☐" })
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -2019,7 +2019,7 @@ fn mount_namespace_picker_popover<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer:
                             ButtonVariant::Ghost
                         })
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -2060,7 +2060,7 @@ fn mount_namespace_picker_popover<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer:
                         Button::new("×")
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::ToggleNamespacePicker);
                             })
                             .build(k)
@@ -2088,7 +2088,7 @@ fn mount_namespace_picker_popover<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer:
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ToggleNamespacePicker);
             })
             .a11y_hidden(),
@@ -2122,7 +2122,7 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, toolbar_w: f32) -> Tool
     // Scale thresholds inversely with font scale so enlarged UI text also compacts gracefully.
     let eff_toolbar_w = toolbar_w / font_scale.max(1.0);
     let compact_toolbar = eff_toolbar_w < 840.0;
-    let ultra_compact_toolbar = eff_toolbar_w < 660.0;
+    let ultra_compact_toolbar = eff_toolbar_w < 720.0;
 
     let cluster_label = gui
         .active_cluster
@@ -2207,7 +2207,7 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, toolbar_w: f32) -> Tool
                 Button::new(pill_label)
                     .variant(ButtonVariant::Danger)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::RelockCluster(bg_cid.clone()));
                     })
                     .build(k)
@@ -2253,7 +2253,7 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, toolbar_w: f32) -> Tool
             ButtonVariant::Ghost
         })
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::ToggleGlobalReadOnly);
         })
         .build(k)
@@ -2283,7 +2283,7 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, toolbar_w: f32) -> Tool
         })
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::OpenPalette(PaletteMode::CommandPalette));
         })
         .build(k)
@@ -2307,7 +2307,7 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, toolbar_w: f32) -> Tool
         })
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::SetTheme(next_theme));
         })
         .build(k)
@@ -2322,7 +2322,7 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, toolbar_w: f32) -> Tool
     let lang_btn = Button::new(lang.code().to_ascii_uppercase())
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::SetLanguage(next_lang));
         })
         .build(k)
@@ -2360,13 +2360,13 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, toolbar_w: f32) -> Tool
                 ButtonVariant::Outline
             })
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ToggleNamespacePicker);
             })
             .build(k)
             .key("header-namespace-btn")
             .shrink()
-            .min_w(0.0);
+            .min_w(52.0);
 
         let ez_full_label = tr(lang, "shell.error_zoom");
         let ez_label = if ultra_compact_toolbar {
@@ -2383,7 +2383,7 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, toolbar_w: f32) -> Tool
                 ButtonVariant::Ghost
             })
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ToggleErrorZoom);
             })
             .build(k)
@@ -2395,7 +2395,7 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, toolbar_w: f32) -> Tool
         let new_manifest_btn = Button::new(if ultra_compact_toolbar { "+" } else { "+ YAML" })
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::OpenNewManifestLauncher);
             })
             .build(k)
@@ -2421,7 +2421,7 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, toolbar_w: f32) -> Tool
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
             .disabled(gui.active_cluster.is_none())
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 if s.gui().active_cluster.is_none() {
                     return;
                 }
@@ -2505,7 +2505,7 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             Button::new(format!("← {}", tr(lang, "shell.back_all_clusters")))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     let target = s.gui().last_global_view;
                     dispatch(s, tx, GuiAction::EnterGlobalScope(target));
                 })
@@ -2554,7 +2554,7 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             Button::new("×")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ClearSidebarFilter);
                 })
                 .build(k)
@@ -2876,7 +2876,7 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .pr(8.0)
                         .center_y()
                         .radius(k.radius.md)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             let next_open = !more_expanded;
                             let g = s.gui_mut();
                             // Pre-seed visual state so ToggleSidebarDomain flips it to `next_open`
@@ -2991,7 +2991,7 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                             .center_y()
                             .radius(5.0)
                             .fill(k.c.layer_01)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::ToggleCrdDomain(dom_click.clone()));
                             })
                             .child(
@@ -3264,7 +3264,7 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     ButtonVariant::Ghost
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -3283,7 +3283,7 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     ButtonVariant::Ghost
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -3300,7 +3300,7 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .help(tr(lang, "shell.icon_rail"))
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ToggleSidebarIconRail);
                 })
                 .build(k)
@@ -3384,6 +3384,7 @@ fn render_global_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, row_h: f32) -> 
         ActiveView::Traces,
         ActiveView::TemplatesPreview,
         ActiveView::AiPanel,
+        ActiveView::Updates,
         ActiveView::Settings,
     ];
 
@@ -3506,7 +3507,7 @@ fn render_sidebar_error_footer<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, row_h: f3
         } else {
             Color::TRANSPARENT
         })
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::EnterGlobalScope(ActiveView::ErrorLogs));
         })
         .child(
@@ -3572,7 +3573,7 @@ fn render_sidebar_error_footer<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, row_h: f3
             } else {
                 Color::TRANSPARENT
             })
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::EnterGlobalScope(ActiveView::AiPanel));
             })
             .child(
@@ -3585,6 +3586,46 @@ fn render_sidebar_error_footer<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, row_h: f3
                     .a11y_hidden(),
             ),
     );
+
+    let has_actionable_update = gui.has_actionable_update();
+    let mut updates_btn_inner = row()
+        .key("sidebar-footer-updates-btn")
+        .role("button")
+        .label(tr(lang, "nav.updates"))
+        .help(tr(lang, "nav.updates"))
+        .size(26.0, 26.0)
+        .shrink_by(0.0)
+        .center()
+        .radius(k.radius.md)
+        .fill(if gui.active_view == ActiveView::Updates {
+            k.c.pressed
+        } else {
+            Color::TRANSPARENT
+        })
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::EnterGlobalScope(ActiveView::Updates));
+        })
+        .child(
+            icon(&sidebar_icons::ICON_UPDATES, 15.0)
+                .color(if gui.active_view == ActiveView::Updates {
+                    k.c.bg_accent
+                } else if has_actionable_update {
+                    k.c.info.fg
+                } else {
+                    k.c.icon_muted
+                })
+                .a11y_hidden(),
+        );
+    if has_actionable_update {
+        updates_btn_inner = updates_btn_inner.gap(1.0).child(
+            el().key("sidebar-footer-updates-dot")
+                .size(6.0, 6.0)
+                .radius(3.0)
+                .fill(k.c.info.fg)
+                .a11y_hidden(),
+        );
+    }
+    let updates_btn = k.interactive(updates_btn_inner);
 
     let settings_btn = k.interactive(
         row()
@@ -3601,7 +3642,7 @@ fn render_sidebar_error_footer<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, row_h: f3
             } else {
                 Color::TRANSPARENT
             })
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::EnterGlobalScope(ActiveView::Settings));
             })
             .child(
@@ -3623,6 +3664,7 @@ fn render_sidebar_error_footer<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, row_h: f3
         .center_y()
         .child(k.interactive(err_row))
         .child(ai_btn)
+        .child(updates_btn)
         .child(settings_btn)
 }
 
@@ -3678,7 +3720,7 @@ fn sidebar_icon_row<S: GuiHost>(
                 .center()
                 .radius(4.0)
                 .opacity(if is_pinned { 0.9 } else { 0.35 })
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::TogglePinSidebarItem(pid.clone()));
                 })
                 .child(
@@ -3919,6 +3961,7 @@ fn icon_for_view(view: ActiveView) -> &'static Icon {
         ActiveView::TeamSync => &sidebar_icons::ICON_SERVICE,
         ActiveView::AiPanel => &sidebar_icons::ICON_AI,
         ActiveView::ErrorLogs => &sidebar_icons::ICON_ERRORS,
+        ActiveView::Updates => &sidebar_icons::ICON_UPDATES,
         ActiveView::Settings => &sidebar_icons::ICON_SETTINGS,
         ActiveView::AutoScaling => &sidebar_icons::ICON_CAPACITY,
         ActiveView::DeviceResources => &sidebar_icons::ICON_DRA,
@@ -3966,6 +4009,13 @@ fn pulse_health_level(gui: &crate::state::GuiState) -> Option<HealthLevel> {
 }
 
 fn view_health_level(gui: &crate::state::GuiState, view: ActiveView) -> Option<HealthLevel> {
+    if view == ActiveView::Updates {
+        return match &gui.update_state {
+            clustivo_types::UpdateState::StagedReady { .. } => Some(HealthLevel::Healthy),
+            _ if gui.has_actionable_update() => Some(HealthLevel::Warning),
+            _ => None,
+        };
+    }
     let cs = gui.active_cluster_state()?;
     match view {
         ActiveView::Pulse => pulse_health_level(gui),
@@ -4104,6 +4154,18 @@ fn view_health_level(gui: &crate::state::GuiState, view: ActiveView) -> Option<H
 }
 
 fn view_badge_text(gui: &crate::state::GuiState, view: ActiveView) -> Option<String> {
+    if view == ActiveView::Updates {
+        return if matches!(
+            gui.update_state,
+            clustivo_types::UpdateState::StagedReady { .. }
+        ) {
+            Some("↻".to_owned())
+        } else if gui.has_actionable_update() {
+            Some("•".to_owned())
+        } else {
+            None
+        };
+    }
     let cs = gui.active_cluster_state()?;
     match view {
         ActiveView::PromQl if !cs.prometheus_alerts.is_empty() => {
@@ -4326,7 +4388,7 @@ fn build_addon_group<S: GuiHost>(
         .gap(6.0)
         .center_y()
         .radius(k.radius.md)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             toggle_sidebar_section_from_visual(s, tx, slug.clone(), expanded, dispatch);
         })
         .child(
@@ -5128,7 +5190,7 @@ fn render_bottom_dock<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, center_split_h: f3
                 } else {
                     Color::TRANSPARENT
                 })
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetBottomDockTab(t_click.clone()));
                 })
                 .child(inner)
@@ -5159,7 +5221,7 @@ fn render_bottom_dock<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, center_split_h: f3
                     ButtonVariant::Ghost
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetBottomDockTab(tab_enum.clone()));
                 })
                 .build(k)
@@ -5207,7 +5269,7 @@ fn render_bottom_dock<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, center_split_h: f3
                     ButtonVariant::Ghost
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -5232,7 +5294,7 @@ fn render_bottom_dock<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, center_split_h: f3
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .help(tr(lang, "logs.pop_out_modal"))
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ToggleLogsModal);
                 })
                 .build(k)
@@ -5245,7 +5307,7 @@ fn render_bottom_dock<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, center_split_h: f3
         Button::new("×")
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ToggleBottomDock);
             })
             .build(k)
@@ -5349,7 +5411,7 @@ fn render_audit_dock<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             Button::new(format!("{} →", tr(lang, "nav.error_logs")))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetActiveView(ActiveView::ErrorLogs));
                 })
                 .build(k)
@@ -5359,7 +5421,7 @@ fn render_audit_dock<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             Button::new(tr(lang, "shell.refresh"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::LoadAuditHistory);
                 })
                 .build(k)
@@ -5453,7 +5515,7 @@ fn render_audit_dock<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .py(6.0)
                         .gap(10.0)
                         .center_y()
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -5675,7 +5737,7 @@ fn render_status_bar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             ButtonVariant::Ghost
         })
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::RefreshDaemonStatus);
             dispatch(s, tx, GuiAction::EnterGlobalScope(ActiveView::Settings));
         })
@@ -5726,7 +5788,7 @@ fn render_status_bar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             Button::new(pill_label)
                 .variant(ButtonVariant::Danger)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RelockCluster(bg_cid.clone()));
                 })
                 .build(k)
@@ -5773,7 +5835,7 @@ fn render_status_bar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     ButtonVariant::Ghost
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetActiveView(ActiveView::ErrorLogs));
                 })
                 .build(k)
@@ -5805,7 +5867,7 @@ fn render_status_bar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 })
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -5823,7 +5885,7 @@ fn render_status_bar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     ButtonVariant::Ghost
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::OpenUpdateModal);
                 })
                 .build(k)
@@ -5846,7 +5908,7 @@ fn render_status_bar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     ButtonVariant::Ghost
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ToggleBottomDock);
                 })
                 .build(k)
@@ -5932,7 +5994,7 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(
                             Button::new("Keep Editing")
                                 .variant(ButtonVariant::Outline)
                                 .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(s, tx, GuiAction::CancelDirtyYamlGuard);
                                 })
                                 .build(k),
@@ -5941,7 +6003,7 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(
                             Button::new("Discard Edits")
                                 .variant(ButtonVariant::Danger)
                                 .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(s, tx, GuiAction::ConfirmDiscardDirtyYaml);
                                 })
                                 .build(k),
@@ -5955,7 +6017,7 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(
                 .w_full()
                 .h_full()
                 .fill(k.c.bg_deep.alpha(0.55))
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::CancelDirtyYamlGuard);
                 })
                 .a11y_hidden(),
@@ -5980,7 +6042,7 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
                 .disabled(ro_active)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::StartBlankManifest);
                 })
                 .build(k)
@@ -5998,7 +6060,7 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .disabled(ro_active)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::CloseNewManifestLauncher);
                         dispatch(s, tx, GuiAction::InsertYamlTemplate(yaml_body.clone()));
                     })
@@ -6036,7 +6098,7 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(
                             Button::new("×")
                                 .variant(ButtonVariant::Ghost)
                                 .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(s, tx, GuiAction::CloseNewManifestLauncher);
                                 })
                                 .build(k)
@@ -6062,7 +6124,7 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(
                 .w_full()
                 .h_full()
                 .fill(k.c.bg_deep.alpha(0.55))
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::CloseNewManifestLauncher);
                 })
                 .a11y_hidden(),
@@ -6118,7 +6180,7 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(
                     Button::new(label)
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::CloseGlobalSearch);
                             dispatch(
                                 s,
@@ -6165,7 +6227,7 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(
                             Button::new("×")
                                 .variant(ButtonVariant::Ghost)
                                 .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(s, tx, GuiAction::CloseGlobalSearch);
                                 })
                                 .build(k)
@@ -6192,7 +6254,7 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(
                 .w_full()
                 .h_full()
                 .fill(k.c.bg_deep.alpha(0.55))
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::CloseGlobalSearch);
                 })
                 .a11y_hidden(),
@@ -6221,7 +6283,7 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(
                         ButtonVariant::Outline
                     })
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SetBreakGlassDuration(d));
                     })
                     .build(k),
@@ -6310,7 +6372,7 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(
                         Button::new(tr(lang, "action.close"))
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::CloseBreakGlassModal);
                             })
                             .build(k),
@@ -6319,7 +6381,7 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(
                         Button::new(tr(lang, "break_glass.unlock_btn"))
                             .variant(ButtonVariant::Danger)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::SubmitBreakGlassUnlock);
                             })
                             .build(k),
@@ -6333,7 +6395,7 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(
                 .w_full()
                 .h_full()
                 .fill(k.c.bg_deep.alpha(0.55))
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::CloseBreakGlassModal);
                 })
                 .a11y_hidden(),
@@ -6395,7 +6457,7 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(
                         ButtonVariant::Outline
                     })
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SelectPodResizeContainer(idx));
                     })
                     .build(k)
@@ -6566,7 +6628,7 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(
                         Button::new(tr(lang, "action.close"))
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::ClosePodResizeModal);
                             })
                             .build(k),
@@ -6575,7 +6637,7 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(
                         Button::new(tr(lang, "resize.dry_run_preview"))
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::PreviewPodResize);
                             })
                             .build(k),
@@ -6585,7 +6647,7 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(
                             .variant(ButtonVariant::Submit)
                             .control_size(ControlSize::Small)
                             .disabled(apply_disabled)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::ApplyPodResize);
                             })
                             .build(k)
@@ -6600,7 +6662,7 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(
                 .w_full()
                 .h_full()
                 .fill(k.c.bg_deep.alpha(0.55))
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ClosePodResizeModal);
                 })
                 .a11y_hidden(),
@@ -6633,7 +6695,7 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(
                         ButtonVariant::Outline
                     })
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SetTrafficInterceptTool(tool));
                     })
                     .build(k),
@@ -6696,7 +6758,7 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(
                         ButtonVariant::Outline
                     })
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SetTrafficInterceptMode(mode));
                     })
                     .build(k),
@@ -6936,7 +6998,7 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(
                             Button::new(tr(lang, "action.close"))
                                 .variant(ButtonVariant::Ghost)
                                 .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(s, tx, GuiAction::CloseTrafficInterceptModal);
                                 })
                                 .build(k),
@@ -6945,7 +7007,7 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(
                             Button::new(tr(lang, "intercept.preview_btn"))
                                 .variant(ButtonVariant::Outline)
                                 .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(s, tx, GuiAction::PreviewTrafficIntercept);
                                 })
                                 .build(k),
@@ -6954,7 +7016,7 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(
                             Button::new(tr(lang, "intercept.launch_btn"))
                                 .variant(ButtonVariant::Submit)
                                 .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(s, tx, GuiAction::LaunchTrafficIntercept);
                                 })
                                 .build(k),
@@ -6968,7 +7030,7 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(
                 .w_full()
                 .h_full()
                 .fill(k.c.bg_deep.alpha(0.55))
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::CloseTrafficInterceptModal);
                 })
                 .a11y_hidden(),
@@ -7023,7 +7085,7 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(
                 .w_full()
                 .h_full()
                 .fill(k.c.bg_deep.alpha(0.55))
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -7075,7 +7137,7 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(
                 Button::new(format!("⤡ {}", tr(lang, "inspector.dock_side")))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -7092,7 +7154,7 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(
                 Button::new("×")
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::CloseInspector);
                     })
                     .build(k)
@@ -7140,7 +7202,7 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(
                 .w_full()
                 .h_full()
                 .fill(k.c.bg_deep.alpha(0.55))
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,

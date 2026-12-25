@@ -1139,6 +1139,88 @@ fn merged_interval_ns(kids: &[&TraceSpan], parent_start: u64, parent_end: u64) -
     total.saturating_add(cur_e.saturating_sub(cur_s))
 }
 
+/// High-signal anomaly detected in a single [`TraceSummary`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct TraceAnomalyFinding {
+    pub kind: &'static str,
+    pub service_name: String,
+    pub operation_name: String,
+    pub count: usize,
+    pub summary: String,
+}
+
+/// Returns total exclusive self-time (ms) across spans marked on the trace critical path.
+#[must_use]
+pub fn critical_path_duration_ms(trace: &TraceSummary) -> f64 {
+    let sum: f64 = trace
+        .waterfall
+        .iter()
+        .filter(|r| r.is_critical_path)
+        .map(|r| r.self_duration_ms.max(0.0))
+        .sum();
+    round2(sum)
+}
+
+/// Detects retry storms, N+1 sibling call loops, and high exclusive self-time bottlenecks.
+#[must_use]
+pub fn detect_trace_anomalies(trace: &TraceSummary) -> Vec<TraceAnomalyFinding> {
+    let mut out = Vec::new();
+    let mut sibling_counts: BTreeMap<(Option<String>, String, String), (usize, usize)> =
+        BTreeMap::new();
+
+    for row in &trace.waterfall {
+        let key = (
+            row.span.parent_span_id.clone(),
+            row.span.service_name.clone(),
+            row.span.operation_name.clone(),
+        );
+        let entry = sibling_counts.entry(key).or_insert((0, 0));
+        entry.0 += 1;
+        if row.span.status == TraceSpanStatus::Error {
+            entry.1 += 1;
+        }
+
+        if trace.duration_ms >= 10.0 && row.self_duration_ms >= trace.duration_ms * 0.50 {
+            let pct = (row.self_duration_ms / trace.duration_ms) * 100.0;
+            out.push(TraceAnomalyFinding {
+                kind: "self-time-bottleneck",
+                service_name: row.span.service_name.clone(),
+                operation_name: row.span.operation_name.clone(),
+                count: 1,
+                summary: format!(
+                    "{}::{} consumed {:.1}ms exclusive self-time ({pct:.0}% of trace)",
+                    row.span.service_name, row.span.operation_name, row.self_duration_ms
+                ),
+            });
+        }
+    }
+
+    for ((_, svc, op), (count, errs)) in sibling_counts {
+        if (count >= 3 && errs > 0) || count >= 4 && errs >= 2 {
+            out.push(TraceAnomalyFinding {
+                kind: "retry-storm",
+                service_name: svc.clone(),
+                operation_name: op.clone(),
+                count,
+                summary: format!(
+                    "Possible retry storm: {svc}::{op} called {count}x ({errs} error(s)) under same parent"
+                ),
+            });
+        } else if count >= 5 {
+            out.push(TraceAnomalyFinding {
+                kind: "n-plus-one",
+                service_name: svc.clone(),
+                operation_name: op.clone(),
+                count,
+                summary: format!(
+                    "Possible N+1 loop: {svc}::{op} repeated {count}x under same parent"
+                ),
+            });
+        }
+    }
+    out
+}
+
 /// Filters traces by search text, service name, error status, and minimum duration.
 #[must_use]
 pub fn filter_traces<'a>(
@@ -1460,5 +1542,40 @@ mod tests {
             },
         );
         assert_eq!(pod_hit.len(), 1);
+    }
+
+    #[test]
+    fn trace_anomalies_detect_retry_storm_and_self_time_bottleneck() {
+        let mk_span = |id: &str, start_ms: u64, dur_ms: u64, status: TraceSpanStatus| TraceSpan {
+            trace_id: "t1".to_owned(),
+            span_id: id.to_owned(),
+            parent_span_id: (id != "root").then(|| "root".to_owned()),
+            service_name: if id == "root" { "api" } else { "db" }.to_owned(),
+            operation_name: if id == "root" { "GET /" } else { "SELECT" }.to_owned(),
+            kind: TraceSpanKind::Client,
+            start_time_ns: start_ms * 1_000_000,
+            end_time_ns: (start_ms + dur_ms) * 1_000_000,
+            duration_ms: dur_ms as f64,
+            status,
+            status_message: None,
+            attributes: BTreeMap::new(),
+            resource_attributes: BTreeMap::new(),
+            events: Vec::new(),
+            k8s_namespace: None,
+            k8s_pod_name: None,
+            k8s_service_name: None,
+        };
+        let spans = vec![
+            mk_span("root", 0, 100, TraceSpanStatus::Ok),
+            mk_span("c1", 10, 10, TraceSpanStatus::Error),
+            mk_span("c2", 25, 10, TraceSpanStatus::Error),
+            mk_span("c3", 40, 10, TraceSpanStatus::Ok),
+        ];
+        let report = build_trace_analytics_report(&spans, OtlpReceiverStatus::default());
+        let trace = &report.traces[0];
+        let anomalies = detect_trace_anomalies(trace);
+        assert!(anomalies.iter().any(|a| a.kind == "retry-storm"));
+        assert!(anomalies.iter().any(|a| a.kind == "self-time-bottleneck"));
+        assert!(critical_path_duration_ms(trace) > 0.0);
     }
 }

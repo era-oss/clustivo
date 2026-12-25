@@ -11,6 +11,7 @@
 //! - Enforces `allow_import_plugins = false` by default (`SEC-06`) so pulled spaces never
 //!   silently overwrite executable `plugins.toml` commands without explicit opt-in.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use clustivo_platform::sync_crypto::{
@@ -294,6 +295,195 @@ pub fn open_team_payload(
         ));
     }
     Ok(payload)
+}
+
+/// Item-level diff breakdown (`added`, `modified`, `removed` names) for one Team Sync section.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TeamSyncSectionItemDiff {
+    pub section: String,
+    pub added: Vec<String>,
+    pub modified: Vec<String>,
+    pub removed: Vec<String>,
+}
+
+fn diff_named_items<K: Ord>(
+    section: &str,
+    local: &BTreeMap<String, K>,
+    remote: &BTreeMap<String, K>,
+) -> Option<TeamSyncSectionItemDiff> {
+    let mut added = Vec::new();
+    let mut modified = Vec::new();
+    let mut removed = Vec::new();
+    for (name, lval) in local {
+        match remote.get(name) {
+            None => added.push(name.clone()),
+            Some(rval) if lval != rval => modified.push(name.clone()),
+            Some(_) => {}
+        }
+    }
+    for name in remote.keys() {
+        if !local.contains_key(name) {
+            removed.push(name.clone());
+        }
+    }
+    if added.is_empty() && modified.is_empty() && removed.is_empty() {
+        None
+    } else {
+        Some(TeamSyncSectionItemDiff {
+            section: section.to_owned(),
+            added,
+            modified,
+            removed,
+        })
+    }
+}
+
+/// Computes per-section added/modified/removed item names between `local` and `remote` payloads
+/// (local relative to remote: `added` exists only locally, `removed` exists only remotely).
+#[must_use]
+pub fn compute_payload_diff_item_details(
+    local: &TeamSpacePayload,
+    remote: &TeamSpacePayload,
+) -> Vec<TeamSyncSectionItemDiff> {
+    let mut out = Vec::new();
+    if let Some(d) = diff_named_items(
+        "aliases",
+        &local.preset_bundle.aliases,
+        &remote.preset_bundle.aliases,
+    ) {
+        out.push(d);
+    }
+    if let Some(d) = diff_named_items(
+        "custom_label_columns",
+        &local.preset_bundle.custom_label_columns,
+        &remote.preset_bundle.custom_label_columns,
+    ) {
+        out.push(d);
+    }
+    let l_links: BTreeMap<String, String> = local
+        .preset_bundle
+        .external_links
+        .iter()
+        .map(|v| (v.id.clone(), serde_json::to_string(v).unwrap_or_default()))
+        .collect();
+    let r_links: BTreeMap<String, String> = remote
+        .preset_bundle
+        .external_links
+        .iter()
+        .map(|v| (v.id.clone(), serde_json::to_string(v).unwrap_or_default()))
+        .collect();
+    if let Some(d) = diff_named_items("external_links", &l_links, &r_links) {
+        out.push(d);
+    }
+    let l_prom: BTreeMap<String, String> = local
+        .preset_bundle
+        .promql_snippets
+        .iter()
+        .map(|v| (v.id.clone(), serde_json::to_string(v).unwrap_or_default()))
+        .collect();
+    let r_prom: BTreeMap<String, String> = remote
+        .preset_bundle
+        .promql_snippets
+        .iter()
+        .map(|v| (v.id.clone(), serde_json::to_string(v).unwrap_or_default()))
+        .collect();
+    if let Some(d) = diff_named_items("promql_snippets", &l_prom, &r_prom) {
+        out.push(d);
+    }
+    let l_plugins: BTreeMap<String, String> = local
+        .preset_bundle
+        .plugins
+        .iter()
+        .map(|v| (v.id.clone(), serde_json::to_string(v).unwrap_or_default()))
+        .collect();
+    let r_plugins: BTreeMap<String, String> = remote
+        .preset_bundle
+        .plugins
+        .iter()
+        .map(|v| (v.id.clone(), serde_json::to_string(v).unwrap_or_default()))
+        .collect();
+    if let Some(d) = diff_named_items("plugins", &l_plugins, &r_plugins) {
+        out.push(d);
+    }
+    let l_packs: BTreeMap<String, String> = local
+        .preset_bundle
+        .policy_packs
+        .iter()
+        .map(|v| (v.id.clone(), serde_json::to_string(v).unwrap_or_default()))
+        .collect();
+    let r_packs: BTreeMap<String, String> = remote
+        .preset_bundle
+        .policy_packs
+        .iter()
+        .map(|v| (v.id.clone(), serde_json::to_string(v).unwrap_or_default()))
+        .collect();
+    if let Some(d) = diff_named_items("policy_packs", &l_packs, &r_packs) {
+        out.push(d);
+    }
+    let l_proj: BTreeMap<String, String> = local
+        .preset_bundle
+        .app_projects
+        .iter()
+        .map(|v| (v.id.clone(), serde_json::to_string(v).unwrap_or_default()))
+        .collect();
+    let r_proj: BTreeMap<String, String> = remote
+        .preset_bundle
+        .app_projects
+        .iter()
+        .map(|v| (v.id.clone(), serde_json::to_string(v).unwrap_or_default()))
+        .collect();
+    if let Some(d) = diff_named_items("app_projects", &l_proj, &r_proj) {
+        out.push(d);
+    }
+    let l_keys: BTreeMap<String, String> = local
+        .preset_bundle
+        .keymaps
+        .iter()
+        .map(|v| (v.action.clone(), v.chord.clone()))
+        .collect();
+    let r_keys: BTreeMap<String, String> = remote
+        .preset_bundle
+        .keymaps
+        .iter()
+        .map(|v| (v.action.clone(), v.chord.clone()))
+        .collect();
+    if let Some(d) = diff_named_items("keymaps", &l_keys, &r_keys) {
+        out.push(d);
+    }
+    let l_ws: BTreeMap<String, String> = local
+        .cluster_workspaces
+        .iter()
+        .map(|v| (v.id.clone(), serde_json::to_string(v).unwrap_or_default()))
+        .collect();
+    let r_ws: BTreeMap<String, String> = remote
+        .cluster_workspaces
+        .iter()
+        .map(|v| (v.id.clone(), serde_json::to_string(v).unwrap_or_default()))
+        .collect();
+    if let Some(d) = diff_named_items("cluster_workspaces", &l_ws, &r_ws) {
+        out.push(d);
+    }
+    out
+}
+
+fn format_diff_item_summary(details: &[TeamSyncSectionItemDiff]) -> String {
+    details
+        .iter()
+        .map(|d| {
+            let mut parts = Vec::new();
+            if !d.added.is_empty() {
+                parts.push(format!("+{}", d.added.join(",")));
+            }
+            if !d.modified.is_empty() {
+                parts.push(format!("~{}", d.modified.join(",")));
+            }
+            if !d.removed.is_empty() {
+                parts.push(format!("-{}", d.removed.join(",")));
+            }
+            format!("{}: {}", d.section, parts.join(" "))
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// Lists human-readable section names that differ between `local` and `remote` team payloads.
@@ -647,6 +837,8 @@ pub async fn preview_team_sync_diff(
     let remote_sha = envelope_sha256_hex(&remote_env)?;
     let remote_payload = open_team_payload_async(remote_env, passphrase).await?;
     let changed_sections = compute_payload_diff_sections(&local_payload, &remote_payload);
+    let item_details = compute_payload_diff_item_details(&local_payload, &remote_payload);
+    let detail_summary = format_diff_item_summary(&item_details);
     let conflict = has_sync_conflict(&config.team_sync, remote_payload.revision, &remote_sha);
 
     Ok(TeamSyncStatusReport {
@@ -657,13 +849,25 @@ pub async fn preview_team_sync_diff(
         conflict_detected: conflict,
         changed_sections,
         message: Some(if conflict {
+            if detail_summary.is_empty() {
+                format!(
+                    "Remote revision {} diverged from local revision {}; choose a conflict resolution strategy.",
+                    remote_payload.revision, config.team_sync.last_synced_revision
+                )
+            } else {
+                format!(
+                    "Remote revision {} diverged from local revision {} ({detail_summary}); choose a conflict resolution strategy.",
+                    remote_payload.revision, config.team_sync.last_synced_revision
+                )
+            }
+        } else if detail_summary.is_empty() {
             format!(
-                "Remote revision {} diverged from local revision {}; choose a conflict resolution strategy.",
-                remote_payload.revision, config.team_sync.last_synced_revision
+                "Previewed diff against remote revision {}.",
+                remote_payload.revision
             )
         } else {
             format!(
-                "Previewed diff against remote revision {}.",
+                "Previewed diff against remote revision {} ({detail_summary}).",
                 remote_payload.revision
             )
         }),
@@ -1291,6 +1495,48 @@ mod tests {
         assert_eq!(
             cfg_a.aliases.get("sv").map(String::as_str),
             Some("services")
+        );
+    }
+
+    #[test]
+    fn compute_payload_diff_item_details_reports_added_modified_removed_names() {
+        let mut local = super::TeamSpacePayload {
+            schema_version: super::TEAM_SPACE_PAYLOAD_SCHEMA_VERSION,
+            space_id: "s1".to_owned(),
+            space_name: "S1".to_owned(),
+            revision: 2,
+            updated_at_epoch_ms: 0,
+            updated_by_label: "a".to_owned(),
+            preset_bundle: clustivo_types::WorkspacePresetBundle::default(),
+            cluster_workspaces: Vec::new(),
+        };
+        let mut remote = local.clone();
+        local
+            .preset_bundle
+            .aliases
+            .insert("dp".to_owned(), "deployments".to_owned());
+        local
+            .preset_bundle
+            .aliases
+            .insert("po".to_owned(), "pods-v2".to_owned());
+        remote
+            .preset_bundle
+            .aliases
+            .insert("po".to_owned(), "pods".to_owned());
+        remote
+            .preset_bundle
+            .aliases
+            .insert("cm".to_owned(), "configmaps".to_owned());
+
+        let details = super::compute_payload_diff_item_details(&local, &remote);
+        assert_eq!(details.len(), 1);
+        assert_eq!(details[0].section, "aliases");
+        assert_eq!(details[0].added, vec!["dp"]);
+        assert_eq!(details[0].modified, vec!["po"]);
+        assert_eq!(details[0].removed, vec!["cm"]);
+        assert_eq!(
+            super::format_diff_item_summary(&details),
+            "aliases: +dp ~po -cm"
         );
     }
 }

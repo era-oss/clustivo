@@ -980,6 +980,11 @@ mod tests {
             bytes_in: 0,
             bytes_out: 0,
             started_at_epoch_ms: 1_766_000_000_000,
+            total_connections: 0,
+            failed_dials: 0,
+            tx_bytes_per_sec: 0,
+            rx_bytes_per_sec: 0,
+            last_error: None,
         };
 
         let payloads = vec![

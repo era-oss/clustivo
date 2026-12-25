@@ -177,6 +177,31 @@ impl LocalStore {
         Ok(store)
     }
 
+    /// Opens an existing `paths.sqlite_db_path()` strictly read-only with zero directory creation,
+    /// chmod, migrations, or write handles (ideal for GUI diagnostic polling).
+    pub fn open_read_only(paths: &StandardPaths) -> Result<Self, AppError> {
+        Self::open_read_only_path(&paths.sqlite_db_path())
+    }
+
+    /// Opens an existing SQLite database at `db_path` strictly read-only (`SQLITE_OPEN_READ_ONLY
+    /// | SQLITE_OPEN_NO_MUTEX`, `PRAGMA query_only = ON`).
+    pub fn open_read_only_path(db_path: &Path) -> Result<Self, AppError> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(db_path, flags)
+            .map_err(|e| AppError::storage(format!("failed opening sqlite db read-only: {e}")))?;
+        conn.execute_batch(
+            "
+            PRAGMA query_only = ON;
+            PRAGMA busy_timeout = 5000;
+            ",
+        )
+        .map_err(|e| AppError::storage(format!("sqlite read-only pragma setup failed: {e}")))?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            readers: None,
+        })
+    }
+
     /// Opens an isolated in-memory SQLite database with the full migrated schema (ideal for tests).
     pub fn open_in_memory() -> Result<Self, AppError> {
         let conn = Connection::open_in_memory()
@@ -1474,6 +1499,131 @@ impl LocalStore {
         };
         Ok(deleted)
     }
+
+    /// Returns on-disk SQLite/WAL byte sizes and per-table row counts for Diagnostics & About views.
+    pub fn storage_stats(&self) -> Result<LocalStoreStorageStats, AppError> {
+        self.with_read_conn(|conn| {
+            let db_path = conn.path().filter(|p| !p.is_empty()).map(str::to_owned);
+            let db_bytes = db_path
+                .as_deref()
+                .and_then(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+                .unwrap_or_else(|| {
+                    let pages: i64 = conn
+                        .query_row("PRAGMA page_count", [], |r| r.get(0))
+                        .unwrap_or(0);
+                    let page_size: i64 = conn
+                        .query_row("PRAGMA page_size", [], |r| r.get(0))
+                        .unwrap_or(0);
+                    pages.max(0).saturating_mul(page_size.max(0)) as u64
+                });
+            let wal_bytes = db_path
+                .as_deref()
+                .and_then(|p| std::fs::metadata(format!("{p}-wal")).ok().map(|m| m.len()))
+                .unwrap_or(0);
+            let count_table = |table: &str| -> u64 {
+                conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .map(|n| n.max(0) as u64)
+                .unwrap_or(0)
+            };
+            Ok(LocalStoreStorageStats {
+                db_bytes,
+                wal_bytes,
+                audit_log_rows: count_table("audit_log"),
+                timeline_event_rows: count_table("timeline_events"),
+                app_error_log_rows: count_table("app_error_logs"),
+                config_snapshot_rows: count_table("config_snapshots"),
+                favorite_rows: count_table("favorite_resources"),
+            })
+        })
+    }
+
+    /// Returns aggregated severity and top-cluster counts for `app_error_logs` since
+    /// `since_epoch_ms` (e.g. last 24 h burst overview).
+    pub fn app_error_log_summary_since(
+        &self,
+        since_epoch_ms: i64,
+    ) -> Result<AppErrorLogSummary, AppError> {
+        self.with_read_conn(|conn| {
+            let mut summary = AppErrorLogSummary::default();
+            let mut sev_stmt = conn
+                .prepare_cached(
+                    "SELECT severity, COUNT(*) FROM app_error_logs
+                     WHERE timestamp_epoch_ms >= ?1
+                     GROUP BY severity",
+                )
+                .map_err(|e| AppError::storage(format!("error summary query failed: {e}")))?;
+            let sev_rows = sev_stmt
+                .query_map(params![since_epoch_ms], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?.max(0) as u64,
+                    ))
+                })
+                .map_err(|e| AppError::storage(format!("error summary query map failed: {e}")))?;
+            for r in sev_rows {
+                let (sev, cnt) =
+                    r.map_err(|e| AppError::storage(format!("error summary row failed: {e}")))?;
+                summary.total = summary.total.saturating_add(cnt);
+                match sev.to_ascii_lowercase().as_str() {
+                    "panic" => summary.panic_count = summary.panic_count.saturating_add(cnt),
+                    "error" => summary.error_count = summary.error_count.saturating_add(cnt),
+                    "warn" | "warning" => {
+                        summary.warn_count = summary.warn_count.saturating_add(cnt);
+                    }
+                    _ => summary.info_count = summary.info_count.saturating_add(cnt),
+                }
+            }
+
+            let mut cl_stmt = conn
+                .prepare_cached(
+                    "SELECT cluster_id, COUNT(*) AS cnt FROM app_error_logs
+                     WHERE timestamp_epoch_ms >= ?1 AND cluster_id IS NOT NULL AND cluster_id != ''
+                     GROUP BY cluster_id
+                     ORDER BY cnt DESC, cluster_id ASC
+                     LIMIT 10",
+                )
+                .map_err(|e| AppError::storage(format!("error cluster summary failed: {e}")))?;
+            let cl_rows = cl_stmt
+                .query_map(params![since_epoch_ms], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?.max(0) as u64,
+                    ))
+                })
+                .map_err(|e| AppError::storage(format!("error cluster summary map failed: {e}")))?;
+            for r in cl_rows {
+                summary.top_clusters.push(
+                    r.map_err(|e| AppError::storage(format!("error cluster row failed: {e}")))?,
+                );
+            }
+            Ok(summary)
+        })
+    }
+}
+
+/// On-disk size and table row-count snapshot returned by [`LocalStore::storage_stats`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LocalStoreStorageStats {
+    pub db_bytes: u64,
+    pub wal_bytes: u64,
+    pub audit_log_rows: u64,
+    pub timeline_event_rows: u64,
+    pub app_error_log_rows: u64,
+    pub config_snapshot_rows: u64,
+    pub favorite_rows: u64,
+}
+
+/// Aggregated severity & top-cluster counts returned by [`LocalStore::app_error_log_summary_since`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AppErrorLogSummary {
+    pub total: u64,
+    pub panic_count: u64,
+    pub error_count: u64,
+    pub warn_count: u64,
+    pub info_count: u64,
+    pub top_clusters: Vec<(String, u64)>,
 }
 
 /// Evaluates whether `entry` satisfies all predicates in `filter`.
@@ -3099,5 +3249,69 @@ mod tests {
         let (added_again, after_remove) = reopened.toggle_favorite(&fav).unwrap();
         assert!(!added_again);
         assert!(after_remove.is_empty());
+    }
+
+    #[test]
+    fn storage_stats_and_error_log_summary_report_counts_and_top_clusters() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("stats.db");
+        let store = LocalStore::open_path(&db_path).unwrap();
+        let now = 1_750_000_000_000_i64;
+        for (sev, cid, msg) in [
+            (AppErrorSeverity::Error, Some("prod-a"), "err-1"),
+            (AppErrorSeverity::Error, Some("prod-a"), "err-2"),
+            (AppErrorSeverity::Warn, Some("prod-b"), "warn-1"),
+        ] {
+            let entry = AppErrorLogEntry {
+                id: 0,
+                timestamp_epoch_ms: now,
+                severity: sev,
+                source: AppErrorSource::K8s,
+                target: "clustivo_k8s".to_owned(),
+                error_kind: None,
+                error_code: None,
+                os_errno: None,
+                cluster_id: cid.map(ClusterId::from),
+                message: msg.to_owned(),
+                detail: None,
+                callsite: None,
+                thread_name: None,
+                span_trace: Vec::new(),
+                session_id: Some("s1".to_owned()),
+                app_version: None,
+                schema_version: Some(LATEST_SCHEMA_VERSION),
+                origin: AppErrorLogOrigin::Live,
+                occurrence_count: 1,
+                first_seen_epoch_ms: Some(now),
+                last_seen_epoch_ms: Some(now),
+            };
+            store.insert_or_collapse_app_error_log(&entry).unwrap();
+        }
+        let stats = store.storage_stats().unwrap();
+        assert!(stats.db_bytes > 0);
+        assert_eq!(stats.app_error_log_rows, 3);
+
+        let summary = store.app_error_log_summary_since(now - 60_000).unwrap();
+        assert_eq!(summary.total, 3);
+        assert_eq!(summary.error_count, 2);
+        assert_eq!(summary.warn_count, 1);
+        assert_eq!(summary.top_clusters[0], ("prod-a".to_owned(), 2));
+        assert_eq!(summary.top_clusters[1], ("prod-b".to_owned(), 1));
+
+        // Verify read-only handle reads stats/summary without taking a write lock or permitting writes.
+        let ro_store = LocalStore::open_read_only_path(&db_path).unwrap();
+        assert_eq!(ro_store.reader_pool_size(), 0);
+        let ro_stats = ro_store.storage_stats().unwrap();
+        assert_eq!(ro_stats.app_error_log_rows, 3);
+        let ro_summary = ro_store.app_error_log_summary_since(now - 60_000).unwrap();
+        assert_eq!(ro_summary.total, 3);
+        assert!(
+            ro_store
+                .conn
+                .lock()
+                .unwrap()
+                .execute("DELETE FROM app_error_logs", [])
+                .is_err()
+        );
     }
 }

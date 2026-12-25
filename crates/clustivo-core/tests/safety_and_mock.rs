@@ -2080,21 +2080,25 @@ async fn layer2_plugins_validation_shell_injection_block_and_safety_guard() {
     };
     assert!(validate_plugin(&bad_meta).is_err());
 
-    // Argument expansion without shell
+    // Argument expansion without shell (including Phase 2 $GROUP/$PLURAL/$API_VERSION/$UID)
     let ctx = PluginContext {
         context: Some("dev-ctx".to_owned()),
         namespace: Some("payments".to_owned()),
         name: Some("api-0".to_owned()),
         kind: Some("Pod".to_owned()),
+        group: Some("apps".to_owned()),
+        plural: Some("deployments".to_owned()),
+        api_version: Some("apps/v1".to_owned()),
+        uid: Some("uid-123".to_owned()),
         container: Some("web".to_owned()),
         kubeconfig_path: None,
     };
     assert_eq!(
         expand_plugin_arg(
-            "--context=$CONTEXT -n $NAMESPACE $KIND/$NAME -c $CONTAINER",
+            "--context=$CONTEXT -n $NAMESPACE $KIND/$NAME -c $CONTAINER --group=$GROUP --plural=$PLURAL --av=$API_VERSION --uid=$UID",
             &ctx
         ),
-        "--context=dev-ctx -n payments Pod/api-0 -c web"
+        "--context=dev-ctx -n payments Pod/api-0 -c web --group=apps --plural=deployments --av=apps/v1 --uid=uid-123"
     );
 
     // Mutating plugin (`confirm = true`) blocked on read-only prod cluster!

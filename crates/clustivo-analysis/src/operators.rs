@@ -1571,3 +1571,182 @@ fn extract_kuberay_row(rec: &ResourceRecord) -> OperatorResourceRow {
         quick_actions: vec!["inspect".to_owned(), "yaml".to_owned()],
     }
 }
+
+/// Summary of an extended CNCF/ecosystem stack detected via API groups or CRDs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtendedOperatorDetection {
+    pub id: &'static str,
+    pub display_name: &'static str,
+    pub category: &'static str,
+    pub crd_count: usize,
+    pub resource_count: usize,
+}
+
+/// Detects extended CNCF ecosystem operators (service mesh, data, security, observability,
+/// ingress) from discovered API groups and cached resources in `snapshot`.
+#[must_use]
+pub fn detect_extended_ecosystem_operators(
+    snapshot: &ClusterSnapshot,
+) -> Vec<ExtendedOperatorDetection> {
+    const TABLE: &[(&str, &str, &str, &[&str])] = &[
+        (
+            "istio",
+            "Istio Service Mesh",
+            "Mesh",
+            &[
+                "networking.istio.io",
+                "security.istio.io",
+                "telemetry.istio.io",
+            ],
+        ),
+        ("cilium", "Cilium eBPF CNI", "Networking", &["cilium.io"]),
+        (
+            "linkerd",
+            "Linkerd Service Mesh",
+            "Mesh",
+            &["linkerd.io", "policy.linkerd.io"],
+        ),
+        (
+            "knative",
+            "Knative Serving/Eventing",
+            "Serverless",
+            &["serving.knative.dev", "eventing.knative.dev"],
+        ),
+        ("strimzi", "Strimzi Kafka", "Data", &["kafka.strimzi.io"]),
+        (
+            "redis",
+            "Redis Operator",
+            "Data",
+            &["redis.redis.opstreelabs.in", "databases.spotahome.com"],
+        ),
+        (
+            "mongodb",
+            "MongoDB Operator",
+            "Data",
+            &["mongodbcommunity.mongodb.com", "mongodb.com"],
+        ),
+        (
+            "trivy",
+            "Trivy Operator",
+            "Security",
+            &["aquasecurity.github.io"],
+        ),
+        (
+            "kyverno",
+            "Kyverno Policy Engine",
+            "Security",
+            &["kyverno.io"],
+        ),
+        (
+            "vault",
+            "HashiCorp Vault",
+            "Security",
+            &["secrets.hashicorp.com", "vault.banzaicloud.com"],
+        ),
+        (
+            "grafana",
+            "Grafana Operator",
+            "Observability",
+            &["grafana.integreatly.org"],
+        ),
+        (
+            "loki",
+            "Grafana Loki",
+            "Observability",
+            &["loki.grafana.com"],
+        ),
+        (
+            "tempo",
+            "Grafana Tempo",
+            "Observability",
+            &["tempo.grafana.com"],
+        ),
+        (
+            "otel",
+            "OpenTelemetry Operator",
+            "Observability",
+            &["opentelemetry.io"],
+        ),
+        ("rook", "Rook / Ceph Storage", "Storage", &["ceph.rook.io"]),
+        (
+            "traefik",
+            "Traefik Ingress",
+            "Ingress",
+            &["traefik.io", "traefik.containo.us"],
+        ),
+        (
+            "nginx",
+            "NGINX Ingress / Gateway",
+            "Ingress",
+            &["k8s.nginx.org", "gateway.nginx.org"],
+        ),
+    ];
+
+    let mut out = Vec::new();
+    for &(id, display_name, category, prefixes) in TABLE {
+        let crd_count = snapshot
+            .discovered_kinds
+            .iter()
+            .filter(|k| {
+                let g = k.group.to_ascii_lowercase();
+                prefixes
+                    .iter()
+                    .any(|p| g == *p || g.ends_with(&format!(".{p}")))
+            })
+            .count();
+        let resource_count: usize = snapshot
+            .resources_by_kind
+            .values()
+            .flat_map(|v| v.iter())
+            .filter(|r| {
+                let g = r.key.kind.group.to_ascii_lowercase();
+                prefixes
+                    .iter()
+                    .any(|p| g == *p || g.ends_with(&format!(".{p}")))
+            })
+            .count();
+        if crd_count > 0 || resource_count > 0 {
+            out.push(ExtendedOperatorDetection {
+                id,
+                display_name,
+                category,
+                crd_count,
+                resource_count,
+            });
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clustivo_types::{ResourceCategory, ResourceKindRef};
+
+    #[test]
+    fn detects_extended_cncf_operators_from_discovered_kinds() {
+        let mut snap = ClusterSnapshot::default();
+        for (group, kind) in [
+            ("networking.istio.io", "VirtualService"),
+            ("cilium.io", "CiliumNetworkPolicy"),
+            ("kyverno.io", "ClusterPolicy"),
+            ("opentelemetry.io", "OpenTelemetryCollector"),
+            ("traefik.io", "IngressRoute"),
+        ] {
+            snap.discovered_kinds.push(ResourceKindRef {
+                group: group.to_owned(),
+                version: "v1".to_owned(),
+                kind: kind.to_owned(),
+                plural: format!("{}s", kind.to_ascii_lowercase()),
+                namespaced: true,
+                category: ResourceCategory::Custom,
+                short_names: Vec::new(),
+            });
+        }
+        let detected = detect_extended_ecosystem_operators(&snap);
+        let ids: Vec<&str> = detected.iter().map(|d| d.id).collect();
+        for expected in ["istio", "cilium", "kyverno", "otel", "traefik"] {
+            assert!(ids.contains(&expected), "missing {expected} in {ids:?}");
+        }
+    }
+}

@@ -268,6 +268,74 @@ pub fn build_local_cluster_command(
     }
 }
 
+/// Local container runtime liveness & version probe result (`docker`, `podman`, `colima`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerRuntimeStatus {
+    pub runtime: String,
+    pub available: bool,
+    pub daemon_alive: bool,
+    pub version: Option<String>,
+}
+
+/// Probes `docker`, `podman`, and `colima` CLI versions and daemon liveness with bounded timeouts.
+pub async fn probe_container_runtimes() -> Vec<ContainerRuntimeStatus> {
+    let search_path = resolve_effective_search_path().await;
+    let (docker, podman, colima) = tokio::join!(
+        probe_single_runtime(
+            "docker",
+            &["--version"],
+            &["info", "--format", "{{.ServerVersion}}"],
+            &search_path
+        ),
+        probe_single_runtime(
+            "podman",
+            &["--version"],
+            &["info", "--format", "{{.Version.Version}}"],
+            &search_path
+        ),
+        probe_single_runtime("colima", &["version"], &["status"], &search_path),
+    );
+    vec![docker, podman, colima]
+}
+
+async fn probe_single_runtime(
+    bin_name: &str,
+    version_args: &[&str],
+    liveness_args: &[&str],
+    search_path: &OsStr,
+) -> ContainerRuntimeStatus {
+    let Some(bin_path) = find_provider_binary(bin_name, search_path) else {
+        return ContainerRuntimeStatus {
+            runtime: bin_name.to_owned(),
+            available: false,
+            daemon_alive: false,
+            version: None,
+        };
+    };
+    let ver_owned: Vec<String> = version_args.iter().map(|s| (*s).to_owned()).collect();
+    let live_owned: Vec<String> = liveness_args.iter().map(|s| (*s).to_owned()).collect();
+    let (ver_res, live_res) = tokio::join!(
+        run_cli_bounded(&bin_path, &ver_owned, None, PROBE_VERSION_TIMEOUT),
+        run_cli_bounded(&bin_path, &live_owned, None, PROBE_VERSION_TIMEOUT),
+    );
+    let version = ver_res
+        .ok()
+        .filter(|(code, _, _)| *code == 0)
+        .and_then(|(_, out, _)| {
+            out.lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .map(str::to_owned)
+        });
+    let daemon_alive = live_res.ok().is_some_and(|(code, _, _)| code == 0);
+    ContainerRuntimeStatus {
+        runtime: bin_name.to_owned(),
+        available: true,
+        daemon_alive,
+        version,
+    }
+}
+
 /// Probes local availability, version, and existing clusters for `k3d`, `kind`, `minikube`,
 /// and `vcluster` on `PATH` (hydrating macOS login-shell `PATH` when applicable).
 ///
@@ -1144,5 +1212,19 @@ mod tests {
             scoped_kc.to_string_lossy().as_ref()
         );
         assert!(res.stdout.contains("--context dev-host-ctx"));
+    }
+
+    #[tokio::test]
+    async fn probe_single_runtime_reports_missing_runtime_cleanly() {
+        let st = super::probe_single_runtime(
+            "clustivo-nonexistent-runtime-xyz",
+            &["--version"],
+            &["info"],
+            std::ffi::OsStr::new(""),
+        )
+        .await;
+        assert!(!st.available);
+        assert!(!st.daemon_alive);
+        assert!(st.version.is_none());
     }
 }

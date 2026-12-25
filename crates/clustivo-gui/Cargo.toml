@@ -38,15 +38,26 @@ k8s-openapi = { workspace = true, features = ["v1_34"] }
 regex = { workspace = true, optional = true }
 rune = { workspace = true, features = [
   "accessibility",
+  "cpu-boot",
   "embedded-fonts",
-  "png",
-  "svg",
+  "layer-effects",
   "native-file-dialog",
+  "partial-damage",
+  "png",
+  "retained-paint",
+  "svg",
+  "text-edit",
 ], optional = true }
 rune-kit = { workspace = true, features = [
-  "syntax",
+  "chart",
+  "code-editor",
   "markdown",
+  "menu",
   "serde",
+  "shell-layout",
+  "syntax",
+  "table",
+  "zoom-pan",
 ], optional = true }
 rustls = { workspace = true }
 serde_json = { workspace = true }

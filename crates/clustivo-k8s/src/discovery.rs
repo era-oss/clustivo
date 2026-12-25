@@ -50,6 +50,8 @@ pub struct DiscoveryCache {
     resources: RwLock<BTreeMap<String, DiscoveredResource>>,
     /// All served versions across all discovered groups/CRDs (canonical `"group/version/kind"`).
     all_versions: RwLock<BTreeMap<String, DiscoveredResource>>,
+    /// CRD deprecation hints keyed by canonical `"group/version/kind"`.
+    crd_deprecation_warnings: RwLock<BTreeMap<String, String>>,
     used_aggregated: RwLock<bool>,
     used_fallback: RwLock<bool>,
 }
@@ -148,7 +150,14 @@ impl DiscoveryCache {
             }
         };
 
-        let printer_columns_by_gvk = fetch_crd_printer_columns(client, &discovery).await;
+        let (printer_columns_by_gvk, deprecation_warnings_by_gvk) =
+            fetch_crd_metadata(client, &discovery).await;
+        if !deprecation_warnings_by_gvk.is_empty() {
+            tracing::debug!(
+                count = deprecation_warnings_by_gvk.len(),
+                "API discovery recorded deprecated CRD served versions"
+            );
+        }
         let mut preferred_map = BTreeMap::new();
         let mut all_versions_map = BTreeMap::new();
         let mut seen_preferred_group_kind: HashSet<(String, String)> = HashSet::new();
@@ -217,6 +226,9 @@ impl DiscoveryCache {
         }
         if let Ok(mut guard) = self.all_versions.write() {
             *guard = all_versions_map;
+        }
+        if let Ok(mut guard) = self.crd_deprecation_warnings.write() {
+            *guard = deprecation_warnings_by_gvk;
         }
         if let Ok(mut guard) = self.used_aggregated.write() {
             *guard = used_agg;
@@ -458,6 +470,7 @@ impl DiscoveryCache {
                     .map(|g| g.clone())
                     .unwrap_or_default(),
             ),
+            crd_deprecation_warnings: RwLock::new(self.deprecation_warnings()),
             used_aggregated: RwLock::new(self.used_aggregated()),
             used_fallback: RwLock::new(self.used_fallback()),
         }
@@ -568,6 +581,25 @@ impl DiscoveryCache {
     pub fn printer_columns(&self, kind: &ResourceKindRef) -> Vec<PrinterColumnSpec> {
         self.resolve_kind(kind)
             .map(|r| r.printer_columns)
+            .unwrap_or_default()
+    }
+
+    /// Returns any CRD served-version deprecation warning recorded for `kind`.
+    #[must_use]
+    pub fn deprecation_warning(&self, kind: &ResourceKindRef) -> Option<String> {
+        let key = kind.canonical_key();
+        self.crd_deprecation_warnings
+            .read()
+            .ok()
+            .and_then(|g| g.get(&key).cloned())
+    }
+
+    /// Returns a snapshot of all recorded CRD served-version deprecation warnings.
+    #[must_use]
+    pub fn deprecation_warnings(&self) -> BTreeMap<String, String> {
+        self.crd_deprecation_warnings
+            .read()
+            .map(|g| g.clone())
             .unwrap_or_default()
     }
 }
@@ -2765,24 +2797,29 @@ pub async fn fetch_federation_resources(
 }
 
 /// Best-effort fetches `CustomResourceDefinition` objects using paginated `limit=50` requests
-/// to extract `additionalPrinterColumns`. Returns an empty map if CRDs are forbidden (`403`) or absent.
-async fn fetch_crd_printer_columns(
+/// to extract `additionalPrinterColumns` and served-version deprecation hints. Returns empty maps
+/// if CRDs are forbidden (`403`) or absent.
+async fn fetch_crd_metadata(
     client: &Client,
     discovery: &Discovery,
-) -> BTreeMap<String, Vec<PrinterColumnSpec>> {
+) -> (
+    BTreeMap<String, Vec<PrinterColumnSpec>>,
+    BTreeMap<String, String>,
+) {
     const CRD_PAGE_LIMIT: u32 = 50;
     const MAX_CRD_PAGES: usize = 20;
 
     let crd_gvk = GroupVersionKind::gvk("apiextensions.k8s.io", "v1", "CustomResourceDefinition");
     let Some((crd_ar, caps)) = discovery.resolve_gvk(&crd_gvk) else {
-        return BTreeMap::new();
+        return (BTreeMap::new(), BTreeMap::new());
     };
     if !caps.supports_operation(verbs::LIST) {
-        return BTreeMap::new();
+        return (BTreeMap::new(), BTreeMap::new());
     }
 
     let api: Api<DynamicObject> = Api::all_with(client.clone(), &crd_ar);
     let mut by_gvk = BTreeMap::new();
+    let mut warnings_by_gvk = BTreeMap::new();
     let mut continue_token: Option<String> = None;
 
     for _ in 0..MAX_CRD_PAGES {
@@ -2795,13 +2832,59 @@ async fn fetch_crd_printer_columns(
         };
         for crd in list.items {
             extract_printer_columns_from_crd(&crd.data, &mut by_gvk);
+            extract_deprecation_warnings_from_crd(&crd.data, &mut warnings_by_gvk);
         }
         match list.metadata.continue_.filter(|t| !t.is_empty()) {
             Some(next) => continue_token = Some(next),
             None => break,
         }
     }
-    by_gvk
+    (by_gvk, warnings_by_gvk)
+}
+
+/// Parses `spec.versions[*].deprecated` / `deprecationWarning` hints from a CRD JSON document into
+/// `warnings_by_gvk` (keyed by `"group/version/kind"`).
+pub fn extract_deprecation_warnings_from_crd(
+    crd_data: &serde_json::Value,
+    warnings_by_gvk: &mut BTreeMap<String, String>,
+) {
+    let Some(spec) = crd_data.get("spec") else {
+        return;
+    };
+    let Some(group) = spec.get("group").and_then(serde_json::Value::as_str) else {
+        return;
+    };
+    let Some(kind) = spec
+        .pointer("/names/kind")
+        .and_then(serde_json::Value::as_str)
+    else {
+        return;
+    };
+    let Some(versions) = spec.get("versions").and_then(serde_json::Value::as_array) else {
+        return;
+    };
+
+    for ver in versions {
+        let Some(version_name) = ver.get("name").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let deprecated = ver
+            .get("deprecated")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let warning = ver
+            .get("deprecationWarning")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if deprecated || warning.is_some() {
+            let key = format!("{group}/{version_name}/{kind}");
+            let msg = warning
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{key} is deprecated"));
+            warnings_by_gvk.insert(key, msg);
+        }
+    }
 }
 
 /// Parses `spec.group`, `spec.names.kind`, and `spec.versions[*].additionalPrinterColumns` from a
@@ -3507,5 +3590,55 @@ mod tests {
             "cap hit with remaining kinds/pages must mark truncated"
         );
         srv.abort();
+    }
+
+    #[test]
+    fn extracts_crd_deprecation_warnings_without_dropping_printer_columns() {
+        let crd = serde_json::json!({
+            "spec": {
+                "group": "example.io",
+                "names": { "kind": "Widget" },
+                "versions": [
+                    {
+                        "name": "v1alpha1",
+                        "deprecated": true,
+                        "deprecationWarning": "example.io/v1alpha1 Widget is deprecated; use v1",
+                        "additionalPrinterColumns": [
+                            { "name": "Ready", "type": "string", "jsonPath": ".status.ready" }
+                        ]
+                    },
+                    {
+                        "name": "v1beta1",
+                        "deprecated": true
+                    },
+                    {
+                        "name": "v1",
+                        "deprecated": false
+                    }
+                ]
+            }
+        });
+        let mut cols = BTreeMap::new();
+        let mut warnings = BTreeMap::new();
+        extract_printer_columns_from_crd(&crd, &mut cols);
+        extract_deprecation_warnings_from_crd(&crd, &mut warnings);
+
+        assert_eq!(
+            cols.get("example.io/v1alpha1/Widget").map(Vec::len),
+            Some(1)
+        );
+        assert_eq!(
+            warnings
+                .get("example.io/v1alpha1/Widget")
+                .map(String::as_str),
+            Some("example.io/v1alpha1 Widget is deprecated; use v1")
+        );
+        assert_eq!(
+            warnings
+                .get("example.io/v1beta1/Widget")
+                .map(String::as_str),
+            Some("example.io/v1beta1/Widget is deprecated")
+        );
+        assert!(!warnings.contains_key("example.io/v1/Widget"));
     }
 }

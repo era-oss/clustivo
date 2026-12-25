@@ -129,13 +129,17 @@ async fn probe_health_endpoint(
     }
 }
 
-/// Parses Kubernetes `/livez?verbose` or `/readyz?verbose` lines (`[+]check ok` / `[-]check failed`).
+/// Parses Kubernetes `/livez?verbose` or `/readyz?verbose` lines (`[+]check ok` / `[-]check failed`)
+/// returning `(passed_count, failing_check_names)`.
 #[must_use]
-pub fn parse_verbose_health_failures(body: &str) -> Vec<String> {
+pub fn parse_verbose_health_summary(body: &str) -> (usize, Vec<String>) {
+    let mut passed = 0_usize;
     let mut failures = Vec::new();
     for line in body.lines() {
         let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("[-]") {
+        if trimmed.starts_with("[+]") {
+            passed += 1;
+        } else if let Some(rest) = trimmed.strip_prefix("[-]") {
             let name = rest
                 .split_whitespace()
                 .next()
@@ -144,7 +148,13 @@ pub fn parse_verbose_health_failures(body: &str) -> Vec<String> {
             failures.push(name);
         }
     }
-    failures
+    (passed, failures)
+}
+
+/// Parses Kubernetes `/livez?verbose` or `/readyz?verbose` lines (`[+]check ok` / `[-]check failed`).
+#[must_use]
+pub fn parse_verbose_health_failures(body: &str) -> Vec<String> {
+    parse_verbose_health_summary(body).1
 }
 
 async fn probe_system_components(client: &Client) -> Vec<ControlPlaneComponent> {
@@ -236,6 +246,25 @@ fn pod_matches_component(pod: &Pod, pat: &str) -> bool {
         .any(|aux| rest == *aux || rest.starts_with(&format!("{aux}-")))
 }
 
+fn extract_image_version_tag(image: &str) -> &str {
+    let (without_digest, digest_opt) = match image.split_once('@') {
+        Some((base, digest)) => (base, Some(digest)),
+        None => (image, None),
+    };
+    let last_segment = without_digest.rsplit('/').next().unwrap_or(without_digest);
+    if let Some((_, tag)) = last_segment.split_once(':')
+        && !tag.is_empty()
+    {
+        return tag;
+    }
+    if let Some(digest) = digest_opt
+        && !digest.is_empty()
+    {
+        return digest;
+    }
+    last_segment
+}
+
 fn evaluate_component_pods(
     canonical_name: &str,
     patterns: &[&str],
@@ -256,6 +285,24 @@ fn evaluate_component_pods(
 
     let total = matching.len();
     let ready_count = matching.iter().filter(|p| is_pod_ready(p)).count();
+    let total_restarts: i32 = matching
+        .iter()
+        .filter_map(|p| p.status.as_ref()?.container_statuses.as_ref())
+        .flatten()
+        .map(|cs| cs.restart_count)
+        .sum();
+    let mut image_versions: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for pod in &matching {
+        if let Some(spec) = pod.spec.as_ref() {
+            for c in &spec.containers {
+                if let Some(img) = c.image.as_deref()
+                    && !img.is_empty()
+                {
+                    image_versions.insert(extract_image_version_tag(img));
+                }
+            }
+        }
+    }
 
     let status = if ready_count == total {
         ControlPlaneComponentStatus::Healthy
@@ -265,10 +312,21 @@ fn evaluate_component_pods(
         ControlPlaneComponentStatus::Unhealthy
     };
 
+    let mut detail_parts = vec![format!("{ready_count}/{total} pods ready")];
+    if total_restarts > 0 {
+        detail_parts.push(format!("{total_restarts} restarts"));
+    }
+    if image_versions.len() > 1 {
+        let tags: Vec<&str> = image_versions.into_iter().collect();
+        detail_parts.push(format!("version skew: {}", tags.join(" vs ")));
+    } else if let Some(only) = image_versions.into_iter().next() {
+        detail_parts.push(only.to_owned());
+    }
+
     ControlPlaneComponent {
         name: canonical_name.to_owned(),
         status,
-        detail: Some(format!("{ready_count}/{total} pods ready")),
+        detail: Some(detail_parts.join(" · ")),
     }
 }
 
@@ -361,5 +419,56 @@ readyz check failed
             health.failing_checks
         );
         server.shutdown();
+    }
+
+    #[test]
+    fn parse_verbose_health_summary_and_component_version_skew() {
+        let (passed, fails) =
+            parse_verbose_health_summary("[+]ping ok\n[+]etcd ok\n[-]kms failed\n");
+        assert_eq!(passed, 2);
+        assert_eq!(fails, vec!["kms"]);
+
+        let pod_a: Pod = serde_json::from_value(serde_json::json!({
+            "metadata": { "name": "coredns-1", "namespace": "kube-system", "labels": { "k8s-app": "coredns" } },
+            "spec": { "containers": [{ "name": "coredns", "image": "coredns:v1.11.1" }] },
+            "status": {
+                "phase": "Running",
+                "conditions": [{ "type": "Ready", "status": "True" }],
+                "containerStatuses": [{ "name": "coredns", "restartCount": 3, "ready": true }]
+            }
+        }))
+        .unwrap();
+        let pod_b: Pod = serde_json::from_value(serde_json::json!({
+            "metadata": { "name": "coredns-2", "namespace": "kube-system", "labels": { "k8s-app": "coredns" } },
+            "spec": { "containers": [{ "name": "coredns", "image": "coredns:v1.11.3" }] },
+            "status": {
+                "phase": "Running",
+                "conditions": [{ "type": "Ready", "status": "True" }],
+                "containerStatuses": [{ "name": "coredns", "restartCount": 1, "ready": true }]
+            }
+        }))
+        .unwrap();
+        let comp = evaluate_component_pods("coredns", &["coredns"], &[pod_a, pod_b]);
+        let detail = comp.detail.as_deref().unwrap_or_default();
+        assert!(detail.contains("2/2 pods ready"), "{detail}");
+        assert!(detail.contains("4 restarts"), "{detail}");
+        assert!(detail.contains("version skew:"), "{detail}");
+
+        assert_eq!(
+            extract_image_version_tag("localhost:5000/ns/coredns:v1.11.3"),
+            "v1.11.3"
+        );
+        assert_eq!(
+            extract_image_version_tag("localhost:5000/ns/coredns"),
+            "coredns"
+        );
+        assert_eq!(
+            extract_image_version_tag("registry:5000/coredns@sha256:abc123def"),
+            "sha256:abc123def"
+        );
+        assert_eq!(
+            extract_image_version_tag("registry:5000/coredns:v1.11.3@sha256:abc123def"),
+            "v1.11.3"
+        );
     }
 }

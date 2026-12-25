@@ -43,7 +43,7 @@
 
           cargoLockCfg = {
             lockFile = ./Cargo.lock;
-            # Cargo.lock pins `anomalyco/rune` at immutable rev 18266e2165cdf532dfdec35de9068624e33abec4.
+            # Cargo.lock pins `anomalyco/rune` at immutable rev fe9b5cfd5409a32d66958d3ecad4645197ae2c75.
             allowBuiltinFetchGit = true;
           };
 

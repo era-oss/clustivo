@@ -132,6 +132,7 @@ define_i18n_catalog! {
     NavProjects => ("nav.projects", "App Projects", "Dự Án Ứng Dụng"),
     NavSnapshots => ("nav.snapshots", "Snapshot Time-Machine", "Ảnh Chụp Cấu Hình"),
     NavAiAgent => ("nav.ai_agent", "AI Agent", "Trợ Lý AI"),
+    NavUpdates => ("nav.updates", "Updates", "Cập nhật"),
     NavSettings => ("nav.settings", "Settings", "Cài Đặt"),
 
     // Connection states & Catalog
@@ -2950,6 +2951,23 @@ define_i18n_catalog! {
         "auth_health.empty_detail",
         "Click Re-Scan Kubeconfigs to audit ~/.kube/ and $KUBECONFIG offline without executing credential plugins.",
         "Nhấn Quét Lại Kubeconfig để kiểm toán ~/.kube/ và $KUBECONFIG ngoại tuyến mà không chạy plugin xác thực."
+    ),
+
+    // Updates & About
+    UpdatesTitle => ("updates.title", "Updates & About", "Cập nhật & Giới thiệu"),
+    UpdatesAboutSection => ("updates.about_section", "About Clustivo", "Giới thiệu Clustivo"),
+    UpdatesCheckNow => ("updates.check_now", "Check for Updates", "Kiểm tra cập nhật"),
+    UpdatesNextCheck => ("updates.next_check", "Next check", "Kiểm tra tiếp theo"),
+    UpdatesNotifyAvailable => (
+        "updates.notify_available",
+        "Update available: v{version}",
+        "Có bản cập nhật mới: v{version}"
+    ),
+    UpdatesOpenTab => ("updates.open_tab", "Open Updates", "Mở trang Cập nhật"),
+    UpdatesCopySystemInfo => (
+        "updates.copy_system_info",
+        "Copy System Info",
+        "Sao chép thông tin hệ thống"
     ),
 }
 

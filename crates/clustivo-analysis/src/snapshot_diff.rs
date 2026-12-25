@@ -437,3 +437,246 @@ fn yaml_scalar_str(s: &str) -> String {
         s.to_owned()
     }
 }
+
+/// High-level semantic summary of a [`ConfigSnapshotDiff`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SnapshotDiffSummary {
+    pub added: usize,
+    pub removed: usize,
+    pub modified: usize,
+    pub high_risk_count: usize,
+    pub semantic_tags: BTreeSet<String>,
+}
+
+/// Classifies semantic impact tags for a single diff entry (`image`, `replicas`, `resources`,
+/// `env`, `rbac`, `netpol`, `secret`, `probes`, `security-context`, `ingress-route`).
+#[must_use]
+pub fn classify_diff_entry_tags(entry: &ConfigSnapshotDiffEntry) -> Vec<&'static str> {
+    let mut tags = BTreeSet::new();
+    let kind_lower = entry.kind.to_ascii_lowercase();
+    if matches!(
+        kind_lower.as_str(),
+        "role" | "clusterrole" | "rolebinding" | "clusterrolebinding" | "serviceaccount"
+    ) {
+        tags.insert("rbac");
+    } else if kind_lower.contains("networkpolicy") {
+        tags.insert("netpol");
+    } else if kind_lower == "secret" {
+        tags.insert("secret");
+    } else if matches!(
+        kind_lower.as_str(),
+        "ingress" | "httproute" | "gateway" | "grpcroute" | "tcproute" | "tlsroute"
+    ) {
+        tags.insert("ingress-route");
+    }
+
+    let extract_yaml_blocks = |yaml: &str, header: &str| -> Vec<String> {
+        let lines: Vec<&str> = yaml.lines().collect();
+        let mut blocks = Vec::new();
+        let mut i = 0;
+        while i < lines.len() {
+            let trimmed = lines[i].trim_start();
+            let base_indent = lines[i].len() - trimmed.len();
+            let is_header = trimmed == header
+                || trimmed.starts_with(&format!("{header} "))
+                || trimmed
+                    .strip_prefix("- ")
+                    .is_some_and(|rest| rest == header || rest.starts_with(&format!("{header} ")));
+            if is_header {
+                let mut block = String::from(trimmed);
+                let mut j = i + 1;
+                while j < lines.len() {
+                    let lt = lines[j].trim_start();
+                    if lt.is_empty() {
+                        j += 1;
+                        continue;
+                    }
+                    let indent = lines[j].len() - lt.len();
+                    // Stop when indentation returns to or above the header line (accounting for `- ` list item).
+                    let effective_base = if trimmed.starts_with("- ") {
+                        base_indent + 2
+                    } else {
+                        base_indent
+                    };
+                    if indent <= effective_base && !trimmed.starts_with("- ") {
+                        break;
+                    }
+                    if indent < effective_base && trimmed.starts_with("- ") {
+                        break;
+                    }
+                    block.push('\n');
+                    block.push_str(lines[j]);
+                    j += 1;
+                }
+                blocks.push(block);
+                i = j;
+                continue;
+            }
+            i += 1;
+        }
+        blocks.sort();
+        blocks
+    };
+    let check_field = |text: &str, needle: &str| {
+        !text.is_empty()
+            && extract_yaml_blocks(entry.left_yaml.as_deref().unwrap_or(""), needle)
+                != extract_yaml_blocks(entry.right_yaml.as_deref().unwrap_or(""), needle)
+    };
+    let combined = entry
+        .right_yaml
+        .as_deref()
+        .or(entry.left_yaml.as_deref())
+        .unwrap_or("");
+    if check_field(combined, "image:") {
+        tags.insert("image");
+    }
+    if check_field(combined, "replicas:") {
+        tags.insert("replicas");
+    }
+    if check_field(combined, "cpu:") || check_field(combined, "memory:") {
+        tags.insert("resources");
+    }
+    if check_field(combined, "env:") || check_field(combined, "envFrom:") {
+        tags.insert("env");
+    }
+    if check_field(combined, "livenessProbe:")
+        || check_field(combined, "readinessProbe:")
+        || check_field(combined, "startupProbe:")
+    {
+        tags.insert("probes");
+    }
+    if check_field(combined, "securityContext:") || check_field(combined, "privileged:") {
+        tags.insert("security-context");
+    }
+    tags.into_iter().collect()
+}
+
+/// Computes counts, semantic impact tags, and high-risk entry count for a [`ConfigSnapshotDiff`].
+#[must_use]
+pub fn summarize_snapshot_diff(diff: &ConfigSnapshotDiff) -> SnapshotDiffSummary {
+    let mut summary = SnapshotDiffSummary::default();
+    for entry in &diff.entries {
+        match entry.change {
+            SnapshotChangeKind::Added => summary.added += 1,
+            SnapshotChangeKind::Removed => summary.removed += 1,
+            SnapshotChangeKind::Modified => summary.modified += 1,
+        }
+        let tags = classify_diff_entry_tags(entry);
+        let is_high_risk = entry.change == SnapshotChangeKind::Removed
+            || tags
+                .iter()
+                .any(|t| matches!(*t, "rbac" | "netpol" | "secret" | "security-context"));
+        if is_high_risk {
+            summary.high_risk_count += 1;
+        }
+        for t in tags {
+            summary.semantic_tags.insert(t.to_owned());
+        }
+    }
+    summary
+}
+
+/// Renders a concise Markdown report summarizing changes, risk level, and semantic tags.
+#[must_use]
+pub fn format_snapshot_diff_markdown(diff: &ConfigSnapshotDiff) -> String {
+    let s = summarize_snapshot_diff(diff);
+    let risk = if s.high_risk_count > 0 {
+        "HIGH"
+    } else if s.modified > 0 || s.added > 0 {
+        "MEDIUM"
+    } else {
+        "NONE"
+    };
+    let tags = if s.semantic_tags.is_empty() {
+        "none".to_owned()
+    } else {
+        s.semantic_tags.into_iter().collect::<Vec<_>>().join(", ")
+    };
+    let mut out = format!(
+        "## Snapshot Diff Summary\n- Added: {}\n- Modified: {}\n- Removed: {}\n- High-risk entries: {} (Risk: {})\n- Semantic tags: {}\n",
+        s.added, s.modified, s.removed, s.high_risk_count, risk, tags
+    );
+    for entry in &diff.entries {
+        let etags = classify_diff_entry_tags(entry);
+        let tag_str = if etags.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", etags.join(", "))
+        };
+        out.push_str(&format!(
+            "- {:?} `{}`{tag_str}\n",
+            entry.change, entry.object_ref
+        ));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_diff_classifies_semantic_tags_and_risk_summary() {
+        let diff = ConfigSnapshotDiff {
+            left: ConfigSnapshotMeta::default(),
+            right: ConfigSnapshotMeta::default(),
+            entries: vec![
+                ConfigSnapshotDiffEntry {
+                    object_ref: "Deployment/prod/api".to_owned(),
+                    kind: "Deployment".to_owned(),
+                    namespace: Some("prod".to_owned()),
+                    change: SnapshotChangeKind::Modified,
+                    left_yaml: Some("spec:\n  replicas: 2\n  image: api:v1\n".to_owned()),
+                    right_yaml: Some("spec:\n  replicas: 5\n  image: api:v2\n".to_owned()),
+                },
+                ConfigSnapshotDiffEntry {
+                    object_ref: "ClusterRoleBinding/admin".to_owned(),
+                    kind: "ClusterRoleBinding".to_owned(),
+                    namespace: None,
+                    change: SnapshotChangeKind::Added,
+                    left_yaml: None,
+                    right_yaml: Some("kind: ClusterRoleBinding\n".to_owned()),
+                },
+            ],
+        };
+
+        let summary = summarize_snapshot_diff(&diff);
+        assert_eq!(summary.added, 1);
+        assert_eq!(summary.modified, 1);
+        assert_eq!(summary.high_risk_count, 1);
+        assert!(summary.semantic_tags.contains("image"));
+        assert!(summary.semantic_tags.contains("replicas"));
+        assert!(summary.semantic_tags.contains("rbac"));
+
+        let md = format_snapshot_diff_markdown(&diff);
+        assert!(md.contains("Risk: HIGH"));
+        assert!(md.contains("ClusterRoleBinding/admin"));
+    }
+
+    #[test]
+    fn snapshot_diff_detects_nested_env_probe_and_security_context_block_edits() {
+        let diff = ConfigSnapshotDiff {
+            left: ConfigSnapshotMeta::default(),
+            right: ConfigSnapshotMeta::default(),
+            entries: vec![ConfigSnapshotDiffEntry {
+                object_ref: "Deployment/prod/api".to_owned(),
+                kind: "Deployment".to_owned(),
+                namespace: Some("prod".to_owned()),
+                change: SnapshotChangeKind::Modified,
+                left_yaml: Some(
+                    "spec:\n  securityContext:\n    runAsNonRoot: true\n  env:\n    - name: MODE\n      value: prod\n  readinessProbe:\n    initialDelaySeconds: 5\n"
+                        .to_owned(),
+                ),
+                right_yaml: Some(
+                    "spec:\n  securityContext:\n    runAsNonRoot: false\n  env:\n    - name: MODE\n      value: debug\n  readinessProbe:\n    initialDelaySeconds: 30\n"
+                        .to_owned(),
+                ),
+            }],
+        };
+        let summary = summarize_snapshot_diff(&diff);
+        assert!(summary.semantic_tags.contains("security-context"));
+        assert!(summary.semantic_tags.contains("env"));
+        assert!(summary.semantic_tags.contains("probes"));
+        assert_eq!(summary.high_risk_count, 1);
+    }
+}

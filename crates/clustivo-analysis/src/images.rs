@@ -41,6 +41,7 @@ pub fn build_image_inventory(
 
     let mut by_image: BTreeMap<String, Acc> = BTreeMap::new();
     let mut repo_tags: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut missing_pull_secret_workloads: BTreeSet<String> = BTreeSet::new();
     let mut total_pod_refs = 0usize;
 
     for rec in all_resources(snapshot) {
@@ -84,6 +85,18 @@ pub fn build_image_inventory(
                 };
 
                 let parsed = parse_image_ref(image_raw);
+                let has_pull_secrets = pod_spec
+                    .get("imagePullSecrets")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty());
+                if !has_pull_secrets && looks_private_registry(&parsed.registry) {
+                    missing_pull_secret_workloads.insert(format!(
+                        "{}/{}/{}",
+                        rec.key.kind.kind,
+                        rec.key.namespace.as_deref().unwrap_or("_cluster"),
+                        rec.key.name
+                    ));
+                }
                 let pull_policy = container
                     .get("imagePullPolicy")
                     .and_then(Value::as_str)
@@ -144,6 +157,19 @@ pub fn build_image_inventory(
     let mut mutable_tag_count = 0usize;
     let mut missing_digest_count = 0usize;
     let mut images = Vec::with_capacity(by_image.len());
+    let mut notices = Vec::new();
+    if !missing_pull_secret_workloads.is_empty() {
+        notices.push(format!(
+            "{} workload(s) reference private-looking registries without imagePullSecrets: {}",
+            missing_pull_secret_workloads.len(),
+            missing_pull_secret_workloads
+                .iter()
+                .take(5)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
 
     for (image_raw, acc) in by_image {
         let full_repo = format!("{}/{}", acc.registry, acc.repository);
@@ -196,9 +222,14 @@ pub fn build_image_inventory(
             .then_with(|| a.release_name.cmp(&b.release_name))
     });
 
-    let mut notices = Vec::new();
     if images.is_empty() && charts.is_empty() {
         notices.push("No container images or Helm releases found in snapshot.".to_owned());
+    }
+    if !skewed_repositories.is_empty() {
+        notices.push(format!(
+            "{} repository(ies) exhibit tag/digest skew across workloads.",
+            skewed_repositories.len()
+        ));
     }
 
     ImageInventoryReport {
@@ -313,4 +344,67 @@ pub(crate) fn effective_pull_policy<'a>(container: &'a Value, image: &str) -> &'
 pub(crate) fn pod_spec_node_name(rec: &ResourceRecord) -> Option<&str> {
     let json = rec.summary_json.as_ref()?;
     json_str(json, &["spec", "nodeName"])
+}
+
+fn looks_private_registry(registry: &str) -> bool {
+    let r = registry.to_ascii_lowercase();
+    r.contains(".dkr.ecr.")
+        || r.ends_with(".azurecr.io")
+        || r.ends_with(".pkg.dev")
+        || r.contains("harbor")
+        || r.contains("artifactory")
+        || r.contains("nexus")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clustivo_types::{ClusterId, ResourceCategory, ResourceKindRef, ResourceUid};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    #[test]
+    fn image_inventory_flags_missing_pull_secrets_and_tag_skew() {
+        let mut snap = ClusterSnapshot {
+            cluster_id: ClusterId::new("c1"),
+            ..ClusterSnapshot::default()
+        };
+        let mk_dep = |name: &str, image: &str| ResourceRecord {
+            key: ObjectKey {
+                cluster_id: ClusterId::new("c1"),
+                kind: ResourceKindRef {
+                    group: "apps".to_owned(),
+                    version: "v1".to_owned(),
+                    kind: "Deployment".to_owned(),
+                    plural: "deployments".to_owned(),
+                    namespaced: true,
+                    category: ResourceCategory::Custom,
+                    short_names: Vec::new(),
+                },
+                namespace: Some("prod".to_owned()),
+                name: name.to_owned(),
+                uid: ResourceUid::new(format!("dep-{name}")),
+            },
+            summary_json: Some(Arc::new(json!({
+                "spec": { "template": { "spec": {
+                    "containers": [{ "name": "app", "image": image }]
+                } } }
+            }))),
+            ..ResourceRecord::default()
+        };
+        let d1 = mk_dep("a", "mycorp.azurecr.io/api:v1");
+        let d2 = mk_dep("b", "mycorp.azurecr.io/api:v2");
+        let k = d1.key.kind.canonical_key();
+        snap.kind_records_mut(k).extend([d1, d2]);
+
+        let report = build_image_inventory(&snap, &[], None);
+        assert_eq!(report.skewed_repo_count, 1);
+        assert!(
+            report
+                .notices
+                .iter()
+                .any(|n| n.contains("imagePullSecrets"))
+        );
+        assert!(report.notices.iter().any(|n| n.contains("skew")));
+    }
 }

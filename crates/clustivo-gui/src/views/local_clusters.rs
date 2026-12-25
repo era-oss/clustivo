@@ -47,7 +47,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     let refresh_btn = Button::new(tr(lang, "shell.refresh"))
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::ProbeLocalClusterProviders);
             dispatch(s, tx, GuiAction::InspectClusterApi);
         })
@@ -253,7 +253,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     Button::new("Scan Lineage")
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::InspectVClusterLineage);
                         })
                         .build(k)
@@ -468,7 +468,7 @@ fn render_provider_card<S: GuiHost>(
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
                 .disabled(vcluster_lifecycle_disabled)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RunLocalClusterAction(create_spec.clone()));
                 })
                 .build(k)
@@ -479,7 +479,7 @@ fn render_provider_card<S: GuiHost>(
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .disabled(vcluster_lifecycle_disabled)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RunLocalClusterAction(start_spec.clone()));
                 })
                 .build(k)
@@ -490,7 +490,7 @@ fn render_provider_card<S: GuiHost>(
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .disabled(vcluster_lifecycle_disabled)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RunLocalClusterAction(stop_spec.clone()));
                 })
                 .build(k)
@@ -501,7 +501,7 @@ fn render_provider_card<S: GuiHost>(
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .disabled(!p.available || (is_vcluster && vcluster_host_cluster_id.is_none()))
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RunLocalClusterAction(import_spec.clone()));
                 })
                 .build(k)
@@ -513,7 +513,7 @@ fn render_provider_card<S: GuiHost>(
                 .variant(ButtonVariant::Danger)
                 .control_size(ControlSize::Small)
                 .disabled(mutate_disabled || !delete_confirmed)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RunLocalClusterAction(reset_spec.clone()));
                 })
                 .build(k)
@@ -524,7 +524,7 @@ fn render_provider_card<S: GuiHost>(
                 .variant(ButtonVariant::Danger)
                 .control_size(ControlSize::Small)
                 .disabled(mutate_disabled || !delete_confirmed)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RunLocalClusterAction(delete_spec.clone()));
                 })
                 .build(k)

@@ -18,6 +18,9 @@ pub const SUPPORTED_AUTOFIX_RULES: &[&str] = &[
     "automount-sa-token",
     "image-pull-policy",
     "resource-requests-limits",
+    "drop-all-capabilities",
+    "seccomp-profile",
+    "readiness-liveness-probes",
 ];
 
 /// Generates a deterministic, minimal strategic-merge YAML patch proposal for a supported
@@ -214,6 +217,93 @@ pub fn generate_autofix_patch(
                 wrap_container_patch(kind, Value::Array(patched_containers)),
             )
         }
+        "drop-all-capabilities" => {
+            if !is_pod && !is_workload {
+                return None;
+            }
+            let containers = target_containers(raw_json, kind)?;
+            let patched_containers: Vec<Value> = containers
+                .iter()
+                .filter_map(|c| {
+                    let cname = c.get("name").and_then(Value::as_str)?;
+                    Some(json!({
+                        "name": cname,
+                        "securityContext": {
+                            "capabilities": {
+                                "drop": ["ALL"]
+                            }
+                        }
+                    }))
+                })
+                .collect();
+            if patched_containers.is_empty() {
+                return None;
+            }
+            (
+                "Drop ALL Linux capabilities".to_owned(),
+                "Removes unnecessary Linux capabilities to satisfy Pod Security Restricted profile."
+                    .to_owned(),
+                true,
+                wrap_container_patch(kind, Value::Array(patched_containers)),
+            )
+        }
+        "seccomp-profile" => {
+            if !is_pod && !is_workload {
+                return None;
+            }
+            (
+                "Set seccompProfile: RuntimeDefault".to_owned(),
+                "Restricts container syscalls using the container runtime default seccomp profile."
+                    .to_owned(),
+                true,
+                wrap_pod_spec_patch(
+                    kind,
+                    json!({ "securityContext": { "seccompProfile": { "type": "RuntimeDefault" } } }),
+                ),
+            )
+        }
+        "readiness-liveness-probes" => {
+            if !is_pod && !is_workload {
+                return None;
+            }
+            let containers = target_containers(raw_json, kind)?;
+            let patched_containers: Vec<Value> = containers
+                .iter()
+                .filter_map(|c| {
+                    let cname = c.get("name").and_then(Value::as_str)?;
+                    let port = c
+                        .get("ports")
+                        .and_then(Value::as_array)
+                        .and_then(|ps| ps.first())
+                        .and_then(|p| p.get("containerPort"))
+                        .and_then(Value::as_i64)
+                        .unwrap_or(8080);
+                    Some(json!({
+                        "name": cname,
+                        "readinessProbe": {
+                            "tcpSocket": { "port": port },
+                            "initialDelaySeconds": 5,
+                            "periodSeconds": 10
+                        },
+                        "livenessProbe": {
+                            "tcpSocket": { "port": port },
+                            "initialDelaySeconds": 15,
+                            "periodSeconds": 20
+                        }
+                    }))
+                })
+                .collect();
+            if patched_containers.is_empty() {
+                return None;
+            }
+            (
+                "Add starter readiness & liveness probes".to_owned(),
+                "Prevents unready pods from receiving traffic and restarts hung containers."
+                    .to_owned(),
+                true,
+                wrap_container_patch(kind, Value::Array(patched_containers)),
+            )
+        }
         _ => return None,
     };
 
@@ -270,6 +360,9 @@ fn normalize_rule_id(raw: &str) -> Option<&'static str> {
         "resource-requests-limits" | "missing-resources" | "clv-102" => {
             Some("resource-requests-limits")
         }
+        "drop-all-capabilities" | "drop-capabilities" | "clv-303" => Some("drop-all-capabilities"),
+        "seccomp-profile" | "seccomp" | "clv-306" => Some("seccomp-profile"),
+        "readiness-liveness-probes" | "probes" | "clv-103" => Some("readiness-liveness-probes"),
         _ => None,
     }
 }
@@ -351,5 +444,51 @@ fn strategic_merge_value(base: &Value, patch: &Value) -> Value {
             Value::Array(merged)
         }
         (_, pv) => pv.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clustivo_types::{ClusterId, ObjectKey, ResourceCategory, ResourceKindRef, ResourceUid};
+
+    #[test]
+    fn autofix_generates_caps_seccomp_and_probe_patches() {
+        let rec = ResourceRecord {
+            key: ObjectKey {
+                cluster_id: ClusterId::new("c1"),
+                kind: ResourceKindRef {
+                    group: "apps".to_owned(),
+                    version: "v1".to_owned(),
+                    kind: "Deployment".to_owned(),
+                    plural: "deployments".to_owned(),
+                    namespaced: true,
+                    category: ResourceCategory::Custom,
+                    short_names: Vec::new(),
+                },
+                namespace: Some("app".to_owned()),
+                name: "web".to_owned(),
+                uid: ResourceUid::new("dep-web"),
+            },
+            ..ResourceRecord::default()
+        };
+        let raw = json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": { "name": "web", "namespace": "app" },
+            "spec": { "template": { "spec": {
+                "containers": [{ "name": "app", "image": "web:1", "ports": [{ "containerPort": 3000 }] }]
+            } } }
+        });
+
+        let caps = generate_autofix_patch(&rec, &raw, "drop-all-capabilities").unwrap();
+        assert!(caps.patch_yaml.contains("ALL"));
+
+        let seccomp = generate_autofix_patch(&rec, &raw, "seccomp-profile").unwrap();
+        assert!(seccomp.patch_yaml.contains("RuntimeDefault"));
+
+        let probes = generate_autofix_patch(&rec, &raw, "readiness-liveness-probes").unwrap();
+        assert!(probes.patch_yaml.contains("readinessProbe"));
+        assert!(probes.patch_yaml.contains("3000"));
     }
 }

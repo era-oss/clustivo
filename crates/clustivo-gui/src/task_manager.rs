@@ -430,6 +430,12 @@ impl GuiTaskManager {
         }
     }
 
+    pub fn cancel_terminal_input_queue(&mut self, session_id: &TerminalSessionId) {
+        if let Some(queue) = self.terminal_input_queues.remove(session_id) {
+            queue.cancel.cancel();
+        }
+    }
+
     pub fn cancel_all(&mut self) {
         self.backend.set_background_event_observer(None);
         if let Ok(mut slot) = self.observer_cancel.lock()
@@ -517,6 +523,7 @@ impl GuiTaskManager {
                     if state.fulfill_pending_ephemeral_copy() {
                         changed = true;
                     }
+                    state.tasks.drain_pending_gui_os_io(&mut state.gui);
                     if changed {
                         state.sync_tray_overlay();
                     }
@@ -674,6 +681,26 @@ impl GuiTaskManager {
 
     /// Offloads blocking OS clipboard, browser-launch, and atomic file-export I/O off the Rune
     /// main UI thread onto Tokio `spawn_blocking` workers (`CONC-07`).
+    /// Drains one-shot GUI OS/store diagnostic requests (`DesktopNotify`, trampoline log tail,
+    /// SQLite storage stats, and 24h error log summary) onto `spawn_blocking` workers.
+    pub(crate) fn drain_pending_gui_os_io(&mut self, gui: &mut crate::state::GuiState) {
+        if let Some((title, body)) = gui.pending_desktop_notification.take() {
+            self.spawn_os_io(PendingOsIo::DesktopNotify { title, body });
+        }
+        if gui.pending_trampoline_log_refresh {
+            gui.pending_trampoline_log_refresh = false;
+            self.spawn_os_io(PendingOsIo::LoadTrampolineLogTail);
+        }
+        if gui.pending_db_storage_stats_refresh {
+            gui.pending_db_storage_stats_refresh = false;
+            self.spawn_os_io(PendingOsIo::LoadDbStorageStats);
+        }
+        if gui.pending_error_log_summary_refresh {
+            gui.pending_error_log_summary_refresh = false;
+            self.spawn_os_io(PendingOsIo::LoadErrorLogSummary24h);
+        }
+    }
+
     pub(crate) fn spawn_os_io(&mut self, item: PendingOsIo) {
         let rt = self.rt.clone();
         let handle = self.handle.clone();
@@ -850,6 +877,85 @@ impl GuiTaskManager {
                         true
                     });
                 }
+                PendingOsIo::DesktopNotify { title, body } => {
+                    drop(
+                        tokio::task::spawn_blocking(move || {
+                            drop(clustivo_platform::notifications::send_desktop_notification(
+                                &title, &body,
+                            ));
+                        })
+                        .await,
+                    );
+                }
+                PendingOsIo::LoadTrampolineLogTail => {
+                    let paths = backend.paths();
+                    let tail = tokio::task::spawn_blocking(move || {
+                        clustivo_platform::diagnostics::read_trampoline_log_tail(&paths, 12)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    handle.update_state(move |state| {
+                        if state.gui.last_trampoline_log_tail != tail {
+                            state.gui.last_trampoline_log_tail = tail;
+                            state.gui.bump_revision();
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                }
+                PendingOsIo::LoadDbStorageStats => {
+                    let paths = backend.paths();
+                    let stats = tokio::task::spawn_blocking(move || {
+                        if !paths.sqlite_db_path().exists() {
+                            return None;
+                        }
+                        clustivo_platform::store::LocalStore::open_read_only(&paths)
+                            .and_then(|s| s.storage_stats())
+                            .ok()
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    handle.update_state(move |state| {
+                        if state.gui.db_storage_stats != stats {
+                            state.gui.db_storage_stats = stats;
+                            state.gui.bump_revision();
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                }
+                PendingOsIo::LoadErrorLogSummary24h => {
+                    let paths = backend.paths();
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    let since_ms = now_ms.saturating_sub(86_400_000);
+                    let summary = tokio::task::spawn_blocking(move || {
+                        if !paths.sqlite_db_path().exists() {
+                            return None;
+                        }
+                        clustivo_platform::store::LocalStore::open_read_only(&paths)
+                            .and_then(|s| s.app_error_log_summary_since(since_ms))
+                            .ok()
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    handle.update_state(move |state| {
+                        if state.gui.error_log_summary_24h != summary {
+                            state.gui.error_log_summary_24h = summary;
+                            state.gui.bump_revision();
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                }
                 PendingOsIo::ReloadPlugins => {
                     let paths = backend.paths();
                     let res = tokio::task::spawn_blocking(move || {
@@ -956,6 +1062,7 @@ impl GuiTaskManager {
                     if state.fulfill_pending_ephemeral_copy() {
                         changed = true;
                     }
+                    state.tasks.drain_pending_gui_os_io(&mut state.gui);
                     if changed {
                         state.sync_tray_overlay();
                     }
@@ -1275,6 +1382,20 @@ fn flush_batch(
                 continue;
             }
             if let CoreEvent::Error(ref err) = ev
+                && err.kind == clustivo_types::ErrorKind::NotFound
+                && let Some(sid) = extract_inactive_terminal_session_id(&err.message)
+            {
+                state
+                    .gui
+                    .terminal
+                    .mark_session_closed(&sid, "Session ended".to_owned());
+                state.pending_terminal_resizes.remove(&sid);
+                state.last_sent_terminal_dims.remove(&sid);
+                state.tasks.cancel_terminal_input_queue(&sid);
+                changed = true;
+                continue;
+            }
+            if let CoreEvent::Error(ref err) = ev
                 && err.kind == clustivo_types::ErrorKind::Network
                 && err.message.contains("is not connected")
                 && let Some(cid) = extract_disconnected_cluster_id(&err.message)
@@ -1317,12 +1438,27 @@ fn flush_batch(
         if state.fulfill_pending_ephemeral_copy() {
             changed = true;
         }
+        state.tasks.drain_pending_gui_os_io(&mut state.gui);
         if state.gui.drain_global_live_diagnostics() {
             changed = true;
         }
         state.gui.active_task_count = state.tasks.active_count();
         changed
     });
+}
+
+/// Extracts a terminal session ID from errors formatted like
+/// `"terminal session <id> not active"` so dead tabs stop receiving resize/input events.
+fn extract_inactive_terminal_session_id(message: &str) -> Option<TerminalSessionId> {
+    let lower = message.to_ascii_lowercase();
+    let start = lower.find("terminal session ")? + "terminal session ".len();
+    let tail = message.get(start..)?;
+    let end = tail.to_ascii_lowercase().find(" not active")?;
+    let cleaned = tail[..end]
+        .trim()
+        .trim_matches(|c: char| matches!(c, '\'' | '"' | '`' | ':' | ','))
+        .trim();
+    (!cleaned.is_empty()).then(|| TerminalSessionId::new(cleaned))
 }
 
 /// Extracts a cluster ID from network errors formatted like `"cluster <id> is not connected"`

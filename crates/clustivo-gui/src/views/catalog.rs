@@ -301,7 +301,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             Button::new(tr(lang, "catalog.add_kubeconfig"))
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Settings));
                 })
                 .build(k)
@@ -311,7 +311,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             Button::new(tr(lang, "nav.local_clusters"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetActiveView(ActiveView::LocalClusters));
                 })
                 .build(k)
@@ -321,7 +321,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             Button::new(tr(lang, "nav.fleet"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Fleet));
                 })
                 .build(k)
@@ -331,7 +331,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             Button::new(tr(lang, "shell.refresh"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RefreshActiveView);
                 })
                 .build(k)
@@ -430,7 +430,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         k.c.border_weak
                     },
                 )
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     let next = if s.gui().catalog_status_filter == filter
                         && filter != CatalogStatusFilter::All
                     {
@@ -586,7 +586,7 @@ fn render_clusters_tab<S: GuiHost>(
                     ButtonVariant::Ghost
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetCatalogStatusFilter(filt));
                 })
                 .build(k),
@@ -610,7 +610,7 @@ fn render_clusters_tab<S: GuiHost>(
                     ButtonVariant::Ghost
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetCatalogSortBy(sb));
                 })
                 .build(k),
@@ -629,7 +629,7 @@ fn render_clusters_tab<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetCatalogViewMode(CatalogViewMode::Grid));
                 })
                 .build(k)
@@ -643,7 +643,7 @@ fn render_clusters_tab<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetCatalogViewMode(CatalogViewMode::Table));
                 })
                 .build(k)
@@ -691,7 +691,7 @@ fn render_clusters_tab<S: GuiHost>(
                 ButtonVariant::Outline
             })
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::SetCatalogFolderFilter(None));
             })
             .build(k),
@@ -716,7 +716,7 @@ fn render_clusters_tab<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -840,7 +840,7 @@ fn render_clusters_tab<S: GuiHost>(
                         ))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -854,7 +854,7 @@ fn render_clusters_tab<S: GuiHost>(
                         Button::new(tr(lang, "catalog.connect_all"))
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(
                                     s,
                                     tx,
@@ -1003,7 +1003,7 @@ fn render_cluster_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, item: &ClusterTel
                 ButtonVariant::Outline
             })
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::SelectCluster(cid_open.clone()));
             })
             .build(k),
@@ -1014,7 +1014,7 @@ fn render_cluster_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, item: &ClusterTel
             Button::new("Pods")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SelectResourceKind(ResourceKindRef::pod()));
                     dispatch(
                         s,
@@ -1035,7 +1035,7 @@ fn render_cluster_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, item: &ClusterTel
             Button::new(tr(lang, "cluster.reauth"))
                 .variant(ButtonVariant::Danger)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ReauthCluster(cid_reauth.clone()));
                 })
                 .build(k),
@@ -1050,7 +1050,7 @@ fn render_cluster_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, item: &ClusterTel
             })
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 if is_conn {
                     dispatch(s, tx, GuiAction::DisconnectCluster(cid_conn.clone()));
                 } else {
@@ -1071,7 +1071,7 @@ fn render_cluster_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, item: &ClusterTel
             })
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::TogglePinHotbar(cid_pin.clone()));
             })
             .build(k),
@@ -1084,7 +1084,7 @@ fn render_cluster_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, item: &ClusterTel
             })
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ToggleClusterReadOnly(cid_ro.clone()));
             })
             .build(k),
@@ -1093,7 +1093,7 @@ fn render_cluster_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, item: &ClusterTel
             Button::new(tr(lang, "catalog.quick_edit"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::OpenCatalogQuickEdit(cid_edit.clone()));
                 })
                 .build(k),
@@ -1125,7 +1125,7 @@ fn render_cluster_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, item: &ClusterTel
                                 .truncate()
                                 .w_full()
                                 .min_w(0.0)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(s, tx, GuiAction::SelectCluster(cid_title.clone()));
                                 }),
                         )
@@ -1172,7 +1172,7 @@ fn render_cluster_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, item: &ClusterTel
                 k.c.border_weak
             },
         )
-        .on_double_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_double_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::SelectCluster(cid_dbl.clone()));
         })
         .child(el().w(3.0).radius(2.0).fill(rail).a11y_hidden())
@@ -1265,7 +1265,7 @@ fn render_cluster_table<S: GuiHost>(
                 k.c.bg_deep
             })
             .border(1.0, k.c.border_weak)
-            .on_double_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_double_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::SelectCluster(cid_dbl.clone()));
             })
             .child(
@@ -1325,7 +1325,7 @@ fn render_cluster_table<S: GuiHost>(
                 Button::new(tr(lang, "catalog.open"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SelectCluster(cid_open.clone()));
                     })
                     .build(k),
@@ -1334,7 +1334,7 @@ fn render_cluster_table<S: GuiHost>(
                 Button::new(tr(lang, "catalog.quick_edit"))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::OpenCatalogQuickEdit(cid_edit.clone()));
                     })
                     .build(k),
@@ -1428,7 +1428,7 @@ fn render_quick_edit_row<S: GuiHost>(
                             ButtonVariant::Ghost
                         })
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             let name = s.gui().widgets.catalog_edit_name.text.trim().to_owned();
                             let fld = s.gui().widgets.catalog_edit_folder.text.trim().to_owned();
                             dispatch(
@@ -1452,7 +1452,7 @@ fn render_quick_edit_row<S: GuiHost>(
                             ButtonVariant::Ghost
                         })
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             let name = s.gui().widgets.catalog_edit_name.text.trim().to_owned();
                             let fld = s.gui().widgets.catalog_edit_folder.text.trim().to_owned();
                             dispatch(
@@ -1476,7 +1476,7 @@ fn render_quick_edit_row<S: GuiHost>(
                             ButtonVariant::Ghost
                         })
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             let name = s.gui().widgets.catalog_edit_name.text.trim().to_owned();
                             let fld = s.gui().widgets.catalog_edit_folder.text.trim().to_owned();
                             dispatch(
@@ -1497,7 +1497,7 @@ fn render_quick_edit_row<S: GuiHost>(
                     Button::new(tr(lang, "catalog.cancel_edit"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::CloseCatalogQuickEdit);
                         })
                         .build(k),
@@ -1506,7 +1506,7 @@ fn render_quick_edit_row<S: GuiHost>(
                     Button::new(tr(lang, "catalog.save_meta"))
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             let name = s.gui().widgets.catalog_edit_name.text.trim().to_owned();
                             let fld = s.gui().widgets.catalog_edit_folder.text.trim().to_owned();
                             dispatch(
@@ -1580,7 +1580,7 @@ fn render_projects_tab<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     Button::new(tr(lang, "projects.new"))
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::CreateAppProject);
                         })
                         .build(k)
@@ -1658,7 +1658,7 @@ fn render_projects_tab<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         Button::new(tr(lang, "catalog.remove_project"))
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::DeleteAppProject(del_id.clone()));
                             })
                             .build(k),
@@ -1699,7 +1699,7 @@ fn render_workspaces_tab<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 Button::new(tr(lang, "nav.settings"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Settings));
                     })
                     .build(k),
@@ -1752,7 +1752,7 @@ fn render_workspaces_tab<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                             ButtonVariant::Outline
                         })
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             let next = if is_active { None } else { Some(sw_id.clone()) };
                             dispatch(s, tx, GuiAction::SelectClusterWorkspace(next));
                         })
@@ -1781,7 +1781,7 @@ fn render_workspaces_tab<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 Button::new(tr(lang, "catalog.open"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SetActiveView(ActiveView::LocalClusters));
                     })
                     .build(k),

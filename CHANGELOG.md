@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.3] - 2026-12-25
+
+Feature, dependency modernization, UI polish, and two-pass security/correctness audit release.
+
+### Added
+
+- **Dedicated `Updates & About` Tab (`clustivo-gui`, `clustivo-core`, `clustivo-i18n`)**: Promoted update management to a top-level `Updates` tab directly above `Settings` (with live badge/dot in both global and cluster-scoped sidebars), 12-hour periodic auto-check with one-shot in-app toast and optional OS desktop notification, configurable check interval, and an `About` panel.
+- **Real-Time Events Stream, Copy & Embedded Ask AI (`clustivo-gui`, `clustivo-core`)**: Added **Stream / Pause stream** toggle, `Reason`/`Object`/`Count`/`Message` columns (keeping `Status` before `Age`), **Copy Event** Markdown formatter, and embedded event context delivery to both the AI Panel and `AiAgentShell` via a `0o600` CSPRNG `CLUSTIVO_AI_CONTEXT_FILE` (short pointer prompt on argv, `spawn_blocking` write).
+- **Phase 1–3 Feature-Matrix Upgrades (All 9 Crates)**: Expanded Kubernetes, Helm/Argo Rollouts, analysis, platform diagnostics, GUI workspace views, and read-only MCP tooling (`19 → 28` tools including runtime security, auth health, OTLP traces, and Crossplane status).
+
+### Changed
+
+- **Migrated `rune` & `rune-kit` to `fe9b5cf`**: Removed the obsolete 9-crate `[patch.crates-io]` table, shrank `Cargo.lock` from `710 → 521` packages (`-189` crates, duplicates `43 → 19`), added `"OFL-1.1"` to `deny.toml` for `rune-text-fonts`, and synced `mise.toml` (`just 1.60.0`, `helm 4.3.3`) plus 11 direct Cargo dependencies (`tokio 1.55.0`, `http 1.6.0`, `bytes 1.12.2`, `lru 0.19.2`, `lzma-rust2 0.27.0`, `zip 9.10.1`, `similar 3.3.0`, `libc 0.2.192`, `notify 9.0.1`, `which 8.0.7`, `thiserror 2.0.24`, dropped unused `winsafe`).
+- **Cluster Overview Layout (`clustivo-gui`)**: Moved `Cluster Events` below `CPU & Memory Utilization Trend`, `Workload Health & Sanitizer`, `Degraded Workloads Triage`, and `Correlated Incidents`.
+
+### Fixed
+
+- **Embedded Terminal & Pod Exec Bugs**: Fixed all-red terminal background (`NamedColor as u8` truncating `Background=257` to `Indexed(1)` red; preserved `VtCellFlags::DIM` for `NamedColor::Dim*`, removed grid cell gap), properly classified pod `exec` `container not found (500)` with available containers list (including `"is not valid for pod"`), stopped `OpenTerminalForPod` reading the wrong pod's `raw_json`, and eliminated repeated inactive `ai:omp:...` terminal error spam.
+- **Two-Pass Independent Code Review Fixes (13 `HIGH` + Verified `MEDIUM`s)**:
+  - **Security & Redaction**: Blocked cluster-wide list/watch bypasses in `K8sReadOnlyProxy` when `allowed_namespaces` is set; removed bare AI CLI fallback that dropped mandatory RO/sandbox flags; enforced namespace/cluster/cluster-scoped policies in MCP `get_runtime_security`, `get_auth_health`, and `get_otlp_traces`; used `O_NOFOLLOW` + first-line discard after mid-file seek in `read_trampoline_log_tail`; fixed `InvolvedObject` lookup and full-Markdown redaction in `format_event_context_markdown`; redacted termination/eviction messages in `PodTriageCard`; redacted upstream `502` messages and stripped CR/LF in `Content-Type` in `k8s_ro_proxy`; used CSPRNG filenames and empty-dir cleanup in `EphemeralAiContextGuard`; stopped shadowing POSIX `$UID` in plugins; gated update OS desktop notifications on `config.desktop_notifications.enabled`; switched GUI storage/error-summary reads to `LocalStore::open_read_only`.
+  - **Analysis, K8s & Runtime**: Fixed UTF-8 byte-slice panic & prefix collision in `vcluster_lineage`, multi-container `initContainers`+`containers` seccomp & PSS `Restricted` checks in `compliance`, RFC 6125 wildcard & case-sensitivity bugs in `tls` (+ exact RSA bits and `ecdsa-with-SHA1`), nested YAML block diff tagging in `snapshot_diff`, `O(1)` topology graph reuse & namespace-scoped change timelines in `incidents`, CoreDNS `Warning` severities & `kube-dns` matching, `Stale`/rate-limit ESO classification, `template_lint` pod-label fallback, `otlp_receiver` eviction counters, `wasm_registry` LRU eviction, `cloud_wizards` `(region, name)` keys & EKS JSON shape, `updater` bounded `df -kP`, `portforward` error recovery & idle rate decay, `metrics` virtual CNI filtering, `control_plane` image tag/`@sha256:` parsing, `argo_rollouts` boolean `status.abort`, and `KubeletNodeStats` percentage clamping.
+  - **GUI & Tests**: Exposed `Updates` button (+ live badge/dot) inside the cluster-scoped sidebar footer, drained `PendingOsIo` on background daemon flushes, preserved `is_reset: true` events and live `Timeline` entries across cluster switches when `events_stream_paused` is enabled, deduplicated empty-`uid` copy keys, grouped Pulse alert/runbook chips, gated the healthy trampoline log card, rendered Node Network errors as warning pills, and eliminated the `notify` watch-registration race in `concurrency_regressions`.
+
 ## [0.3.2] - 2026-12-25
 
 Patch release fixing the macOS self-update **Restart** bug where clicking Restart exited the app without relaunching or applying the staged update.

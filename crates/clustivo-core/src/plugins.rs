@@ -34,6 +34,10 @@ pub struct PluginContext {
     pub namespace: Option<String>,
     pub name: Option<String>,
     pub kind: Option<String>,
+    pub group: Option<String>,
+    pub plural: Option<String>,
+    pub api_version: Option<String>,
+    pub uid: Option<String>,
     pub container: Option<String>,
     pub kubeconfig_path: Option<PathBuf>,
 }
@@ -54,6 +58,10 @@ impl PluginContext {
             namespace: target.and_then(|k| k.namespace.clone()),
             name: target.map(|k| k.name.clone()),
             kind: target.map(|k| k.kind.kind.clone()),
+            group: target.map(|k| k.kind.group.clone()),
+            plural: target.map(|k| k.kind.plural.clone()),
+            api_version: target.map(|k| k.kind.api_version()),
+            uid: target.map(|k| k.uid.0.clone()),
             container: container.map(str::to_owned),
             kubeconfig_path: None,
         }
@@ -260,17 +268,21 @@ fn is_powershell_eval_flag(arg: &str) -> bool {
     false
 }
 
-/// Expands `$CONTEXT`, `$NAMESPACE`, `$NAME`, `$KIND`, and `$CONTAINER` placeholders
-/// inside an explicit argument token in a single pass (never re-expanding substituted values
-/// and never interpreted by a shell) (`SEC-06`).
+/// Expands `$CONTEXT`, `$NAMESPACE`, `$NAME`, `$KIND`, `$GROUP`, `$PLURAL`, `$API_VERSION`,
+/// `$UID`, and `$CONTAINER` placeholders inside an explicit argument token in a single pass
+/// (never re-expanding substituted values and never interpreted by a shell) (`SEC-06`).
 #[must_use]
 pub fn expand_plugin_arg(template: &str, ctx: &PluginContext) -> String {
     let placeholders: &[(&str, &str)] = &[
+        ("$API_VERSION", ctx.api_version.as_deref().unwrap_or("")),
         ("$NAMESPACE", ctx.namespace.as_deref().unwrap_or("")),
         ("$CONTAINER", ctx.container.as_deref().unwrap_or("")),
         ("$CONTEXT", ctx.context.as_deref().unwrap_or("")),
+        ("$PLURAL", ctx.plural.as_deref().unwrap_or("")),
+        ("$GROUP", ctx.group.as_deref().unwrap_or("")),
         ("$NAME", ctx.name.as_deref().unwrap_or("")),
         ("$KIND", ctx.kind.as_deref().unwrap_or("")),
+        ("$UID", ctx.uid.as_deref().unwrap_or("")),
     ];
 
     let mut out = String::with_capacity(template.len());
@@ -413,6 +425,22 @@ pub async fn execute_plugin_action(
     if let Some(ref k) = ctx.kind {
         cmd.env("KIND", k);
         cmd.env("CLUSTIVO_KIND", k);
+    }
+    if let Some(ref g) = ctx.group {
+        cmd.env("GROUP", g);
+        cmd.env("CLUSTIVO_GROUP", g);
+    }
+    if let Some(ref p) = ctx.plural {
+        cmd.env("PLURAL", p);
+        cmd.env("CLUSTIVO_PLURAL", p);
+    }
+    if let Some(ref av) = ctx.api_version {
+        cmd.env("API_VERSION", av);
+        cmd.env("CLUSTIVO_API_VERSION", av);
+    }
+    if let Some(ref uid) = ctx.uid {
+        // Avoid setting POSIX `UID` (collides with numeric shell `$UID`).
+        cmd.env("CLUSTIVO_UID", uid);
     }
     if let Some(ref container) = ctx.container {
         cmd.env("CONTAINER", container);

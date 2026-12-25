@@ -141,7 +141,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     let gen_btn = Button::new(tr(lang, "gitops_pr.generate_plan"))
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::BuildOptimizationPlan);
         })
         .build(k)
@@ -257,7 +257,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                .on_press(move |s: &mut S, _tx: &mut Tx| {
                     s.gui_mut().view_states.gitops_pr.forge_cli = forge;
                     s.gui_mut().bump_revision();
                 })
@@ -315,7 +315,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     ButtonVariant::Ghost
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                .on_press(move |s: &mut S, _tx: &mut Tx| {
                     s.gui_mut().widgets.gitops_pr_base_branch_edit = rune::TextEdit::new(preset);
                     s.gui_mut().bump_revision();
                 })
@@ -397,7 +397,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .disabled(plan.is_none() || proposal_ids.is_empty() || protected)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::CreateGitOpsPr(dry_run_req.clone()));
                         })
                         .build(k)
@@ -408,7 +408,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
                         .disabled(plan.is_none() || proposal_ids.is_empty() || protected)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::CreateGitOpsPr(create_req.clone()));
                         })
                         .build(k)
@@ -462,7 +462,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     })
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::OpenExternalUrl(url_open.clone()));
                     })
                     .build(k)
@@ -472,7 +472,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     Button::new(tr(lang, "action.copy"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -614,7 +614,7 @@ fn render_proposal_card<S: GuiHost>(
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                .on_press(move |s: &mut S, _tx: &mut Tx| {
                     s.gui_mut()
                         .view_states
                         .gitops_pr

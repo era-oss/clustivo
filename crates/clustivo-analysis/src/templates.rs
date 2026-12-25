@@ -990,3 +990,71 @@ fn tpl(
         supported_in_cluster: true,
     }
 }
+
+/// Returns modern cloud-native extension templates (KEDA, Cilium NetPol, ServiceMonitor,
+/// OTel Collector, Kyverno) with PSS-restricted defaults. Kept separate from
+/// [`builtin_yaml_templates`] to preserve `BUILTIN_TEMPLATE_COUNT == 36`.
+#[must_use]
+pub fn modern_cloud_native_templates() -> Vec<YamlTemplateEntry> {
+    vec![
+        tpl(
+            "ext-keda-scaledobject",
+            "KEDA ScaledObject (HTTP/Queue)",
+            YamlTemplateCategory::PoliciesAndQuotas,
+            "keda.sh/v1alpha1",
+            "ScaledObject",
+            "Event-driven autoscaling policy with cooldown and bounded min/max replicas.",
+            "apiVersion: keda.sh/v1alpha1\nkind: ScaledObject\nmetadata:\n  name: worker-scaler\n  namespace: default\nspec:\n  scaleTargetRef:\n    name: worker\n  minReplicaCount: 1\n  maxReplicaCount: 20\n  cooldownPeriod: 120\n  triggers: []\n",
+        ),
+        tpl(
+            "ext-cilium-netpol",
+            "CiliumNetworkPolicy (Default-Deny + DNS)",
+            YamlTemplateCategory::Networking,
+            "cilium.io/v2",
+            "CiliumNetworkPolicy",
+            "Zero-trust eBPF egress policy allowing only kube-dns lookups.",
+            "apiVersion: cilium.io/v2\nkind: CiliumNetworkPolicy\nmetadata:\n  name: allow-dns-only\n  namespace: default\nspec:\n  endpointSelector: {}\n  egress:\n    - toEndpoints:\n        - matchLabels:\n            k8s:io.kubernetes.pod.namespace: kube-system\n            k8s-app: kube-dns\n      toPorts:\n        - ports:\n            - port: \"53\"\n              protocol: UDP\n",
+        ),
+        tpl(
+            "ext-servicemonitor",
+            "Prometheus ServiceMonitor",
+            YamlTemplateCategory::ConfigAndSecrets,
+            "monitoring.coreos.com/v1",
+            "ServiceMonitor",
+            "Scrape config for Prometheus Operator targeting /metrics on port http.",
+            "apiVersion: monitoring.coreos.com/v1\nkind: ServiceMonitor\nmetadata:\n  name: app-metrics\n  namespace: default\nspec:\n  selector:\n    matchLabels:\n      app.kubernetes.io/name: app\n  endpoints:\n    - port: http\n      path: /metrics\n      interval: 30s\n",
+        ),
+        tpl(
+            "ext-otel-collector",
+            "OpenTelemetry Collector (PSS-Restricted)",
+            YamlTemplateCategory::ConfigAndSecrets,
+            "opentelemetry.io/v1beta1",
+            "OpenTelemetryCollector",
+            "Deployment-mode OTel collector receiving OTLP gRPC/HTTP with restricted securityContext.",
+            "apiVersion: opentelemetry.io/v1beta1\nkind: OpenTelemetryCollector\nmetadata:\n  name: otel\n  namespace: observability\nspec:\n  mode: deployment\n  securityContext:\n    runAsNonRoot: true\n    seccompProfile:\n      type: RuntimeDefault\n",
+        ),
+        tpl(
+            "ext-kyverno-require-nonroot",
+            "Kyverno ClusterPolicy (Require Non-Root)",
+            YamlTemplateCategory::PoliciesAndQuotas,
+            "kyverno.io/v1",
+            "ClusterPolicy",
+            "Audits/enforces runAsNonRoot: true on all Pods across non-system namespaces.",
+            "apiVersion: kyverno.io/v1\nkind: ClusterPolicy\nmetadata:\n  name: require-run-as-nonroot\nspec:\n  validationFailureAction: Audit\n  rules:\n    - name: check-nonroot\n      match:\n        any:\n          - resources:\n              kinds: [\"Pod\"]\n      validate:\n        message: \"Containers must set securityContext.runAsNonRoot: true\"\n        pattern:\n          spec:\n            containers:\n              - securityContext:\n                  runAsNonRoot: true\n",
+        ),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modern_templates_are_non_empty_and_keep_builtin_count_at_36() {
+        assert_eq!(builtin_yaml_templates().len(), BUILTIN_TEMPLATE_COUNT);
+        let ext = modern_cloud_native_templates();
+        assert_eq!(ext.len(), 5);
+        assert!(ext.iter().any(|t| t.kind == "ScaledObject"));
+        assert!(ext.iter().any(|t| t.kind == "ClusterPolicy"));
+    }
+}

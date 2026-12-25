@@ -129,7 +129,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -146,7 +146,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -159,7 +159,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             Button::new(tr(lang, "shell.refresh"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     let act = if s.gui().timeline_sub_tab == TimelineSubTab::Snapshots {
                         GuiAction::ListConfigSnapshots
                     } else {
@@ -207,7 +207,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     Button::new(tr(lang, "timeline.clear_cursor"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::SetSyncedTimeCursor(None));
                         })
                         .build(k),
@@ -280,7 +280,7 @@ fn render_live_timeline<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetTimelineKindFilter(kind));
                 })
                 .build(k),
@@ -377,7 +377,7 @@ fn render_live_timeline<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
                 Button::new("Open Release")
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -415,7 +415,7 @@ fn render_live_timeline<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
                     Button::new("Logs")
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -434,7 +434,7 @@ fn render_live_timeline<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
             Button::new(tr(lang, "timeline.sync_cursor"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetSyncedTimeCursor(Some(pin_ts)));
                 })
                 .build(k),
@@ -495,7 +495,7 @@ fn render_snapshots_tab<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
                     Button::new(tr(lang, "snapshots.save"))
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             let lbl = s.gui().widgets.snapshot_label_edit.text.clone();
                             dispatch(s, tx, GuiAction::SaveConfigSnapshot(lbl));
                         })
@@ -505,7 +505,7 @@ fn render_snapshots_tab<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
                     Button::new(tr(lang, "snapshots.diff"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::DiffConfigSnapshots);
                         })
                         .build(k),
@@ -557,7 +557,7 @@ fn render_snapshots_tab<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
                             ButtonVariant::Ghost
                         })
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::SetSnapshotCompareLeft(id_l.clone()));
                         })
                         .build(k),
@@ -574,7 +574,7 @@ fn render_snapshots_tab<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
                             ButtonVariant::Ghost
                         })
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::SetSnapshotCompareRight(id_r.clone()));
                         })
                         .build(k),
@@ -585,31 +585,87 @@ fn render_snapshots_tab<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
 
     if let Some(diff) = cs.and_then(|c| c.config_snapshot_diff.as_ref()) {
         let active_diff_idx = gui.snapshot_active_diff_idx;
+        let diff_summary = clustivo_core::summarize_snapshot_diff(diff);
+        let diff_md = clustivo_core::format_snapshot_diff_markdown(diff);
+        let mut summary_strip = row()
+            .key("timeline-snapshot-diff-summary-strip")
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .flex_wrap()
+            .shrink()
+            .center_y()
+            .child(status_pill(
+                &format!("+{} added", diff_summary.added),
+                theme.k8s.running,
+                theme,
+            ))
+            .child(status_pill(
+                &format!("-{} removed", diff_summary.removed),
+                theme.k8s.failed,
+                theme,
+            ))
+            .child(status_pill(
+                &format!("~{} modified", diff_summary.modified),
+                k.c.info,
+                theme,
+            ));
+        if diff_summary.high_risk_count > 0 {
+            summary_strip = summary_strip.child(status_pill(
+                &format!("{} high risk", diff_summary.high_risk_count),
+                theme.k8s.failed,
+                theme,
+            ));
+        }
+        for tag in &diff_summary.semantic_tags {
+            summary_strip = summary_strip.child(chip_pill(tag, theme));
+        }
         content = content.child(
-            card_shell(theme).gap(8.0).child(
-                row()
-                    .w_full()
-                    .min_w(0.0)
-                    .gap(8.0)
-                    .flex_wrap()
-                    .shrink()
-                    .center_y()
-                    .child(
-                        text(format!(
-                            "{}: {} -> {} ({})",
-                            tr(lang, "snapshots.diff"),
-                            diff.left.label,
-                            diff.right.label,
-                            diff.entries.len()
-                        ))
-                        .font(theme.ty_section)
-                        .color(k.c.text_base)
-                        .truncate()
-                        .grow(1.0)
+            card_shell(theme)
+                .gap(8.0)
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .flex_wrap()
                         .shrink()
-                        .min_w(0.0),
-                    ),
-            ),
+                        .center_y()
+                        .child(
+                            text(format!(
+                                "{}: {} -> {} ({})",
+                                tr(lang, "snapshots.diff"),
+                                diff.left.label,
+                                diff.right.label,
+                                diff.entries.len()
+                            ))
+                            .font(theme.ty_section)
+                            .color(k.c.text_base)
+                            .truncate()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0),
+                        )
+                        .child(
+                            Button::new("Copy Markdown")
+                                .variant(ButtonVariant::Outline)
+                                .control_size(ControlSize::Small)
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(
+                                        s,
+                                        tx,
+                                        GuiAction::CopyText {
+                                            label: "Snapshot Diff".to_owned(),
+                                            text: diff_md.clone(),
+                                            sensitive: false,
+                                        },
+                                    );
+                                })
+                                .build(k)
+                                .key("timeline-copy-snapshot-diff-md-btn"),
+                        ),
+                )
+                .child(summary_strip),
         );
 
         // Interactive rune-kit DiffView for the selected snapshot diff entry (`T4-38`, `DR-49`)
@@ -649,7 +705,7 @@ fn render_snapshots_tab<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
                                 Button::new(tr(lang, "action.close"))
                                     .variant(ButtonVariant::Ghost)
                                     .control_size(ControlSize::Small)
-                                    .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                                    .on_press(move |s: &mut S, _tx: &mut Tx| {
                                         s.gui_mut().snapshot_active_diff_idx = None;
                                         s.gui_mut().bump_revision();
                                     })
@@ -750,7 +806,7 @@ fn render_snapshots_tab<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
                                 ButtonVariant::Outline
                             })
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                            .on_press(move |s: &mut S, _tx: &mut Tx| {
                                 let fd = if let (Some(l), Some(r)) =
                                     (open_left.as_deref(), open_right.as_deref())
                                 {
@@ -779,7 +835,7 @@ fn render_snapshots_tab<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
                         Button::new(tr(lang, "action.copy"))
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 let Some(ent) = s
                                     .gui()
                                     .active_cluster_state()

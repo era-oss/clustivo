@@ -45,14 +45,63 @@ pub fn build_rbac_subject_tree(snapshot: &ClusterSnapshot) -> RbacSubjectTree {
     // Index roles by (Option<ns>, kind, name) -> Arc<[RbacRuleEntry]> for O(1) sharing across subjects.
     let mut role_rules: HashMap<(Option<String>, String, String), Arc<[RbacRuleEntry]>> =
         HashMap::new();
-    for r in roles.into_iter().chain(cluster_roles) {
+    let mut aggregated_cluster_roles: Vec<&ResourceRecord> = Vec::new();
+    for r in roles.into_iter().chain(cluster_roles.iter().copied()) {
         let ns_key = if r.key.kind.kind == "Role" {
             r.key.namespace.clone()
         } else {
             None
         };
-        let rules: Arc<[RbacRuleEntry]> = extract_rules(r).into();
-        role_rules.insert((ns_key, r.key.kind.kind.clone(), r.key.name.clone()), rules);
+        let rules = extract_rules(r);
+        if r.key.kind.kind == "ClusterRole"
+            && rules.is_empty()
+            && r.summary_json
+                .as_ref()
+                .and_then(|j| j.pointer("/aggregationRule/clusterRoleSelectors"))
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+        {
+            aggregated_cluster_roles.push(r);
+        }
+        role_rules.insert(
+            (ns_key, r.key.kind.kind.clone(), r.key.name.clone()),
+            rules.into(),
+        );
+    }
+
+    // Fold rules from matching label-selected ClusterRoles into aggregated ClusterRoles
+    // whose compiled `rules` list is empty in the snapshot.
+    for agg in aggregated_cluster_roles {
+        let Some(selectors) = agg
+            .summary_json
+            .as_ref()
+            .and_then(|j| j.pointer("/aggregationRule/clusterRoleSelectors"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        let mut merged_rules = Vec::new();
+        for candidate in &cluster_roles {
+            if candidate.key.name == agg.key.name {
+                continue;
+            }
+            let matches_any = selectors.iter().any(|sel| {
+                crate::helpers::LabelSelectorSpec::from_k8s_selector_json(sel)
+                    .is_some_and(|spec| spec.matches(&candidate.labels))
+            });
+            if matches_any
+                && let Some(cand_rules) =
+                    role_rules.get(&(None, "ClusterRole".to_owned(), candidate.key.name.clone()))
+            {
+                merged_rules.extend(cand_rules.iter().cloned());
+            }
+        }
+        if !merged_rules.is_empty() {
+            role_rules.insert(
+                (None, "ClusterRole".to_owned(), agg.key.name.clone()),
+                merged_rules.into(),
+            );
+        }
     }
 
     let mut subjects_map: BTreeMap<(u8, Option<String>, String), RbacSubjectNode> = BTreeMap::new();
@@ -327,6 +376,11 @@ pub fn detect_rbac_escalation_risks(tree: &RbacSubjectTree) -> Vec<RbacRiskFindi
         let mut reported_wildcard = false;
         let mut reported_escalation = false;
         let mut reported_exec = false;
+        let mut reported_secrets = false;
+        let mut reported_portforward = false;
+        let mut reported_nodes_proxy = false;
+        let mut reported_tokens = false;
+        let mut reported_webhooks = false;
 
         for b in &subj.bindings {
             for r in b.rules.iter() {
@@ -378,6 +432,105 @@ pub fn detect_rbac_escalation_risks(tree: &RbacSubjectTree) -> Vec<RbacRiskFindi
                         ),
                     });
                 }
+                if !reported_secrets
+                    && r.resources
+                        .iter()
+                        .any(|res| rbac_resource_matches(res, "secrets"))
+                    && r.verbs
+                        .iter()
+                        .any(|v| matches!(v.as_str(), "get" | "list" | "watch" | "*"))
+                {
+                    reported_secrets = true;
+                    risks.push(RbacRiskFinding {
+                        subject_kind: subj.kind,
+                        subject_name: subj.name.clone(),
+                        subject_namespace: subj.namespace.clone(),
+                        risk_code: "RBAC-SECRETS",
+                        summary: format!(
+                            "Rule via {}/{} grants read access to Secrets",
+                            b.role_kind, b.role_name
+                        ),
+                    });
+                }
+                if !reported_portforward
+                    && r.resources.iter().any(|res| {
+                        rbac_resource_matches(res, "pods/portforward")
+                            || rbac_resource_matches(res, "pods/attach")
+                    })
+                    && r.verbs.iter().any(|v| v == "create" || v == "*")
+                {
+                    reported_portforward = true;
+                    risks.push(RbacRiskFinding {
+                        subject_kind: subj.kind,
+                        subject_name: subj.name.clone(),
+                        subject_namespace: subj.namespace.clone(),
+                        risk_code: "RBAC-PORTFORWARD",
+                        summary: format!(
+                            "Rule via {}/{} allows pods/portforward or pods/attach",
+                            b.role_kind, b.role_name
+                        ),
+                    });
+                }
+                if !reported_nodes_proxy
+                    && r.resources
+                        .iter()
+                        .any(|res| rbac_resource_matches(res, "nodes/proxy"))
+                    && r.verbs
+                        .iter()
+                        .any(|v| matches!(v.as_str(), "get" | "create" | "*"))
+                {
+                    reported_nodes_proxy = true;
+                    risks.push(RbacRiskFinding {
+                        subject_kind: subj.kind,
+                        subject_name: subj.name.clone(),
+                        subject_namespace: subj.namespace.clone(),
+                        risk_code: "RBAC-NODES-PROXY",
+                        summary: format!(
+                            "Rule via {}/{} grants kubelet nodes/proxy access (node-wide exec/logs bypass)",
+                            b.role_kind, b.role_name
+                        ),
+                    });
+                }
+                if !reported_tokens
+                    && r.resources.iter().any(|res| {
+                        rbac_resource_matches(res, "serviceaccounts/token")
+                            || rbac_resource_matches(res, "certificatesigningrequests")
+                    })
+                    && r.verbs.iter().any(|v| v == "create" || v == "*")
+                {
+                    reported_tokens = true;
+                    risks.push(RbacRiskFinding {
+                        subject_kind: subj.kind,
+                        subject_name: subj.name.clone(),
+                        subject_namespace: subj.namespace.clone(),
+                        risk_code: "RBAC-TOKENS",
+                        summary: format!(
+                            "Rule via {}/{} can mint ServiceAccount tokens or CSRs",
+                            b.role_kind, b.role_name
+                        ),
+                    });
+                }
+                if !reported_webhooks
+                    && r.resources.iter().any(|res| {
+                        rbac_resource_matches(res, "mutatingwebhookconfigurations")
+                            || rbac_resource_matches(res, "validatingwebhookconfigurations")
+                    })
+                    && r.verbs
+                        .iter()
+                        .any(|v| matches!(v.as_str(), "create" | "update" | "patch" | "*"))
+                {
+                    reported_webhooks = true;
+                    risks.push(RbacRiskFinding {
+                        subject_kind: subj.kind,
+                        subject_name: subj.name.clone(),
+                        subject_namespace: subj.namespace.clone(),
+                        risk_code: "RBAC-WEBHOOKS",
+                        summary: format!(
+                            "Rule via {}/{} can modify admission webhook configurations",
+                            b.role_kind, b.role_name
+                        ),
+                    });
+                }
             }
         }
     }
@@ -425,4 +578,101 @@ fn extract_rules(role: &ResourceRecord) -> Vec<RbacRuleEntry> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clustivo_types::{ClusterId, ObjectKey, ResourceCategory, ResourceKindRef, ResourceUid};
+    use serde_json::json;
+
+    fn mk_rbac(
+        group: &str,
+        kind: &str,
+        name: &str,
+        labels: BTreeMap<String, String>,
+        json: Value,
+    ) -> ResourceRecord {
+        ResourceRecord {
+            key: ObjectKey {
+                cluster_id: ClusterId::new("c1"),
+                kind: ResourceKindRef {
+                    group: group.to_owned(),
+                    version: "v1".to_owned(),
+                    kind: kind.to_owned(),
+                    plural: format!("{}s", kind.to_ascii_lowercase()),
+                    namespaced: false,
+                    category: ResourceCategory::Custom,
+                    short_names: Vec::new(),
+                },
+                namespace: None,
+                name: name.to_owned(),
+                uid: ResourceUid::new(format!("{kind}-{name}")),
+            },
+            labels,
+            summary_json: Some(Arc::new(json)),
+            ..ResourceRecord::default()
+        }
+    }
+
+    #[test]
+    fn rbac_detects_new_risk_codes_and_expands_aggregation_rule() {
+        let mut snap = ClusterSnapshot {
+            cluster_id: ClusterId::new("c1"),
+            ..ClusterSnapshot::default()
+        };
+        let leaf = mk_rbac(
+            "rbac.authorization.k8s.io",
+            "ClusterRole",
+            "leaf-sec",
+            BTreeMap::from([("rbac.example/agg".to_owned(), "true".to_owned())]),
+            json!({
+                "rules": [
+                    { "apiGroups": [""], "resources": ["secrets"], "verbs": ["get"] },
+                    { "apiGroups": [""], "resources": ["pods/portforward", "nodes/proxy", "serviceaccounts/token"], "verbs": ["create"] },
+                    { "apiGroups": ["admissionregistration.k8s.io"], "resources": ["mutatingwebhookconfigurations"], "verbs": ["patch"] }
+                ]
+            }),
+        );
+        let agg = mk_rbac(
+            "rbac.authorization.k8s.io",
+            "ClusterRole",
+            "agg-role",
+            BTreeMap::new(),
+            json!({
+                "aggregationRule": {
+                    "clusterRoleSelectors": [{ "matchLabels": { "rbac.example/agg": "true" } }]
+                }
+            }),
+        );
+        let crb = mk_rbac(
+            "rbac.authorization.k8s.io",
+            "ClusterRoleBinding",
+            "bind-alice",
+            BTreeMap::new(),
+            json!({
+                "roleRef": { "kind": "ClusterRole", "name": "agg-role" },
+                "subjects": [{ "kind": "User", "name": "alice" }]
+            }),
+        );
+        for rec in [leaf, agg, crb] {
+            let k = rec.key.kind.canonical_key();
+            snap.kind_records_mut(k).push(rec);
+        }
+
+        let tree = build_rbac_subject_tree(&snap);
+        let codes: Vec<&str> = detect_rbac_escalation_risks(&tree)
+            .into_iter()
+            .map(|r| r.risk_code)
+            .collect();
+        for expected in [
+            "RBAC-SECRETS",
+            "RBAC-PORTFORWARD",
+            "RBAC-NODES-PROXY",
+            "RBAC-TOKENS",
+            "RBAC-WEBHOOKS",
+        ] {
+            assert!(codes.contains(&expected), "missing {expected} in {codes:?}");
+        }
+    }
 }

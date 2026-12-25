@@ -82,9 +82,9 @@ use crate::ai_acp::{
 };
 use crate::cloud_wizards::{discover_cloud_clusters, import_cloud_cluster_non_destructive};
 use crate::diagnostics::{
-    ClustivoDiagnosticEnv, describe_filter_summary, format_bundle_json, format_bundle_markdown,
-    merge_error_log_sources, redact_diagnostic_text, save_diagnostic_report_to_dir,
-    save_diagnostic_report_to_path,
+    ClustivoDiagnosticEnv, describe_filter_summary, format_bundle_json_with_extras,
+    format_bundle_markdown_with_extras, merge_error_log_sources, redact_diagnostic_text,
+    save_diagnostic_report_to_dir, save_diagnostic_report_to_path,
 };
 use crate::gitops_pr::{execute_gitops_pr, orchestrate_optimization_plan};
 use crate::hubble_bridge::HubbleBridgeHandle;
@@ -3424,6 +3424,14 @@ impl RealCoreBackend {
             || lower.contains("timed out")
     }
 
+    /// Returns `true` when `err` is the transient `terminal session ... not active` race when
+    /// resize/input/close arrives after a PTY session already exited.
+    pub(crate) fn is_inactive_terminal_session_error(err: &AppError) -> bool {
+        err.kind == ErrorKind::NotFound
+            && err.message.contains("terminal session ")
+            && err.message.contains(" not active")
+    }
+
     /// Returns `true` when `err` is the transient `cluster ... is not connected` navigation race
     /// (never matches unrelated errors like `"daemon client is not connected"`).
     pub(crate) fn is_unconnected_cluster_error(err: &AppError) -> bool {
@@ -3483,6 +3491,18 @@ impl RealCoreBackend {
                 cluster = ?cluster_id,
                 message = %err.message,
                 "suppressing error-log persistence for ephemeral K8s NotFound (404)"
+            );
+            return;
+        }
+        if suppress_transient
+            && source == AppErrorSource::Terminal
+            && Self::is_inactive_terminal_session_error(err)
+        {
+            tracing::debug!(
+                target,
+                cluster = ?cluster_id,
+                message = %err.message,
+                "suppressing error-log persistence for inactive terminal session race"
             );
             return;
         }
@@ -3725,14 +3745,29 @@ impl RealCoreBackend {
                     breadcrumbs: effective_breadcrumbs,
                 };
                 let filter_summary = describe_filter_summary(&filter);
+                let platform_extras =
+                    clustivo_platform::diagnostics::collect_platform_bundle_extras(
+                        &paths,
+                        Some(&store),
+                        30,
+                    );
 
                 let (content, redacted_lines) = match format {
-                    DiagnosticExportFormat::Markdown => {
-                        format_bundle_markdown(&entries, &profile, &env, &filter_summary)
-                    }
-                    DiagnosticExportFormat::Json => {
-                        format_bundle_json(&entries, &profile, &env, &filter_summary, now_ms)?
-                    }
+                    DiagnosticExportFormat::Markdown => format_bundle_markdown_with_extras(
+                        &entries,
+                        &profile,
+                        &env,
+                        &filter_summary,
+                        Some(&platform_extras),
+                    ),
+                    DiagnosticExportFormat::Json => format_bundle_json_with_extras(
+                        &entries,
+                        &profile,
+                        &env,
+                        &filter_summary,
+                        now_ms,
+                        Some(&platform_extras),
+                    )?,
                 };
 
                 let saved_path = if let Some(explicit) = output_path
@@ -7075,5 +7110,121 @@ mod error_log_suppression_tests {
             .await
             .expect_err("missing API server must return Err instead of unscoped fallback");
         assert_eq!(err.kind, ErrorKind::Validation);
+    }
+
+    #[tokio::test]
+    async fn inactive_terminal_commands_emit_closed_without_error_log_spam() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = clustivo_platform::StandardPaths::for_home(tmp.path().to_path_buf());
+        paths.ensure_private_dirs().unwrap();
+        let backend = RealCoreBackend::new_with_paths(
+            paths,
+            Arc::new(clustivo_platform::MockKeychainBackend::new()),
+        )
+        .unwrap();
+        let (tx, mut rx) = mpsc::channel(16);
+        let sid = clustivo_types::TerminalSessionId::new("ai:omp:dead-cluster:1");
+
+        for cmd in [
+            CoreCommand::TerminalResize {
+                session_id: sid.clone(),
+                size: clustivo_types::TerminalSize::default(),
+            },
+            CoreCommand::TerminalInput {
+                session_id: sid.clone(),
+                data: b"hello".to_vec(),
+            },
+            CoreCommand::CloseTerminal {
+                session_id: sid.clone(),
+            },
+        ] {
+            backend
+                .execute(cmd, tx.clone(), CancellationToken::new())
+                .await
+                .expect("inactive terminal command must resolve gracefully");
+        }
+
+        let mut closed_count = 0usize;
+        while let Ok(ev) = rx.try_recv() {
+            assert!(
+                !matches!(ev, CoreEvent::AppErrorLogRecorded(_)),
+                "inactive terminal session must not spam AppErrorLogRecorded: {ev:?}"
+            );
+            if matches!(ev, CoreEvent::TerminalClosed { ref session_id, .. } if session_id == &sid)
+            {
+                closed_count += 1;
+            }
+        }
+        assert!(
+            closed_count >= 1,
+            "expected TerminalClosed event for inactive session"
+        );
+    }
+
+    #[test]
+    fn resolve_pod_exec_container_rejects_stale_container_with_available_list() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = clustivo_platform::StandardPaths::for_home(tmp.path().to_path_buf());
+        paths.ensure_private_dirs().unwrap();
+        let backend = RealCoreBackend::new_with_paths(
+            paths,
+            Arc::new(clustivo_platform::MockKeychainBackend::new()),
+        )
+        .unwrap();
+        let cid = ClusterId::from("passiontech-dev");
+        let pod = clustivo_types::ResourceRecord {
+            key: ObjectKey {
+                cluster_id: cid.clone(),
+                kind: ResourceKindRef::pod(),
+                namespace: Some("passiontech-dev".to_owned()),
+                name: "worker-abc".to_owned(),
+                uid: ResourceUid::from("u1"),
+            },
+            summary_json: Some(Arc::new(json!({
+                "spec": {
+                    "containers": [
+                        { "name": "worker" },
+                        { "name": "istio-proxy" }
+                    ]
+                }
+            }))),
+            ..Default::default()
+        };
+        backend
+            .snapshot_shard(&cid)
+            .write()
+            .unwrap()
+            .snapshot
+            .kind_records_mut(ResourceKindRef::pod().canonical_key())
+            .push(pod);
+
+        // Stale wrong container fails with actionable NotFound listing available containers.
+        let err = backend
+            .resolve_pod_exec_container(
+                &cid,
+                "passiontech-dev",
+                "worker-abc",
+                "passiontech-conductor-worker",
+            )
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::NotFound);
+        assert!(err.message.contains("worker"), "got: {err}");
+        assert!(err.message.contains("istio-proxy"), "got: {err}");
+
+        // Valid container passes through.
+        assert_eq!(
+            backend
+                .resolve_pod_exec_container(&cid, "passiontech-dev", "worker-abc", "worker")
+                .unwrap(),
+            Some("worker".to_owned())
+        );
+
+        // Empty container passes None cleanly.
+        assert_eq!(
+            backend
+                .resolve_pod_exec_container(&cid, "passiontech-dev", "worker-abc", "")
+                .unwrap(),
+            None
+        );
     }
 }

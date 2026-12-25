@@ -125,7 +125,7 @@ fn favorite_star_button<S: GuiHost>(
         } else {
             "Add to ★ Favorites watchlist"
         })
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::ToggleFavoriteResource(obj_key.clone()));
         })
         .build(k)
@@ -336,7 +336,7 @@ fn render_not_installed<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let open_overview = Button::new(tr(lang, "module.open_overview"))
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Pulse));
         })
         .build(k)
@@ -399,7 +399,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     let refresh_btn = Button::new(tr(lang, "shell.refresh"))
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::InspectFluxCd);
         })
         .build(k)
@@ -630,7 +630,7 @@ fn tab_button<S: GuiHost>(
             ButtonVariant::Outline
         })
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::SetFluxCdSubTab(tab));
         })
         .build(&ctx.theme.kit)
@@ -683,7 +683,7 @@ fn render_flux_filter_bar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, show_source_ki
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetFluxStatusFilter(f));
                 })
                 .build(k)
@@ -737,7 +737,7 @@ fn render_flux_filter_bar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, show_source_ki
                         ButtonVariant::Ghost
                     })
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SetFluxSourceKindFilter(next_val.clone()));
                     })
                     .build(k)
@@ -1163,7 +1163,7 @@ fn render_lineage_card<S: GuiHost>(report: &FluxDashboardReport, ctx: &ViewRende
                         ButtonVariant::Outline
                     })
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -1181,7 +1181,7 @@ fn render_lineage_card<S: GuiHost>(report: &FluxDashboardReport, ctx: &ViewRende
                         ButtonVariant::Outline
                     })
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -1351,7 +1351,7 @@ fn render_lineage_node_button<S: GuiHost>(
         Button::new("Inspect")
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(
                     s,
                     tx,
@@ -1420,7 +1420,7 @@ fn render_events_card<S: GuiHost>(report: &FluxDashboardReport, ctx: &ViewRender
         ButtonVariant::Outline
     })
     .control_size(ControlSize::Small)
-    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+    .on_press(move |s: &mut S, tx: &mut Tx| {
         dispatch(s, tx, GuiAction::ToggleFluxEventsWarningsOnly);
     })
     .build(k)
@@ -1435,7 +1435,7 @@ fn render_events_card<S: GuiHost>(report: &FluxDashboardReport, ctx: &ViewRender
             },
         )
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        .on_press(move |s: &mut S, tx: &mut Tx| {
             let next = if s
                 .gui()
                 .flux_event_filter
@@ -1577,7 +1577,7 @@ fn render_event_row<S: GuiHost>(
                     Button::new(format!("{target} ↗"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -1900,7 +1900,7 @@ fn render_reconciler_row<S: GuiHost>(
                 .control_size(ControlSize::Small)
                 .disabled(pull_disabled)
                 .help(pull_help)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -1917,7 +1917,7 @@ fn render_reconciler_row<S: GuiHost>(
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .disabled(read_only)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -1935,7 +1935,7 @@ fn render_reconciler_row<S: GuiHost>(
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
                 .disabled(read_only)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -1961,7 +1961,7 @@ fn render_reconciler_row<S: GuiHost>(
             } else {
                 "Suspend reconciliation with attribution annotation"
             })
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(
                     s,
                     tx,
@@ -1984,7 +1984,7 @@ fn render_reconciler_row<S: GuiHost>(
             Button::new(tr(lang, "flux.open_decoded_helm"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -2011,7 +2011,7 @@ fn render_reconciler_row<S: GuiHost>(
             })
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(
                     s,
                     tx,
@@ -2027,7 +2027,7 @@ fn render_reconciler_row<S: GuiHost>(
         Button::new("Inspect")
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(
                     s,
                     tx,
@@ -2153,7 +2153,7 @@ fn render_managed_inventory_list<S: GuiHost>(
                     Button::new("Logs")
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -2174,7 +2174,7 @@ fn render_managed_inventory_list<S: GuiHost>(
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .disabled(read_only)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -2191,7 +2191,7 @@ fn render_managed_inventory_list<S: GuiHost>(
                 Button::new("Inspect")
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
                             tx,
@@ -2346,7 +2346,7 @@ fn render_reconciler_deep_dive<S: GuiHost>(
                     Button::new(format!("Diff v{from_rev}→v{to_rev}"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -2435,7 +2435,7 @@ fn render_reconciler_deep_dive<S: GuiHost>(
                         Button::new("Inspect")
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(
                                     s,
                                     tx,
@@ -2612,7 +2612,7 @@ fn render_resource_set_row<S: GuiHost>(
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .disabled(read_only)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -2634,7 +2634,7 @@ fn render_resource_set_row<S: GuiHost>(
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
             .disabled(read_only)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(
                     s,
                     tx,
@@ -2652,7 +2652,7 @@ fn render_resource_set_row<S: GuiHost>(
             Button::new("Inspect")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -2742,7 +2742,7 @@ fn render_input_provider_row<S: GuiHost>(
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .disabled(read_only)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -2759,7 +2759,7 @@ fn render_input_provider_row<S: GuiHost>(
                     Button::new("Inspect")
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -2874,7 +2874,7 @@ fn render_image_auto_row<S: GuiHost>(
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .disabled(read_only)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -2896,7 +2896,7 @@ fn render_image_auto_row<S: GuiHost>(
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
             .disabled(read_only)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(
                     s,
                     tx,
@@ -2914,7 +2914,7 @@ fn render_image_auto_row<S: GuiHost>(
             Button::new("Inspect")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -3074,7 +3074,7 @@ fn render_notification_row<S: GuiHost>(
                     Button::new("Inspect")
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -3295,7 +3295,7 @@ fn render_source_row<S: GuiHost>(
                 } else {
                     "Reconcile this Flux source now"
                 })
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -3317,7 +3317,7 @@ fn render_source_row<S: GuiHost>(
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
             .disabled(read_only || is_ext_artifact)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(
                     s,
                     tx,
@@ -3336,7 +3336,7 @@ fn render_source_row<S: GuiHost>(
             Button::new("Inspect")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
