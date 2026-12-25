@@ -209,11 +209,11 @@ pub static ICON_AI: Icon = Icon {
     body: r#"<path d="M7.6 2L9 6.3L13.3 7.7L9 9.1L7.6 13.4L6.2 9.1L1.9 7.7L6.2 6.3L7.6 2Z" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M12.7 2.1V4.5M11.5 3.3H13.9" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
 
-/// Error Logs / warning triangle.
+/// Activity & Log (rounded log sheet with live pulse waveform and log lines).
 pub static ICON_ERRORS: Icon = Icon {
-    name: "clustivo-sidebar-errors",
+    name: "clustivo-sidebar-activity-log",
     view: 16.0,
-    body: r#"<path d="M8 2.2L13.9 13H2.1L8 2.2Z" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M8 6.2V9.3M8 11.1V11.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+    body: r#"<rect x="2.1" y="2.3" width="11.8" height="11.4" rx="2.3" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M4.2 7.2H5.8L7 4.9L8.7 9.4L9.9 7.2H11.8" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M4.6 11.4H8.6M10.1 11.4H11.4" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
 
 /// Updates & About / circular refresh-download arrow.

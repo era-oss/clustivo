@@ -952,6 +952,7 @@ async fn daemon_port_forward_and_warm_cluster_survive_client_disconnect_and_reco
             cluster_ids: vec![cid.clone()],
             kind: clustivo_types::ResourceKindRef::pod(),
             namespace: None,
+            namespaces: Vec::new(),
         },
         w_tx,
         w_cancel,

@@ -1237,6 +1237,7 @@ pub async fn run_headless_snapshot_with_backend_timeout(
             cluster_ids: vec![cluster_id.clone()],
             kind,
             namespace: None,
+            namespaces: Vec::new(),
         };
         let timed = tokio::time::timeout(
             per_kind_timeout,
@@ -1522,6 +1523,7 @@ pub async fn run_headless_sanitize_with_backend_timeout(
             cluster_ids: vec![cluster_id.clone()],
             kind,
             namespace: None,
+            namespaces: Vec::new(),
         };
         let timed = tokio::time::timeout(
             per_kind_timeout,
@@ -1708,6 +1710,7 @@ async fn collect_mcp_stdio_data_source(
             cluster_ids: vec![cluster_id.clone()],
             kind,
             namespace: None,
+            namespaces: Vec::new(),
         };
         let timed = tokio::time::timeout(
             SNAPSHOT_KIND_TIMEOUT,

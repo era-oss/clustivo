@@ -414,6 +414,7 @@ async fn mock_seed_covers_three_clusters_and_rich_prod_dataset() {
             cluster_ids: vec![ClusterId::from(PROD_CLUSTER_ID)],
             kind: ResourceKindRef::node(),
             namespace: None,
+            namespaces: Vec::new(),
         },
     )
     .await;
@@ -430,6 +431,7 @@ async fn mock_seed_covers_three_clusters_and_rich_prod_dataset() {
             cluster_ids: vec![ClusterId::from(PROD_CLUSTER_ID)],
             kind: ResourceKindRef::pod(),
             namespace: None,
+            namespaces: Vec::new(),
         },
     )
     .await;
@@ -457,6 +459,7 @@ async fn mock_seed_covers_three_clusters_and_rich_prod_dataset() {
             cluster_ids: vec![ClusterId::from(PROD_CLUSTER_ID)],
             kind: ResourceKindRef::deployment(),
             namespace: Some("payments".to_owned()),
+            namespaces: Vec::new(),
         },
     )
     .await;

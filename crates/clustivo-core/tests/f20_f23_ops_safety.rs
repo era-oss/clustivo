@@ -149,6 +149,7 @@ fn safety_guard_exhaustive_mutation_invariant_and_apply_yaml_prompt() {
             cluster_ids: vec![dev.clone()],
             kind: ResourceKindRef::pod(),
             namespace: None,
+            namespaces: Vec::new(),
         },
         CoreCommand::UnwatchResourceKind {
             cluster_id: dev.clone(),
@@ -1289,6 +1290,7 @@ async fn mock_core_backend_executes_all_f20_and_f23_commands_offline() {
             cluster_ids: vec![dev.clone()],
             kind: ResourceKindRef::pod(),
             namespace: None,
+            namespaces: Vec::new(),
         },
     )
     .await;
@@ -1323,6 +1325,7 @@ async fn mock_core_backend_executes_all_f20_and_f23_commands_offline() {
             cluster_ids: vec![dev.clone()],
             kind: pvc_kind,
             namespace: None,
+            namespaces: Vec::new(),
         },
     )
     .await;

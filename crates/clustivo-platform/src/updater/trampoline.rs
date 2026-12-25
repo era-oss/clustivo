@@ -1541,6 +1541,62 @@ fn wait_and_stop_parent_pid(pid: u32, timeout: Duration) -> Result<(), AppError>
     Ok(())
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn ensure_non_option_cli_path(path: &Path, label: &str) -> Result<(), AppError> {
+    let raw = path.as_os_str().to_string_lossy();
+    if raw.is_empty() {
+        return Err(AppError::validation(format!(
+            "{label} path must not be empty"
+        )));
+    }
+    if raw.starts_with('-') {
+        return Err(AppError::validation(format!(
+            "refusing {label} path starting with `-`: `{raw}`"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn build_hdiutil_attach_args(mount_root: &Path, dmg: &Path) -> Result<Vec<OsString>, AppError> {
+    ensure_non_option_cli_path(mount_root, "mount_root")?;
+    ensure_non_option_cli_path(dmg, "pending_dmg")?;
+    Ok(vec![
+        OsString::from("attach"),
+        OsString::from("-nobrowse"),
+        OsString::from("-readonly"),
+        OsString::from("-noautoopen"),
+        OsString::from("-mountrandom"),
+        mount_root.as_os_str().to_os_string(),
+        OsString::from("-plist"),
+        dmg.as_os_str().to_os_string(),
+    ])
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn build_hdiutil_detach_args(mount_point: &Path, force: bool) -> Result<Vec<OsString>, AppError> {
+    ensure_non_option_cli_path(mount_point, "mount_point")?;
+    let mut args = vec![
+        OsString::from("detach"),
+        mount_point.as_os_str().to_os_string(),
+        OsString::from("-quiet"),
+    ];
+    if force {
+        args.push(OsString::from("-force"));
+    }
+    Ok(args)
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn build_ditto_copy_args(src: &Path, dst: &Path) -> Result<Vec<OsString>, AppError> {
+    ensure_non_option_cli_path(src, "ditto_src")?;
+    ensure_non_option_cli_path(dst, "ditto_dst")?;
+    Ok(vec![
+        src.as_os_str().to_os_string(),
+        dst.as_os_str().to_os_string(),
+    ])
+}
+
 #[cfg(target_os = "macos")]
 struct DmgMount {
     mount_point: PathBuf,
@@ -1549,14 +1605,12 @@ struct DmgMount {
 #[cfg(target_os = "macos")]
 impl Drop for DmgMount {
     fn drop(&mut self) {
-        let mp = self.mount_point.to_string_lossy().into_owned();
-        for extra in [None, Some("-force")] {
+        for force in [false, true] {
+            let Ok(args) = build_hdiutil_detach_args(&self.mount_point, force) else {
+                return;
+            };
             let mut cmd = std_command_no_window("/usr/bin/hdiutil");
-            cmd.args(["detach", "-quiet"]);
-            if let Some(flag) = extra {
-                cmd.arg(flag);
-            }
-            cmd.arg("--").arg(mp.as_str());
+            cmd.args(args);
             if cmd.output().is_ok_and(|o| o.status.success()) {
                 return;
             }
@@ -1579,17 +1633,9 @@ fn install_macos_dmg_bundle(
 
     ensure_regular_non_symlink(dmg, "pending_dmg")?;
     let mount_root = tempfile::Builder::new().prefix("clustivo-dmg-").tempdir()?;
+    let attach_args = build_hdiutil_attach_args(mount_root.path(), dmg)?;
     let attach_out = std_command_no_window("/usr/bin/hdiutil")
-        .args([
-            "attach",
-            "-nobrowse",
-            "-readonly",
-            "-noautoopen",
-            "-mountrandom",
-        ])
-        .arg(mount_root.path())
-        .args(["-plist", "--"])
-        .arg(dmg)
+        .args(attach_args)
         .output()
         .map_err(|e| AppError::internal(format!("failed running hdiutil attach: {e}")))?;
     if !attach_out.status.success() {
@@ -1608,10 +1654,9 @@ fn install_macos_dmg_bundle(
     validate_app_bundle(&new_app, exe_name, CLUSTIVO_BUNDLE_ID)?;
 
     let ditto_copy = |src: &Path, dst: &Path| -> Result<(), AppError> {
+        let ditto_args = build_ditto_copy_args(src, dst)?;
         let out = std_command_no_window("/usr/bin/ditto")
-            .arg("--")
-            .arg(src)
-            .arg(dst)
+            .args(ditto_args)
             .output()
             .map_err(|e| AppError::internal(format!("failed running ditto: {e}")))?;
         if !out.status.success() {
@@ -1677,13 +1722,17 @@ fn swap_app_bundle_privileged(new_app: &Path, bundle: &Path) -> Result<Option<Pa
     let suffix = format!("{}-{:x}", std::process::id(), now_epoch_ms());
     let staged = parent.join(format!(".{name}.update-{suffix}"));
     let backup = parent.join(format!(".{name}.old-{suffix}"));
+    ensure_non_option_cli_path(new_app, "new_app")?;
+    ensure_non_option_cli_path(bundle, "target_bundle")?;
+    ensure_non_option_cli_path(&staged, "staged_bundle")?;
+    ensure_non_option_cli_path(&backup, "backup_bundle")?;
     let script = [
         "on run argv",
         "set srcApp to quoted form of (item 1 of argv)",
         "set dstApp to quoted form of (item 2 of argv)",
         "set stageApp to quoted form of (item 3 of argv)",
         "set backupApp to quoted form of (item 4 of argv)",
-        "do shell script \"/usr/bin/ditto -- \" & srcApp & \" \" & stageApp & \" || { /bin/rm -rf -- \" & stageApp & \"; exit 1; }; /bin/mv -- \" & dstApp & \" \" & backupApp & \" || { /bin/rm -rf -- \" & stageApp & \"; exit 1; }; if /bin/mv -- \" & stageApp & \" \" & dstApp & \"; then true; else /bin/mv -- \" & backupApp & \" \" & dstApp & \"; /bin/rm -rf -- \" & stageApp & \"; exit 1; fi\" with prompt \"Clustivo needs administrator access to install the update.\" with administrator privileges",
+        "do shell script \"/usr/bin/ditto \" & srcApp & \" \" & stageApp & \" || { /bin/rm -rf -- \" & stageApp & \"; exit 1; }; /bin/mv -- \" & dstApp & \" \" & backupApp & \" || { /bin/rm -rf -- \" & stageApp & \"; exit 1; }; if /bin/mv -- \" & stageApp & \" \" & dstApp & \"; then true; else /bin/mv -- \" & backupApp & \" \" & dstApp & \"; /bin/rm -rf -- \" & stageApp & \"; exit 1; fi\" with prompt \"Clustivo needs administrator access to install the update.\" with administrator privileges",
         "end run",
     ];
     let mut cmd = std_command_no_window("/usr/bin/osascript");
@@ -2776,5 +2825,138 @@ fn main() {{
             ErrorKind::Forbidden,
             "PermissionDenied on create_dir must map to Forbidden so privileged osascript fallback fires, got: {err:?}"
         );
+    }
+
+    #[test]
+    fn macos_hdiutil_and_ditto_args_omit_double_dash_and_reject_leading_dash_paths() {
+        let mount_root = Path::new("/tmp/clustivo-dmg-xyz");
+        let dmg = Path::new("/Users/ops/Library/Caches/clustivo.dmg");
+        let attach = build_hdiutil_attach_args(mount_root, dmg).unwrap();
+        assert_eq!(
+            attach,
+            vec![
+                OsString::from("attach"),
+                OsString::from("-nobrowse"),
+                OsString::from("-readonly"),
+                OsString::from("-noautoopen"),
+                OsString::from("-mountrandom"),
+                OsString::from("/tmp/clustivo-dmg-xyz"),
+                OsString::from("-plist"),
+                OsString::from("/Users/ops/Library/Caches/clustivo.dmg"),
+            ]
+        );
+        assert!(!attach.iter().any(|a| a == "--"));
+
+        let mp = Path::new("/tmp/clustivo-dmg-xyz/dmg.123");
+        let detach = build_hdiutil_detach_args(mp, false).unwrap();
+        assert_eq!(
+            detach,
+            vec![
+                OsString::from("detach"),
+                OsString::from("/tmp/clustivo-dmg-xyz/dmg.123"),
+                OsString::from("-quiet"),
+            ]
+        );
+        let detach_force = build_hdiutil_detach_args(mp, true).unwrap();
+        assert_eq!(
+            detach_force,
+            vec![
+                OsString::from("detach"),
+                OsString::from("/tmp/clustivo-dmg-xyz/dmg.123"),
+                OsString::from("-quiet"),
+                OsString::from("-force"),
+            ]
+        );
+        assert!(!detach_force.iter().any(|a| a == "--"));
+
+        let ditto = build_ditto_copy_args(
+            Path::new("/tmp/dmg/Clustivo.app"),
+            Path::new("/tmp/stage/Clustivo.app"),
+        )
+        .unwrap();
+        assert_eq!(
+            ditto,
+            vec![
+                OsString::from("/tmp/dmg/Clustivo.app"),
+                OsString::from("/tmp/stage/Clustivo.app"),
+            ]
+        );
+
+        assert!(build_hdiutil_attach_args(mount_root, Path::new("-evil.dmg")).is_err());
+        assert!(build_hdiutil_attach_args(Path::new("-mount"), dmg).is_err());
+        assert!(build_hdiutil_detach_args(Path::new("-vol"), false).is_err());
+        assert!(build_ditto_copy_args(Path::new("-src"), Path::new("/tmp/dst")).is_err());
+        assert!(build_ditto_copy_args(Path::new("/tmp/src"), Path::new("-dst")).is_err());
+        assert!(ensure_non_option_cli_path(Path::new(""), "empty").is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_hdiutil_attach_detach_and_ditto_smoke() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        let app_dir = src_dir.join("Clustivo.app/Contents");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::write(app_dir.join("Info.plist"), "test-plist").unwrap();
+
+        let dmg_path = tmp.path().join("clustivo-smoke.dmg");
+        let create_out = std_command_no_window("/usr/bin/hdiutil")
+            .args(["create", "-volname", "ClustivoSmoke", "-srcfolder"])
+            .arg(&src_dir)
+            .args(["-ov", "-format", "UDZO"])
+            .arg(&dmg_path)
+            .output()
+            .expect("hdiutil create must run");
+        assert!(
+            create_out.status.success(),
+            "hdiutil create failed: {}",
+            String::from_utf8_lossy(&create_out.stderr)
+        );
+
+        let mount_root = tempfile::tempdir().unwrap();
+        let attach_args = build_hdiutil_attach_args(mount_root.path(), &dmg_path).unwrap();
+        let attach_out = std_command_no_window("/usr/bin/hdiutil")
+            .args(attach_args)
+            .output()
+            .expect("hdiutil attach must run");
+        assert!(
+            attach_out.status.success(),
+            "hdiutil attach failed: {}",
+            String::from_utf8_lossy(&attach_out.stderr)
+        );
+        let mount_point = parse_hdiutil_mount_point_bytes(&attach_out.stdout)
+            .expect("hdiutil attach plist must contain mount-point");
+        let mount = DmgMount {
+            mount_point: mount_point.clone(),
+        };
+
+        let copied = tmp.path().join("copied.app");
+        let ditto_args = build_ditto_copy_args(&mount_point.join("Clustivo.app"), &copied).unwrap();
+        let ditto_out = std_command_no_window("/usr/bin/ditto")
+            .args(ditto_args)
+            .output()
+            .expect("ditto must run");
+        assert!(
+            ditto_out.status.success(),
+            "ditto failed: {}",
+            String::from_utf8_lossy(&ditto_out.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(copied.join("Contents/Info.plist")).unwrap(),
+            "test-plist"
+        );
+
+        // Verify explicit detach succeeds cleanly without `--`
+        let detach_args = build_hdiutil_detach_args(&mount_point, false).unwrap();
+        let detach_out = std_command_no_window("/usr/bin/hdiutil")
+            .args(detach_args)
+            .output()
+            .expect("hdiutil detach must run");
+        assert!(
+            detach_out.status.success(),
+            "hdiutil detach failed: {}",
+            String::from_utf8_lossy(&detach_out.stderr)
+        );
+        drop(mount);
     }
 }

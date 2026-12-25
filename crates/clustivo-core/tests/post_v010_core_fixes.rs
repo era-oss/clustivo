@@ -459,6 +459,7 @@ async fn bug_19_and_bug_20_ai_prod_confirm_peek_and_agent_routing() {
             cluster_ids: vec![prod_cid.clone()],
             kind: ResourceKindRef::pod(),
             namespace: None,
+            namespaces: Vec::new(),
         },
     )
     .await;
@@ -1120,6 +1121,7 @@ async fn bug_p5_06_web_sse_query_params_and_bug_13_sbom_only_and_p1_13_node_topo
             cluster_ids: vec![ClusterId::from(DEV_CLUSTER_ID)],
             kind: ResourceKindRef::pod(),
             namespace: None,
+            namespaces: Vec::new(),
         },
     )
     .await;

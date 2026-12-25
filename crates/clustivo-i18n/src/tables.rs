@@ -1089,6 +1089,21 @@ define_i18n_catalog! {
         "⇄ Previous Namespace (-)",
         "⇄ Namespace Trước (-)"
     ),
+    ShellNsScopeHint => (
+        "shell.ns_scope_hint",
+        "Check one or more namespaces to load only those from the cluster API.",
+        "Chọn một hoặc nhiều namespace để chỉ tải dữ liệu của các namespace đó."
+    ),
+    ShellNsClearFilter => (
+        "shell.ns_clear_filter",
+        "Clear Filter",
+        "Bỏ Lọc"
+    ),
+    ShellNsAllLoaded => (
+        "shell.ns_all_loaded",
+        "Loading all namespaces",
+        "Đang tải tất cả namespace"
+    ),
     InspectorBack => ("inspector.back", "Back", "Quay Lại"),
     InspectorTlsExpiry => (
         "inspector.tls_expiry",
@@ -1135,8 +1150,8 @@ define_i18n_catalog! {
     CatalogLockRo => ("catalog.lock_ro", "Lock RO", "Khóa Chỉ Đọc"),
     CatalogUnlockRw => ("catalog.unlock_rw", "Unlock RW", "Mở Ghi"),
 
-    // Application Error Logs & Diagnostics
-    NavErrorLogs => ("nav.error_logs", "Error Logs", "Nhật Ký Lỗi"),
+    // Application Activity, Error Logs & Diagnostics
+    NavErrorLogs => ("nav.error_logs", "Activity & Log", "Hoạt Động & Nhật Ký"),
     ErrorLogsTitle => (
         "error_logs.title",
         "Application Error & Diagnostic Logs",

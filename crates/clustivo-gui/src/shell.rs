@@ -1952,6 +1952,11 @@ fn mount_namespace_picker_popover<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer:
     let query = fold_search_text(gui.ns_picker_filter.trim());
     // T4-48: Union of namespaces across all selected clusters + multi-select checkboxes for `NamespaceScope::Multiple`.
     let namespaces = gui.union_selected_namespaces();
+    let scope_status_label = match &gui.namespace_scope {
+        NamespaceScope::All => tr(lang, "shell.ns_all_loaded").to_owned(),
+        NamespaceScope::Named(n) => format!("1 NS: {n}"),
+        NamespaceScope::Multiple(v) => format!("{} NS: {}", v.len(), v.join(", ")),
+    };
 
     let mut list = col().w_full().min_w(0.0).gap(3.0);
     list = list
@@ -2066,6 +2071,44 @@ fn mount_namespace_picker_popover<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer:
                             .build(k)
                             .label(tr(lang, "a11y.close_dialog")),
                     ),
+            )
+            .child(
+                text(tr(lang, "shell.ns_scope_hint"))
+                    .font(theme.ty_overline)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        text(scope_status_label)
+                            .font(theme.ty_overline)
+                            .color(if gui.namespace_scope == NamespaceScope::All {
+                                k.c.text_muted
+                            } else {
+                                k.c.text_accent
+                            })
+                            .truncate()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0),
+                    )
+                    .children((gui.namespace_scope != NamespaceScope::All).then(|| {
+                        Button::new(tr(lang, "shell.ns_clear_filter"))
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::SelectNamespace(NamespaceScope::All));
+                            })
+                            .build(k)
+                            .key("ns-picker-clear-btn")
+                    })),
             )
             .child(search)
             .child(
@@ -2337,10 +2380,16 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, toolbar_w: f32) -> Tool
 
     if !in_global_scope {
         // Scope group: Namespace picker + Error Zoom
-        let ns_label = match &gui.namespace_scope {
-            NamespaceScope::All => "All NS ▾".to_owned(),
-            NamespaceScope::Named(n) => format!("ns: {n} ▾"),
-            NamespaceScope::Multiple(list) => format!("ns ({}) ▾", list.len()),
+        let (ns_label, ns_help) = match &gui.namespace_scope {
+            NamespaceScope::All => (
+                "All NS ▾".to_owned(),
+                tr(lang, "shell.ns_scope_hint").to_owned(),
+            ),
+            NamespaceScope::Named(n) => (format!("ns: {n} ▾"), format!("Active namespace: {n}")),
+            NamespaceScope::Multiple(list) => (
+                format!("ns ({}) ▾", list.len()),
+                format!("Active namespaces: {}", list.join(", ")),
+            ),
         };
         let ns_display = ns_label.clone();
         let ns_max_w = if ultra_compact_toolbar { 76.0 } else { 112.0 };
@@ -2365,6 +2414,7 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, toolbar_w: f32) -> Tool
             })
             .build(k)
             .key("header-namespace-btn")
+            .help(ns_help)
             .shrink()
             .min_w(52.0);
 
@@ -3477,7 +3527,7 @@ fn render_global_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, row_h: f32) -> 
     sidebar_root
 }
 
-/// Shared pinned Error Logs + AI + Settings compact sidebar footer (`DR-39`, `error_logs_view_audit.rs`).
+/// Shared pinned Activity & Log card + AI / Updates / Settings utility dock footer (`DR-39`, `error_logs_view_audit.rs`).
 fn render_sidebar_error_footer<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, row_h: f32) -> El {
     let gui = ctx.gui;
     let theme = ctx.theme;
@@ -3486,186 +3536,220 @@ fn render_sidebar_error_footer<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, row_h: f3
     let dispatch = ctx.dispatch;
     let unread = gui.unread_error_count;
     let err_active = gui.active_view == ActiveView::ErrorLogs;
+    let nav_label = tr(lang, "nav.error_logs");
 
-    let mut err_row = row()
+    let (card_fill, card_border, icon_color, label_color) = if err_active {
+        (
+            k.c.pressed,
+            k.c.border_strong,
+            k.c.text_accent,
+            k.c.text_base,
+        )
+    } else if unread > 0 {
+        (
+            theme.k8s.failed.bg,
+            theme.k8s.failed.border,
+            theme.k8s.failed.fg,
+            k.c.text_base,
+        )
+    } else {
+        (k.c.layer_01, k.c.border_weak, k.c.icon_muted, k.c.text_base)
+    };
+
+    let mut activity_row = row()
         .key("nav-view-ErrorLogs")
         .role("button")
         .label(if unread > 0 {
-            format!("{} ({unread})", tr(lang, "nav.error_logs"))
+            format!("{nav_label} ({unread})")
         } else {
-            tr(lang, "nav.error_logs").to_owned()
+            nav_label.to_owned()
         })
-        .grow(1.0)
+        .help(nav_label)
+        .w_full()
         .min_w(0.0)
-        .h(row_h)
-        .px(6.0)
-        .gap(6.0)
+        .h((row_h + 6.0).max(32.0))
+        .px(7.0)
+        .gap(8.0)
         .center_y()
         .radius(k.radius.md)
-        .fill(if err_active {
-            k.c.pressed
-        } else {
-            Color::TRANSPARENT
-        })
+        .fill(card_fill)
+        .border(1.0, card_border)
         .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::EnterGlobalScope(ActiveView::ErrorLogs));
         })
         .child(
-            icon(&sidebar_icons::ICON_ERRORS, 15.0)
-                .color(if unread > 0 {
-                    theme.k8s.failed.fg
-                } else if err_active {
-                    k.c.bg_accent
-                } else {
-                    k.c.icon_muted
-                })
+            row()
+                .size(22.0, 22.0)
                 .shrink_by(0.0)
-                .a11y_hidden(),
+                .center()
+                .radius(k.radius.sm)
+                .fill(if unread > 0 {
+                    theme.k8s.failed.bg
+                } else if err_active {
+                    k.c.bg_base
+                } else {
+                    k.c.bg_deep
+                })
+                .child(
+                    icon(&sidebar_icons::ICON_ERRORS, 15.0)
+                        .color(icon_color)
+                        .shrink_by(0.0)
+                        .a11y_hidden(),
+                ),
         )
         .child(
-            text(tr(lang, "nav.error_logs"))
-                .font(if err_active {
+            text(nav_label)
+                .font(if err_active || unread > 0 {
                     k.ty.small_medium
                 } else {
                     k.ty.small
                 })
-                .color(if err_active {
-                    k.c.text_base
-                } else {
-                    k.c.text_muted
-                })
+                .color(label_color)
                 .truncate()
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0),
         );
+
     if unread > 0 {
-        err_row = err_row.child(
+        activity_row = activity_row.child(
             row()
                 .key("sidebar-error-logs-unread-badge")
                 .shrink_by(0.0)
                 .center_y()
-                .px(5.0)
+                .px(6.0)
                 .py(1.0)
                 .radius(999.0)
-                .fill(theme.k8s.failed.bg)
-                .border(1.0, theme.k8s.failed.border)
+                .fill(theme.k8s.failed.fg)
                 .child(
                     text(unread.to_string())
                         .font(theme.ty_mono_num)
-                        .color(theme.k8s.failed.fg),
+                        .color(k.c.bg_base),
                 ),
         );
-    }
-
-    let ai_btn = k.interactive(
-        row()
-            .key("sidebar-footer-ai-btn")
-            .role("button")
-            .label(tr(lang, "nav.ai_agent"))
-            .help(tr(lang, "nav.ai_agent"))
-            .size(26.0, 26.0)
-            .shrink_by(0.0)
-            .center()
-            .radius(k.radius.md)
-            .fill(if gui.active_view == ActiveView::AiPanel {
-                k.c.pressed
-            } else {
-                Color::TRANSPARENT
-            })
-            .on_press(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::EnterGlobalScope(ActiveView::AiPanel));
-            })
-            .child(
-                icon(&sidebar_icons::ICON_AI, 15.0)
-                    .color(if gui.active_view == ActiveView::AiPanel {
-                        k.c.bg_accent
-                    } else {
-                        k.c.icon_muted
-                    })
-                    .a11y_hidden(),
-            ),
-    );
-
-    let has_actionable_update = gui.has_actionable_update();
-    let mut updates_btn_inner = row()
-        .key("sidebar-footer-updates-btn")
-        .role("button")
-        .label(tr(lang, "nav.updates"))
-        .help(tr(lang, "nav.updates"))
-        .size(26.0, 26.0)
-        .shrink_by(0.0)
-        .center()
-        .radius(k.radius.md)
-        .fill(if gui.active_view == ActiveView::Updates {
-            k.c.pressed
-        } else {
-            Color::TRANSPARENT
-        })
-        .on_press(move |s: &mut S, tx: &mut Tx| {
-            dispatch(s, tx, GuiAction::EnterGlobalScope(ActiveView::Updates));
-        })
-        .child(
-            icon(&sidebar_icons::ICON_UPDATES, 15.0)
-                .color(if gui.active_view == ActiveView::Updates {
-                    k.c.bg_accent
-                } else if has_actionable_update {
-                    k.c.info.fg
+    } else {
+        activity_row = activity_row.child(
+            el().size(6.0, 6.0)
+                .shrink_by(0.0)
+                .radius(3.0)
+                .fill(if err_active {
+                    k.c.text_accent
                 } else {
-                    k.c.icon_muted
+                    theme.k8s.running.fg
                 })
                 .a11y_hidden(),
         );
-    if has_actionable_update {
-        updates_btn_inner = updates_btn_inner.gap(1.0).child(
-            el().key("sidebar-footer-updates-dot")
-                .size(6.0, 6.0)
-                .radius(3.0)
-                .fill(k.c.info.fg)
-                .a11y_hidden(),
-        );
     }
-    let updates_btn = k.interactive(updates_btn_inner);
 
-    let settings_btn = k.interactive(
-        row()
-            .key("sidebar-footer-settings-btn")
+    let make_utility_btn = |key: &str,
+                            label: &str,
+                            svg: &'static Icon,
+                            active: bool,
+                            accent_dot: bool,
+                            dot_key: Option<&'static str>,
+                            target: ActiveView|
+     -> El {
+        let mut inner = row()
+            .key(key)
             .role("button")
-            .label(tr(lang, "nav.settings"))
-            .help(tr(lang, "nav.settings"))
-            .size(26.0, 26.0)
-            .shrink_by(0.0)
+            .label(label)
+            .help(label)
+            .grow(1.0)
+            .min_w(0.0)
+            .h(26.0)
+            .px(4.0)
+            .gap(4.0)
             .center()
             .radius(k.radius.md)
-            .fill(if gui.active_view == ActiveView::Settings {
+            .fill(if active {
                 k.c.pressed
             } else {
                 Color::TRANSPARENT
             })
+            .border(
+                1.0,
+                if active {
+                    k.c.border_strong
+                } else {
+                    Color::TRANSPARENT
+                },
+            )
             .on_press(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::EnterGlobalScope(ActiveView::Settings));
+                dispatch(s, tx, GuiAction::EnterGlobalScope(target));
             })
             .child(
-                icon(&sidebar_icons::ICON_SETTINGS, 15.0)
-                    .color(if gui.active_view == ActiveView::Settings {
-                        k.c.bg_accent
+                icon(svg, 14.0)
+                    .color(if active {
+                        k.c.text_accent
+                    } else if accent_dot {
+                        k.c.info.fg
                     } else {
                         k.c.icon_muted
                     })
+                    .shrink_by(0.0)
                     .a11y_hidden(),
-            ),
-    );
+            );
+        if accent_dot && let Some(dk) = dot_key {
+            inner = inner.child(
+                el().key(dk)
+                    .size(6.0, 6.0)
+                    .shrink_by(0.0)
+                    .radius(3.0)
+                    .fill(k.c.info.fg)
+                    .a11y_hidden(),
+            );
+        }
+        k.interactive(inner)
+    };
 
-    row()
+    let has_actionable_update = gui.has_actionable_update();
+    let utility_row = row()
+        .key("sidebar-footer-utility-row")
+        .w_full()
+        .min_w(0.0)
+        .padding(2.0)
+        .gap(2.0)
+        .radius(k.radius.md)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_weak)
+        .center_y()
+        .child(make_utility_btn(
+            "sidebar-footer-ai-btn",
+            tr(lang, "nav.ai_agent"),
+            &sidebar_icons::ICON_AI,
+            gui.active_view == ActiveView::AiPanel,
+            false,
+            None,
+            ActiveView::AiPanel,
+        ))
+        .child(make_utility_btn(
+            "sidebar-footer-updates-btn",
+            tr(lang, "nav.updates"),
+            &sidebar_icons::ICON_UPDATES,
+            gui.active_view == ActiveView::Updates,
+            has_actionable_update,
+            Some("sidebar-footer-updates-dot"),
+            ActiveView::Updates,
+        ))
+        .child(make_utility_btn(
+            "sidebar-footer-settings-btn",
+            tr(lang, "nav.settings"),
+            &sidebar_icons::ICON_SETTINGS,
+            gui.active_view == ActiveView::Settings,
+            false,
+            None,
+            ActiveView::Settings,
+        ));
+
+    col()
         .key("sidebar-error-logs-footer")
         .w_full()
         .min_w(0.0)
-        .gap(3.0)
-        .center_y()
-        .child(k.interactive(err_row))
-        .child(ai_btn)
-        .child(updates_btn)
-        .child(settings_btn)
+        .pt(3.0)
+        .gap(5.0)
+        .child(h_divider(k.c.border_weak))
+        .child(k.interactive(activity_row))
+        .child(utility_row)
 }
 
 #[allow(clippy::too_many_arguments)]

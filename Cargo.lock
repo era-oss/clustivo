@@ -510,7 +510,7 @@ dependencies = [
 
 [[package]]
 name = "clustivo-analysis"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "clustivo-types",
  "petgraph",
@@ -519,7 +519,7 @@ dependencies = [
 
 [[package]]
 name = "clustivo-core"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "async-trait",
  "clustivo-analysis",
@@ -543,7 +543,7 @@ dependencies = [
 
 [[package]]
 name = "clustivo-gui"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "base64 0.23.1",
  "clustivo-core",
@@ -567,7 +567,7 @@ dependencies = [
 
 [[package]]
 name = "clustivo-helm"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "base64 0.23.1",
  "clustivo-platform",
@@ -583,14 +583,14 @@ dependencies = [
 
 [[package]]
 name = "clustivo-i18n"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "clustivo-types",
 ]
 
 [[package]]
 name = "clustivo-k8s"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "bytes",
  "clustivo-platform",
@@ -618,7 +618,7 @@ dependencies = [
 
 [[package]]
 name = "clustivo-platform"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "clustivo-types",
  "directories",
@@ -647,7 +647,7 @@ dependencies = [
 
 [[package]]
 name = "clustivo-terminal"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "alacritty_terminal",
  "anstyle-parse",
@@ -664,7 +664,7 @@ dependencies = [
 
 [[package]]
 name = "clustivo-types"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "proptest",
  "regex",

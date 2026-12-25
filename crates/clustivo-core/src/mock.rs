@@ -1732,6 +1732,7 @@ impl MockCoreBackend {
                 cluster_ids,
                 kind,
                 namespace,
+                namespaces,
             } => {
                 let batches = {
                     let world = self
@@ -1747,9 +1748,21 @@ impl MockCoreBackend {
                                 .cloned()
                                 .unwrap_or_default()
                                 .into_iter()
-                                .filter(|r| match &namespace {
-                                    Some(ns) => r.key.namespace.as_deref() == Some(ns.as_str()),
-                                    None => true,
+                                .filter(|r| {
+                                    if !kind.namespaced {
+                                        return true;
+                                    }
+                                    if !namespaces.is_empty() {
+                                        return r
+                                            .key
+                                            .namespace
+                                            .as_deref()
+                                            .is_some_and(|n| namespaces.iter().any(|x| x == n));
+                                    }
+                                    match &namespace {
+                                        Some(ns) => r.key.namespace.as_deref() == Some(ns.as_str()),
+                                        None => true,
+                                    }
                                 })
                                 .collect();
                             out.push((cid, rows));
