@@ -96,7 +96,7 @@ fn version_parity_across_workspace_snap_and_packaging_manifests() {
     let cargo_toml = read_repo_text("Cargo.toml");
     let version = extract_workspace_version(&cargo_toml);
     let tag = format!("v{version}");
-    assert_eq!(version, "0.3.5", "expected release version 0.3.5");
+    assert_eq!(version, "0.3.6", "expected release version 0.3.6");
 
     let snapcraft = read_repo_text("snapcraft.yaml");
     assert!(

@@ -1107,6 +1107,11 @@ define_i18n_catalog! {
     ShellNsFilterAll => ("shell.ns_filter_all", "NS: All ▾", "NS: Tất cả ▾"),
     ShellNsAddBtn => ("shell.ns_add_btn", "+ NS ▾", "+ NS ▾"),
     ShellNsDone => ("shell.ns_done", "Done", "Xong"),
+    ShellNoNamespacesLoaded => (
+        "shell.no_namespaces_loaded",
+        "No namespaces loaded yet. Type a namespace name above and press Enter to filter.",
+        "Chưa có namespace nào được tải. Nhập tên namespace ở trên rồi nhấn Enter để lọc."
+    ),
     ShellNsOpenPods => ("shell.ns_open_pods", "Pods →", "Pods →"),
     InspectorBack => ("inspector.back", "Back", "Quay Lại"),
     InspectorTlsExpiry => (

@@ -338,6 +338,8 @@ pub(crate) fn is_transient_transport_error(err: &AppError) -> bool {
         "goaway",
         "timed out",
         "timeout",
+        "deadline has elapsed",
+        "network is unreachable",
         "unexpected eof",
         "eof in poll",
         "incomplete message",
@@ -355,7 +357,9 @@ pub(crate) fn is_timeout_error(err: &AppError) -> bool {
         return false;
     }
     let lower = err.message.to_ascii_lowercase();
-    lower.contains("timed out") || lower.contains("timeout")
+    lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("deadline has elapsed")
 }
 
 /// Walks the full [`std::error::Error::source`] chain of `err`, joining distinct non-empty
@@ -560,6 +564,19 @@ pub fn map_kube_error(context: &str, err: &kube::Error) -> AppError {
             if kind == ErrorKind::Network
                 && let Some(hint) = network_troubleshooting_hint(&chain)
             {
+                mapped = mapped.with_detail(format!("{chain}\nHint: {hint}"));
+            } else {
+                mapped = mapped.with_detail(chain);
+            }
+            mapped
+        }
+        kube::Error::ReadEvents(read_err) => {
+            let chain = format_error_chain(read_err);
+            let mut mapped = AppError::new(
+                ErrorKind::Network,
+                format!("{context}: Error reading events stream: {chain}"),
+            );
+            if let Some(hint) = network_troubleshooting_hint(&chain) {
                 mapped = mapped.with_detail(format!("{chain}\nHint: {hint}"));
             } else {
                 mapped = mapped.with_detail(chain);
@@ -822,6 +839,41 @@ mod tests {
             map_kube_error("API discovery", &kube::Error::Service(Box::new(auth_outer)));
         assert_eq!(mapped_auth.kind, ErrorKind::SignInNeeded);
         assert!(mapped_auth.message.contains("aws sso token has expired"));
+    }
+
+    #[test]
+    fn map_kube_error_classifies_read_events_and_transient_network_markers() {
+        let reset = LayeredTestError {
+            msg: "ServiceError: error reading a body from connection: Connection reset by peer (os error 54)",
+            source: None,
+        };
+        let io_err = std::io::Error::new(std::io::ErrorKind::ConnectionReset, reset);
+        let mapped = map_kube_error("watch deployments", &kube::Error::ReadEvents(io_err));
+        assert_eq!(mapped.kind, ErrorKind::Network);
+        assert!(mapped.message.contains("Error reading events stream"));
+        assert!(mapped.message.contains("Connection reset by peer"));
+        assert!(is_transient_transport_error(&mapped));
+        assert!(
+            mapped
+                .detail
+                .as_deref()
+                .unwrap_or_default()
+                .contains("dropped the connection")
+        );
+
+        let deadline = AppError::new(
+            ErrorKind::Network,
+            "watch pods: client error (Connect): deadline has elapsed",
+        );
+        assert!(is_transient_transport_error(&deadline));
+        assert!(is_timeout_error(&deadline));
+
+        let unreachable = AppError::new(
+            ErrorKind::Network,
+            "watch nodes: client error (Connect): tcp connect error: Network is unreachable (os error 51)",
+        );
+        assert!(is_transient_transport_error(&unreachable));
+        assert!(!is_timeout_error(&unreachable));
     }
 
     #[test]

@@ -755,6 +755,23 @@ fn build_thin_summary_json(kind: &ResourceKindRef, obj: &DynamicObject) -> Value
             }
         }
     }
+    if let Some(owner_refs) = obj
+        .metadata
+        .owner_references
+        .as_ref()
+        .filter(|r| !r.is_empty())
+        && let Ok(refs_json) = serde_json::to_value(owner_refs)
+        && let Some(root) = data.as_object_mut()
+    {
+        let meta = root
+            .entry("metadata".to_owned())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if let Some(meta_obj) = meta.as_object_mut() {
+            meta_obj
+                .entry("ownerReferences".to_owned())
+                .or_insert(refs_json);
+        }
+    }
     redact_eso_object_in_place(&kind.group, &kind.kind, &mut data);
     data
 }
@@ -2483,6 +2500,56 @@ mod tests {
                 .and_then(Value::as_str),
             Some("[REDACTED]")
         );
+    }
+
+    #[test]
+    fn project_dynamic_object_preserves_top_level_owner_references_in_summary_json() {
+        let pod_obj = DynamicObject {
+            types: None,
+            metadata: ObjectMeta {
+                name: Some("web-abc123-xyz".to_owned()),
+                namespace: Some("prod".to_owned()),
+                uid: Some("uid-pod-1".to_owned()),
+                owner_references: Some(vec![
+                    k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference {
+                        api_version: "apps/v1".to_owned(),
+                        kind: "ReplicaSet".to_owned(),
+                        name: "web-abc123".to_owned(),
+                        uid: "uid-rs-1".to_owned(),
+                        controller: Some(true),
+                        block_owner_deletion: Some(true),
+                    },
+                ]),
+                ..ObjectMeta::default()
+            },
+            // Real kube::api::DynamicObject deserialization keeps `metadata` separate from `data`.
+            data: serde_json::json!({
+                "spec": { "containers": [{ "name": "app", "image": "nginx:1.27" }] },
+                "status": { "phase": "Running" }
+            }),
+        };
+        let pod_kind = ResourceKindRef {
+            group: String::new(),
+            version: "v1".to_owned(),
+            kind: "Pod".to_owned(),
+            plural: "pods".to_owned(),
+            namespaced: true,
+            ..ResourceKindRef::default()
+        };
+
+        let rec = project_dynamic_object(&ClusterId::from("prod"), &pod_kind, &pod_obj, &[]);
+        assert_eq!(rec.owner_uids, vec![ResourceUid::from("uid-rs-1")]);
+        let owners = rec
+            .summary_json
+            .as_ref()
+            .and_then(|s| s.pointer("/metadata/ownerReferences"))
+            .and_then(Value::as_array)
+            .expect("ownerReferences must be preserved in summary_json");
+        assert_eq!(owners.len(), 1);
+        assert_eq!(owners[0]["kind"], "ReplicaSet");
+        assert_eq!(owners[0]["name"], "web-abc123");
+        assert_eq!(owners[0]["uid"], "uid-rs-1");
+        assert_eq!(owners[0]["controller"], true);
     }
 
     #[test]

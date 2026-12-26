@@ -1926,7 +1926,19 @@ fn mount_hotbar_quick_menu<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut V
     layer.push(card.pin(Some(64.0), Some(anchor_y), None, None));
 }
 
-/// Floating searchable Namespace Picker Popover (`F-01.6`).
+/// Deterministic namespace accent dot color matching the Workloads table scope chips.
+fn ns_picker_accent_color(ns: &str, theme: &ClustivoTheme) -> Color {
+    let hash = ns.bytes().fold(0u32, |acc, b| {
+        acc.wrapping_mul(31).wrapping_add(u32::from(b))
+    });
+    if theme.pod_colors.is_empty() {
+        theme.kit.c.text_accent
+    } else {
+        theme.pod_colors[(hash as usize) % theme.pod_colors.len()]
+    }
+}
+
+/// Floating searchable multi-select Namespace Picker Popover (`F-01.6`).
 fn mount_namespace_picker_popover<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) {
     if !ctx.gui.ns_picker_open {
         return;
@@ -1937,6 +1949,10 @@ fn mount_namespace_picker_popover<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer:
     let lang = ctx.lang;
     let dispatch = ctx.dispatch;
 
+    let raw_query = gui.ns_picker_filter.trim().to_owned();
+    let query = fold_search_text(&raw_query);
+    let raw_query_submit = raw_query.clone();
+
     let search = TextInput::new(&gui.widgets.ns_picker_edit)
         .placeholder(tr(lang, "shell.filter_namespaces_placeholder"))
         .label(tr(lang, "shell.select_namespace"))
@@ -1945,27 +1961,53 @@ fn mount_namespace_picker_popover<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer:
             let val = s.gui().widgets.ns_picker_edit.text.clone();
             dispatch(s, tx, GuiAction::SetNamespacePickerFilter(val));
         })
+        .on_submit(move |s: &mut S, tx: &mut Tx| {
+            let typed = s.gui().widgets.ns_picker_edit.text.trim().to_owned();
+            if typed.is_empty() && !raw_query_submit.is_empty() {
+                dispatch(
+                    s,
+                    tx,
+                    GuiAction::ToggleNamespaceInMultiScope(raw_query_submit.clone()),
+                );
+            } else if !typed.is_empty() {
+                let q = fold_search_text(&typed);
+                let target = s
+                    .gui()
+                    .union_selected_namespaces()
+                    .into_iter()
+                    .find(|n| fold_search_text(n) == q)
+                    .unwrap_or(typed);
+                dispatch(s, tx, GuiAction::ToggleNamespaceInMultiScope(target));
+                s.gui_mut().widgets.ns_picker_edit = rune::TextEdit::new("");
+                dispatch(s, tx, GuiAction::SetNamespacePickerFilter(String::new()));
+            }
+        })
         .build(k)
         .key("ns-picker-search-input")
         .w_full();
 
-    let query = fold_search_text(gui.ns_picker_filter.trim());
-    // T4-48: Union of namespaces across all selected clusters + multi-select checkboxes for `NamespaceScope::Multiple`.
+    // Union of namespaces from `NamespacesUpdated` and already-loaded resources (`T4-48`).
     let namespaces = gui.union_selected_namespaces();
-    let scope_status_label = match &gui.namespace_scope {
-        NamespaceScope::All => tr(lang, "shell.ns_all_loaded").to_owned(),
-        NamespaceScope::Named(n) => format!("1 NS: {n}"),
-        NamespaceScope::Multiple(v) => format!("{} NS: {}", v.len(), v.join(", ")),
-    };
-
     let active_selected_ns: Vec<String> = match &gui.namespace_scope {
         NamespaceScope::All => Vec::new(),
         NamespaceScope::Named(n) => vec![n.clone()],
         NamespaceScope::Multiple(v) => v.clone(),
     };
+    let count_badge = if active_selected_ns.is_empty() {
+        namespaces.len().to_string()
+    } else {
+        format!("{}/{}", active_selected_ns.len(), namespaces.len())
+    };
+    let footer_label = match &gui.namespace_scope {
+        NamespaceScope::All => tr(lang, "shell.ns_all_loaded").to_owned(),
+        NamespaceScope::Named(n) => format!("1 NS: {n}"),
+        NamespaceScope::Multiple(v) => format!("{} NS selected", v.len()),
+    };
+
     let mut selected_chips_row = row().w_full().min_w(0.0).gap(4.0).flex_wrap().shrink();
     for ns in &active_selected_ns {
         let ns_rm = ns.clone();
+        let dot = ns_picker_accent_color(ns, theme);
         selected_chips_row = selected_chips_row.child(
             row()
                 .key(format!("ns-picker-selected-chip-{ns}"))
@@ -1980,10 +2022,11 @@ fn mount_namespace_picker_popover<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer:
                 .py(2.0)
                 .radius(4.0)
                 .fill(k.c.layer_02)
-                .border(1.0, k.c.border_strong)
+                .border(1.0, dot)
                 .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ToggleNamespaceInMultiScope(ns_rm.clone()));
                 })
+                .child(el().size(6.0, 6.0).radius(3.0).fill(dot).a11y_hidden())
                 .child(
                     text(ns.clone())
                         .font(theme.ty_mono_num)
@@ -2001,20 +2044,26 @@ fn mount_namespace_picker_popover<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer:
         );
     }
 
-    let mut list = col().w_full().min_w(0.0).gap(3.0);
-    list = list
+    let quick_actions = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .flex_wrap()
+        .shrink()
+        .center_y()
         .child(
             Button::new(tr(lang, "shell.all_namespaces"))
                 .variant(if gui.namespace_scope == NamespaceScope::All {
                     ButtonVariant::Submit
                 } else {
-                    ButtonVariant::Ghost
+                    ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SelectNamespace(NamespaceScope::All));
                 })
-                .build(k),
+                .build(k)
+                .key("ns-picker-all-btn"),
         )
         .child(
             Button::new(tr(lang, "shell.prev_namespace"))
@@ -2026,66 +2075,145 @@ fn mount_namespace_picker_popover<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer:
                 })
                 .build(k)
                 .key("ns-picker-prev-btn"),
-        );
+        )
+        .children((gui.namespace_scope != NamespaceScope::All).then(|| {
+            Button::new(tr(lang, "shell.ns_clear_filter"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SelectNamespace(NamespaceScope::All));
+                })
+                .build(k)
+                .key("ns-picker-clear-btn")
+        }));
 
+    let mut list = col().w_full().min_w(0.0).gap(3.0);
+    let mut visible_count = 0usize;
+    let mut has_exact_match = false;
     for ns in &namespaces {
-        if !query.is_empty() && !fold_search_text(ns).contains(&query) {
+        let folded = fold_search_text(ns);
+        if !query.is_empty() && !folded.contains(&query) {
             continue;
         }
+        if !query.is_empty() && folded == query {
+            has_exact_match = true;
+        }
+        visible_count += 1;
         let is_checked = match &gui.namespace_scope {
             NamespaceScope::Named(n) => n == ns,
             NamespaceScope::Multiple(v) => v.iter().any(|x| x == ns),
             NamespaceScope::All => false,
         };
-        let ns_click = ns.clone();
-        let ns_multi = ns.clone();
+        let ns_toggle = ns.clone();
+        let dot = ns_picker_accent_color(ns, theme);
         list = list.child(
             row()
+                .key(format!("ns-picker-row-{ns}"))
+                .role("checkbox")
+                .label(format!("Toggle namespace {ns}"))
+                .cursor(rune::Cursor::Pointer)
                 .w_full()
                 .min_w(0.0)
-                .gap(4.0)
+                .gap(8.0)
+                .px(8.0)
+                .py(5.0)
+                .radius(5.0)
                 .center_y()
+                .fill(if is_checked {
+                    k.c.layer_02
+                } else {
+                    k.c.layer_01
+                })
+                .border(1.0, if is_checked { dot } else { k.c.border_weak })
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::ToggleNamespaceInMultiScope(ns_toggle.clone()),
+                    );
+                })
                 .child(
-                    Button::new(if is_checked { "☑" } else { "☐" })
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(
-                                s,
-                                tx,
-                                GuiAction::ToggleNamespaceInMultiScope(ns_multi.clone()),
-                            );
-                        })
-                        .build(k)
-                        .label(format!("Toggle {ns} in multi-namespace filter")),
-                )
-                .child(
-                    Button::new(ns.clone())
-                        .variant(if is_checked {
-                            ButtonVariant::Submit
+                    text(if is_checked { "☑" } else { "☐" })
+                        .font(k.ty.small_medium)
+                        .color(if is_checked {
+                            k.c.text_accent
                         } else {
-                            ButtonVariant::Ghost
+                            k.c.text_muted
                         })
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(
-                                s,
-                                tx,
-                                GuiAction::SelectNamespace(NamespaceScope::Named(ns_click.clone())),
-                            );
+                        .a11y_hidden(),
+                )
+                .child(el().size(7.0, 7.0).radius(3.5).fill(dot).a11y_hidden())
+                .child(
+                    text(ns.clone())
+                        .font(if is_checked {
+                            k.ty.small_medium
+                        } else {
+                            theme.ty_mono_num
                         })
-                        .build(k)
+                        .color(k.c.text_base)
+                        .truncate()
                         .grow(1.0)
+                        .shrink()
                         .min_w(0.0),
-                ),
+                )
+                .children(is_checked.then(|| {
+                    text("✓")
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_accent)
+                        .a11y_hidden()
+                })),
+        );
+    }
+
+    if !raw_query.is_empty() && !has_exact_match {
+        let ns_custom = raw_query.clone();
+        let is_selected = active_selected_ns.iter().any(|x| x == &raw_query);
+        list = list.child(
+            Button::new(if is_selected {
+                format!("✓ {raw_query}")
+            } else {
+                format!("+ {raw_query}")
+            })
+            .variant(if is_selected {
+                ButtonVariant::Submit
+            } else {
+                ButtonVariant::Outline
+            })
+            .control_size(ControlSize::Small)
+            .on_press(move |s: &mut S, tx: &mut Tx| {
+                dispatch(
+                    s,
+                    tx,
+                    GuiAction::ToggleNamespaceInMultiScope(ns_custom.clone()),
+                );
+                s.gui_mut().widgets.ns_picker_edit = rune::TextEdit::new("");
+                dispatch(s, tx, GuiAction::SetNamespacePickerFilter(String::new()));
+            })
+            .build(k)
+            .key("ns-picker-add-custom-btn")
+            .w_full(),
+        );
+    }
+
+    if visible_count == 0 && raw_query.is_empty() {
+        list = list.child(
+            col().w_full().min_w(0.0).padding(12.0).gap(4.0).child(
+                text(tr(lang, "shell.no_namespaces_loaded"))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            ),
         );
     }
 
     let popover = k.elevate(
         col()
             .key("ns-picker-popover")
-            .w(260.0)
-            .max_h(340.0)
+            .w(312.0)
+            .h(440.0)
+            .max_h(440.0)
             .padding(10.0)
             .gap(8.0)
             .radius(8.0)
@@ -2094,6 +2222,8 @@ fn mount_namespace_picker_popover<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer:
             .child(
                 row()
                     .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
                     .center_y()
                     .child(
                         text(tr(lang, "shell.select_namespace"))
@@ -2103,6 +2233,19 @@ fn mount_namespace_picker_popover<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer:
                             .grow(1.0)
                             .shrink()
                             .min_w(0.0),
+                    )
+                    .child(
+                        row()
+                            .px(6.0)
+                            .py(1.0)
+                            .radius(4.0)
+                            .fill(k.c.layer_02)
+                            .border(1.0, k.c.border_weak)
+                            .child(
+                                text(count_badge)
+                                    .font(theme.ty_mono_num)
+                                    .color(k.c.text_muted),
+                            ),
                     )
                     .child(
                         Button::new("×")
@@ -2115,52 +2258,16 @@ fn mount_namespace_picker_popover<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer:
                             .label(tr(lang, "a11y.close_dialog")),
                     ),
             )
-            .child(
-                text(tr(lang, "shell.ns_scope_hint"))
-                    .font(theme.ty_overline)
-                    .color(k.c.text_muted)
-                    .wrap()
-                    .w_full()
-                    .min_w(0.0),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .min_w(0.0)
-                    .gap(6.0)
-                    .center_y()
-                    .child(
-                        text(scope_status_label)
-                            .font(theme.ty_overline)
-                            .color(if gui.namespace_scope == NamespaceScope::All {
-                                k.c.text_muted
-                            } else {
-                                k.c.text_accent
-                            })
-                            .truncate()
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0),
-                    )
-                    .children((gui.namespace_scope != NamespaceScope::All).then(|| {
-                        Button::new(tr(lang, "shell.ns_clear_filter"))
-                            .variant(ButtonVariant::Ghost)
-                            .control_size(ControlSize::Small)
-                            .on_press(move |s: &mut S, tx: &mut Tx| {
-                                dispatch(s, tx, GuiAction::SelectNamespace(NamespaceScope::All));
-                            })
-                            .build(k)
-                            .key("ns-picker-clear-btn")
-                    })),
-            )
-            .children((!active_selected_ns.is_empty()).then_some(selected_chips_row))
             .child(search)
+            .child(quick_actions)
+            .children((!active_selected_ns.is_empty()).then_some(selected_chips_row))
             .child(
                 col()
+                    .key("ns-picker-list-scroll")
                     .w_full()
                     .grow(1.0)
                     .min_w(0.0)
-                    .min_h(0.0)
+                    .min_h(160.0)
                     .scroll(ScrollSpec {
                         stick_bottom: false,
                     })
@@ -2173,7 +2280,19 @@ fn mount_namespace_picker_popover<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer:
                     .min_w(0.0)
                     .gap(6.0)
                     .center_y()
-                    .child(spacer())
+                    .child(
+                        text(footer_label)
+                            .font(theme.ty_overline)
+                            .color(if gui.namespace_scope == NamespaceScope::All {
+                                k.c.text_muted
+                            } else {
+                                k.c.text_accent
+                            })
+                            .truncate()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0),
+                    )
                     .child(
                         Button::new(tr(lang, "shell.ns_done"))
                             .variant(ButtonVariant::Submit)
