@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.6] - 2026-12-26
+
+Bugfix and UX polish release for live `Controlled By` ownership metadata, the multi-select Namespace Picker popover, and transient watch error classification.
+
+### Changed
+
+- **Redesigned Multi-Select Namespace Picker (`clustivo-gui`, `clustivo-i18n`)**: Fixed the picker popover layout with a generous scrollable checklist (`312×440`, `min_h(160)`), made clicking anywhere on a namespace row directly toggle it in multi-select mode (with color-coded dots matching the table chips), kept the auto-focused search input with `Enter` / `+ <ns>` custom entry support, added a live count badge and empty state (`shell.no_namespaces_loaded` EN/VI), and expanded `union_selected_namespaces()` to include namespaces from already-loaded resources (not only `NamespacesUpdated`).
+
+### Fixed
+
+- **Duplicate `Event` Under `Cluster & Nodes` (`clustivo-gui`)**: Deduplicated `events.k8s.io/v1` `Event` when core `v1` `Event` is present in the sidebar `Cluster & Nodes` section, keeping a single `Event` row (with fallback to `events.k8s.io/v1` when core `v1` is absent).
+- **Live `Controlled By` Missing on Workloads (`clustivo-k8s`)**: Preserved top-level `obj.metadata.owner_references` into `summary_json["metadata"]["ownerReferences"]` in `build_thin_summary_json` (since `kube::api::DynamicObject` stores `metadata` outside `data`), restoring `Controlled By` pills across live clusters even when `ReplicaSet`/`Job` objects are not watched, with unit test coverage.
+- **Watch `ReadEvents` Misclassified as `INTERNAL` (`clustivo-k8s`)**: Added explicit `kube::Error::ReadEvents` handling returning `ErrorKind::Network` with troubleshooting hints, and recognized `"deadline has elapsed"` (also in `is_timeout_error` so initial load timeouts still surface immediately) and `"network is unreachable"` in `is_transient_transport_error` to eliminate transient VPN/sleep-wake error log floods.
+
 ## [0.3.5] - 2026-12-26
 
 Performance, ecosystem expansion, reliability, and CI/release hardening release — verified by 3 independent code review passes (including a dedicated auto-update deep audit).

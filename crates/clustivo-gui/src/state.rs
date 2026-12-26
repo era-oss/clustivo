@@ -4534,13 +4534,36 @@ impl GuiState {
     }
 
     /// Returns the union of namespaces across `selected_clusters` (or `active_cluster`) (`T4-48`).
+    ///
+    /// Includes both `cs.namespaces` (from `NamespacesUpdated`) and any distinct namespaces
+    /// observed in already-loaded `cs.resources_by_kind` records (including `Namespace` objects),
+    /// so the picker always displays available namespaces even under restricted RBAC or while the
+    /// initial namespace list is still loading.
     #[must_use]
     pub fn union_selected_namespaces(&self) -> Vec<String> {
         let mut set = BTreeSet::new();
         for cid in self.active_table_clusters() {
             if let Some(cs) = self.clusters.get(&cid) {
                 for ns in &cs.namespaces {
-                    set.insert(ns.clone());
+                    let trimmed = ns.trim();
+                    if !trimmed.is_empty() {
+                        set.insert(trimmed.to_owned());
+                    }
+                }
+                for recs in cs.resources_by_kind.values() {
+                    for rec in recs {
+                        if let Some(ns) = rec.key.namespace.as_deref() {
+                            let trimmed = ns.trim();
+                            if !trimmed.is_empty() {
+                                set.insert(trimmed.to_owned());
+                            }
+                        } else if rec.key.kind.kind.eq_ignore_ascii_case("Namespace") {
+                            let trimmed = rec.key.name.trim();
+                            if !trimmed.is_empty() {
+                                set.insert(trimmed.to_owned());
+                            }
+                        }
+                    }
                 }
             }
         }
