@@ -63,10 +63,10 @@ pub fn analyze_autoscaling(
     let mut node_pools = Vec::new();
     let mut node_claims = Vec::new();
     let mut vpas = Vec::new();
-    let mut cluster_autoscaler_cm = None;
-    let mut nodes = Vec::new();
-    let mut pods = Vec::new();
-    let mut events = Vec::new();
+    let mut cluster_autoscaler_cm: Option<&Value> = None;
+    let mut nodes: Vec<&Value> = Vec::new();
+    let mut pods: Vec<&Value> = Vec::new();
+    let mut events: Vec<&Value> = Vec::new();
 
     for records in snapshot.resources_by_kind.values() {
         for rec in records.iter() {
@@ -76,25 +76,25 @@ pub fn analyze_autoscaling(
             let kind = rec.key.kind.kind.as_str();
             let ns = rec.key.namespace.as_deref();
             match kind {
-                "HorizontalPodAutoscaler" if ns_scope.matches(ns) => hpas.push(json.clone()),
-                "ScaledObject" if ns_scope.matches(ns) => scaled_objects.push(json.clone()),
-                "ScaledJob" if ns_scope.matches(ns) => scaled_jobs.push(json.clone()),
-                "NodePool" => node_pools.push(json.clone()),
-                "NodeClaim" => node_claims.push(json.clone()),
-                "VerticalPodAutoscaler" if ns_scope.matches(ns) => vpas.push(json.clone()),
+                "HorizontalPodAutoscaler" if ns_scope.matches(ns) => hpas.push(json),
+                "ScaledObject" if ns_scope.matches(ns) => scaled_objects.push(json),
+                "ScaledJob" if ns_scope.matches(ns) => scaled_jobs.push(json),
+                "NodePool" => node_pools.push(json),
+                "NodeClaim" => node_claims.push(json),
+                "VerticalPodAutoscaler" if ns_scope.matches(ns) => vpas.push(json),
                 "ConfigMap"
                     if ns == Some("kube-system") && rec.key.name == "cluster-autoscaler-status" =>
                 {
-                    cluster_autoscaler_cm = Some(json.clone());
+                    cluster_autoscaler_cm = Some(json);
                 }
-                "Node" => nodes.push(json.clone()),
-                "Pod" => pods.push(json.clone()),
+                "Node" => nodes.push(json),
+                "Pod" => pods.push(json),
                 "Event" => {
                     let is_cluster_scaling_kind = event_target_obj(json)
                         .and_then(|o| o.get("kind").and_then(Value::as_str))
                         .is_some_and(|k| matches!(k, "NodePool" | "NodeClaim" | "Node"));
                     if ns_scope.matches(ns) || is_cluster_scaling_kind {
-                        events.push(json.clone());
+                        events.push(json);
                     }
                 }
                 _ => {}
@@ -139,7 +139,7 @@ pub fn analyze_autoscaling(
         &node_pools,
         &node_claims,
         &vpas,
-        cluster_autoscaler_cm.as_ref(),
+        cluster_autoscaler_cm,
         &nodes,
         &pods,
         &events,
@@ -166,20 +166,29 @@ pub fn analyze_autoscaling_raw(
     pods: &[Value],
     events: &[Value],
 ) -> AutoScalingReport {
+    let hpa_refs: Vec<&Value> = hpas.iter().collect();
+    let so_refs: Vec<&Value> = scaled_objects.iter().collect();
+    let sj_refs: Vec<&Value> = scaled_jobs.iter().collect();
+    let np_refs: Vec<&Value> = node_pools.iter().collect();
+    let nc_refs: Vec<&Value> = node_claims.iter().collect();
+    let vpa_refs: Vec<&Value> = vpas.iter().collect();
+    let node_refs: Vec<&Value> = nodes.iter().collect();
+    let pod_refs: Vec<&Value> = pods.iter().collect();
+    let event_refs: Vec<&Value> = events.iter().collect();
     analyze_autoscaling_impl(
         cluster_id,
         namespace,
         now_epoch_ms,
-        hpas,
-        scaled_objects,
-        scaled_jobs,
-        node_pools,
-        node_claims,
-        vpas,
+        &hpa_refs,
+        &so_refs,
+        &sj_refs,
+        &np_refs,
+        &nc_refs,
+        &vpa_refs,
         cluster_autoscaler_cm,
-        nodes,
-        pods,
-        events,
+        &node_refs,
+        &pod_refs,
+        &event_refs,
         CrdHints::default(),
         None,
     )
@@ -190,16 +199,16 @@ fn analyze_autoscaling_impl(
     cluster_id: &ClusterId,
     namespace: Option<&str>,
     now_epoch_ms: i64,
-    hpas: &[Value],
-    scaled_objects: &[Value],
-    scaled_jobs: &[Value],
-    node_pools: &[Value],
-    node_claims: &[Value],
-    vpas: &[Value],
+    hpas: &[&Value],
+    scaled_objects: &[&Value],
+    scaled_jobs: &[&Value],
+    node_pools: &[&Value],
+    node_claims: &[&Value],
+    vpas: &[&Value],
     cluster_autoscaler_cm: Option<&Value>,
-    nodes: &[Value],
-    pods: &[Value],
-    events: &[Value],
+    nodes: &[&Value],
+    pods: &[&Value],
+    events: &[&Value],
     crd_hints: CrdHints,
     extra_ns_filter: Option<&NamespaceScope>,
 ) -> AutoScalingReport {
@@ -243,7 +252,7 @@ fn analyze_autoscaling_impl(
     let mut has_unschedulable_pending = false;
     let mut needs_attention = Vec::new();
 
-    for pod in pods {
+    for &pod in pods {
         let phase = json_str(pod, &["status", "phase"]).unwrap_or("");
         let is_terminal = matches!(phase, "Succeeded" | "Failed" | "Completed");
 
@@ -317,7 +326,7 @@ fn analyze_autoscaling_impl(
     let mut has_drifted_claim = false;
     let mut claims_by_pool: BTreeMap<String, Vec<&Value>> = BTreeMap::new();
 
-    for claim in node_claims {
+    for &claim in node_claims {
         let ready_cond = find_condition(claim, "Ready");
         let ready_status = ready_cond.and_then(|(s, _, _)| s);
         let is_ready = ready_status == Some("True");
@@ -432,7 +441,7 @@ fn analyze_autoscaling_impl(
     let mut hpas_scaling_freely = 0usize;
     let mut hpas_at_max = 0usize;
 
-    for hpa in hpas {
+    for &hpa in hpas {
         let ns = json_str(hpa, &["metadata", "namespace"]);
         if !matches_ns(ns) {
             continue;
@@ -493,7 +502,7 @@ fn analyze_autoscaling_impl(
     let mut scaled_objects_failing = 0usize;
     let mut scaled_objects_paused = 0usize;
 
-    for so in scaled_objects {
+    for &so in scaled_objects {
         let ns = json_str(so, &["metadata", "namespace"]);
         if !matches_ns(ns) {
             continue;
@@ -567,7 +576,7 @@ fn analyze_autoscaling_impl(
     }
 
     // KEDA ScaledJobs failing/paused surface in NeedsAttention without mutating keda ScaledObject flag.
-    for sj in scaled_jobs {
+    for &sj in scaled_jobs {
         let ns = json_str(sj, &["metadata", "namespace"]);
         if !matches_ns(ns) {
             continue;
@@ -758,14 +767,14 @@ fn detect_pool_label_from_json(labels: Option<&serde_json::Map<String, Value>>) 
 fn build_karpenter_node_pools(
     cluster_id: &ClusterId,
     now_epoch_ms: i64,
-    node_pools: &[Value],
+    node_pools: &[&Value],
     claims_by_pool: &BTreeMap<String, Vec<&Value>>,
     node_infos: &[NodeInfo],
     node_info_by_name: &BTreeMap<&str, &NodeInfo>,
 ) -> Vec<NodePoolScalingRow> {
     let mut rows = Vec::with_capacity(node_pools.len());
 
-    for pool in node_pools {
+    for &pool in node_pools {
         let name = json_str(pool, &["metadata", "name"])
             .unwrap_or("unknown")
             .to_owned();
@@ -1030,7 +1039,7 @@ fn build_virtual_node_pools(
 }
 
 fn detect_operator_statuses(
-    pods: &[Value],
+    pods: &[&Value],
     keda_has_crds: bool,
     karpenter_has_crds: bool,
     vpa_has_crds: bool,
@@ -1041,7 +1050,7 @@ fn detect_operator_statuses(
     let mut vpa_pods = (0usize, 0usize);
     let mut ca_pods = (0usize, 0usize);
 
-    for pod in pods {
+    for &pod in pods {
         let ready = is_pod_ready(pod);
         if is_keda_controller_pod(pod) {
             keda_pods.0 += 1;
@@ -1350,10 +1359,10 @@ fn collect_scaling_events(
     cluster_id: &ClusterId,
     namespace: Option<&str>,
     extra_ns_filter: Option<&NamespaceScope>,
-    events: &[Value],
+    events: &[&Value],
 ) -> Vec<ScalingActivityEvent> {
     let mut out = Vec::new();
-    for ev in events {
+    for &ev in events {
         let target = event_target_obj(ev);
         let involved_kind = target
             .and_then(|o| o.get("kind"))

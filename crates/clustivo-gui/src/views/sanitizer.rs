@@ -1,7 +1,53 @@
 //! Agentless Popeye-Style Cluster Sanitizer view (`:san`) with Score Gauge (0-100 + Grade A-F),
 //! category mini-bars, severity filter pills (`All`/`Error`/`Warning`/`Info`), and `CLV-xxx` findings.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
+
+const MAX_SANITIZER_FINDINGS_DISPLAY: usize = 100;
+
+type SanitizerFacetKey = (String, usize, u64);
+type SanitizerFacetCounts = (BTreeMap<String, usize>, BTreeMap<String, usize>);
+
+thread_local! {
+    static SANITIZER_FACET_CACHE: RefCell<Option<(SanitizerFacetKey, SanitizerFacetCounts)>> =
+        const { RefCell::new(None) };
+}
+
+fn cached_sanitizer_facets(
+    cluster_id: &str,
+    findings: &[clustivo_types::SanitizerFinding],
+) -> SanitizerFacetCounts {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for f in findings {
+        f.rule_id.hash(&mut h);
+        f.category.hash(&mut h);
+        f.target.namespace.hash(&mut h);
+    }
+    let key = (cluster_id.to_owned(), findings.len(), h.finish());
+    SANITIZER_FACET_CACHE.with(|slot| {
+        if let Some((cached_key, cached_val)) = slot.borrow().as_ref()
+            && *cached_key == key
+        {
+            return cached_val.clone();
+        }
+        let mut cat_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut ns_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for f in findings {
+            *cat_counts.entry(f.category.clone()).or_insert(0) += 1;
+            let ns_key = f
+                .target
+                .namespace
+                .clone()
+                .unwrap_or_else(|| "(cluster)".to_owned());
+            *ns_counts.entry(ns_key).or_insert(0) += 1;
+        }
+        let out = (cat_counts, ns_counts);
+        *slot.borrow_mut() = Some((key, out.clone()));
+        out
+    })
+}
 
 use clustivo_i18n::tr;
 use clustivo_types::SanitizerSeverity;
@@ -318,17 +364,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     let active_cat = gui.view_states.sanitizer.category_filter.clone();
     let active_ns = gui.view_states.sanitizer.namespace_filter.clone();
 
-    let mut cat_counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut ns_counts: BTreeMap<String, usize> = BTreeMap::new();
-    for f in &report.findings {
-        *cat_counts.entry(f.category.clone()).or_insert(0) += 1;
-        let ns_key = f
-            .target
-            .namespace
-            .clone()
-            .unwrap_or_else(|| "(cluster)".to_owned());
-        *ns_counts.entry(ns_key).or_insert(0) += 1;
-    }
+    let cid_key = gui
+        .active_cluster
+        .as_ref()
+        .map(|c| c.0.as_str())
+        .unwrap_or("");
+    let (cat_counts, ns_counts) = cached_sanitizer_facets(cid_key, &report.findings);
 
     if active_cat.is_some() || active_ns.is_some() || gui.sanitizer_severity_filter.is_some() {
         filter_bar = filter_bar.child(
@@ -491,7 +532,8 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 ),
         );
 
-        for finding in filtered {
+        let total_filtered = filtered.len();
+        for finding in filtered.into_iter().take(MAX_SANITIZER_FINDINGS_DISPLAY) {
             let (sev_label, colors) = match finding.severity {
                 SanitizerSeverity::Error => ("ERROR", theme.k8s.failed),
                 SanitizerSeverity::Warn => ("WARN", theme.k8s.pending),
@@ -580,6 +622,27 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             .wrap()
                             .w_full()
                             .min_w(0.0),
+                    ),
+            );
+        }
+        if total_filtered > MAX_SANITIZER_FINDINGS_DISPLAY {
+            table_card = table_card.child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .px(10.0)
+                    .py(6.0)
+                    .radius(6.0)
+                    .fill(k.c.layer_02)
+                    .child(
+                        text(format!(
+                            "Showing {MAX_SANITIZER_FINDINGS_DISPLAY} of {total_filtered} findings. Use severity, category, or namespace filters above to narrow results."
+                        ))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
                     ),
             );
         }

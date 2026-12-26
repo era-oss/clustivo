@@ -470,20 +470,49 @@ pub fn classify_diff_entry_tags(entry: &ConfigSnapshotDiffEntry) -> Vec<&'static
         tags.insert("ingress-route");
     }
 
-    let extract_yaml_blocks = |yaml: &str, header: &str| -> Vec<String> {
+    // Single-pass extraction of semantic YAML subtrees per side (avoids 22x rescans and
+    // per-line `format!` allocations; breaks cleanly on `indent <= effective_base` so sibling
+    // keys of `- key:` list items are never swallowed into the previous block).
+    const HEADERS: &[(&str, &str)] = &[
+        ("image:", "image"),
+        ("replicas:", "replicas"),
+        ("cpu:", "resources"),
+        ("memory:", "resources"),
+        ("env:", "env"),
+        ("envFrom:", "env"),
+        ("livenessProbe:", "probes"),
+        ("readinessProbe:", "probes"),
+        ("startupProbe:", "probes"),
+        ("securityContext:", "security-context"),
+        ("privileged:", "security-context"),
+    ];
+    let extract_all_blocks = |yaml: &str| -> BTreeMap<&'static str, Vec<String>> {
+        let mut by_tag: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
+        if yaml.is_empty() {
+            return by_tag;
+        }
         let lines: Vec<&str> = yaml.lines().collect();
-        let mut blocks = Vec::new();
         let mut i = 0;
         while i < lines.len() {
             let trimmed = lines[i].trim_start();
             let base_indent = lines[i].len() - trimmed.len();
-            let is_header = trimmed == header
-                || trimmed.starts_with(&format!("{header} "))
-                || trimmed
-                    .strip_prefix("- ")
-                    .is_some_and(|rest| rest == header || rest.starts_with(&format!("{header} ")));
-            if is_header {
-                let mut block = String::from(trimmed);
+            let (is_list_item, candidate) = match trimmed.strip_prefix("- ") {
+                Some(rest) => (true, rest),
+                None => (false, trimmed),
+            };
+            let matched = HEADERS.iter().find(|(header, _)| {
+                candidate == *header
+                    || candidate
+                        .strip_prefix(*header)
+                        .is_some_and(|rest| rest.starts_with(' '))
+            });
+            if let Some(&(_, tag)) = matched {
+                let effective_base = if is_list_item {
+                    base_indent + 2
+                } else {
+                    base_indent
+                };
+                let mut block = String::from(candidate);
                 let mut j = i + 1;
                 while j < lines.len() {
                     let lt = lines[j].trim_start();
@@ -492,61 +521,42 @@ pub fn classify_diff_entry_tags(entry: &ConfigSnapshotDiffEntry) -> Vec<&'static
                         continue;
                     }
                     let indent = lines[j].len() - lt.len();
-                    // Stop when indentation returns to or above the header line (accounting for `- ` list item).
-                    let effective_base = if trimmed.starts_with("- ") {
-                        base_indent + 2
-                    } else {
-                        base_indent
-                    };
-                    if indent <= effective_base && !trimmed.starts_with("- ") {
-                        break;
-                    }
-                    if indent < effective_base && trimmed.starts_with("- ") {
+                    if indent <= effective_base {
                         break;
                     }
                     block.push('\n');
                     block.push_str(lines[j]);
                     j += 1;
                 }
-                blocks.push(block);
-                i = j;
-                continue;
+                by_tag.entry(tag).or_default().push(block);
             }
             i += 1;
         }
-        blocks.sort();
-        blocks
+        for blocks in by_tag.values_mut() {
+            blocks.sort();
+        }
+        by_tag
     };
-    let check_field = |text: &str, needle: &str| {
-        !text.is_empty()
-            && extract_yaml_blocks(entry.left_yaml.as_deref().unwrap_or(""), needle)
-                != extract_yaml_blocks(entry.right_yaml.as_deref().unwrap_or(""), needle)
-    };
-    let combined = entry
-        .right_yaml
-        .as_deref()
-        .or(entry.left_yaml.as_deref())
-        .unwrap_or("");
-    if check_field(combined, "image:") {
-        tags.insert("image");
-    }
-    if check_field(combined, "replicas:") {
-        tags.insert("replicas");
-    }
-    if check_field(combined, "cpu:") || check_field(combined, "memory:") {
-        tags.insert("resources");
-    }
-    if check_field(combined, "env:") || check_field(combined, "envFrom:") {
-        tags.insert("env");
-    }
-    if check_field(combined, "livenessProbe:")
-        || check_field(combined, "readinessProbe:")
-        || check_field(combined, "startupProbe:")
-    {
-        tags.insert("probes");
-    }
-    if check_field(combined, "securityContext:") || check_field(combined, "privileged:") {
-        tags.insert("security-context");
+
+    let left_yaml = entry.left_yaml.as_deref().unwrap_or("");
+    let right_yaml = entry.right_yaml.as_deref().unwrap_or("");
+    if !left_yaml.is_empty() || !right_yaml.is_empty() {
+        let left_blocks = extract_all_blocks(left_yaml);
+        let right_blocks = extract_all_blocks(right_yaml);
+        for &tag in [
+            "image",
+            "replicas",
+            "resources",
+            "env",
+            "probes",
+            "security-context",
+        ]
+        .iter()
+        {
+            if left_blocks.get(tag) != right_blocks.get(tag) {
+                tags.insert(tag);
+            }
+        }
     }
     tags.into_iter().collect()
 }

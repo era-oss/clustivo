@@ -1958,6 +1958,49 @@ fn mount_namespace_picker_popover<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer:
         NamespaceScope::Multiple(v) => format!("{} NS: {}", v.len(), v.join(", ")),
     };
 
+    let active_selected_ns: Vec<String> = match &gui.namespace_scope {
+        NamespaceScope::All => Vec::new(),
+        NamespaceScope::Named(n) => vec![n.clone()],
+        NamespaceScope::Multiple(v) => v.clone(),
+    };
+    let mut selected_chips_row = row().w_full().min_w(0.0).gap(4.0).flex_wrap().shrink();
+    for ns in &active_selected_ns {
+        let ns_rm = ns.clone();
+        selected_chips_row = selected_chips_row.child(
+            row()
+                .key(format!("ns-picker-selected-chip-{ns}"))
+                .role("button")
+                .label(format!("Remove namespace {ns}"))
+                .cursor(rune::Cursor::Pointer)
+                .shrink()
+                .min_w(0.0)
+                .center_y()
+                .gap(4.0)
+                .px(6.0)
+                .py(2.0)
+                .radius(4.0)
+                .fill(k.c.layer_02)
+                .border(1.0, k.c.border_strong)
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleNamespaceInMultiScope(ns_rm.clone()));
+                })
+                .child(
+                    text(ns.clone())
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(
+                    text("×")
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_muted)
+                        .a11y_hidden(),
+                ),
+        );
+    }
+
     let mut list = col().w_full().min_w(0.0).gap(3.0);
     list = list
         .child(
@@ -2110,6 +2153,7 @@ fn mount_namespace_picker_popover<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer:
                             .key("ns-picker-clear-btn")
                     })),
             )
+            .children((!active_selected_ns.is_empty()).then_some(selected_chips_row))
             .child(search)
             .child(
                 col()
@@ -2122,6 +2166,24 @@ fn mount_namespace_picker_popover<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer:
                     })
                     .child(list)
                     .scroll_bar(k),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .center_y()
+                    .child(spacer())
+                    .child(
+                        Button::new(tr(lang, "shell.ns_done"))
+                            .variant(ButtonVariant::Submit)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::ToggleNamespacePicker);
+                            })
+                            .build(k)
+                            .key("ns-picker-done-btn"),
+                    ),
             ),
         &k.elevation.overlay,
     );
@@ -2786,29 +2848,61 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         ]
     };
 
+    let sidebar_kinds_snap = gui.cached_sidebar_kinds(
+        gui.active_cluster.as_ref(),
+        kinds,
+        &query_lower,
+        is_dev_persona,
+        lang,
+        || {
+            let mut by_category: std::collections::BTreeMap<
+                ResourceCategory,
+                Vec<ResourceKindRef>,
+            > = std::collections::BTreeMap::new();
+            let mut total = 0usize;
+            for &(cat, _) in categories {
+                let mut list: Vec<ResourceKindRef> = kinds
+                    .iter()
+                    .filter(|rk| rk.category == cat)
+                    .filter(|rk| {
+                        cat != ResourceCategory::Networking || !is_gateway_api_group(&rk.group)
+                    })
+                    .filter(|rk| {
+                        !has_filter
+                            || kind_matches_filter(
+                                rk,
+                                localized_kind_nav_label(lang, rk),
+                                &query_lower,
+                            )
+                    })
+                    .cloned()
+                    .collect();
+                if list.is_empty() {
+                    continue;
+                }
+                if has_filter {
+                    total += list.len();
+                }
+                list.sort_by_key(|rk| (!is_primary_kind(cat, &rk.kind, is_dev_persona), 0u8));
+                by_category.insert(cat, list);
+            }
+            crate::state::SidebarKindsSnapshot {
+                by_category,
+                total_filter_matches: total,
+            }
+        },
+    );
+    total_filter_matches += sidebar_kinds_snap.total_filter_matches;
+
     for &(cat, heading) in categories {
         // Avoid duplicating DRA when the dedicated auto-detected Device Resources module renders.
         if cat == ResourceCategory::Dra && modules.dra_or_gpu && !has_filter {
             continue;
         }
-        let mut cat_kinds: Vec<&ResourceKindRef> = kinds
-            .iter()
-            .filter(|rk| rk.category == cat)
-            .filter(|rk| cat != ResourceCategory::Networking || !is_gateway_api_group(&rk.group))
-            .filter(|rk| {
-                !has_filter
-                    || kind_matches_filter(rk, localized_kind_nav_label(lang, rk), &query_lower)
-            })
-            .collect();
-        if cat_kinds.is_empty() {
+        let Some(cat_kinds_owned) = sidebar_kinds_snap.by_category.get(&cat) else {
             continue;
-        }
-        if has_filter {
-            total_filter_matches += cat_kinds.len();
-        }
-        // Keep high-frequency primary kinds at the top so Pods, Deployments, Services, Nodes
-        // always render ABOVE THE FOLD at both 1280×800 and 960×620!
-        cat_kinds.sort_by_key(|rk| (!is_primary_kind(cat, &rk.kind, is_dev_persona), 0u8));
+        };
+        let cat_kinds: Vec<&ResourceKindRef> = cat_kinds_owned.iter().collect();
 
         let sec_id = SidebarSectionId::from_category(cat);
         let cat_slug = sec_id.slug().to_owned();
@@ -4052,6 +4146,8 @@ fn icon_for_view(view: ActiveView) -> &'static Icon {
         ActiveView::ArgoCd => &sidebar_icons::ICON_ARGOCD,
         ActiveView::FluxCd => &sidebar_icons::ICON_FLUXCD,
         ActiveView::ExternalSecrets => &sidebar_icons::ICON_EXTERNAL_SECRETS,
+        ActiveView::Cnpg => &sidebar_icons::ICON_CNPG,
+        ActiveView::OpenEverest => &sidebar_icons::ICON_OPEN_EVEREST,
         ActiveView::Crossplane => &sidebar_icons::ICON_CRD,
         ActiveView::WhatIf => &sidebar_icons::ICON_SECURITY,
     }
@@ -4206,6 +4302,23 @@ fn view_health_level(gui: &crate::state::GuiState, view: ActiveView) -> Option<H
         {
             Some(HealthLevel::Error)
         }
+        ActiveView::Cnpg
+            if cs
+                .cnpg
+                .as_ref()
+                .is_some_and(|r| r.kpis.clusters_degraded > 0 || r.kpis.backups_failed > 0) =>
+        {
+            Some(HealthLevel::Error)
+        }
+        ActiveView::OpenEverest
+            if cs.open_everest.as_ref().is_some_and(|r| {
+                r.kpis.instances_degraded > 0
+                    || r.kpis.backups_failed > 0
+                    || r.kpis.restores_failed > 0
+            }) =>
+        {
+            Some(HealthLevel::Error)
+        }
         ActiveView::Crossplane
             if cs.crossplane.as_ref().is_some_and(|r| {
                 r.kpis.claims_ready < r.kpis.claims_total
@@ -4310,6 +4423,20 @@ fn view_badge_text(gui: &crate::state::GuiState, view: ActiveView) -> Option<Str
                 + r.kpis.cluster_external_secrets_total
                 + r.kpis.push_secrets_total
                 + r.kpis.generators_total;
+            (total > 0).then(|| total.to_string())
+        }),
+        ActiveView::Cnpg => cs.cnpg.as_ref().and_then(|r| {
+            let total = r.kpis.clusters_total
+                + r.kpis.backups_total
+                + r.kpis.poolers_total
+                + r.kpis.databases_total;
+            (total > 0).then(|| total.to_string())
+        }),
+        ActiveView::OpenEverest => cs.open_everest.as_ref().and_then(|r| {
+            let total = r.kpis.instances_total
+                + r.kpis.providers_total
+                + r.kpis.backups_total
+                + r.kpis.restores_total;
             (total > 0).then(|| total.to_string())
         }),
         ActiveView::Crossplane => cs.crossplane.as_ref().and_then(|r| {
@@ -4691,7 +4818,7 @@ fn append_addons_sidebar_section<S: GuiHost>(
                 Tab::Favorites,
                 "flux.tab_favorites",
                 "favorites",
-                &sidebar_icons::ICON_PULSE,
+                &sidebar_icons::ICON_STAR,
             ),
             (
                 Tab::HelmReleases,
@@ -4748,9 +4875,14 @@ fn append_addons_sidebar_section<S: GuiHost>(
                 .into_iter()
                 .map(|(tab, key, slug, ic)| {
                     let active = active_in_group && gui.fluxcd_sub_tab == tab;
+                    let row_label = if tab == Tab::Favorites {
+                        tr(lang, key).trim_start_matches("★ ")
+                    } else {
+                        tr(lang, key)
+                    };
                     sidebar_icon_row(
                         &format!("nav-eco-fluxcd-{slug}"),
-                        tr(lang, key),
+                        row_label,
                         ic,
                         None,
                         None,
@@ -4877,6 +5009,197 @@ fn append_addons_sidebar_section<S: GuiHost>(
                 active_in_group,
                 expanded,
                 view_health_level(gui, ActiveView::ExternalSecrets),
+                row_h,
+                theme,
+                dispatch,
+            ));
+        }
+    }
+
+    // 4. CloudNativePG (official CNCF logo)
+    if modules.cnpg {
+        use crate::state::CnpgSubTab as Tab;
+        let items: &[(Tab, &str, &str, &'static Icon)] = &[
+            (
+                Tab::Dashboard,
+                "cnpg.tab_dashboard",
+                "dashboard",
+                &sidebar_icons::ICON_PULSE,
+            ),
+            (
+                Tab::Clusters,
+                "cnpg.tab_clusters",
+                "clusters",
+                &sidebar_icons::ICON_STATEFUL,
+            ),
+            (
+                Tab::Backups,
+                "cnpg.tab_backups",
+                "backups",
+                &sidebar_icons::ICON_STORAGE,
+            ),
+            (
+                Tab::Poolers,
+                "cnpg.tab_poolers",
+                "poolers",
+                &sidebar_icons::ICON_SERVICE,
+            ),
+            (
+                Tab::Databases,
+                "cnpg.tab_databases",
+                "databases",
+                &sidebar_icons::ICON_CONFIG,
+            ),
+        ];
+        let heading = tr(lang, "nav.cnpg");
+        let matched: Vec<_> = items
+            .iter()
+            .copied()
+            .filter(|(_, key, slug, _)| {
+                !sub_has_filter
+                    || fold_search_text(tr(lang, key)).contains(query_lower)
+                    || fold_search_text(heading).contains(query_lower)
+                    || "cnpg".contains(query_lower)
+                    || "postgres".contains(query_lower)
+                    || slug.contains(query_lower)
+            })
+            .collect();
+        if !matched.is_empty() {
+            if has_filter {
+                *total_filter_matches += matched.len();
+            }
+            let sec_id = SidebarSectionId::EcoCnpg;
+            let active_in_group = gui.active_view == ActiveView::Cnpg;
+            let expanded =
+                effective_sidebar_section_expanded(gui, sec_id, active_in_group, sub_has_filter);
+            let rows: Vec<El> = matched
+                .into_iter()
+                .map(|(tab, key, slug, ic)| {
+                    let active = active_in_group && gui.cnpg_sub_tab == tab;
+                    sidebar_icon_row(
+                        &format!("nav-eco-cnpg-{slug}"),
+                        tr(lang, key),
+                        ic,
+                        None,
+                        None,
+                        active,
+                        None,
+                        false,
+                        row_h,
+                        lang,
+                        theme,
+                        move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SetCnpgSubTab(tab));
+                            dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Cnpg));
+                        },
+                        dispatch,
+                    )
+                })
+                .collect();
+            groups.push(build_addon_group(
+                sec_id,
+                heading,
+                &sidebar_icons::ICON_CNPG,
+                rows,
+                active_in_group,
+                expanded,
+                view_health_level(gui, ActiveView::Cnpg),
+                row_h,
+                theme,
+                dispatch,
+            ));
+        }
+    }
+
+    // 5. OpenEverest v2 (official OpenEverest logo)
+    if modules.open_everest {
+        use crate::state::OpenEverestSubTab as Tab;
+        let items: &[(Tab, &str, &str, &'static Icon)] = &[
+            (
+                Tab::Dashboard,
+                "everest.tab_dashboard",
+                "dashboard",
+                &sidebar_icons::ICON_PULSE,
+            ),
+            (
+                Tab::Instances,
+                "everest.tab_instances",
+                "instances",
+                &sidebar_icons::ICON_STATEFUL,
+            ),
+            (
+                Tab::Providers,
+                "everest.tab_providers",
+                "providers",
+                &sidebar_icons::ICON_CRD,
+            ),
+            (
+                Tab::Backups,
+                "everest.tab_backups",
+                "backups",
+                &sidebar_icons::ICON_STORAGE,
+            ),
+            (
+                Tab::Extensions,
+                "everest.tab_extensions",
+                "extensions",
+                &sidebar_icons::ICON_CONFIG,
+            ),
+        ];
+        let heading = tr(lang, "nav.openeverest");
+        let matched: Vec<_> = items
+            .iter()
+            .copied()
+            .filter(|(_, key, slug, _)| {
+                !sub_has_filter
+                    || fold_search_text(tr(lang, key)).contains(query_lower)
+                    || fold_search_text(heading).contains(query_lower)
+                    || "openeverest".contains(query_lower)
+                    || "everest".contains(query_lower)
+                    || "database".contains(query_lower)
+                    || slug.contains(query_lower)
+            })
+            .collect();
+        if !matched.is_empty() {
+            if has_filter {
+                *total_filter_matches += matched.len();
+            }
+            let sec_id = SidebarSectionId::EcoOpenEverest;
+            let active_in_group = gui.active_view == ActiveView::OpenEverest;
+            let expanded =
+                effective_sidebar_section_expanded(gui, sec_id, active_in_group, sub_has_filter);
+            let rows: Vec<El> = matched
+                .into_iter()
+                .map(|(tab, key, slug, ic)| {
+                    let active = active_in_group && gui.openeverest_sub_tab == tab;
+                    sidebar_icon_row(
+                        &format!("nav-eco-everest-{slug}"),
+                        tr(lang, key),
+                        ic,
+                        None,
+                        None,
+                        active,
+                        None,
+                        false,
+                        row_h,
+                        lang,
+                        theme,
+                        move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SetOpenEverestSubTab(tab));
+                            dispatch(s, tx, GuiAction::SetActiveView(ActiveView::OpenEverest));
+                        },
+                        dispatch,
+                    )
+                })
+                .collect();
+            groups.push(build_addon_group(
+                sec_id,
+                heading,
+                &sidebar_icons::ICON_OPEN_EVEREST,
+                rows,
+                active_in_group,
+                expanded,
+                view_health_level(gui, ActiveView::OpenEverest),
                 row_h,
                 theme,
                 dispatch,
@@ -7400,6 +7723,8 @@ mod tests {
             &sidebar_icons::ICON_ARGOCD,
             &sidebar_icons::ICON_FLUXCD,
             &sidebar_icons::ICON_EXTERNAL_SECRETS,
+            &sidebar_icons::ICON_CNPG,
+            &sidebar_icons::ICON_OPEN_EVEREST,
             &sidebar_icons::ICON_GATEWAY_API,
         ] {
             assert!(

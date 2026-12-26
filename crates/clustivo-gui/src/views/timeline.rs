@@ -28,9 +28,47 @@ struct CachedDiffEntry {
     patch: Option<String>,
 }
 
+struct CachedDiffSummary {
+    key: (String, String, usize, u64),
+    summary: clustivo_core::SnapshotDiffSummary,
+}
+
 thread_local! {
     static SNAPSHOT_DIFF_CACHE: RefCell<HashMap<u64, CachedDiffEntry>> =
         RefCell::new(HashMap::new());
+    static SNAPSHOT_SUMMARY_CACHE: RefCell<Option<CachedDiffSummary>> =
+        const { RefCell::new(None) };
+}
+
+fn cached_snapshot_summary(
+    diff: &clustivo_types::ConfigSnapshotDiff,
+) -> clustivo_core::SnapshotDiffSummary {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for entry in &diff.entries {
+        entry.object_ref.hash(&mut h);
+        std::mem::discriminant(&entry.change).hash(&mut h);
+        entry.left_yaml.hash(&mut h);
+        entry.right_yaml.hash(&mut h);
+    }
+    let key = (
+        diff.left.id.clone(),
+        diff.right.id.clone(),
+        diff.entries.len(),
+        h.finish(),
+    );
+    SNAPSHOT_SUMMARY_CACHE.with(|slot| {
+        if let Some(cached) = slot.borrow().as_ref()
+            && cached.key == key
+        {
+            return cached.summary.clone();
+        }
+        let summary = clustivo_core::summarize_snapshot_diff(diff);
+        *slot.borrow_mut() = Some(CachedDiffSummary {
+            key,
+            summary: summary.clone(),
+        });
+        summary
+    })
 }
 
 fn snapshot_diff_cache_key(object_ref: &str, left: &str, right: &str) -> u64 {
@@ -585,8 +623,7 @@ fn render_snapshots_tab<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
 
     if let Some(diff) = cs.and_then(|c| c.config_snapshot_diff.as_ref()) {
         let active_diff_idx = gui.snapshot_active_diff_idx;
-        let diff_summary = clustivo_core::summarize_snapshot_diff(diff);
-        let diff_md = clustivo_core::format_snapshot_diff_markdown(diff);
+        let diff_summary = cached_snapshot_summary(diff);
         let mut summary_strip = row()
             .key("timeline-snapshot-diff-summary-strip")
             .w_full()
@@ -651,12 +688,20 @@ fn render_snapshots_tab<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
                                 .variant(ButtonVariant::Outline)
                                 .control_size(ControlSize::Small)
                                 .on_press(move |s: &mut S, tx: &mut Tx| {
+                                    let Some(diff) = s
+                                        .gui()
+                                        .active_cluster_state()
+                                        .and_then(|c| c.config_snapshot_diff.as_ref())
+                                    else {
+                                        return;
+                                    };
+                                    let md = clustivo_core::format_snapshot_diff_markdown(diff);
                                     dispatch(
                                         s,
                                         tx,
                                         GuiAction::CopyText {
                                             label: "Snapshot Diff".to_owned(),
-                                            text: diff_md.clone(),
+                                            text: md,
                                             sensitive: false,
                                         },
                                     );

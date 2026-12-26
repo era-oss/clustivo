@@ -63,12 +63,12 @@ pub fn analyze_device_resources(
                 dra_api_version = Some(rec.key.kind.version.clone());
             }
             match rec.key.kind.kind.as_str() {
-                "Node" => nodes.push(json.clone()),
-                "Pod" => pods.push(json.clone()),
-                "ResourceClaim" => claims.push(json.clone()),
-                "ResourceClaimTemplate" => templates.push(json.clone()),
-                "DeviceClass" => classes.push(json.clone()),
-                "ResourceSlice" => slices.push(json.clone()),
+                "Node" => nodes.push(json),
+                "Pod" => pods.push(json),
+                "ResourceClaim" => claims.push(json),
+                "ResourceClaimTemplate" => templates.push(json),
+                "DeviceClass" => classes.push(json),
+                "ResourceSlice" => slices.push(json),
                 _ => {}
             }
         }
@@ -112,16 +112,22 @@ pub fn analyze_device_resources_raw(
     classes: &[Value],
     slices: &[Value],
 ) -> DeviceResourcesReport {
+    let node_refs: Vec<&Value> = nodes.iter().collect();
+    let pod_refs: Vec<&Value> = pods.iter().collect();
+    let claim_refs: Vec<&Value> = claims.iter().collect();
+    let template_refs: Vec<&Value> = templates.iter().collect();
+    let class_refs: Vec<&Value> = classes.iter().collect();
+    let slice_refs: Vec<&Value> = slices.iter().collect();
     analyze_device_resources_impl(
         cluster_id,
         namespace,
         dra_api_version,
-        nodes,
-        pods,
-        claims,
-        templates,
-        classes,
-        slices,
+        &node_refs,
+        &pod_refs,
+        &claim_refs,
+        &template_refs,
+        &class_refs,
+        &slice_refs,
         None,
     )
 }
@@ -131,12 +137,12 @@ fn analyze_device_resources_impl(
     cluster_id: &ClusterId,
     namespace: Option<&str>,
     dra_api_version: Option<String>,
-    nodes: &[Value],
-    pods: &[Value],
-    claims: &[Value],
-    templates: &[Value],
-    classes: &[Value],
-    slices: &[Value],
+    nodes: &[&Value],
+    pods: &[&Value],
+    claims: &[&Value],
+    templates: &[&Value],
+    classes: &[&Value],
+    slices: &[&Value],
     extra_ns_filter: Option<&NamespaceScope>,
 ) -> DeviceResourcesReport {
     let matches_ns = |ns: Option<&str>| -> bool {
@@ -161,7 +167,7 @@ fn analyze_device_resources_impl(
     let mut pod_uid_set: BTreeMap<String, (String, String)> = BTreeMap::new();
     let mut requested_by_node: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
 
-    for pod in pods {
+    for &pod in pods {
         let pod_ns = json_str(pod, &["metadata", "namespace"]).unwrap_or("default");
         let pod_name = json_str(pod, &["metadata", "name"]).unwrap_or("");
         let pod_uid = json_str(pod, &["metadata", "uid"]).unwrap_or("");
@@ -210,7 +216,7 @@ fn analyze_device_resources_impl(
     let mut pending_claims_count = 0usize;
     let mut orphaned_claims_count = 0usize;
 
-    for claim in claims {
+    for &claim in claims {
         let name = json_str(claim, &["metadata", "name"])
             .unwrap_or("unknown")
             .to_owned();
@@ -356,7 +362,7 @@ fn analyze_device_resources_impl(
     let mut total_dra_devices = 0usize;
     let mut total_dra_allocated = 0usize;
 
-    for slice in slices {
+    for &slice in slices {
         let name = json_str(slice, &["metadata", "name"])
             .unwrap_or("unknown")
             .to_owned();
@@ -437,7 +443,7 @@ fn analyze_device_resources_impl(
     let mut total_gpu_allocatable = 0u64;
     let mut total_gpu_requested = 0u64;
 
-    for node in nodes {
+    for &node in nodes {
         let node_name = json_str(node, &["metadata", "name"])
             .unwrap_or("unknown")
             .to_owned();
@@ -749,13 +755,13 @@ fn extract_cel_drivers(expr: &str) -> Vec<String> {
 }
 
 fn detect_dra_version(
-    claims: &[Value],
-    templates: &[Value],
-    classes: &[Value],
-    slices: &[Value],
+    claims: &[&Value],
+    templates: &[&Value],
+    classes: &[&Value],
+    slices: &[&Value],
 ) -> Option<String> {
     for list in [slices, claims, classes, templates] {
-        for obj in list {
+        for &obj in list {
             if let Some(av) = json_str(obj, &["apiVersion"])
                 && let Some((_, v)) = av.split_once('/')
                 && !v.is_empty()

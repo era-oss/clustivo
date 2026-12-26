@@ -20,8 +20,86 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  fast-lint:
+    name: Fast Lint & Supply-Chain Policy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt
+
+      - name: Install Linux metadata validation tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            desktop-file-utils \
+            appstream \
+            shellcheck
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Install taplo
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        with:
+          tool: taplo@0.10.0
+
+      - name: Check TOML formatting
+        shell: bash
+        run: git ls-files -z '*.toml' | xargs -0 taplo format --check
+
+      - name: Install typos-cli
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        with:
+          tool: typos-cli@1.53.0
+
+      - name: Check typos
+        run: typos
+
+      - name: Validate shell scripts and desktop/AppStream metadata
+        run: |
+          set -euo pipefail
+          bash -n scripts/*.sh
+          shellcheck scripts/*.sh
+          desktop-file-validate packaging/linux/dev.clustivo.app.desktop
+          appstreamcli validate --no-net packaging/linux/dev.clustivo.app.metainfo.xml
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        with:
+          tool: cargo-deny@0.22.3
+
+      - name: Check cargo-deny
+        run: cargo deny check
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        with:
+          tool: cargo-audit@0.23.0
+
+      - name: Run cargo-audit
+        run: |
+          cargo audit update-db
+          cargo audit --no-fetch
+
+      - name: Install cargo-machete
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        with:
+          tool: cargo-machete@0.10.1
+
+      - name: Check unused dependencies with cargo-machete
+        run: cargo machete
+
   check:
     name: Format, Lint, Audit & Test (${{ matrix.os }})
+    needs: fast-lint
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
     strategy:
@@ -41,9 +119,11 @@ jobs:
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: "1.100.1"
-          components: ${{ runner.os == 'Linux' && 'rustfmt, clippy' || 'clippy' }}
+          components: clippy
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
 
       - name: Configure lld-link for faster MSVC linking (Windows)
         if: runner.os == 'Windows'
@@ -89,44 +169,7 @@ jobs:
             libxcb-shape0-dev \
             libxcb-xfixes0-dev \
             libfontconfig1-dev \
-            libxkbcommon-x11-0 \
-            desktop-file-utils \
-            appstream \
-            shellcheck
-
-      - name: Check Rust formatting
-        if: runner.os == 'Linux'
-        run: cargo fmt --all -- --check
-
-      - name: Install taplo
-        if: runner.os == 'Linux'
-        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
-        with:
-          tool: taplo@0.10.0
-
-      - name: Check TOML formatting
-        if: runner.os == 'Linux'
-        shell: bash
-        run: git ls-files -z '*.toml' | xargs -0 taplo format --check
-
-      - name: Install typos-cli
-        if: runner.os == 'Linux'
-        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
-        with:
-          tool: typos-cli@1.53.0
-
-      - name: Check typos
-        if: runner.os == 'Linux'
-        run: typos
-
-      - name: Validate shell scripts and desktop/AppStream metadata
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          bash -n scripts/*.sh
-          shellcheck scripts/*.sh
-          desktop-file-validate packaging/linux/dev.clustivo.app.desktop
-          appstreamcli validate --no-net packaging/linux/dev.clustivo.app.metainfo.xml
+            libxkbcommon-x11-0
 
       - name: Clippy (workspace and headless GUI)
         run: |
@@ -158,40 +201,9 @@ jobs:
       - name: Run headless GUI tests (--no-default-features)
         run: cargo nextest run -p clustivo-gui --no-default-features --locked --profile ci --no-input-handler
 
-      - name: Install cargo-deny
-        if: runner.os == 'Linux'
-        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
-        with:
-          tool: cargo-deny@0.22.3
-
-      - name: Check cargo-deny
-        if: runner.os == 'Linux'
-        run: cargo deny check
-
-      - name: Install cargo-audit
-        if: runner.os == 'Linux'
-        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
-        with:
-          tool: cargo-audit@0.23.0
-
-      - name: Run cargo-audit
-        if: runner.os == 'Linux'
-        run: |
-          cargo audit update-db
-          cargo audit --no-fetch
-
-      - name: Install cargo-machete
-        if: runner.os == 'Linux'
-        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
-        with:
-          tool: cargo-machete@0.10.1
-
-      - name: Check unused dependencies with cargo-machete
-        if: runner.os == 'Linux'
-        run: cargo machete
-
   gui-smoke:
     name: Headless CpuPainter & Xvfb GUI Smoke
+    needs: fast-lint
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -205,6 +217,8 @@ jobs:
           toolchain: "1.100.1"
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
 
       - name: Install Linux GUI and Xvfb dependencies
         run: |
@@ -244,6 +258,7 @@ jobs:
 
   windows-typecheck:
     name: Windows Target Typecheck
+    needs: fast-lint
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -260,6 +275,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: windows-typecheck
+          cache-on-failure: true
 
       - name: Install MinGW cross-compiler and build tools
         run: |
@@ -276,6 +292,7 @@ jobs:
 
   macos-typecheck:
     name: macOS Target Typecheck
+    needs: fast-lint
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -292,6 +309,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: macos-typecheck
+          cache-on-failure: true
 
       - name: Check macOS target (pure-Rust crates)
         run: |
@@ -302,7 +320,7 @@ jobs:
   required:
     name: CI Required
     if: ${{ always() }}
-    needs: [check, gui-smoke, windows-typecheck, macos-typecheck]
+    needs: [fast-lint, check, gui-smoke, windows-typecheck, macos-typecheck]
     permissions:
       actions: read
     runs-on: ubuntu-latest

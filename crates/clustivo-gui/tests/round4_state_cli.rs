@@ -2019,8 +2019,8 @@ fn wave_c1_f19_f20_f23_views_k9s_aliases_events_and_break_glass() {
         YamlBlameReport,
     };
 
-    // 1. All 44 ActiveView variants round-trip via slug & have non-empty EN+VI labels
-    assert_eq!(ActiveView::ALL.len(), 44);
+    // 1. All 46 ActiveView variants round-trip via slug & have non-empty EN+VI labels
+    assert_eq!(ActiveView::ALL.len(), 46);
     for view in ActiveView::ALL {
         let slug = view.as_slug();
         assert_eq!(

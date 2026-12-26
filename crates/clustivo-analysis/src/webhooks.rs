@@ -36,7 +36,7 @@ struct ServiceEndpointInfo {
 /// a [`ClusterSnapshot`] (`F-05.8`).
 #[must_use]
 pub fn analyze_webhooks(snapshot: &ClusterSnapshot, now_epoch_ms: i64) -> WebhookAuditReport {
-    let mut webhook_objs = Vec::new();
+    let mut webhook_objs: Vec<(&Value, &str, &str, Option<&str>)> = Vec::new();
     for kind in [
         "MutatingWebhookConfiguration",
         "ValidatingWebhookConfiguration",
@@ -45,59 +45,39 @@ pub fn analyze_webhooks(snapshot: &ClusterSnapshot, now_epoch_ms: i64) -> Webhoo
         "MutatingAdmissionPolicyBinding",
     ] {
         for rec in resources_of_kind(snapshot, kind) {
-            if let Some(json) = &rec.summary_json {
-                let mut obj = (**json).clone();
-                ensure_kind_and_name(&mut obj, &rec.key.kind.kind, &rec.key.name, None);
-                webhook_objs.push(obj);
+            if let Some(json) = rec.summary_json.as_deref() {
+                webhook_objs.push((
+                    json,
+                    rec.key.kind.kind.as_str(),
+                    rec.key.name.as_str(),
+                    None,
+                ));
             }
         }
     }
 
-    let mut services = Vec::new();
+    let empty_obj = Value::Object(Default::default());
+    let mut services: Vec<(&Value, &str, Option<&str>)> = Vec::new();
     for rec in resources_of_kind(snapshot, "Service") {
-        let mut obj = rec
-            .summary_json
-            .as_deref()
-            .cloned()
-            .unwrap_or_else(|| Value::Object(Default::default()));
-        ensure_kind_and_name(
-            &mut obj,
-            "Service",
-            &rec.key.name,
-            rec.key.namespace.as_deref(),
-        );
-        services.push(obj);
+        let obj = rec.summary_json.as_deref().unwrap_or(&empty_obj);
+        services.push((obj, rec.key.name.as_str(), rec.key.namespace.as_deref()));
     }
 
-    let mut endpoint_slices = Vec::new();
+    let mut endpoint_slices: Vec<(&Value, &str, Option<&str>)> = Vec::new();
     for rec in resources_of_kind(snapshot, "EndpointSlice") {
-        if let Some(json) = &rec.summary_json {
-            let mut obj = (**json).clone();
-            ensure_kind_and_name(
-                &mut obj,
-                "EndpointSlice",
-                &rec.key.name,
-                rec.key.namespace.as_deref(),
-            );
-            endpoint_slices.push(obj);
+        if let Some(json) = rec.summary_json.as_deref() {
+            endpoint_slices.push((json, rec.key.name.as_str(), rec.key.namespace.as_deref()));
         }
     }
 
-    let mut endpoints = Vec::new();
+    let mut endpoints: Vec<(&Value, &str, Option<&str>)> = Vec::new();
     for rec in resources_of_kind(snapshot, "Endpoints") {
-        if let Some(json) = &rec.summary_json {
-            let mut obj = (**json).clone();
-            ensure_kind_and_name(
-                &mut obj,
-                "Endpoints",
-                &rec.key.name,
-                rec.key.namespace.as_deref(),
-            );
-            endpoints.push(obj);
+        if let Some(json) = rec.summary_json.as_deref() {
+            endpoints.push((json, rec.key.name.as_str(), rec.key.namespace.as_deref()));
         }
     }
 
-    analyze_webhook_objects(
+    analyze_webhook_refs(
         &snapshot.cluster_id,
         &webhook_objs,
         &services,
@@ -118,16 +98,70 @@ pub fn analyze_webhook_objects(
     endpoints: &[Value],
     now_epoch_ms: i64,
 ) -> WebhookAuditReport {
+    let wh_refs: Vec<(&Value, &str, &str, Option<&str>)> = webhook_configs
+        .iter()
+        .map(|obj| {
+            (
+                obj,
+                json_str(obj, &["kind"]).unwrap_or(""),
+                json_str(obj, &["metadata", "name"]).unwrap_or("<unnamed>"),
+                json_str(obj, &["metadata", "namespace"]),
+            )
+        })
+        .collect();
+    let svc_refs: Vec<(&Value, &str, Option<&str>)> = services
+        .iter()
+        .filter_map(|obj| {
+            let name = json_str(obj, &["metadata", "name"])?;
+            Some((obj, name, json_str(obj, &["metadata", "namespace"])))
+        })
+        .collect();
+    let slice_refs: Vec<(&Value, &str, Option<&str>)> = endpoint_slices
+        .iter()
+        .map(|obj| {
+            (
+                obj,
+                json_str(obj, &["metadata", "name"]).unwrap_or(""),
+                json_str(obj, &["metadata", "namespace"]),
+            )
+        })
+        .collect();
+    let ep_refs: Vec<(&Value, &str, Option<&str>)> = endpoints
+        .iter()
+        .filter_map(|obj| {
+            let name = json_str(obj, &["metadata", "name"])?;
+            Some((obj, name, json_str(obj, &["metadata", "namespace"])))
+        })
+        .collect();
+
+    analyze_webhook_refs(
+        cluster_id,
+        &wh_refs,
+        &svc_refs,
+        &slice_refs,
+        &ep_refs,
+        now_epoch_ms,
+    )
+}
+
+fn analyze_webhook_refs(
+    cluster_id: &ClusterId,
+    webhook_configs: &[(&Value, &str, &str, Option<&str>)],
+    services: &[(&Value, &str, Option<&str>)],
+    endpoint_slices: &[(&Value, &str, Option<&str>)],
+    endpoints: &[(&Value, &str, Option<&str>)],
+    now_epoch_ms: i64,
+) -> WebhookAuditReport {
     let svc_index = build_service_index(services, endpoint_slices, endpoints);
     let mutating_policy_names: HashSet<String> = webhook_configs
         .iter()
-        .filter(|obj| json_str(obj, &["kind"]) == Some("MutatingAdmissionPolicy"))
-        .filter_map(|obj| json_str(obj, &["metadata", "name"]).map(str::to_owned))
+        .filter(|(_, k, _, _)| *k == "MutatingAdmissionPolicy")
+        .map(|(_, _, name, _)| (*name).to_owned())
         .collect();
     let mut entries = Vec::new();
 
-    for obj in webhook_configs {
-        let kind = match json_str(obj, &["kind"]).unwrap_or("") {
+    for &(obj, raw_kind, fallback_name, _) in webhook_configs {
+        let kind = match raw_kind {
             "MutatingWebhookConfiguration" => WebhookKind::MutatingWebhookConfiguration,
             "ValidatingWebhookConfiguration" => WebhookKind::ValidatingWebhookConfiguration,
             "ValidatingAdmissionPolicy" => WebhookKind::ValidatingAdmissionPolicy,
@@ -139,7 +173,14 @@ pub fn analyze_webhook_objects(
         match kind {
             WebhookKind::MutatingWebhookConfiguration
             | WebhookKind::ValidatingWebhookConfiguration => {
-                audit_webhook_config(obj, kind, &svc_index, now_epoch_ms, &mut entries);
+                audit_webhook_config(
+                    obj,
+                    kind,
+                    fallback_name,
+                    &svc_index,
+                    now_epoch_ms,
+                    &mut entries,
+                );
             }
             WebhookKind::ValidatingAdmissionPolicy => {
                 audit_validating_admission_policy(obj, &mut entries);
@@ -178,41 +219,15 @@ pub fn analyze_webhook_objects(
     }
 }
 
-fn ensure_kind_and_name(obj: &mut Value, kind: &str, name: &str, namespace: Option<&str>) {
-    let Some(map) = obj.as_object_mut() else {
-        return;
-    };
-    map.entry("kind".to_owned())
-        .or_insert_with(|| Value::String(kind.to_owned()));
-    let meta = map
-        .entry("metadata".to_owned())
-        .or_insert_with(|| Value::Object(Default::default()));
-    if let Some(meta_map) = meta.as_object_mut() {
-        meta_map
-            .entry("name".to_owned())
-            .or_insert_with(|| Value::String(name.to_owned()));
-        if let Some(ns) = namespace {
-            meta_map
-                .entry("namespace".to_owned())
-                .or_insert_with(|| Value::String(ns.to_owned()));
-        }
-    }
-}
-
 fn build_service_index(
-    services: &[Value],
-    endpoint_slices: &[Value],
-    endpoints: &[Value],
+    services: &[(&Value, &str, Option<&str>)],
+    endpoint_slices: &[(&Value, &str, Option<&str>)],
+    endpoints: &[(&Value, &str, Option<&str>)],
 ) -> HashMap<(String, String), ServiceEndpointInfo> {
     let mut index: HashMap<(String, String), ServiceEndpointInfo> = HashMap::new();
 
-    for svc in services {
-        let Some(name) = json_str(svc, &["metadata", "name"]) else {
-            continue;
-        };
-        let ns = json_str(svc, &["metadata", "namespace"])
-            .unwrap_or("default")
-            .to_owned();
+    for &(svc, name, ns_opt) in services {
+        let ns = ns_opt.unwrap_or("default").to_owned();
         let is_external_name = json_str(svc, &["spec", "type"])
             .is_some_and(|t| t.eq_ignore_ascii_case("ExternalName"));
         index.insert(
@@ -231,10 +246,8 @@ fn build_service_index(
     let mut slice_anon_ready: HashMap<(String, String), u32> = HashMap::new();
     let mut services_with_slices: HashSet<(String, String)> = HashSet::new();
 
-    for slice in endpoint_slices {
-        let ns = json_str(slice, &["metadata", "namespace"])
-            .unwrap_or("default")
-            .to_owned();
+    for &(slice, _, ns_opt) in endpoint_slices {
+        let ns = ns_opt.unwrap_or("default").to_owned();
         let Some(svc_name) = json_str(slice, &["metadata", "labels", "kubernetes.io/service-name"])
         else {
             continue;
@@ -276,13 +289,8 @@ fn build_service_index(
     }
 
     // Legacy Endpoints fallback when no EndpointSlice exists for the service.
-    for ep in endpoints {
-        let Some(name) = json_str(ep, &["metadata", "name"]) else {
-            continue;
-        };
-        let ns = json_str(ep, &["metadata", "namespace"])
-            .unwrap_or("default")
-            .to_owned();
+    for &(ep, name, ns_opt) in endpoints {
+        let ns = ns_opt.unwrap_or("default").to_owned();
         let key = (ns, name.to_owned());
         if services_with_slices.contains(&key) {
             continue;
@@ -308,12 +316,13 @@ fn build_service_index(
 fn audit_webhook_config(
     obj: &Value,
     kind: WebhookKind,
+    fallback_name: &str,
     svc_index: &HashMap<(String, String), ServiceEndpointInfo>,
     now_epoch_ms: i64,
     entries: &mut Vec<WebhookAuditEntry>,
 ) {
     let config_name = json_str(obj, &["metadata", "name"])
-        .unwrap_or("<unnamed>")
+        .unwrap_or(fallback_name)
         .to_owned();
     let Some(webhooks) = obj.get("webhooks").and_then(Value::as_array) else {
         return;

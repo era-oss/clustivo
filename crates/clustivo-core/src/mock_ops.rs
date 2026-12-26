@@ -10,14 +10,15 @@ use std::sync::Arc;
 use clustivo_analysis::template_lint::lint_rendered_manifests;
 use clustivo_analysis::{
     DEFAULT_TLS_EXPIRY_WARN_DAYS, aggregate_hubble_l7_summaries, analyze_attack_paths_with_scope,
-    analyze_autoscaling_raw, analyze_cloud_iam, analyze_device_resources_raw,
-    analyze_external_secrets_raw, analyze_webhook_objects, assess_drain_pdb_risks,
-    build_change_timeline, build_correlated_incidents, build_node_topology, compute_pvc_disk_usage,
-    compute_rightsizing_recommendations, compute_yaml_blame, default_pod_security_policy_pack,
-    detect_local_dev_clusters, detect_operators, diff_cluster_snapshots, evaluate_policy_pack,
-    export_sarif_2_1_0_string, global_search_snapshots, hubble_flows_to_traffic_edges,
-    inspect_tls_certs, list_yaml_templates, run_jsonpath_query,
-    scan_orphaned_resources_with_verified_crds, scan_upgrade_readiness, sweep_all_resources,
+    analyze_autoscaling_raw, analyze_cloud_iam, analyze_cnpg_raw, analyze_device_resources_raw,
+    analyze_external_secrets_raw, analyze_openeverest_raw, analyze_webhook_objects,
+    assess_drain_pdb_risks, build_change_timeline, build_correlated_incidents, build_node_topology,
+    compute_pvc_disk_usage, compute_rightsizing_recommendations, compute_yaml_blame,
+    default_pod_security_policy_pack, detect_local_dev_clusters, detect_operators,
+    diff_cluster_snapshots, evaluate_policy_pack, export_sarif_2_1_0_string,
+    global_search_snapshots, hubble_flows_to_traffic_edges, inspect_tls_certs, list_yaml_templates,
+    run_jsonpath_query, scan_orphaned_resources_with_verified_crds, scan_upgrade_readiness,
+    sweep_all_resources,
 };
 use clustivo_helm::{
     FluxExtendedInputs, LocalDriftOptions, argo_rollout_action_patch, argocd_refresh_patch,
@@ -6080,6 +6081,19 @@ impl MockCoreBackend {
                 self.mock_inspect_external_secrets(cluster_id, namespace, &events)
                     .await
             }),
+            CoreCommand::InspectCnpg {
+                cluster_id,
+                namespace,
+            } => Box::pin(
+                async move { self.mock_inspect_cnpg(cluster_id, namespace, &events).await },
+            ),
+            CoreCommand::InspectOpenEverest {
+                cluster_id,
+                namespace,
+            } => Box::pin(async move {
+                self.mock_inspect_openeverest(cluster_id, namespace, &events)
+                    .await
+            }),
             ref cmd_ref @ CoreCommand::ExternalSecretForceRefresh { ref key } => {
                 let cmd_owned = cmd_ref.clone();
                 let key_owned = key.clone();
@@ -6779,6 +6793,154 @@ impl MockCoreBackend {
         drop(
             events
                 .send(CoreEvent::ExternalSecretsDashboardReady(Box::new(report)))
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn mock_inspect_cnpg(
+        &self,
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let report = {
+            let world = self
+                .world
+                .read()
+                .map_err(|_| AppError::internal("mock world lock poisoned"))?;
+            let cluster = world
+                .clusters
+                .get(&cluster_id)
+                .ok_or_else(|| AppError::not_found(format!("unknown cluster `{cluster_id}`")))?;
+            let ns = namespace.as_deref();
+            let cnpg_all = mock_extract_group_json(cluster, "postgresql.cnpg.io", ns);
+            let by_kind = |k: &str| -> Vec<serde_json::Value> {
+                cnpg_all
+                    .iter()
+                    .filter(|v| v.get("kind").and_then(|x| x.as_str()) == Some(k))
+                    .cloned()
+                    .collect()
+            };
+            let clusters = by_kind("Cluster");
+            let backups = by_kind("Backup");
+            let scheduled_backups = by_kind("ScheduledBackup");
+            let poolers = by_kind("Pooler");
+            let databases = by_kind("Database");
+            let mut catalogs = by_kind("ImageCatalog");
+            catalogs.extend(
+                mock_extract_group_json(cluster, "postgresql.cnpg.io", None)
+                    .into_iter()
+                    .filter(|v| {
+                        v.get("kind").and_then(|x| x.as_str()) == Some("ClusterImageCatalog")
+                    }),
+            );
+            let api_ver = cluster
+                .discovered_kinds
+                .iter()
+                .find(|k| k.group == "postgresql.cnpg.io")
+                .map(|k| k.version.clone());
+            analyze_cnpg_raw(
+                &cluster_id,
+                ns,
+                api_ver,
+                &clusters,
+                &backups,
+                &scheduled_backups,
+                &poolers,
+                &databases,
+                &catalogs,
+            )
+        };
+        drop(
+            events
+                .send(CoreEvent::CnpgDashboardReady(Box::new(report)))
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn mock_inspect_openeverest(
+        &self,
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let report = {
+            let world = self
+                .world
+                .read()
+                .map_err(|_| AppError::internal("mock world lock poisoned"))?;
+            let cluster = world
+                .clusters
+                .get(&cluster_id)
+                .ok_or_else(|| AppError::not_found(format!("unknown cluster `{cluster_id}`")))?;
+            let ns = namespace.as_deref();
+            let has_v2 = cluster
+                .discovered_kinds
+                .iter()
+                .any(|k| k.group == "core.openeverest.io" || k.group == "backup.openeverest.io");
+            let (instances, providers, backups, restores, storages, extensions, api_ver) = if has_v2
+            {
+                let mut stor = mock_extract_kind_json(cluster, "BackupStorage", ns);
+                stor.extend(mock_extract_kind_json(cluster, "BackupStorageClass", None));
+                let mut ext = mock_extract_group_json(cluster, "monitoring.openeverest.io", ns);
+                ext.extend(mock_extract_group_json(
+                    cluster,
+                    "extensions.openeverest.io",
+                    None,
+                ));
+                (
+                    mock_extract_group_json(cluster, "core.openeverest.io", ns)
+                        .into_iter()
+                        .filter(|v| v.get("kind").and_then(|k| k.as_str()) == Some("Instance"))
+                        .collect(),
+                    mock_extract_group_json(cluster, "core.openeverest.io", None)
+                        .into_iter()
+                        .filter(|v| v.get("kind").and_then(|k| k.as_str()) == Some("Provider"))
+                        .collect(),
+                    mock_extract_group_json(cluster, "backup.openeverest.io", ns)
+                        .into_iter()
+                        .filter(|v| v.get("kind").and_then(|k| k.as_str()) == Some("Backup"))
+                        .collect(),
+                    mock_extract_group_json(cluster, "backup.openeverest.io", ns)
+                        .into_iter()
+                        .filter(|v| v.get("kind").and_then(|k| k.as_str()) == Some("Restore"))
+                        .collect(),
+                    stor,
+                    ext,
+                    Some("v1alpha1".to_owned()),
+                )
+            } else {
+                (
+                    mock_extract_kind_json(cluster, "DatabaseCluster", ns),
+                    mock_extract_kind_json(cluster, "DatabaseEngine", ns),
+                    mock_extract_kind_json(cluster, "DatabaseClusterBackup", ns),
+                    mock_extract_kind_json(cluster, "DatabaseClusterRestore", ns),
+                    mock_extract_group_json(cluster, "everest.percona.com", ns)
+                        .into_iter()
+                        .filter(|v| v.get("kind").and_then(|k| k.as_str()) == Some("BackupStorage"))
+                        .collect(),
+                    Vec::new(),
+                    Some("v1alpha1".to_owned()),
+                )
+            };
+            analyze_openeverest_raw(
+                &cluster_id,
+                ns,
+                api_ver,
+                has_v2,
+                &instances,
+                &providers,
+                &backups,
+                &restores,
+                &storages,
+                &extensions,
+            )
+        };
+        drop(
+            events
+                .send(CoreEvent::OpenEverestDashboardReady(Box::new(report)))
                 .await,
         );
         Ok(())

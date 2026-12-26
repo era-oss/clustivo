@@ -271,6 +271,8 @@ pub const fn is_idempotent_retryable_command(cmd: &CoreCommand) -> bool {
         | CoreCommand::InspectVClusterLineage { .. }
         | CoreCommand::TailContainerFile { .. }
         | CoreCommand::InspectExternalSecrets { .. }
+        | CoreCommand::InspectCnpg { .. }
+        | CoreCommand::InspectOpenEverest { .. }
         | CoreCommand::InspectCrossplane { .. }
         | CoreCommand::RunWhatIfSimulation(_)
         | CoreCommand::GetOtlpTracesReport

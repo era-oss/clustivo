@@ -8,7 +8,33 @@
 //!   safe Markdown README viewer, `values.schema.json` form fields & `helm template` dry-run diff.
 //! - **GitOps Fleet Matrix**: cross-cluster Apps × Clusters sync matrix (`BuildGitOpsFleetMatrix`).
 
+use std::cell::RefCell;
+use std::hash::{Hash, Hasher};
+
 use clustivo_i18n::tr;
+
+type HelmNotesCacheKey = (String, u32, usize, u64);
+
+thread_local! {
+    static HELM_NOTES_REDACT_CACHE: RefCell<Option<(HelmNotesCacheKey, (String, usize))>> =
+        const { RefCell::new(None) };
+}
+
+fn cached_redacted_helm_notes(name: &str, revision: u32, raw_notes: &str) -> (String, usize) {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    raw_notes.hash(&mut h);
+    let key = (name.to_owned(), revision, raw_notes.len(), h.finish());
+    HELM_NOTES_REDACT_CACHE.with(|slot| {
+        if let Some((cached_key, cached_val)) = slot.borrow().as_ref()
+            && *cached_key == key
+        {
+            return cached_val.clone();
+        }
+        let val = clustivo_core::redact_diagnostic_text(raw_notes, true);
+        *slot.borrow_mut() = Some((key, val.clone()));
+        val
+    })
+}
 use clustivo_types::{GitOpsTool, HealthLevel, HelmChartSearchHit, HelmRepoEntry};
 use rune::{El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::diff::DiffView;
@@ -1860,7 +1886,11 @@ fn render_detail_pane<S: GuiHost>(
                 if let Some(detail) = &cs.helm_detail {
                     let has_notes = !detail.notes.trim().is_empty();
                     let (redacted_notes, redacted_count) = if has_notes {
-                        clustivo_core::redact_diagnostic_text(&detail.notes, true)
+                        cached_redacted_helm_notes(
+                            &detail.summary.name,
+                            detail.summary.revision,
+                            &detail.notes,
+                        )
                     } else {
                         (
                             "No release NOTES.txt recorded for this revision.".to_owned(),

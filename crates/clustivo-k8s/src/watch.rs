@@ -747,6 +747,7 @@ async fn run_reflector_loop(
                     }
                 }
                 init_buffer.clear();
+                init_buffer.shrink_to(0);
             }
             Ok(WatcherEvent::Apply(obj)) => {
                 backoff_ms = 500;
@@ -1030,6 +1031,7 @@ async fn run_multi_namespace_watch_loop(
                                     upserts.push(rec);
                                 }
                             }
+                            init_buffer.shrink_to(0);
                             let deletes: Vec<ResourceUid> = known_rvs
                                 .keys()
                                 .filter(|uid| !next_rvs.contains_key(*uid))
@@ -1514,20 +1516,38 @@ async fn run_namespaced_fallback_loop(
 
         let mut records = Vec::new();
         let mut list_err: Option<AppError> = None;
-        while let Some(res) = join_set.join_next().await {
+        let mut cancelled = false;
+        loop {
+            let next_res = tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    cancelled = true;
+                    break;
+                }
+                res = join_set.join_next() => res,
+            };
+            let Some(res) = next_res else {
+                break;
+            };
             match res {
                 Ok(Ok(chunk)) => records.extend(chunk),
                 Ok(Err(err)) => {
                     list_err = Some(err);
+                    join_set.abort_all();
                     break;
                 }
                 Err(err) => {
                     list_err = Some(AppError::internal(format!(
                         "namespace fallback list task failed: {err}"
                     )));
+                    join_set.abort_all();
                     break;
                 }
             }
+        }
+        if cancelled {
+            join_set.abort_all();
+            break;
         }
 
         let sleep_secs = if let Some(err) = list_err {

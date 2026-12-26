@@ -579,7 +579,6 @@ pub fn analyze_attack_paths_with_scope(
     // Allowed (`Allow` / `Partial`) workload-to-workload edges extend public exposure from
     // internet-facing entry workloads to reachable internal workloads.
     let lateral_hops = compute_lateral_reachability_hops(
-        snapshot,
         reachability,
         &by_canon,
         &upstream_hops,
@@ -845,7 +844,6 @@ pub fn analyze_attack_paths_with_scope(
 }
 
 fn compute_lateral_reachability_hops(
-    snapshot: &ClusterSnapshot,
     reachability: &ReachabilityMatrix,
     by_canon: &HashMap<String, &ResourceRecord>,
     upstream_hops: &HashMap<String, Vec<ObjectKey>>,
@@ -865,16 +863,17 @@ fn compute_lateral_reachability_hops(
     for (idx, name) in reachability.workloads.iter().enumerate() {
         name_to_idx.insert(name.as_str(), idx);
     }
-    for kind in ["Deployment", "StatefulSet", "DaemonSet", "Job", "Pod"] {
-        for rec in resources_of_kind(snapshot, kind) {
-            if rec.key.namespace.as_deref() != Some(reach_ns) {
-                continue;
-            }
-            if let Some(&idx) = name_to_idx.get(rec.key.name.as_str())
-                && workload_idx_to_ck[idx].is_none()
-            {
-                workload_idx_to_ck[idx] = Some(canonical_attack_object_key(&rec.key));
-            }
+    for rec in by_canon.values() {
+        if rec.key.namespace.as_deref() != Some(reach_ns) {
+            continue;
+        }
+        if matches!(
+            rec.key.kind.kind.as_str(),
+            "Deployment" | "StatefulSet" | "DaemonSet" | "Job" | "Pod"
+        ) && let Some(&idx) = name_to_idx.get(rec.key.name.as_str())
+            && workload_idx_to_ck[idx].is_none()
+        {
+            workload_idx_to_ck[idx] = Some(canonical_attack_object_key(&rec.key));
         }
     }
 
@@ -1141,21 +1140,37 @@ fn augment_snapshot_adjacency(
         }
     }
 
-    // Owner links: Controller -> ReplicaSet -> Pod
-    for rec in all_resources(snapshot) {
-        let rec_ck = canonical_attack_object_key(&rec.key);
-        for uid in &rec.owner_uids {
-            if let Some(owner) = by_uid.get(uid.as_str()) {
-                adj.entry(canonical_attack_object_key(&owner.key))
-                    .or_default()
-                    .push(rec_ck.clone());
-            }
+    // Owner links: Controller -> ReplicaSet -> Pod (skip `Event`, which never participates in ownership edges).
+    for (bucket_key, records) in &snapshot.resources_by_kind {
+        let key_kind = bucket_key.rsplit('/').next().unwrap_or(bucket_key.as_str());
+        if key_kind == "Event" {
+            continue;
         }
-        for (uid, _, _) in owner_ref_tuples(rec) {
-            if let Some(owner) = by_uid.get(uid.as_str()) {
-                adj.entry(canonical_attack_object_key(&owner.key))
-                    .or_default()
-                    .push(rec_ck.clone());
+        for rec in records.iter() {
+            if rec.owner_uids.is_empty()
+                && rec
+                    .summary_json
+                    .as_ref()
+                    .and_then(|j| json_at(j, &["metadata", "ownerReferences"]))
+                    .and_then(Value::as_array)
+                    .is_none_or(Vec::is_empty)
+            {
+                continue;
+            }
+            let rec_ck = canonical_attack_object_key(&rec.key);
+            for uid in &rec.owner_uids {
+                if let Some(owner) = by_uid.get(uid.as_str()) {
+                    adj.entry(canonical_attack_object_key(&owner.key))
+                        .or_default()
+                        .push(rec_ck.clone());
+                }
+            }
+            for (uid, _, _) in owner_ref_tuples(rec) {
+                if let Some(owner) = by_uid.get(uid.as_str()) {
+                    adj.entry(canonical_attack_object_key(&owner.key))
+                        .or_default()
+                        .push(rec_ck.clone());
+                }
             }
         }
     }

@@ -52,15 +52,15 @@ pub fn analyze_external_secrets(
                     eso_api_version = Some(rec.key.kind.version.clone());
                 }
                 match k {
-                    "ExternalSecret" => external_secrets.push(json.clone()),
-                    "SecretStore" => secret_stores.push(json.clone()),
-                    "ClusterSecretStore" => cluster_secret_stores.push(json.clone()),
-                    "ClusterExternalSecret" => cluster_external_secrets.push(json.clone()),
-                    "PushSecret" => push_secrets.push(json.clone()),
+                    "ExternalSecret" => external_secrets.push(json),
+                    "SecretStore" => secret_stores.push(json),
+                    "ClusterSecretStore" => cluster_secret_stores.push(json),
+                    "ClusterExternalSecret" => cluster_external_secrets.push(json),
+                    "PushSecret" => push_secrets.push(json),
                     _ => {}
                 }
             } else if g == "generators.external-secrets.io" {
-                generators.push(json.clone());
+                generators.push(json);
             }
         }
     }
@@ -104,16 +104,22 @@ pub fn analyze_external_secrets_raw(
     push_secrets: &[Value],
     generators: &[Value],
 ) -> EsoDashboardReport {
+    let es_refs: Vec<&Value> = external_secrets.iter().collect();
+    let ss_refs: Vec<&Value> = secret_stores.iter().collect();
+    let css_refs: Vec<&Value> = cluster_secret_stores.iter().collect();
+    let ces_refs: Vec<&Value> = cluster_external_secrets.iter().collect();
+    let ps_refs: Vec<&Value> = push_secrets.iter().collect();
+    let gen_refs: Vec<&Value> = generators.iter().collect();
     analyze_external_secrets_impl(
         cluster_id,
         namespace,
         eso_api_version,
-        external_secrets,
-        secret_stores,
-        cluster_secret_stores,
-        cluster_external_secrets,
-        push_secrets,
-        generators,
+        &es_refs,
+        &ss_refs,
+        &css_refs,
+        &ces_refs,
+        &ps_refs,
+        &gen_refs,
         None,
         0,
     )
@@ -124,12 +130,12 @@ fn analyze_external_secrets_impl(
     cluster_id: &ClusterId,
     namespace: Option<&str>,
     eso_api_version: Option<String>,
-    external_secrets: &[Value],
-    secret_stores: &[Value],
-    cluster_secret_stores: &[Value],
-    cluster_external_secrets: &[Value],
-    push_secrets: &[Value],
-    generators: &[Value],
+    external_secrets: &[&Value],
+    secret_stores: &[&Value],
+    cluster_secret_stores: &[&Value],
+    cluster_external_secrets: &[&Value],
+    push_secrets: &[&Value],
+    generators: &[&Value],
     extra_ns_filter: Option<&NamespaceScope>,
     now_epoch_ms: i64,
 ) -> EsoDashboardReport {
@@ -161,7 +167,7 @@ fn analyze_external_secrets_impl(
     let mut cluster_store_consumers: BTreeMap<String, usize> = BTreeMap::new();
     let mut ns_store_consumers: BTreeMap<(String, String), usize> = BTreeMap::new();
 
-    for es in external_secrets {
+    for &es in external_secrets {
         let es_ns = json_str(es, &["metadata", "namespace"]).unwrap_or("default");
         let store_name = json_str(es, &["spec", "secretStoreRef", "name"]).unwrap_or("");
         if store_name.is_empty() {
@@ -179,7 +185,7 @@ fn analyze_external_secrets_impl(
         }
     }
 
-    for ces in cluster_external_secrets {
+    for &ces in cluster_external_secrets {
         let store_name = json_str(
             ces,
             &["spec", "externalSecretSpec", "secretStoreRef", "name"],
@@ -205,7 +211,7 @@ fn analyze_external_secrets_impl(
         }
     }
 
-    for ps in push_secrets {
+    for &ps in push_secrets {
         let ps_ns = json_str(ps, &["metadata", "namespace"]).unwrap_or("default");
         if let Some(refs) = json_at(ps, &["spec", "secretStoreRefs"]).and_then(Value::as_array) {
             for r in refs {
@@ -234,7 +240,7 @@ fn analyze_external_secrets_impl(
     let mut es_error = 0usize;
     let mut es_pending = 0usize;
 
-    for es in external_secrets {
+    for &es in external_secrets {
         let ns = json_str(es, &["metadata", "namespace"]).unwrap_or("default");
         if !matches_ns(Some(ns)) {
             continue;
@@ -332,7 +338,7 @@ fn analyze_external_secrets_impl(
     let mut stores_valid = 0usize;
     let mut stores_invalid = 0usize;
 
-    for ss in secret_stores {
+    for &ss in secret_stores {
         let ns = json_str(ss, &["metadata", "namespace"]).unwrap_or("default");
         if !matches_ns(Some(ns)) {
             continue;
@@ -378,7 +384,7 @@ fn analyze_external_secrets_impl(
         });
     }
 
-    for css in cluster_secret_stores {
+    for &css in cluster_secret_stores {
         let name = json_str(css, &["metadata", "name"])
             .unwrap_or("unknown")
             .to_owned();
@@ -429,7 +435,7 @@ fn analyze_external_secrets_impl(
     let mut ces_ready = 0usize;
     let mut ces_error = 0usize;
 
-    for ces in cluster_external_secrets {
+    for &ces in cluster_external_secrets {
         let name = json_str(ces, &["metadata", "name"])
             .unwrap_or("unknown")
             .to_owned();
@@ -492,7 +498,7 @@ fn analyze_external_secrets_impl(
     let mut ps_synced = 0usize;
     let mut ps_error = 0usize;
 
-    for ps in push_secrets {
+    for &ps in push_secrets {
         let ns = json_str(ps, &["metadata", "namespace"]).unwrap_or("default");
         if !matches_ns(Some(ns)) {
             continue;
@@ -559,7 +565,7 @@ fn analyze_external_secrets_impl(
 
     // Parse Generators (with strict secret redaction)
     let mut gen_rows = Vec::new();
-    for g in generators {
+    for &g in generators {
         let ns = json_str(g, &["metadata", "namespace"]).unwrap_or("default");
         if !matches_ns(Some(ns)) {
             continue;
@@ -1016,7 +1022,7 @@ mod tests {
             &cluster_id,
             None,
             None,
-            &[es_stale, es_rl],
+            &[&es_stale, &es_rl],
             &[],
             &[],
             &[],

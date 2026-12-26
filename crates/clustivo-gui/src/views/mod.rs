@@ -11,6 +11,7 @@ pub mod auth_health;
 pub mod autoscaling;
 pub mod capacity;
 pub mod catalog;
+pub mod cnpg;
 pub mod compliance;
 pub mod crossplane;
 pub mod device_resources;
@@ -28,6 +29,7 @@ pub mod images;
 pub mod inspector;
 pub mod local_clusters;
 pub mod logs;
+pub mod openeverest;
 pub mod orphans;
 pub mod palette;
 pub mod pipelines;
@@ -147,6 +149,8 @@ pub fn render_view_by_kind<S: GuiHost>(
         ActiveView::ArgoCd => argocd::render(ctx, layer),
         ActiveView::FluxCd => fluxcd::render(ctx, layer),
         ActiveView::ExternalSecrets => external_secrets::render(ctx, layer),
+        ActiveView::Cnpg => cnpg::render(ctx, layer),
+        ActiveView::OpenEverest => openeverest::render(ctx, layer),
         ActiveView::Crossplane => crossplane::render(ctx, layer),
         ActiveView::WhatIf => what_if::render(ctx, layer),
         ActiveView::Traces => traces::render(ctx, layer),

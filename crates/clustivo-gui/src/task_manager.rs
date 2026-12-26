@@ -138,6 +138,7 @@ pub(crate) fn coalesce_event_batch(batch: Vec<CoreEvent>) -> Vec<CoreEvent> {
             _ => {}
         }
     }
+    let mut last_rb_idx: HashMap<(ClusterId, String), usize> = HashMap::new();
     let mut out = Vec::with_capacity(batch.len());
     for (idx, ev) in batch.into_iter().enumerate() {
         match &ev {
@@ -172,15 +173,14 @@ pub(crate) fn coalesce_event_batch(batch: Vec<CoreEvent>) -> Vec<CoreEvent> {
             deletes,
         } = ev
         {
-            if let Some(CoreEvent::ResourceBatch {
-                cluster_id: prev_cid,
-                kind: prev_kind,
-                is_reset: prev_reset,
-                upserts: prev_upserts,
-                deletes: prev_deletes,
-            }) = out.last_mut()
-                && *prev_cid == cluster_id
-                && *prev_kind == kind
+            let rb_key = (cluster_id.clone(), kind.canonical_key());
+            if let Some(&prev_idx) = last_rb_idx.get(&rb_key)
+                && let Some(CoreEvent::ResourceBatch {
+                    is_reset: prev_reset,
+                    upserts: prev_upserts,
+                    deletes: prev_deletes,
+                    ..
+                }) = out.get_mut(prev_idx)
             {
                 merge_resource_batch(
                     prev_reset,
@@ -192,6 +192,8 @@ pub(crate) fn coalesce_event_batch(batch: Vec<CoreEvent>) -> Vec<CoreEvent> {
                 );
                 continue;
             }
+            let new_idx = out.len();
+            last_rb_idx.insert(rb_key, new_idx);
             out.push(CoreEvent::ResourceBatch {
                 cluster_id,
                 kind,

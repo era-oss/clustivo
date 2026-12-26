@@ -469,41 +469,55 @@ fn eval_availability_pdb(
     }
 
     // Check if any touched target is protected by a strict PDB on Delete or Scale-down.
+    // Pre-index PDBs by namespace once with pre-parsed selectors (avoids O(T * P) rescans).
+    let needs_pdb_check = matches!(action, WhatIfAction::Delete | WhatIfAction::Scale { .. });
+    type PdbEntry<'a> = (
+        &'a ResourceRecord,
+        crate::helpers::LabelSelectorSpec,
+        Option<i64>,
+    );
+    let mut pdbs_by_ns: BTreeMap<Option<&str>, Vec<PdbEntry<'_>>> = BTreeMap::new();
+    if needs_pdb_check {
+        for pdb in resources_of_kind(before, "PodDisruptionBudget") {
+            if let Some(sel) = extract_workload_selector(pdb) {
+                let disruptions = pdb
+                    .summary_json
+                    .as_ref()
+                    .and_then(|j| json_i64(j, &["status", "disruptionsAllowed"]));
+                pdbs_by_ns
+                    .entry(pdb.key.namespace.as_deref())
+                    .or_default()
+                    .push((pdb, sel, disruptions));
+            }
+        }
+    }
     for tk in touched {
-        if matches!(action, WhatIfAction::Delete | WhatIfAction::Scale { .. })
+        if needs_pdb_check
             && let Some(rec) = find_record(before, tk)
+            && let Some(ns_pdbs) = pdbs_by_ns.get(&rec.key.namespace.as_deref())
         {
-            for pdb in resources_of_kind(before, "PodDisruptionBudget") {
-                if pdb.key.namespace != rec.key.namespace {
-                    continue;
-                }
-                if let Some(sel) = extract_workload_selector(pdb) {
-                    let target_labels = extract_pod_template_labels(rec);
-                    if sel.matches(&rec.labels) || sel.matches(&target_labels) {
-                        let disruptions = pdb
-                            .summary_json
-                            .as_ref()
-                            .and_then(|j| json_i64(j, &["status", "disruptionsAllowed"]));
-                        if disruptions == Some(0) || matches!(action, WhatIfAction::Delete) {
-                            risk += 30;
-                            findings.push(format!(
-                                "Protected by PDB `{}` (disruptionsAllowed: {})",
-                                pdb.key.name,
-                                disruptions.map_or_else(|| "strict".to_owned(), |d| d.to_string())
-                            ));
-                            affected_keys.push(pdb.key.clone());
-                            affected.push(WhatIfAffectedResource {
-                                key: pdb.key.clone(),
-                                impact_kind: "PDB Guardrail".to_owned(),
-                                detail: format!("PDB `{}` guards `{}`", pdb.key.name, tk.name),
-                                severity: WhatIfVerdict::HighRisk,
-                            });
-                            tips.push(format!(
-                                "Check PodDisruptionBudget `{}` before evicting or scaling `{}`.",
-                                pdb.key.name, tk.name
-                            ));
-                        }
-                    }
+            let target_labels = extract_pod_template_labels(rec);
+            for &(pdb, ref sel, disruptions) in ns_pdbs {
+                if (sel.matches(&rec.labels) || sel.matches(&target_labels))
+                    && (disruptions == Some(0) || matches!(action, WhatIfAction::Delete))
+                {
+                    risk += 30;
+                    findings.push(format!(
+                        "Protected by PDB `{}` (disruptionsAllowed: {})",
+                        pdb.key.name,
+                        disruptions.map_or_else(|| "strict".to_owned(), |d| d.to_string())
+                    ));
+                    affected_keys.push(pdb.key.clone());
+                    affected.push(WhatIfAffectedResource {
+                        key: pdb.key.clone(),
+                        impact_kind: "PDB Guardrail".to_owned(),
+                        detail: format!("PDB `{}` guards `{}`", pdb.key.name, tk.name),
+                        severity: WhatIfVerdict::HighRisk,
+                    });
+                    tips.push(format!(
+                        "Check PodDisruptionBudget `{}` before evicting or scaling `{}`.",
+                        pdb.key.name, tk.name
+                    ));
                 }
             }
         }

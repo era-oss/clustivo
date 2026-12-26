@@ -2019,13 +2019,20 @@ impl RealCoreBackend {
                 })
                 .await,
         );
-        let modules = {
-            let mut snap = self.snapshot_or_empty(cluster_id);
-            if snap.discovered_kinds.is_empty() {
-                snap.discovered_kinds.clone_from(&kinds);
+        let modules = self.with_snapshot(cluster_id, |snap| {
+            if !snap.discovered_kinds.is_empty() {
+                detect_cluster_ecosystem_modules(snap)
+            } else {
+                // Clone only the `Arc` map pointers (O(kinds), zero ResourceRecord cloning).
+                let temp = ClusterSnapshot {
+                    cluster_id: snap.cluster_id.clone(),
+                    discovered_kinds: kinds.clone(),
+                    resources_by_kind: snap.resources_by_kind.clone(),
+                    ..ClusterSnapshot::default()
+                };
+                detect_cluster_ecosystem_modules(&temp)
             }
-            detect_cluster_ecosystem_modules(&snap)
-        };
+        });
         drop(
             events
                 .send(CoreEvent::DiscoveredKindsUpdated {
@@ -2176,13 +2183,20 @@ impl RealCoreBackend {
                 })
                 .await,
         );
-        let modules = {
-            let mut snap = self.snapshot_or_empty(cluster_id);
-            if snap.discovered_kinds.is_empty() {
-                snap.discovered_kinds.clone_from(&kinds);
+        let modules = self.with_snapshot(cluster_id, |snap| {
+            if !snap.discovered_kinds.is_empty() {
+                detect_cluster_ecosystem_modules(snap)
+            } else {
+                // Clone only the `Arc` map pointers (O(kinds), zero ResourceRecord cloning).
+                let temp = ClusterSnapshot {
+                    cluster_id: snap.cluster_id.clone(),
+                    discovered_kinds: kinds.clone(),
+                    resources_by_kind: snap.resources_by_kind.clone(),
+                    ..ClusterSnapshot::default()
+                };
+                detect_cluster_ecosystem_modules(&temp)
             }
-            detect_cluster_ecosystem_modules(&snap)
-        };
+        });
         drop(
             events
                 .send(CoreEvent::DiscoveredKindsUpdated {
@@ -3294,35 +3308,63 @@ impl RealCoreBackend {
         let mem_node_fallback_q = "sum by (node) (container_memory_working_set_bytes{container!=\"\",container!=\"POD\"})";
 
         // 1. Prefer configured External Prometheus (`T3-17`, `F-10.4`) querying per-Pod & per-Node
-        //    CPU and Memory normalized into canonical `pod:` / `node:` series IDs.
+        //    CPU and Memory concurrently, normalized into canonical `pod:` / `node:` series IDs.
         if let Ok(session) = self.pool.session(&cluster_id)
             && let Some(ext) = session.external_prometheus()
         {
-            if let Ok(ext_cpu) = ext.query_instant(&cpu_pod_q, MetricUnit::Millicores).await {
+            let (ext_cpu_res, ext_mem_res, ext_ncpu_res, ext_nmem_res) = tokio::join!(
+                ext.query_instant(&cpu_pod_q, MetricUnit::Millicores),
+                ext.query_instant(&mem_pod_q, MetricUnit::Bytes),
+                ext.query_instant(cpu_node_q, MetricUnit::Millicores),
+                ext.query_instant(mem_node_q, MetricUnit::Bytes),
+            );
+            if let Ok(ext_cpu) = ext_cpu_res {
                 series.extend(normalize_prometheus_usage_series(ext_cpu, true));
             }
-            if let Ok(ext_mem) = ext.query_instant(&mem_pod_q, MetricUnit::Bytes).await {
+            if let Ok(ext_mem) = ext_mem_res {
                 series.extend(normalize_prometheus_usage_series(ext_mem, true));
             }
-            if let Ok(ext_ncpu) = ext.query_instant(cpu_node_q, MetricUnit::Millicores).await
-                && !ext_ncpu.is_empty()
-            {
-                series.extend(normalize_prometheus_usage_series(ext_ncpu, false));
-            } else if let Ok(ext_ncpu) = ext
-                .query_instant(cpu_node_fallback_q, MetricUnit::Millicores)
-                .await
-            {
-                series.extend(normalize_prometheus_usage_series(ext_ncpu, false));
-            }
-            if let Ok(ext_nmem) = ext.query_instant(mem_node_q, MetricUnit::Bytes).await
-                && !ext_nmem.is_empty()
-            {
-                series.extend(normalize_prometheus_usage_series(ext_nmem, false));
-            } else if let Ok(ext_nmem) = ext
-                .query_instant(mem_node_fallback_q, MetricUnit::Bytes)
-                .await
-            {
-                series.extend(normalize_prometheus_usage_series(ext_nmem, false));
+            let need_ncpu_fb = match ext_ncpu_res {
+                Ok(v) if !v.is_empty() => {
+                    series.extend(normalize_prometheus_usage_series(v, false));
+                    false
+                }
+                _ => true,
+            };
+            let need_nmem_fb = match ext_nmem_res {
+                Ok(v) if !v.is_empty() => {
+                    series.extend(normalize_prometheus_usage_series(v, false));
+                    false
+                }
+                _ => true,
+            };
+            if need_ncpu_fb || need_nmem_fb {
+                let (fb_cpu, fb_mem) = tokio::join!(
+                    async {
+                        if need_ncpu_fb {
+                            ext.query_instant(cpu_node_fallback_q, MetricUnit::Millicores)
+                                .await
+                                .ok()
+                        } else {
+                            None
+                        }
+                    },
+                    async {
+                        if need_nmem_fb {
+                            ext.query_instant(mem_node_fallback_q, MetricUnit::Bytes)
+                                .await
+                                .ok()
+                        } else {
+                            None
+                        }
+                    },
+                );
+                if let Some(ext_ncpu) = fb_cpu {
+                    series.extend(normalize_prometheus_usage_series(ext_ncpu, false));
+                }
+                if let Some(ext_nmem) = fb_mem {
+                    series.extend(normalize_prometheus_usage_series(ext_nmem, false));
+                }
             }
         }
 
@@ -3335,82 +3377,102 @@ impl RealCoreBackend {
 
         // 3. Fall back to in-cluster discovered Prometheus whenever per-Pod metrics are still
         //    missing (e.g., clusters without metrics-server running `kube-prometheus-stack`),
-        //    fetching BOTH per-Pod/per-Node instant usage AND cluster-total range sparklines.
+        //    fetching BOTH per-Pod/per-Node instant usage AND cluster-total range sparklines concurrently.
         let has_pod_metrics = series.iter().any(|s| s.id.starts_with("pod:"));
         let has_node_metrics = series.iter().any(|s| s.id.starts_with("node:"));
         if (!has_pod_metrics || !has_node_metrics)
             && let Ok(Some(prom_svc)) = self.pool.discover_prometheus(&cluster_id).await
         {
-            if !has_pod_metrics {
-                if let Ok(prom_cpu) = self
-                    .pool
-                    .query_prometheus_instant(
-                        &cluster_id,
-                        &prom_svc,
-                        &cpu_pod_q,
-                        MetricUnit::Millicores,
-                    )
-                    .await
-                {
-                    series.extend(normalize_prometheus_usage_series(prom_cpu, true));
-                }
-                if let Ok(prom_mem) = self
-                    .pool
-                    .query_prometheus_instant(&cluster_id, &prom_svc, &mem_pod_q, MetricUnit::Bytes)
-                    .await
-                {
-                    series.extend(normalize_prometheus_usage_series(prom_mem, true));
-                }
-            }
-            if !has_node_metrics {
-                let mut ncpu = self
-                    .pool
-                    .query_prometheus_instant(
-                        &cluster_id,
-                        &prom_svc,
-                        cpu_node_q,
-                        MetricUnit::Millicores,
-                    )
-                    .await
-                    .unwrap_or_default();
-                if ncpu.is_empty() {
-                    ncpu = self
-                        .pool
-                        .query_prometheus_instant(
-                            &cluster_id,
-                            &prom_svc,
-                            cpu_node_fallback_q,
-                            MetricUnit::Millicores,
-                        )
-                        .await
-                        .unwrap_or_default();
-                }
-                series.extend(normalize_prometheus_usage_series(ncpu, false));
-
-                let mut nmem = self
-                    .pool
-                    .query_prometheus_instant(&cluster_id, &prom_svc, mem_node_q, MetricUnit::Bytes)
-                    .await
-                    .unwrap_or_default();
-                if nmem.is_empty() {
-                    nmem = self
-                        .pool
-                        .query_prometheus_instant(
-                            &cluster_id,
-                            &prom_svc,
-                            mem_node_fallback_q,
-                            MetricUnit::Bytes,
-                        )
-                        .await
-                        .unwrap_or_default();
-                }
-                series.extend(normalize_prometheus_usage_series(nmem, false));
-            }
-
-            // Preserve cluster-wide 1h range sparklines when Prometheus is the active provider.
-            if let Ok(prom_cpu_range) = self
-                .pool
-                .query_prometheus_range(
+            let (pod_cpu_opt, pod_mem_opt, node_cpu_opt, node_mem_opt, cpu_rng_res, mem_rng_res) = tokio::join!(
+                async {
+                    if !has_pod_metrics {
+                        self.pool
+                            .query_prometheus_instant(
+                                &cluster_id,
+                                &prom_svc,
+                                &cpu_pod_q,
+                                MetricUnit::Millicores,
+                            )
+                            .await
+                            .ok()
+                    } else {
+                        None
+                    }
+                },
+                async {
+                    if !has_pod_metrics {
+                        self.pool
+                            .query_prometheus_instant(
+                                &cluster_id,
+                                &prom_svc,
+                                &mem_pod_q,
+                                MetricUnit::Bytes,
+                            )
+                            .await
+                            .ok()
+                    } else {
+                        None
+                    }
+                },
+                async {
+                    if !has_node_metrics {
+                        let v = self
+                            .pool
+                            .query_prometheus_instant(
+                                &cluster_id,
+                                &prom_svc,
+                                cpu_node_q,
+                                MetricUnit::Millicores,
+                            )
+                            .await
+                            .unwrap_or_default();
+                        if v.is_empty() {
+                            self.pool
+                                .query_prometheus_instant(
+                                    &cluster_id,
+                                    &prom_svc,
+                                    cpu_node_fallback_q,
+                                    MetricUnit::Millicores,
+                                )
+                                .await
+                                .unwrap_or_default()
+                        } else {
+                            v
+                        }
+                    } else {
+                        Vec::new()
+                    }
+                },
+                async {
+                    if !has_node_metrics {
+                        let v = self
+                            .pool
+                            .query_prometheus_instant(
+                                &cluster_id,
+                                &prom_svc,
+                                mem_node_q,
+                                MetricUnit::Bytes,
+                            )
+                            .await
+                            .unwrap_or_default();
+                        if v.is_empty() {
+                            self.pool
+                                .query_prometheus_instant(
+                                    &cluster_id,
+                                    &prom_svc,
+                                    mem_node_fallback_q,
+                                    MetricUnit::Bytes,
+                                )
+                                .await
+                                .unwrap_or_default()
+                        } else {
+                            v
+                        }
+                    } else {
+                        Vec::new()
+                    }
+                },
+                self.pool.query_prometheus_range(
                     &cluster_id,
                     &prom_svc,
                     "sum(rate(container_cpu_usage_seconds_total{container!=\"\",container!=\"POD\"}[5m])) * 1000",
@@ -3418,14 +3480,8 @@ impl RealCoreBackend {
                     now_secs,
                     60,
                     MetricUnit::Millicores,
-                )
-                .await
-            {
-                series.extend(prom_cpu_range);
-            }
-            if let Ok(prom_mem_range) = self
-                .pool
-                .query_prometheus_range(
+                ),
+                self.pool.query_prometheus_range(
                     &cluster_id,
                     &prom_svc,
                     "sum(container_memory_working_set_bytes{container!=\"\",container!=\"POD\"})",
@@ -3433,9 +3489,24 @@ impl RealCoreBackend {
                     now_secs,
                     60,
                     MetricUnit::Bytes,
-                )
-                .await
-            {
+                ),
+            );
+            if let Some(prom_cpu) = pod_cpu_opt {
+                series.extend(normalize_prometheus_usage_series(prom_cpu, true));
+            }
+            if let Some(prom_mem) = pod_mem_opt {
+                series.extend(normalize_prometheus_usage_series(prom_mem, true));
+            }
+            if !node_cpu_opt.is_empty() {
+                series.extend(normalize_prometheus_usage_series(node_cpu_opt, false));
+            }
+            if !node_mem_opt.is_empty() {
+                series.extend(normalize_prometheus_usage_series(node_mem_opt, false));
+            }
+            if let Ok(prom_cpu_range) = cpu_rng_res {
+                series.extend(prom_cpu_range);
+            }
+            if let Ok(prom_mem_range) = mem_rng_res {
                 series.extend(prom_mem_range);
             }
         }
@@ -3465,22 +3536,14 @@ impl RealCoreBackend {
                 .await,
         );
 
-        // Best-effort read-only scrape of kubelet `/stats/summary` for cached Nodes so the Node
-        // table & Inspector show live disk usage. Short-circuits on RBAC 403 with zero ERROR spam.
+        // Best-effort read-only scrape of kubelet `/stats/summary` for cached Nodes.
+        // Probe node 0 first to preserve immediate RBAC-403 short-circuit, then fan out remaining
+        // nodes with bounded concurrency (`Semaphore(6)`).
         if !cached_nodes.is_empty() && self.pool.session(&cluster_id).is_ok() {
+            let mut iter = cached_nodes.into_iter();
+            let first_node = iter.next();
             let mut rbac_denied = false;
-            for node_name in cached_nodes {
-                if rbac_denied {
-                    let fallback = clustivo_types::KubeletNodeStats {
-                        cluster_id: cluster_id.clone(),
-                        node_name,
-                        stats_unavailable_reason: Some("RBAC denied (nodes/proxy GET)".to_owned()),
-                        collected_at_epoch_ms: crate::real_helpers::current_epoch_ms(),
-                        ..clustivo_types::KubeletNodeStats::default()
-                    };
-                    drop(events.try_send(CoreEvent::KubeletNodeStatsReady(Box::new(fallback))));
-                    continue;
-                }
+            if let Some(node_name) = first_node {
                 match self
                     .pool
                     .fetch_kubelet_node_stats(&cluster_id, &node_name)
@@ -3516,6 +3579,67 @@ impl RealCoreBackend {
                         );
                     }
                 }
+            }
+            if rbac_denied {
+                for node_name in iter {
+                    let fallback = clustivo_types::KubeletNodeStats {
+                        cluster_id: cluster_id.clone(),
+                        node_name,
+                        stats_unavailable_reason: Some("RBAC denied (nodes/proxy GET)".to_owned()),
+                        collected_at_epoch_ms: crate::real_helpers::current_epoch_ms(),
+                        ..clustivo_types::KubeletNodeStats::default()
+                    };
+                    drop(events.try_send(CoreEvent::KubeletNodeStatsReady(Box::new(fallback))));
+                }
+            } else {
+                const KUBELET_STATS_CONCURRENCY: usize = 6;
+                let sem = Arc::new(tokio::sync::Semaphore::new(KUBELET_STATS_CONCURRENCY));
+                let mut join_set = tokio::task::JoinSet::new();
+                for node_name in iter {
+                    let pool = Arc::clone(&self.pool);
+                    let cid = cluster_id.clone();
+                    let ev_tx = events.clone();
+                    let sem_c = Arc::clone(&sem);
+                    join_set.spawn(async move {
+                        let Ok(_permit) = sem_c.acquire_owned().await else {
+                            return;
+                        };
+                        match pool.fetch_kubelet_node_stats(&cid, &node_name).await {
+                            Ok(stats) => {
+                                drop(
+                                    ev_tx.try_send(CoreEvent::KubeletNodeStatsReady(Box::new(
+                                        stats,
+                                    ))),
+                                );
+                            }
+                            Err(err) => {
+                                let is_forbidden = err.kind == clustivo_types::ErrorKind::Forbidden;
+                                tracing::debug!(
+                                    cluster = %cid,
+                                    node = %node_name,
+                                    kind = ?err.kind,
+                                    "kubelet stats/summary unavailable during metrics poll"
+                                );
+                                if is_forbidden {
+                                    let fallback = clustivo_types::KubeletNodeStats {
+                                        cluster_id: cid,
+                                        node_name,
+                                        stats_unavailable_reason: Some(
+                                            "RBAC denied (nodes/proxy GET)".to_owned(),
+                                        ),
+                                        collected_at_epoch_ms:
+                                            crate::real_helpers::current_epoch_ms(),
+                                        ..clustivo_types::KubeletNodeStats::default()
+                                    };
+                                    drop(ev_tx.try_send(CoreEvent::KubeletNodeStatsReady(
+                                        Box::new(fallback),
+                                    )));
+                                }
+                            }
+                        }
+                    });
+                }
+                while join_set.join_next().await.is_some() {}
             }
         }
         Ok(())
@@ -6078,6 +6202,20 @@ impl RealCoreBackend {
                 namespace,
             } => Box::pin(async move {
                 self.handle_inspect_external_secrets(cluster_id, namespace, &events)
+                    .await
+            }),
+            CoreCommand::InspectCnpg {
+                cluster_id,
+                namespace,
+            } => Box::pin(async move {
+                self.handle_inspect_cnpg(cluster_id, namespace, &events)
+                    .await
+            }),
+            CoreCommand::InspectOpenEverest {
+                cluster_id,
+                namespace,
+            } => Box::pin(async move {
+                self.handle_inspect_openeverest(cluster_id, namespace, &events)
                     .await
             }),
             ref cmd_ref @ CoreCommand::ExternalSecretForceRefresh { ref key } => {

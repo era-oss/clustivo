@@ -130,9 +130,13 @@ pub struct PrettyJsonLogLine {
     pub fields: Vec<JsonLogField>,
 }
 
+/// Maximum compiled `(pattern, case_sensitive)` regex entries cached in `LogEngine`.
+const MAX_CACHED_LOG_REGEXES: usize = 16;
+
 #[derive(Default)]
 struct StreamBuffer {
     lines: VecDeque<LogLine>,
+    timestamp_ns: VecDeque<Option<i128>>,
     total_bytes: usize,
     options: LogViewOptions,
     include_pattern: Option<String>,
@@ -145,12 +149,18 @@ struct StreamBuffer {
 impl StreamBuffer {
     fn push(&mut self, line: LogLine, max_lines: usize, max_bytes: usize) {
         let approx_bytes = line_byte_size(&line);
+        let ts_ns = line
+            .timestamp_rfc3339
+            .as_deref()
+            .and_then(parse_rfc3339_epoch_ns);
         self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
         self.lines.push_back(line);
+        self.timestamp_ns.push_back(ts_ns);
 
         while self.lines.len() > max_lines || (self.total_bytes > max_bytes && self.lines.len() > 1)
         {
             if let Some(evicted) = self.lines.pop_front() {
+                let _ = self.timestamp_ns.pop_front();
                 self.total_bytes = self.total_bytes.saturating_sub(line_byte_size(&evicted));
             } else {
                 break;
@@ -172,6 +182,7 @@ fn line_byte_size(line: &LogLine) -> usize {
 /// Bounded multi-pod log ring buffer and SIMD/regex/fuzzy search engine.
 pub struct LogEngine {
     streams: DashMap<LogStreamId, StreamBuffer>,
+    regex_cache: std::sync::Mutex<VecDeque<((String, bool), Regex)>>,
     next_seq: AtomicU64,
     max_lines: usize,
     max_bytes: usize,
@@ -205,10 +216,33 @@ impl LogEngine {
     pub fn with_limits(max_lines: usize, max_bytes: usize) -> Self {
         Self {
             streams: DashMap::new(),
+            regex_cache: std::sync::Mutex::new(VecDeque::new()),
             next_seq: AtomicU64::new(1),
             max_lines: max_lines.max(1),
             max_bytes: max_bytes.max(1),
         }
+    }
+
+    fn get_or_compile_regex(&self, pattern: &str, case_sensitive: bool) -> Option<Regex> {
+        if let Ok(guard) = self.regex_cache.lock()
+            && let Some((_, re)) = guard
+                .iter()
+                .find(|((p, cs), _)| *cs == case_sensitive && p == pattern)
+        {
+            return Some(re.clone());
+        }
+        let compiled = RegexBuilder::new(pattern)
+            .case_insensitive(!case_sensitive)
+            .size_limit(MAX_LOG_REGEX_SIZE_BYTES)
+            .build()
+            .ok()?;
+        if let Ok(mut guard) = self.regex_cache.lock() {
+            if guard.len() >= MAX_CACHED_LOG_REGEXES {
+                let _ = guard.pop_front();
+            }
+            guard.push_back(((pattern.to_owned(), case_sensitive), compiled.clone()));
+        }
+        Some(compiled)
     }
 
     /// Pushes a pre-built [`LogLine`] into the bounded ring buffer for `stream_id`.
@@ -279,13 +313,10 @@ impl LogEngine {
             if buf.lines.len() <= limit {
                 buf.lines
                     .iter()
-                    .cloned()
-                    .map(|line| {
-                        let ns = line
-                            .timestamp_rfc3339
-                            .as_deref()
-                            .and_then(parse_rfc3339_epoch_ns);
-                        (ns, line)
+                    .enumerate()
+                    .map(|(idx, line)| {
+                        let ns = buf.timestamp_ns.get(idx).copied().flatten();
+                        (ns, line.clone())
                     })
                     .collect()
             } else {
@@ -295,7 +326,7 @@ impl LogEngine {
                     .enumerate()
                     .map(|(idx, line)| {
                         let raw_ts = line.timestamp_rfc3339.as_deref();
-                        let ns = raw_ts.and_then(parse_rfc3339_epoch_ns);
+                        let ns = buf.timestamp_ns.get(idx).copied().flatten();
                         (ns, raw_ts, line.seq, idx)
                     })
                     .collect();
@@ -347,13 +378,10 @@ impl LogEngine {
             };
             buf.lines
                 .iter()
-                .cloned()
-                .map(|line| {
-                    let ns = line
-                        .timestamp_rfc3339
-                        .as_deref()
-                        .and_then(parse_rfc3339_epoch_ns);
-                    (ns, line)
+                .enumerate()
+                .map(|(idx, line)| {
+                    let ns = buf.timestamp_ns.get(idx).copied().flatten();
+                    (ns, line.clone())
                 })
                 .collect()
         };
@@ -375,60 +403,51 @@ impl LogEngine {
 
     /// Evaluates a full [`LogFilter`] (substring via `memchr`, regex, fuzzy via `nucleo-matcher`,
     /// include/exclude regex, severity floor, pod/container selectors) over `stream_id`.
+    ///
+    /// Predicates run directly over borrowed ring-buffer entries so only matching lines are
+    /// cloned and sorted.
     #[must_use]
     pub fn filter(&self, stream_id: &LogStreamId, filter: &LogFilter) -> Vec<LogLine> {
-        let lines = self.merged_lines_with_ts(stream_id);
-        if lines.is_empty() {
-            return Vec::new();
-        }
-
-        let (cached_include, cached_exclude) = if !filter.case_sensitive {
-            self.streams
-                .get(stream_id)
-                .map(|b| {
-                    let inc = filter
-                        .include_regex
-                        .as_deref()
-                        .filter(|p| b.include_pattern.as_deref() == Some(*p))
-                        .and_then(|_| b.include_regex.clone());
-                    let exc = filter
-                        .exclude_regex
-                        .as_deref()
-                        .filter(|p| b.exclude_pattern.as_deref() == Some(*p))
-                        .and_then(|_| b.exclude_regex.clone());
-                    (inc, exc)
-                })
-                .unwrap_or((None, None))
-        } else {
-            (None, None)
+        let (cached_include, cached_exclude) = {
+            let Some(b) = self.streams.get(stream_id) else {
+                return Vec::new();
+            };
+            if b.lines.is_empty() {
+                return Vec::new();
+            }
+            if !filter.case_sensitive {
+                let inc = filter
+                    .include_regex
+                    .as_deref()
+                    .filter(|p| b.include_pattern.as_deref() == Some(*p))
+                    .and_then(|_| b.include_regex.clone());
+                let exc = filter
+                    .exclude_regex
+                    .as_deref()
+                    .filter(|p| b.exclude_pattern.as_deref() == Some(*p))
+                    .and_then(|_| b.exclude_regex.clone());
+                (inc, exc)
+            } else {
+                (None, None)
+            }
         };
 
         let include_re = cached_include.or_else(|| {
-            filter.include_regex.as_deref().and_then(|p| {
-                RegexBuilder::new(p)
-                    .case_insensitive(!filter.case_sensitive)
-                    .size_limit(MAX_LOG_REGEX_SIZE_BYTES)
-                    .build()
-                    .ok()
-            })
+            filter
+                .include_regex
+                .as_deref()
+                .and_then(|p| self.get_or_compile_regex(p, filter.case_sensitive))
         });
         let exclude_re = cached_exclude.or_else(|| {
-            filter.exclude_regex.as_deref().and_then(|p| {
-                RegexBuilder::new(p)
-                    .case_insensitive(!filter.case_sensitive)
-                    .size_limit(MAX_LOG_REGEX_SIZE_BYTES)
-                    .build()
-                    .ok()
-            })
+            filter
+                .exclude_regex
+                .as_deref()
+                .and_then(|p| self.get_or_compile_regex(p, filter.case_sensitive))
         });
         let query_re = if filter.mode == LogFilterMode::Regex && !filter.query.is_empty() {
-            match RegexBuilder::new(&filter.query)
-                .case_insensitive(!filter.case_sensitive)
-                .size_limit(MAX_LOG_REGEX_SIZE_BYTES)
-                .build()
-            {
-                Ok(re) => Some(re),
-                Err(_) => return Vec::new(),
+            match self.get_or_compile_regex(&filter.query, filter.case_sensitive) {
+                Some(re) => Some(re),
+                None => return Vec::new(),
             }
         } else {
             None
@@ -473,41 +492,56 @@ impl LogEngine {
             i128::from(now_ms.saturating_sub(window_ms)) * 1_000_000
         });
 
-        lines
+        // Snapshot cheap pre-filtered candidates and release the DashMap shard read guard
+        // before running regex/fuzzy evaluation so slow filters never stall `push_line()`.
+        let candidates: Vec<(Option<i128>, LogLine)> = {
+            let Some(buf) = self.streams.get(stream_id) else {
+                return Vec::new();
+            };
+            buf.lines
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, line)| {
+                    let line_ns = buf.timestamp_ns.get(idx).copied().flatten();
+                    if let Some(cutoff) = cutoff_epoch_ns
+                        && let Some(ns) = line_ns
+                        && ns < cutoff
+                    {
+                        return None;
+                    }
+                    if let Some(pod) = &filter.pod_filter
+                        && !line.pod_name.contains(pod.as_str())
+                    {
+                        return None;
+                    }
+                    if let Some(container) = &filter.container_filter
+                        && !line.container_name.contains(container.as_str())
+                    {
+                        return None;
+                    }
+                    if let Some(min_sev) = filter.min_severity
+                        && severity_rank(line.severity) < severity_rank(min_sev)
+                    {
+                        return None;
+                    }
+                    Some((line_ns, line.clone()))
+                })
+                .collect()
+        };
+        let mut matched: Vec<(Option<i128>, LogLine)> = candidates
             .into_iter()
-            .filter_map(|(line_ns, line)| {
-                if let Some(cutoff) = cutoff_epoch_ns
-                    && let Some(ns) = line_ns
-                    && ns < cutoff
-                {
-                    return None;
-                }
-                if let Some(pod) = &filter.pod_filter
-                    && !line.pod_name.contains(pod.as_str())
-                {
-                    return None;
-                }
-                if let Some(container) = &filter.container_filter
-                    && !line.container_name.contains(container.as_str())
-                {
-                    return None;
-                }
-                if let Some(min_sev) = filter.min_severity
-                    && severity_rank(line.severity) < severity_rank(min_sev)
-                {
-                    return None;
-                }
+            .filter(|(_, line)| {
                 if let Some(re) = &include_re
                     && !re.is_match(&line.plain_text)
                 {
-                    return None;
+                    return false;
                 }
                 if let Some(re) = &exclude_re
                     && re.is_match(&line.plain_text)
                 {
-                    return None;
+                    return false;
                 }
-                let matched = match filter.mode {
+                match filter.mode {
                     LogFilterMode::Substring => {
                         if let Some(f) = &finder {
                             f.find(line.plain_text.as_bytes()).is_some()
@@ -528,10 +562,11 @@ impl LogEngine {
                             true
                         }
                     }
-                };
-                matched.then_some(line)
+                }
             })
-            .collect()
+            .collect();
+        sort_keyed_lines(&mut matched);
+        matched.into_iter().map(|(_, line)| line).collect()
     }
 
     /// Reads the UI view options (`follow`, `paused`, `wrap`, `show_timestamps`) for a stream.
@@ -685,6 +720,8 @@ impl LogEngine {
         if let Some(mut entry) = self.streams.get_mut(stream_id) {
             entry.lines.clear();
             entry.lines.shrink_to_fit();
+            entry.timestamp_ns.clear();
+            entry.timestamp_ns.shrink_to_fit();
             entry.total_bytes = 0;
         }
     }
@@ -1418,14 +1455,83 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+/// Finds the byte index immediately after `:` for a top-level (brace depth `1`) JSON key
+/// matching `key_lower` (ASCII case-insensitive), ignoring keys inside nested objects/arrays
+/// or quoted string values.
+fn find_top_level_json_key_value_start(bytes: &[u8], key_lower: &[u8]) -> Option<usize> {
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b'"' if depth == 1 => {
+                let key_start = i + 1;
+                let mut j = key_start;
+                let mut key_esc = false;
+                while j < bytes.len() {
+                    let kb = bytes[j];
+                    if key_esc {
+                        key_esc = false;
+                    } else if kb == b'\\' {
+                        key_esc = true;
+                    } else if kb == b'"' {
+                        break;
+                    }
+                    j += 1;
+                }
+                if j >= bytes.len() {
+                    return None;
+                }
+                let key_slice = &bytes[key_start..j];
+                let mut k = j + 1;
+                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k < bytes.len() && bytes[k] == b':' && key_slice.eq_ignore_ascii_case(key_lower)
+                {
+                    return Some(k + 1);
+                }
+                i = j + 1;
+            }
+            b'"' => {
+                in_string = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
 /// Heuristically detects log severity from plain-text or JSON log lines without heap allocation.
 #[must_use]
 pub fn detect_severity(plain_text: &str, is_json: bool) -> LogSeverity {
     let bytes = plain_text.as_bytes();
     if is_json {
-        for key in [b"\"level\":" as &[u8], b"\"severity\":", b"\"lvl\":"] {
-            if let Some(pos) = find_ascii_ci(bytes, key) {
-                let mut idx = pos + key.len();
+        for key in [b"level" as &[u8], b"severity", b"lvl"] {
+            if let Some(mut idx) = find_top_level_json_key_value_start(bytes, key) {
                 while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
                     idx += 1;
                 }

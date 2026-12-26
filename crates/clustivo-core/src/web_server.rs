@@ -21,7 +21,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::io::{Cursor, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -631,7 +631,14 @@ impl WebConsoleServer {
 
         let tls_config = match (&config.tls_cert_path, &config.tls_key_path) {
             (Some(cert), Some(key)) if !cert.trim().is_empty() && !key.trim().is_empty() => {
-                Some(load_rustls_server_config(Path::new(cert), Path::new(key))?)
+                let cert_path = PathBuf::from(cert);
+                let key_path = PathBuf::from(key);
+                let loaded = tokio::task::spawn_blocking(move || {
+                    load_rustls_server_config(&cert_path, &key_path)
+                })
+                .await
+                .map_err(|e| AppError::internal(format!("TLS config load task failed: {e}")))??;
+                Some(loaded)
             }
             _ => None,
         };

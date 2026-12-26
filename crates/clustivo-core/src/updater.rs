@@ -93,31 +93,55 @@ pub fn check_free_disk_space_for_update(
 
 #[cfg(unix)]
 fn probe_available_disk_bytes(dir: &Path) -> Option<u64> {
-    let dir_owned = dir.to_path_buf();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let res = clustivo_platform::process::std_command_no_window("df")
-            .arg("-kP")
-            .arg("--")
-            .arg(&dir_owned)
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .and_then(|out| {
-                let text = String::from_utf8_lossy(&out.stdout);
-                let data_line = text.lines().nth(1)?;
-                let cols: Vec<&str> = data_line.split_whitespace().collect();
-                // Anchor on `<Capacity%>` so spaces in either `<fs>` or `<Mounted on>` never shift columns.
-                let pct_idx = cols.iter().rposition(|c| c.ends_with('%'))?;
-                if pct_idx < 1 {
-                    return None;
-                }
-                let avail_kib = cols[pct_idx - 1].parse::<u64>().ok()?;
-                Some(avail_kib.saturating_mul(1024))
-            });
-        let _res = tx.send(res);
-    });
-    rx.recv_timeout(Duration::from_secs(3)).ok().flatten()
+    clustivo_platform::updater::origin::probe_available_disk_bytes_statvfs(dir)
+        .or_else(|| probe_df_available_disk_bytes(dir))
+}
+
+#[cfg(unix)]
+fn probe_df_available_disk_bytes(dir: &Path) -> Option<u64> {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let mut child = clustivo_platform::process::std_command_no_window("df")
+        .arg("-kP")
+        .arg("--")
+        .arg(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Ok(None) | Err(_) => {
+                // Explicitly kill and reap hung `df` child (e.g. stalled NFS/FUSE mount).
+                let _kill = child.kill();
+                let _wait = child.wait();
+                return None;
+            }
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+    let mut stdout = child.stdout.take()?;
+    let mut buf = Vec::with_capacity(512);
+    let _read = stdout.by_ref().take(16 * 1024).read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf);
+    let data_line = text.lines().nth(1)?;
+    let cols: Vec<&str> = data_line.split_whitespace().collect();
+    // Anchor on `<Capacity%>` so spaces in either `<fs>` or `<Mounted on>` never shift columns.
+    let pct_idx = cols.iter().rposition(|c| c.ends_with('%'))?;
+    if pct_idx < 1 {
+        return None;
+    }
+    let avail_kib = cols[pct_idx - 1].parse::<u64>().ok()?;
+    Some(avail_kib.saturating_mul(1024))
 }
 
 #[cfg(not(unix))]
@@ -2218,9 +2242,35 @@ impl UpdateEngine {
 
         let staging_root = paths.cache_dir.join("updates");
         ensure_private_dir(&staging_root)?;
-        // Require ~2x asset size headroom (download + extraction/staging) before streaming bytes.
-        let required_bytes = plan.asset_size.unwrap_or(0).saturating_mul(2);
+        // Compressed archives & macOS `.dmg` bundles expand ~3-4x on disk across staging,
+        // `$TMPDIR`, and `/Applications`; require 4x headroom for archives/DMGs and 2x otherwise.
+        let lower_asset = plan.asset_name.to_ascii_lowercase();
+        let multiplier = if lower_asset.ends_with(".dmg")
+            || lower_asset.ends_with(".tar.gz")
+            || lower_asset.ends_with(".tar.xz")
+            || lower_asset.ends_with(".zip")
+        {
+            4u64
+        } else {
+            2u64
+        };
+        let required_bytes = plan.asset_size.unwrap_or(0).saturating_mul(multiplier);
         let _ = check_free_disk_space_for_update(&staging_root, required_bytes)?;
+        let temp_dir = std::env::temp_dir();
+        if temp_dir != staging_root && temp_dir.exists() {
+            let _ = check_free_disk_space_for_update(&temp_dir, required_bytes)?;
+        }
+        if let InstallOrigin::MacAppBundle {
+            ref bundle_path, ..
+        } = self.origin
+            && let Some(parent) = Path::new(bundle_path).parent()
+            && !parent.as_os_str().is_empty()
+            && parent != staging_root
+            && parent != temp_dir
+            && parent.exists()
+        {
+            let _ = check_free_disk_space_for_update(parent, required_bytes)?;
+        }
         let stage_dir = create_unique_private_stage_dir(&staging_root)?;
         let mut stage_guard = StageDirGuard::new(stage_dir.clone());
         let download_path = stage_dir.join(&plan.asset_name);
