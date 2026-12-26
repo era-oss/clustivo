@@ -15,6 +15,7 @@ Bugfix and UX polish release for live `Controlled By` ownership metadata, the mu
 
 ### Fixed
 
+- **Duplicate `Event` Under `Cluster & Nodes` (`clustivo-gui`)**: Deduplicated `events.k8s.io/v1` `Event` when core `v1` `Event` is present in the sidebar `Cluster & Nodes` section, keeping a single `Event` row (with fallback to `events.k8s.io/v1` when core `v1` is absent).
 - **Live `Controlled By` Missing on Workloads (`clustivo-k8s`)**: Preserved top-level `obj.metadata.owner_references` into `summary_json["metadata"]["ownerReferences"]` in `build_thin_summary_json` (since `kube::api::DynamicObject` stores `metadata` outside `data`), restoring `Controlled By` pills across live clusters even when `ReplicaSet`/`Job` objects are not watched, with unit test coverage.
 - **Watch `ReadEvents` Misclassified as `INTERNAL` (`clustivo-k8s`)**: Added explicit `kube::Error::ReadEvents` handling returning `ErrorKind::Network` with troubleshooting hints, and recognized `"deadline has elapsed"` (also in `is_timeout_error` so initial load timeouts still surface immediately) and `"network is unreachable"` in `is_transient_transport_error` to eliminate transient VPN/sleep-wake error log floods.
 

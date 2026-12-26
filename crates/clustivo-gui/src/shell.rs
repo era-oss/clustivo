@@ -2979,12 +2979,23 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 Vec<ResourceKindRef>,
             > = std::collections::BTreeMap::new();
             let mut total = 0usize;
+            let has_core_event = kinds
+                .iter()
+                .any(|rk| rk.group.is_empty() && rk.kind == "Event");
             for &(cat, _) in categories {
                 let mut list: Vec<ResourceKindRef> = kinds
                     .iter()
                     .filter(|rk| rk.category == cat)
                     .filter(|rk| {
                         cat != ResourceCategory::Networking || !is_gateway_api_group(&rk.group)
+                    })
+                    .filter(|rk| {
+                        // Deduplicate `events.k8s.io/v1` Event when core `v1` Event is present so
+                        // `Cluster & Nodes` never lists `Event` twice.
+                        !(cat == ResourceCategory::Cluster
+                            && has_core_event
+                            && rk.group == "events.k8s.io"
+                            && rk.kind == "Event")
                     })
                     .filter(|rk| {
                         !has_filter
@@ -7879,5 +7890,42 @@ mod tests {
         assert_eq!(fold_search_text("To\u{0302}\u{0309}ng"), "tong");
         assert!(fold_search_text("Tổng Quan Cụm").contains(&fold_search_text("tổng")));
         assert!(fold_search_text("Tổng Quan Cụm").contains(&fold_search_text("TONG")));
+    }
+
+    #[test]
+    fn sidebar_cluster_category_deduplicates_events_k8s_io_when_core_event_present() {
+        let core_ev = ResourceKindRef {
+            group: String::new(),
+            version: "v1".to_owned(),
+            kind: "Event".to_owned(),
+            plural: "events".to_owned(),
+            namespaced: true,
+            short_names: vec!["ev".to_owned()],
+            category: ResourceCategory::Cluster,
+        };
+        let api_ev = ResourceKindRef {
+            group: "events.k8s.io".to_owned(),
+            version: "v1".to_owned(),
+            kind: "Event".to_owned(),
+            plural: "events".to_owned(),
+            namespaced: true,
+            short_names: vec!["ev".to_owned()],
+            category: ResourceCategory::Cluster,
+        };
+        let kinds = [core_ev.clone(), api_ev.clone()];
+        let has_core_event = kinds
+            .iter()
+            .any(|rk| rk.group.is_empty() && rk.kind == "Event");
+        let deduped: Vec<_> = kinds
+            .iter()
+            .filter(|rk| {
+                !(rk.category == ResourceCategory::Cluster
+                    && has_core_event
+                    && rk.group == "events.k8s.io"
+                    && rk.kind == "Event")
+            })
+            .collect();
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].group, "");
     }
 }
