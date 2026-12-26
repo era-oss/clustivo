@@ -839,6 +839,26 @@ async fn fakekube_fetch_admission_webhooks_and_graceful_vap_404_403_fallback() {
             "spec": { "failurePolicy": "Fail" }
         }),
     );
+    server.upsert_object(
+        "/apis/admissionregistration.k8s.io/v1/validatingadmissionpolicybindings",
+        serde_json::json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingAdmissionPolicyBinding",
+            "metadata": { "name": "deny-latest-tag-binding" },
+            "spec": {
+                "policyName": "deny-latest-tag",
+                "matchResources": {
+                    "namespaceSelector": {
+                        "matchExpressions": [{
+                            "key": "kubernetes.io/metadata.name",
+                            "operator": "NotIn",
+                            "values": ["kube-system"]
+                        }]
+                    }
+                }
+            }
+        }),
+    );
 
     let pool = ClusterPool::new();
     let cid = ClusterId::from("webhook-cluster");
@@ -846,11 +866,12 @@ async fn fakekube_fetch_admission_webhooks_and_graceful_vap_404_403_fallback() {
         .await
         .unwrap();
 
-    // 1. All three admission resources present.
+    // 1. All four admission resources present.
     let snap = pool.fetch_admission_webhooks(&cid).await.unwrap();
     assert_eq!(snap.mutating_webhooks.len(), 1);
     assert_eq!(snap.validating_webhooks.len(), 1);
     assert_eq!(snap.validating_admission_policies.len(), 1);
+    assert_eq!(snap.validating_admission_policy_bindings.len(), 1);
     assert!(!snap.vap_unavailable);
     assert!(snap.warnings.is_empty());
 

@@ -3,9 +3,10 @@
 //! (`F-05.8`, `F-20.3`).
 //!
 //! Fetches `MutatingWebhookConfiguration`, `ValidatingWebhookConfiguration`,
-//! `ValidatingAdmissionPolicy`, `MutatingAdmissionPolicy`, `MutatingAdmissionPolicyBinding`,
-//! `PolicyReport`, `ClusterPolicyReport`, and optional discovered Gatekeeper constraints while
-//! gracefully tolerating `403`/`404` on older clusters or restricted RBAC roles.
+//! `ValidatingAdmissionPolicy`, `ValidatingAdmissionPolicyBinding`, `MutatingAdmissionPolicy`,
+//! `MutatingAdmissionPolicyBinding`, `PolicyReport`, `ClusterPolicyReport`, and optional
+//! discovered Gatekeeper constraints while gracefully tolerating `403`/`404` on older clusters
+//! or restricted RBAC roles.
 
 use clustivo_types::AppError;
 use kube::Client;
@@ -23,6 +24,7 @@ pub struct AdmissionWebhookSnapshot {
     pub mutating_webhooks: Vec<Value>,
     pub validating_webhooks: Vec<Value>,
     pub validating_admission_policies: Vec<Value>,
+    pub validating_admission_policy_bindings: Vec<Value>,
     pub mutating_admission_policies: Vec<Value>,
     pub mutating_admission_policy_bindings: Vec<Value>,
     /// `true` when `ValidatingAdmissionPolicy` returned `403` or `404` (e.g. Kubernetes < 1.30
@@ -142,6 +144,28 @@ pub async fn fetch_admission_webhooks(
                     );
                 }
             }
+        }
+    }
+
+    match list_admission_resource_with_fallback(
+        client,
+        &["v1", "v1beta1"],
+        "ValidatingAdmissionPolicyBinding",
+        "validatingadmissionpolicybindings",
+    )
+    .await?
+    {
+        ResourceListOutcome::Items(items) => {
+            snapshot.validating_admission_policy_bindings = items;
+        }
+        ResourceListOutcome::Forbidden(msg) => {
+            snapshot.warnings.push(msg);
+        }
+        ResourceListOutcome::NotFound => {
+            snapshot.warnings.push(
+                "ValidatingAdmissionPolicyBinding API (admissionregistration.k8s.io/v1, v1beta1) is not served by this cluster"
+                    .to_owned(),
+            );
         }
     }
 

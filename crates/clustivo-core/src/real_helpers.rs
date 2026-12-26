@@ -1753,6 +1753,18 @@ pub(crate) fn ensure_record_json(rec: &ResourceRecord) -> Option<Value> {
                 .entry("namespace".to_owned())
                 .or_insert_with(|| Value::String(ns.clone()));
         }
+        if !rec.labels.is_empty() {
+            let labels_val = meta_map
+                .entry("labels".to_owned())
+                .or_insert_with(|| Value::Object(Default::default()));
+            if let Some(labels_map) = labels_val.as_object_mut() {
+                for (k, v) in &rec.labels {
+                    labels_map
+                        .entry(k.clone())
+                        .or_insert_with(|| Value::String(v.clone()));
+                }
+            }
+        }
     }
     Some(val)
 }
@@ -2129,5 +2141,52 @@ users:
             "stalest series `s-1` must be evicted first"
         );
         assert!(out.iter().any(|s| s.id == "s-new"));
+    }
+
+    #[test]
+    fn ensure_record_json_injects_metadata_labels_without_clobbering_existing() {
+        let mut labels = BTreeMap::new();
+        labels.insert(
+            "kubernetes.io/service-name".to_owned(),
+            "cnpg-webhook-service".to_owned(),
+        );
+        labels.insert("app".to_owned(), "from-record".to_owned());
+        let rec = ResourceRecord {
+            key: ObjectKey {
+                cluster_id: ClusterId::new("c1"),
+                kind: ResourceKindRef {
+                    group: "discovery.k8s.io".to_owned(),
+                    version: "v1".to_owned(),
+                    kind: "EndpointSlice".to_owned(),
+                    plural: "endpointslices".to_owned(),
+                    namespaced: true,
+                    ..ResourceKindRef::default()
+                },
+                namespace: Some("cnpg-system".to_owned()),
+                name: "cnpg-webhook-service-xyz".to_owned(),
+                uid: ResourceUid::new("es-1"),
+            },
+            labels,
+            summary_json: Some(Arc::new(serde_json::json!({
+                "metadata": { "labels": { "app": "existing" } },
+                "endpoints": [{ "addresses": ["10.0.0.5"], "conditions": { "ready": true } }]
+            }))),
+            ..ResourceRecord::default()
+        };
+
+        let val = ensure_record_json(&rec).expect("json");
+        assert_eq!(
+            val.pointer("/metadata/namespace").and_then(Value::as_str),
+            Some("cnpg-system")
+        );
+        assert_eq!(
+            val.pointer("/metadata/labels/kubernetes.io~1service-name")
+                .and_then(Value::as_str),
+            Some("cnpg-webhook-service")
+        );
+        assert_eq!(
+            val.pointer("/metadata/labels/app").and_then(Value::as_str),
+            Some("existing")
+        );
     }
 }
