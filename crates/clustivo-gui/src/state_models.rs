@@ -88,6 +88,8 @@ pub enum SidebarSectionId {
     EcoArgoCd,
     EcoFluxCd,
     EcoExternalSecrets,
+    EcoCnpg,
+    EcoOpenEverest,
     EcoCrossplane,
     DomainObserve,
     DomainDelivery,
@@ -135,6 +137,8 @@ impl SidebarSectionId {
             Self::EcoArgoCd => "sidebar-section-argocd",
             Self::EcoFluxCd => "sidebar-section-fluxcd",
             Self::EcoExternalSecrets => "sidebar-section-external-secrets",
+            Self::EcoCnpg => "sidebar-section-cnpg",
+            Self::EcoOpenEverest => "sidebar-section-openeverest",
             Self::EcoCrossplane => "sidebar-section-crossplane",
             Self::DomainObserve => "sidebar-section-observe",
             Self::DomainDelivery => "sidebar-section-delivery",
@@ -163,6 +167,8 @@ impl SidebarSectionId {
             Self::EcoArgoCd => "eco_argocd",
             Self::EcoFluxCd => "eco_fluxcd",
             Self::EcoExternalSecrets => "eco_external_secrets",
+            Self::EcoCnpg => "eco_cnpg",
+            Self::EcoOpenEverest => "eco_openeverest",
             Self::EcoCrossplane => "eco_crossplane",
             Self::DomainObserve => "domain_observe",
             Self::DomainDelivery => "domain_delivery",
@@ -191,6 +197,8 @@ impl SidebarSectionId {
             "eco_argocd" => Self::EcoArgoCd,
             "eco_fluxcd" => Self::EcoFluxCd,
             "eco_external_secrets" => Self::EcoExternalSecrets,
+            "eco_cnpg" => Self::EcoCnpg,
+            "eco_openeverest" => Self::EcoOpenEverest,
             "eco_crossplane" => Self::EcoCrossplane,
             "domain_observe" => Self::DomainObserve,
             "domain_delivery" => Self::DomainDelivery,
@@ -3510,6 +3518,8 @@ pub fn active_view_to_slug(view: ActiveView) -> &'static str {
         ActiveView::ArgoCd => "argocd",
         ActiveView::FluxCd => "fluxcd",
         ActiveView::ExternalSecrets => "external_secrets",
+        ActiveView::Cnpg => "cnpg",
+        ActiveView::OpenEverest => "openeverest",
         ActiveView::Crossplane => "crossplane",
         ActiveView::WhatIf => "what_if",
         ActiveView::Traces => "traces",
@@ -3560,6 +3570,8 @@ pub fn active_view_from_slug(slug: &str) -> Option<ActiveView> {
         "argocd" | "argo" | "rollouts" => ActiveView::ArgoCd,
         "fluxcd" | "flux" => ActiveView::FluxCd,
         "external_secrets" | "eso" => ActiveView::ExternalSecrets,
+        "cnpg" | "cloudnativepg" | "postgres" => ActiveView::Cnpg,
+        "openeverest" | "everest" => ActiveView::OpenEverest,
         "crossplane" | "xplane" | "xp" => ActiveView::Crossplane,
         "what_if" | "what-if" | "whatif" | "preflight" => ActiveView::WhatIf,
         "traces" | "otlp" | "trace" => ActiveView::Traces,
@@ -3699,6 +3711,28 @@ pub enum ExternalSecretsSubTab {
     ClusterExternalSecrets,
     PushSecrets,
     Generators,
+}
+
+/// Active sub-tab inside `ActiveView::Cnpg`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CnpgSubTab {
+    #[default]
+    Dashboard,
+    Clusters,
+    Backups,
+    Poolers,
+    Databases,
+}
+
+/// Active sub-tab inside `ActiveView::OpenEverest`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OpenEverestSubTab {
+    #[default]
+    Dashboard,
+    Instances,
+    Providers,
+    Backups,
+    Extensions,
 }
 
 /// Active sub-tab inside `ActiveView::Crossplane`.

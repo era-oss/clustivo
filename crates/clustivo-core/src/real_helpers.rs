@@ -1419,29 +1419,57 @@ pub fn secret_entries_to_updates_and_removals(
 pub fn redact_snapshot_for_storage(snapshot: &ClusterSnapshot) -> ClusterSnapshot {
     let mut copy = snapshot.clone();
     for records in copy.resources_by_kind.values_mut() {
+        let needs_redaction = records.iter().any(|rec| {
+            let is_secret = rec.key.kind.kind.eq_ignore_ascii_case("Secret");
+            is_secret
+                || rec.summary_json.is_some()
+                || rec.annotations.iter().any(|(k, v)| {
+                    (k == "kubectl.kubernetes.io/last-applied-configuration"
+                        && v != REDACTED_MARKER
+                        && !v.is_empty())
+                        || (is_sensitive_key(k) && v != REDACTED_MARKER)
+                })
+                || rec.extra_columns.iter().any(|(_, v)| v != REDACTED_MARKER)
+        });
+        if !needs_redaction {
+            continue;
+        }
         for rec in Arc::make_mut(records).iter_mut() {
             let is_secret = rec.key.kind.kind.eq_ignore_ascii_case("Secret");
             if let Some(ref json_val) = rec.summary_json {
-                rec.summary_json = Some(Arc::new(SafetyGuard::redact_json_secrets(json_val)));
+                let redacted = SafetyGuard::redact_json_secrets(json_val);
+                if redacted != **json_val {
+                    rec.summary_json = Some(Arc::new(redacted));
+                }
             }
             for (k, v) in &mut rec.annotations {
                 if k == "kubectl.kubernetes.io/last-applied-configuration" {
+                    if v == REDACTED_MARKER || v.is_empty() {
+                        continue;
+                    }
                     if let Ok(parsed) = serde_json::from_str::<Value>(v) {
                         *v = SafetyGuard::redact_json_secrets(&parsed).to_string();
                     } else {
                         *v = REDACTED_MARKER.to_owned();
                     }
                 } else if is_sensitive_key(k) {
-                    *v = REDACTED_MARKER.to_owned();
+                    if v != REDACTED_MARKER {
+                        *v = REDACTED_MARKER.to_owned();
+                    }
                 } else if is_secret {
                     *v = SafetyGuard::redact_text_secrets(v);
                 }
             }
             for (k, v) in &mut rec.extra_columns {
                 if is_sensitive_key(k) {
-                    *v = REDACTED_MARKER.to_owned();
+                    if v != REDACTED_MARKER {
+                        *v = REDACTED_MARKER.to_owned();
+                    }
                 } else {
-                    *v = SafetyGuard::redact_text_secrets(v);
+                    let clean = SafetyGuard::redact_text_secrets(v);
+                    if clean != *v {
+                        *v = clean;
+                    }
                 }
             }
         }

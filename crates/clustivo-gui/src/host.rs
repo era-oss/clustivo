@@ -64,7 +64,7 @@ pub(crate) const WAKE_YAML_VALIDATE: WakeKey = WakeKey::new(4);
 pub(crate) const WAKE_METRICS_POLL: WakeKey = WakeKey::new(5);
 #[cfg(feature = "rune-ui")]
 const WAKE_TERMINAL_RESIZE: WakeKey = WakeKey::new(6);
-#[cfg(feature = "rune-ui")]
+#[cfg(all(test, feature = "rune-ui"))]
 pub(crate) const UPDATE_CHECK_INTERVAL_SECS: u64 = 12 * 60 * 60;
 #[cfg(all(test, feature = "rune-ui"))]
 const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(UPDATE_CHECK_INTERVAL_SECS);
@@ -834,7 +834,7 @@ impl RuneAppState {
                 },
                 CoreCommand::PollMetrics {
                     cluster_id: cid,
-                    namespace: None,
+                    namespace: self.gui.selected_single_namespace(),
                 },
             ],
         );
@@ -978,13 +978,11 @@ fn slot_and_policy_for_k9s_command(cmd: &CoreCommand) -> (TaskSlot, SpawnPolicy)
             TaskSlot::ClusterConnect(cluster_id.clone()),
             SpawnPolicy::ReplacePrevious,
         ),
-        CoreCommand::ProbeControlPlane { cluster_id }
-        | CoreCommand::EvaluateRbac { cluster_id, .. }
-        | CoreCommand::InspectTlsCerts { cluster_id, .. }
-        | CoreCommand::PollMetrics { cluster_id, .. } => (
-            TaskSlot::ClusterConnect(cluster_id.clone()),
-            SpawnPolicy::ReplacePrevious,
-        ),
+        CoreCommand::ProbeControlPlane { .. } | CoreCommand::PollMetrics { .. } => {
+            (TaskSlot::MetricsPoll, SpawnPolicy::IgnoreIfRunning)
+        }
+        CoreCommand::EvaluateRbac { .. } => (TaskSlot::RbacBuild, SpawnPolicy::ReplacePrevious),
+        CoreCommand::InspectTlsCerts { .. } => (TaskSlot::TlsInspect, SpawnPolicy::ReplacePrevious),
         CoreCommand::ListHelmReleases { .. } => {
             (TaskSlot::HelmInspect, SpawnPolicy::ReplacePrevious)
         }
@@ -1161,6 +1159,10 @@ fn slot_and_policy_for_k9s_command(cmd: &CoreCommand) -> (TaskSlot, SpawnPolicy)
             TaskSlot::ExternalSecretsInspect,
             SpawnPolicy::ReplacePrevious,
         ),
+        CoreCommand::InspectCnpg { .. } => (TaskSlot::CnpgInspect, SpawnPolicy::ReplacePrevious),
+        CoreCommand::InspectOpenEverest { .. } => {
+            (TaskSlot::OpenEverestInspect, SpawnPolicy::ReplacePrevious)
+        }
         CoreCommand::InspectCrossplane { .. } => {
             (TaskSlot::CrossplaneInspect, SpawnPolicy::ReplacePrevious)
         }
@@ -1310,7 +1312,7 @@ fn enqueue_cluster_hydration_cmds(
         SpawnPolicy::ReplacePrevious,
         CoreCommand::PollMetrics {
             cluster_id: cid.clone(),
-            namespace: None,
+            namespace: ns.clone(),
         },
     ));
     // Keep non-ClusterConnect commands outside the contiguous `TaskSlot::ClusterConnect(cid)`
@@ -1422,7 +1424,7 @@ fn apply_action_local_inner(
                         SpawnPolicy::IgnoreIfRunning,
                         CoreCommand::PollMetrics {
                             cluster_id: cid,
-                            namespace: None,
+                            namespace: ns.clone(),
                         },
                     ));
                 }
@@ -1496,10 +1498,12 @@ fn apply_action_local_inner(
             gui.set_namespace_scope(scope);
             gui.ns_picker_open = false;
             enqueue_namespace_scope_refresh(gui, &mut cmds);
+            enqueue_save_workspace_state(gui, &mut cmds);
         }
         GuiAction::TogglePreviousNamespace => {
             gui.toggle_previous_namespace();
             enqueue_namespace_scope_refresh(gui, &mut cmds);
+            enqueue_save_workspace_state(gui, &mut cmds);
         }
         GuiAction::SetActiveView(view) => {
             if gui.active_view != view {
@@ -5921,7 +5925,7 @@ fn apply_action_local_inner(
                     settings: gui.config.update_settings.clone(),
                 },
             ));
-            if changed && gui.config.update_settings.auto_check {
+            if changed && gui.config.update_settings.auto_check && !update_check_env_disabled() {
                 cmds.push((
                     TaskSlot::Updater,
                     SpawnPolicy::AlwaysRun,
@@ -5931,6 +5935,19 @@ fn apply_action_local_inner(
         }
         GuiAction::ToggleAutoCheckUpdates => {
             gui.config.update_settings.auto_check = !gui.config.update_settings.auto_check;
+            if gui.config.update_settings.auto_check && !update_check_env_disabled() {
+                let interval =
+                    Duration::from_secs(gui.config.update_settings.check_interval_secs());
+                let delay = compute_next_update_check_delay_for_interval(
+                    gui.last_periodic_update_check_instant,
+                    Instant::now(),
+                    interval,
+                )
+                .unwrap_or_else(|| Duration::from_secs(1));
+                tx.wake_after_key(WAKE_UPDATE_CHECK, delay);
+            } else {
+                tx.cancel_wake(WAKE_UPDATE_CHECK);
+            }
             gui.bump_revision();
             cmds.push((
                 TaskSlot::Updater,
@@ -5943,6 +5960,19 @@ fn apply_action_local_inner(
         GuiAction::SetUpdateCheckIntervalHours(hours) => {
             let clamped = hours.clamp(1, 168);
             gui.config.update_settings.check_interval_hours = clamped;
+            if gui.config.update_settings.auto_check && !update_check_env_disabled() {
+                let interval =
+                    Duration::from_secs(gui.config.update_settings.check_interval_secs());
+                let delay = compute_next_update_check_delay_for_interval(
+                    gui.last_periodic_update_check_instant,
+                    Instant::now(),
+                    interval,
+                )
+                .unwrap_or_else(|| Duration::from_secs(1));
+                tx.wake_after_key(WAKE_UPDATE_CHECK, delay);
+            } else {
+                tx.cancel_wake(WAKE_UPDATE_CHECK);
+            }
             gui.bump_revision();
             cmds.push((
                 TaskSlot::Updater,
@@ -6464,7 +6494,32 @@ fn apply_action_local_inner(
             }
             gui.bump_revision();
         }
+        GuiAction::ToggleOperatorsPanel => {
+            gui.operators_panel_expanded = !gui.operators_panel_expanded;
+            if gui.operators_panel_expanded {
+                if gui.selected_operator_kind.is_none()
+                    && let Some(first) = gui
+                        .active_cluster_state()
+                        .and_then(|c| c.operator_summaries.first())
+                {
+                    gui.selected_operator_kind = Some(first.operator);
+                }
+                if let Some(cid) = gui.active_cluster.clone()
+                    && gui.clusters.get(&cid).is_none_or(|c| {
+                        matches!(c.entry.connection_state, ClusterConnectionState::Connected)
+                    })
+                {
+                    cmds.push((
+                        TaskSlot::OperatorsInspect,
+                        SpawnPolicy::ReplacePrevious,
+                        CoreCommand::InspectOperators { cluster_id: cid },
+                    ));
+                }
+            }
+            gui.bump_revision();
+        }
         GuiAction::InspectOperators => {
+            gui.operators_panel_expanded = true;
             if let Some(cid) = gui.active_cluster.clone()
                 && gui.clusters.get(&cid).is_none_or(|c| {
                     matches!(c.entry.connection_state, ClusterConnectionState::Connected)
@@ -6477,6 +6532,140 @@ fn apply_action_local_inner(
                 ));
             }
             gui.bump_revision();
+        }
+        GuiAction::ToggleWebhookSelection(key) => {
+            if !gui.selected_webhook_entries.remove(&key) {
+                gui.selected_webhook_entries.insert(key);
+            }
+            gui.bump_revision();
+        }
+        GuiAction::SelectAllWebhookIssues => {
+            if let Some(report) = gui
+                .active_cluster_state()
+                .and_then(|c| c.webhook_report.as_ref())
+            {
+                gui.selected_webhook_entries = report
+                    .entries
+                    .iter()
+                    .filter(|e| e.risk != clustivo_types::WebhookRiskLevel::Healthy)
+                    .map(crate::state::webhook_entry_key)
+                    .collect();
+            }
+            gui.bump_revision();
+        }
+        GuiAction::SelectAllWebhooks => {
+            if let Some(report) = gui
+                .active_cluster_state()
+                .and_then(|c| c.webhook_report.as_ref())
+            {
+                gui.selected_webhook_entries = report
+                    .entries
+                    .iter()
+                    .map(crate::state::webhook_entry_key)
+                    .collect();
+            }
+            gui.bump_revision();
+        }
+        GuiAction::ClearWebhookSelection => {
+            gui.selected_webhook_entries.clear();
+            gui.bump_revision();
+        }
+        GuiAction::CopyWebhookIssues(keys) => {
+            if let Some(report) = gui
+                .active_cluster_state()
+                .and_then(|c| c.webhook_report.as_ref())
+            {
+                let picked: Vec<&clustivo_types::WebhookAuditEntry> = if !keys.is_empty() {
+                    let wanted: HashSet<&str> = keys.iter().map(String::as_str).collect();
+                    report
+                        .entries
+                        .iter()
+                        .filter(|e| wanted.contains(crate::state::webhook_entry_key(e).as_str()))
+                        .collect()
+                } else if !gui.selected_webhook_entries.is_empty() {
+                    report
+                        .entries
+                        .iter()
+                        .filter(|e| {
+                            gui.selected_webhook_entries
+                                .contains(&crate::state::webhook_entry_key(e))
+                        })
+                        .collect()
+                } else {
+                    report
+                        .entries
+                        .iter()
+                        .filter(|e| e.risk != clustivo_types::WebhookRiskLevel::Healthy)
+                        .collect()
+                };
+                if !picked.is_empty() {
+                    let cluster_name = gui
+                        .active_cluster
+                        .as_ref()
+                        .map(|cid| gui.cluster_display_name(cid))
+                        .unwrap_or_else(|| "cluster".to_owned());
+                    let md = crate::state::format_webhook_entries_markdown(&cluster_name, &picked);
+                    perform_clipboard_copy(gui, "Webhook Audit", &md, false, os_io);
+                }
+            }
+        }
+        GuiAction::SendWebhookIssuesToAi(keys) => {
+            if let Some(report) = gui
+                .active_cluster_state()
+                .and_then(|c| c.webhook_report.as_ref())
+            {
+                let picked: Vec<&clustivo_types::WebhookAuditEntry> = if !keys.is_empty() {
+                    let wanted: HashSet<&str> = keys.iter().map(String::as_str).collect();
+                    report
+                        .entries
+                        .iter()
+                        .filter(|e| wanted.contains(crate::state::webhook_entry_key(e).as_str()))
+                        .collect()
+                } else if !gui.selected_webhook_entries.is_empty() {
+                    report
+                        .entries
+                        .iter()
+                        .filter(|e| {
+                            gui.selected_webhook_entries
+                                .contains(&crate::state::webhook_entry_key(e))
+                        })
+                        .collect()
+                } else {
+                    report
+                        .entries
+                        .iter()
+                        .filter(|e| e.risk != clustivo_types::WebhookRiskLevel::Healthy)
+                        .collect()
+                };
+                if !picked.is_empty() {
+                    let cluster_name = gui
+                        .active_cluster
+                        .as_ref()
+                        .map(|cid| gui.cluster_display_name(cid))
+                        .unwrap_or_else(|| "cluster".to_owned());
+                    let md = crate::state::format_webhook_entries_markdown(&cluster_name, &picked);
+                    let prompt = format!(
+                        "Review these Kubernetes admission webhook audit findings and propose minimal, safe remediation steps:\n\n{md}"
+                    );
+                    gui.widgets.ai_prompt_edit = rune::TextEdit::new(prompt);
+                    if gui.active_view.scope() == ViewScope::Cluster
+                        && let Some(cid) = gui.active_cluster.clone()
+                    {
+                        gui.last_cluster_view.insert(cid, gui.active_view);
+                    }
+                    gui.last_global_view = ActiveView::AiPanel;
+                    gui.active_view = ActiveView::AiPanel;
+                    gui.sync_active_tab();
+                    if gui.config.ai_config.enabled && gui.ai_agents.is_empty() {
+                        cmds.push((
+                            TaskSlot::AiSession,
+                            SpawnPolicy::IgnoreIfRunning,
+                            CoreCommand::ListAiAgents,
+                        ));
+                    }
+                    gui.bump_revision();
+                }
+            }
         }
         GuiAction::SelectOperatorMicroView(kind) => {
             if gui.selected_operator_kind == kind {
@@ -6874,6 +7063,11 @@ fn apply_action_local_inner(
         }
         GuiAction::ToggleErrorLogRawDetail(id) => {
             if !gui.app_error_raw_detail_expanded.remove(&id) {
+                if gui.app_error_raw_detail_expanded.len() >= 256
+                    && let Some(oldest) = gui.app_error_raw_detail_expanded.first().copied()
+                {
+                    gui.app_error_raw_detail_expanded.remove(&oldest);
+                }
                 gui.app_error_raw_detail_expanded.insert(id);
             }
             gui.bump_revision();
@@ -8301,6 +8495,38 @@ fn apply_action_local_inner(
             gui.external_secrets_sub_tab = tab;
             gui.bump_revision();
         }
+        GuiAction::InspectCnpg => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                cmds.push((
+                    TaskSlot::CnpgInspect,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::InspectCnpg {
+                        cluster_id: cid,
+                        namespace: gui.selected_single_namespace(),
+                    },
+                ));
+            }
+        }
+        GuiAction::SetCnpgSubTab(tab) => {
+            gui.cnpg_sub_tab = tab;
+            gui.bump_revision();
+        }
+        GuiAction::InspectOpenEverest => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                cmds.push((
+                    TaskSlot::OpenEverestInspect,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::InspectOpenEverest {
+                        cluster_id: cid,
+                        namespace: gui.selected_single_namespace(),
+                    },
+                ));
+            }
+        }
+        GuiAction::SetOpenEverestSubTab(tab) => {
+            gui.openeverest_sub_tab = tab;
+            gui.bump_revision();
+        }
         GuiAction::InspectCrossplane => {
             if let Some(cid) = gui.active_cluster.clone() {
                 cmds.push((
@@ -9292,6 +9518,11 @@ fn apply_action_local_inner(
         }
         GuiAction::ToggleAuditEntryExpanded(entry_key) => {
             if !gui.expanded_audit_entries.remove(&entry_key) {
+                if gui.expanded_audit_entries.len() >= 256
+                    && let Some(oldest) = gui.expanded_audit_entries.first().cloned()
+                {
+                    gui.expanded_audit_entries.remove(&oldest);
+                }
                 gui.expanded_audit_entries.insert(entry_key);
             }
             gui.bump_revision();
@@ -10266,9 +10497,19 @@ fn enqueue_namespace_scope_refresh(
     gui: &GuiState,
     cmds: &mut Vec<(TaskSlot, SpawnPolicy, CoreCommand)>,
 ) {
-    if gui.active_cluster.is_some() {
+    if let Some(cid) = gui.active_cluster.clone() {
         enqueue_view_refresh(gui, cmds);
         let connected = gui.connected_table_clusters();
+        if gui.is_cluster_connected(&cid) {
+            cmds.push((
+                TaskSlot::MetricsPoll,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::PollMetrics {
+                    cluster_id: cid,
+                    namespace: gui.selected_single_namespace(),
+                },
+            ));
+        }
         if gui.active_view != ActiveView::Workloads && !connected.is_empty() {
             let (namespace, namespaces) = gui.selected_watch_namespaces();
             cmds.push((
@@ -10408,7 +10649,7 @@ fn enqueue_view_refresh(gui: &GuiState, cmds: &mut Vec<(TaskSlot, SpawnPolicy, C
                 SpawnPolicy::IgnoreIfRunning,
                 CoreCommand::PollMetrics {
                     cluster_id: cid,
-                    namespace: None,
+                    namespace: gui.selected_single_namespace(),
                 },
             ));
         }
@@ -10734,6 +10975,26 @@ fn enqueue_view_refresh(gui: &GuiState, cmds: &mut Vec<(TaskSlot, SpawnPolicy, C
                 TaskSlot::ExternalSecretsInspect,
                 SpawnPolicy::ReplacePrevious,
                 CoreCommand::InspectExternalSecrets {
+                    cluster_id: cid,
+                    namespace: ns,
+                },
+            ));
+        }
+        ActiveView::Cnpg => {
+            cmds.push((
+                TaskSlot::CnpgInspect,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::InspectCnpg {
+                    cluster_id: cid,
+                    namespace: ns,
+                },
+            ));
+        }
+        ActiveView::OpenEverest => {
+            cmds.push((
+                TaskSlot::OpenEverestInspect,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::InspectOpenEverest {
                     cluster_id: cid,
                     namespace: ns,
                 },
@@ -11967,7 +12228,7 @@ pub(crate) fn poll_app_state(state: &mut RuneAppState, _elapsed_secs: f64, tx: &
                 SpawnPolicy::IgnoreIfRunning,
                 vec![CoreCommand::PollMetrics {
                     cluster_id: cid,
-                    namespace: None,
+                    namespace: state.gui.selected_single_namespace(),
                 }],
             );
             state.gui.active_task_count = state.tasks.active_count();
@@ -12121,10 +12382,10 @@ pub fn run_gui_with_handle(
             }
             ready_handle.update(|state, tx| {
                 state.spawn_initial_hydration();
-                if state.gui.config.update_settings.auto_check {
+                if state.gui.config.update_settings.auto_check && !update_check_env_disabled() {
                     tx.wake_after_key(
                         WAKE_UPDATE_CHECK,
-                        Duration::from_secs(UPDATE_CHECK_INTERVAL_SECS),
+                        Duration::from_secs(state.gui.config.update_settings.check_interval_secs()),
                     );
                 }
                 tx.wake_after_key(WAKE_METRICS_POLL, METRICS_POLL_INTERVAL);

@@ -165,7 +165,7 @@ impl MetricsClient {
     }
 
     /// Polls `metrics.k8s.io/v1beta1` for both `NodeMetrics` and `PodMetrics` (optionally scoped
-    /// to `namespace`), converting results into [`MetricsSeries`].
+    /// to `namespace`) concurrently, converting results into [`MetricsSeries`].
     pub async fn poll_metrics_server(
         &self,
         client: &Client,
@@ -175,7 +175,16 @@ impl MetricsClient {
         let mut series = Vec::new();
 
         let nodes_api: Api<NodeMetrics> = Api::all(client.clone());
-        match nodes_api.list(&ListParams::default()).await {
+        let pods_api: Api<PodMetrics> = match namespace {
+            Some(ns) if !ns.is_empty() => Api::namespaced(client.clone(), ns),
+            _ => Api::all(client.clone()),
+        };
+        let list_params = ListParams::default();
+        let (nodes_res, pods_res) =
+            tokio::join!(nodes_api.list(&list_params), pods_api.list(&list_params));
+
+        let mut node_err: Option<AppError> = None;
+        match nodes_res {
             Ok(list) => {
                 for nm in list.items {
                     let name = nm.metadata.name.clone().unwrap_or_default();
@@ -209,14 +218,14 @@ impl MetricsClient {
                 }
             }
             Err(kube::Error::Api(status)) if matches!(status.code, 403 | 404 | 503) => {}
-            Err(err) => return Err(map_kube_error("list NodeMetrics", &err)),
+            Err(err) => {
+                tracing::debug!(error = %err, "metrics-server NodeMetrics list failed; continuing to PodMetrics");
+                node_err = Some(map_kube_error("list NodeMetrics", &err));
+            }
         }
 
-        let pods_api: Api<PodMetrics> = match namespace {
-            Some(ns) if !ns.is_empty() => Api::namespaced(client.clone(), ns),
-            _ => Api::all(client.clone()),
-        };
-        match pods_api.list(&ListParams::default()).await {
+        let mut pod_failed = false;
+        match pods_res {
             Ok(list) => {
                 for pm in list.items {
                     let ns = pm
@@ -270,7 +279,24 @@ impl MetricsClient {
                 }
             }
             Err(kube::Error::Api(status)) if matches!(status.code, 403 | 404 | 503) => {}
-            Err(err) => return Err(map_kube_error("list PodMetrics", &err)),
+            Err(err) => {
+                pod_failed = true;
+                let pod_err = map_kube_error("list PodMetrics", &err);
+                if series.is_empty() {
+                    return Err(node_err.unwrap_or(pod_err));
+                }
+                tracing::warn!(
+                    error = %pod_err.message,
+                    "metrics-server PodMetrics list failed; returning NodeMetrics only"
+                );
+            }
+        }
+
+        if pod_failed
+            && series.is_empty()
+            && let Some(err) = node_err
+        {
+            return Err(err);
         }
 
         Ok(series)
@@ -2346,7 +2372,7 @@ pub fn inject_cluster_label_into_promql(promql: &str, cluster_label: &str) -> St
 
 /// Parses a Prometheus `/api/v1/alerts` JSON payload into [`PrometheusAlert`] rows.
 pub fn parse_prometheus_alerts_response(json_str: &str) -> Result<Vec<PrometheusAlert>, AppError> {
-    let parsed: Value = serde_json::from_str(json_str)?;
+    let mut parsed: Value = serde_json::from_str(json_str)?;
     let status = parsed
         .get("status")
         .and_then(Value::as_str)
@@ -2363,9 +2389,13 @@ pub fn parse_prometheus_alerts_response(json_str: &str) -> Result<Vec<Prometheus
     }
 
     let alerts = parsed
-        .pointer("/data/alerts")
-        .and_then(Value::as_array)
-        .cloned()
+        .get_mut("data")
+        .and_then(Value::as_object_mut)
+        .and_then(|d| d.remove("alerts"))
+        .and_then(|v| match v {
+            Value::Array(arr) => Some(arr),
+            _ => None,
+        })
         .unwrap_or_default();
 
     let mut out = Vec::with_capacity(alerts.len());
@@ -2865,7 +2895,7 @@ pub fn parse_prometheus_response(
     unit: MetricUnit,
     source: MetricsSourceKind,
 ) -> Result<Vec<MetricsSeries>, AppError> {
-    let parsed: Value = serde_json::from_str(json_str)?;
+    let mut parsed: Value = serde_json::from_str(json_str)?;
     let status = parsed
         .get("status")
         .and_then(Value::as_str)
@@ -2884,7 +2914,8 @@ pub fn parse_prometheus_response(
     let result_type = parsed
         .pointer("/data/resultType")
         .and_then(Value::as_str)
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .to_owned();
 
     if result_type == "scalar" {
         let Some(point) = parsed.pointer("/data/result").and_then(parse_prom_sample) else {
@@ -2900,9 +2931,13 @@ pub fn parse_prometheus_response(
     }
 
     let results = parsed
-        .pointer("/data/result")
-        .and_then(Value::as_array)
-        .cloned()
+        .get_mut("data")
+        .and_then(Value::as_object_mut)
+        .and_then(|d| d.remove("result"))
+        .and_then(|v| match v {
+            Value::Array(arr) => Some(arr),
+            _ => None,
+        })
         .unwrap_or_default();
 
     let mut out = Vec::with_capacity(results.len());
@@ -2911,7 +2946,7 @@ pub fn parse_prometheus_response(
         let label = format_metric_label(&metric_labels, idx);
         let id = format!("prom:{label}");
 
-        let points = match result_type {
+        let points = match result_type.as_str() {
             "matrix" => item
                 .get("values")
                 .and_then(Value::as_array)

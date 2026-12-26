@@ -208,6 +208,109 @@ pub struct HubbleAnomalySummary {
     pub drop_surge_warning: Option<String>,
 }
 
+/// Incremental O(1)/O(log R) anomaly counter maintained as Hubble records enter/leave the ring.
+#[derive(Default)]
+struct IncrementalHubbleAnomalies {
+    dropped_flows: usize,
+    dns_nxdomain_count: usize,
+    http_5xx_count: usize,
+    drop_reasons: std::collections::BTreeMap<String, usize>,
+}
+
+impl IncrementalHubbleAnomalies {
+    fn is_nxdomain(rec: &HubbleFlowRecord) -> bool {
+        rec.protocol == HubbleL7Protocol::Dns
+            && rec
+                .l7_summary
+                .as_deref()
+                .is_some_and(|s| s.to_ascii_uppercase().contains("NXDOMAIN"))
+    }
+
+    fn is_http_5xx(rec: &HubbleFlowRecord) -> bool {
+        rec.protocol == HubbleL7Protocol::Http
+            && rec.status_code.is_some_and(|c| (500..600).contains(&c))
+    }
+
+    fn drop_reason_key(rec: &HubbleFlowRecord) -> &str {
+        rec.drop_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("UNKNOWN")
+    }
+
+    fn record(&mut self, rec: &HubbleFlowRecord) {
+        if rec.verdict == HubbleVerdict::Dropped {
+            self.dropped_flows = self.dropped_flows.saturating_add(1);
+            *self
+                .drop_reasons
+                .entry(Self::drop_reason_key(rec).to_owned())
+                .or_insert(0) += 1;
+        }
+        if Self::is_nxdomain(rec) {
+            self.dns_nxdomain_count = self.dns_nxdomain_count.saturating_add(1);
+        }
+        if Self::is_http_5xx(rec) {
+            self.http_5xx_count = self.http_5xx_count.saturating_add(1);
+        }
+    }
+
+    fn unrecord(&mut self, rec: &HubbleFlowRecord) {
+        if rec.verdict == HubbleVerdict::Dropped {
+            self.dropped_flows = self.dropped_flows.saturating_sub(1);
+            let key = Self::drop_reason_key(rec);
+            if let Some(cnt) = self.drop_reasons.get_mut(key) {
+                if *cnt <= 1 {
+                    self.drop_reasons.remove(key);
+                } else {
+                    *cnt -= 1;
+                }
+            }
+        }
+        if Self::is_nxdomain(rec) {
+            self.dns_nxdomain_count = self.dns_nxdomain_count.saturating_sub(1);
+        }
+        if Self::is_http_5xx(rec) {
+            self.http_5xx_count = self.http_5xx_count.saturating_sub(1);
+        }
+    }
+
+    fn summary(&self, total_flows: usize) -> HubbleAnomalySummary {
+        let mut top_drop_reasons: Vec<(String, usize)> = self
+            .drop_reasons
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        top_drop_reasons.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        top_drop_reasons.truncate(5);
+
+        let drop_surge_warning = if total_flows > 0
+            && self.dropped_flows >= HUBBLE_DROP_SURGE_MIN_DROPS
+            && (self.dropped_flows as f64 / total_flows as f64) >= HUBBLE_DROP_SURGE_RATIO_THRESHOLD
+        {
+            let pct = (self.dropped_flows as f64 / total_flows as f64) * 100.0;
+            let top = top_drop_reasons
+                .first()
+                .map_or("UNKNOWN", |(reason, _)| reason.as_str());
+            Some(format!(
+                "Hubble drop surge: {}/{total_flows} flows dropped ({pct:.1}%), top reason `{top}`",
+                self.dropped_flows
+            ))
+        } else {
+            None
+        };
+
+        HubbleAnomalySummary {
+            total_flows,
+            dropped_flows: self.dropped_flows,
+            dns_nxdomain_count: self.dns_nxdomain_count,
+            http_5xx_count: self.http_5xx_count,
+            top_drop_reasons,
+            drop_surge_warning,
+        }
+    }
+}
+
 /// Computes DNS `NXDOMAIN`, L7 HTTP `5xx`, top drop reasons, and drop-reason surge warnings
 /// from parsed [`HubbleFlowRecord`]s.
 #[must_use]
@@ -354,6 +457,7 @@ pub async fn spawn_hubble_flow_bridge(
         let mut line_buf: Vec<u8> = Vec::with_capacity(4096);
         let mut line_oversized = false;
         let mut ring: VecDeque<HubbleFlowRecord> = VecDeque::new();
+        let mut anomaly_tracker = IncrementalHubbleAnomalies::default();
         let mut dirty = false;
         let mut new_since_emit: usize = 0;
         let mut last_full_emit: Option<std::time::Instant> = None;
@@ -384,9 +488,12 @@ pub async fn spawn_hubble_flow_bridge(
                             if !record_matches_filter(&rec, &filter) {
                                 continue;
                             }
-                            if ring.len() >= MAX_HUBBLE_FLOWS {
-                                drop(ring.pop_front());
+                            if ring.len() >= MAX_HUBBLE_FLOWS
+                                && let Some(evicted) = ring.pop_front()
+                            {
+                                anomaly_tracker.unrecord(&evicted);
                             }
+                            anomaly_tracker.record(&rec);
                             ring.push_back(rec);
                             dirty = true;
                             new_since_emit = new_since_emit.saturating_add(1);
@@ -419,7 +526,7 @@ pub async fn spawn_hubble_flow_bridge(
                                 filter.cluster_id.clone(),
                                 snapshot_vec,
                             );
-                            let anomalies = summarize_hubble_anomalies(&batch.flows);
+                            let anomalies = anomaly_tracker.summary(ring.len());
                             if let Some(ref warn_msg) = anomalies.drop_surge_warning {
                                 tracing::warn!(
                                     cluster = %filter.cluster_id,

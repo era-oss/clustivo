@@ -105,6 +105,15 @@ fn apply_ecosystem_group_kind(flags: &mut DetectedEcosystemModules, group: &str,
         || g.ends_with(".crossplane.io")
     {
         flags.crossplane = true;
+    } else if g == "postgresql.cnpg.io" {
+        flags.cnpg = true;
+    } else if g == "core.openeverest.io"
+        || g == "backup.openeverest.io"
+        || g == "monitoring.openeverest.io"
+        || g == "extensions.openeverest.io"
+        || g == "everest.percona.com"
+    {
+        flags.open_everest = true;
     }
 }
 
@@ -1682,29 +1691,41 @@ pub fn detect_extended_ecosystem_operators(
         ),
     ];
 
+    // Single-pass index of discovered CRD counts and resource counts by lowercased API group.
+    let mut crds_by_group: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for k in &snapshot.discovered_kinds {
+        *crds_by_group
+            .entry(k.group.to_ascii_lowercase())
+            .or_insert(0) += 1;
+    }
+    let mut resources_by_group: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for records in snapshot.resources_by_kind.values() {
+        for r in records.iter() {
+            *resources_by_group
+                .entry(r.key.kind.group.to_ascii_lowercase())
+                .or_insert(0) += 1;
+        }
+    }
+    let group_matches = |g: &str, prefixes: &[&str]| {
+        prefixes
+            .iter()
+            .any(|p| g == *p || g.strip_suffix(*p).is_some_and(|rest| rest.ends_with('.')))
+    };
+
     let mut out = Vec::new();
     for &(id, display_name, category, prefixes) in TABLE {
-        let crd_count = snapshot
-            .discovered_kinds
+        let crd_count: usize = crds_by_group
             .iter()
-            .filter(|k| {
-                let g = k.group.to_ascii_lowercase();
-                prefixes
-                    .iter()
-                    .any(|p| g == *p || g.ends_with(&format!(".{p}")))
-            })
-            .count();
-        let resource_count: usize = snapshot
-            .resources_by_kind
-            .values()
-            .flat_map(|v| v.iter())
-            .filter(|r| {
-                let g = r.key.kind.group.to_ascii_lowercase();
-                prefixes
-                    .iter()
-                    .any(|p| g == *p || g.ends_with(&format!(".{p}")))
-            })
-            .count();
+            .filter(|(g, _)| group_matches(g, prefixes))
+            .map(|(_, c)| *c)
+            .sum();
+        let resource_count: usize = resources_by_group
+            .iter()
+            .filter(|(g, _)| group_matches(g, prefixes))
+            .map(|(_, c)| *c)
+            .sum();
         if crd_count > 0 || resource_count > 0 {
             out.push(ExtendedOperatorDetection {
                 id,

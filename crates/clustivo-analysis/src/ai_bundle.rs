@@ -377,8 +377,12 @@ pub fn build_diagnostic_bundle(input: &DiagnosticBundleInput<'_>) -> AiDiagnosti
                 ));
             }
         }
-        let policy_summary =
-            crate::policy_reports::parse_policy_reports(snap, &[], input.now_epoch_ms);
+        let policy_summary = crate::policy_reports::parse_policy_reports_in_namespace(
+            snap,
+            &[],
+            rec.key.namespace.as_deref(),
+            input.now_epoch_ms,
+        );
         let matching_policy: Vec<String> = policy_summary
             .findings
             .iter()

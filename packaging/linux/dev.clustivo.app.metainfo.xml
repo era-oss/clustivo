@@ -51,6 +51,18 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.3.5" date="2026-12-26">
+      <description>
+        <p>
+          Clustivo 0.3.5 adds CloudNativePG (CNPG) and OpenEverest v2 ecosystem
+          modules with official bundled icons, inline namespace filter chips,
+          Admission Webhooks bulk copy/AI actions, working Ecosystem Operators
+          panel controls, full-repository performance upgrades, hardened macOS
+          auto-update watchdog/disk-space/pipe handling, optimized CI/release
+          workflows, and fixes from three independent code review passes.
+        </p>
+      </description>
+    </release>
     <release version="0.3.4" date="2026-12-25">
       <description>
         <p>

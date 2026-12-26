@@ -101,7 +101,7 @@ fn load_mock_lens_reports_into_state(state: &mut GuiState, cid: &ClusterId) {
 
 #[test]
 fn active_view_contract_and_argo_workflow_exclusion() {
-    assert_eq!(ActiveView::ALL.len(), 44);
+    assert_eq!(ActiveView::ALL.len(), 46);
     let mut slugs = BTreeSet::new();
     for view in ActiveView::ALL {
         assert!(slugs.insert(view.as_slug()), "duplicate slug for {view:?}");

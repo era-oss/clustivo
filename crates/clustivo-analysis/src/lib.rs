@@ -54,6 +54,7 @@ pub mod blame;
 pub mod capacity;
 pub mod capi;
 pub mod cloud_iam;
+pub mod cnpg;
 pub mod compliance;
 pub mod crossplane;
 pub mod device_resources;
@@ -68,6 +69,7 @@ pub mod images;
 pub mod incidents;
 pub mod local_dev;
 pub mod node_topology;
+pub mod openeverest;
 pub mod operators;
 pub mod optimizer;
 pub mod orphans;
@@ -115,6 +117,7 @@ pub use capacity::{
 };
 pub use capi::inspect_cluster_api;
 pub use cloud_iam::{analyze_cloud_iam, summarize_cloud_iam_by_provider};
+pub use cnpg::analyze_cnpg_raw;
 pub use compliance::evaluate_compliance_scorecard;
 pub use crossplane::{CrossplaneAnalysisInput, analyze_crossplane_raw};
 pub use device_resources::{analyze_device_resources, analyze_device_resources_raw};
@@ -143,6 +146,7 @@ pub use node_topology::{
     NodePodSummary, NodeTopology, NodeTopologyCard, RegionTopologyGroup, ResourceRatio,
     ZoneTopologyGroup, build_node_topology,
 };
+pub use openeverest::analyze_openeverest_raw;
 pub use operators::{detect_cluster_ecosystem_modules, detect_operators, extract_operator_summary};
 pub use optimizer::{build_optimization_plan, render_minimal_unified_diff};
 pub use orphans::{scan_orphaned_resources, scan_orphaned_resources_with_verified_crds};

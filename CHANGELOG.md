@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.5] - 2026-12-26
+
+Performance, ecosystem expansion, reliability, and CI/release hardening release — verified by 3 independent code review passes (including a dedicated auto-update deep audit).
+
+### Added
+
+- **CloudNativePG (`CNPG`) & OpenEverest v2 Ecosystem Modules**: Added full end-to-end support across `clustivo-types`, `clustivo-k8s`, `clustivo-analysis`, `clustivo-core`, `clustivo-i18n`, and `clustivo-gui` for `postgresql.cnpg.io/v1` (`Cluster`, `Backup`, `ScheduledBackup`, `Pooler`, `Database`, `ImageCatalog`, `ClusterImageCatalog`) and OpenEverest v2 (`core.openeverest.io`, `backup.openeverest.io`, `monitoring.openeverest.io`, `extensions.openeverest.io` with legacy v1 `everest.percona.com` fallback), complete with official bundled offline vector icons (`cnpg.svg`, `openeverest.svg`), KPI dashboards, redacted Copy/Ask AI Markdown, and EN/VI parity.
+- **Inline Namespace Filter Chips & Clickable Namespace Pills**: Added inline `NS: All ▾` / removable color-coded chips (`• ns ×`) / `+ NS ▾` / `Clear Filter` bar, clickable `Namespace` column pills (single/multi-namespace server-side API scoping), and `Pods →` quick jumps in Namespace rows.
+- **Admission Webhooks Bulk Actions & Ecosystem Operators Panel**: Added multi-select checkboxes, `Select Issues`, `Select All`, `Clear`, `Copy Selected`, `Send Selected to AI`, and `Copy All Issues` with secret redaction for Admission Webhooks, plus expandable `Ecosystem Operators` state with scanning/empty feedback, `Rescan`, and a working `Close` button.
+- **Release Checksum Backfill Script**: Added `scripts/backfill-release-checksums.sh` wired into `release.yml` to produce checksummed Scoop, Homebrew Cask, Winget, and Flatpak manifests.
+
+### Changed
+
+- **CI & Release Workflow Hardening**: Added a dedicated `fast-lint` job in `ci.yml` gating the 3-OS matrix on fast formatting, TOML, typos, shellcheck, AppStream, deny, audit, and machete checks; enabled `cache-on-failure: true` on all `Swatinem/rust-cache` steps; added `concurrency` control, `30m` publish timeout, idempotent per-asset `gh release upload --clobber` retries, and exact basename completeness verification (`comm -23`) in `release.yml`.
+- **Full-Repo Performance & Allocation Upgrades**: Replaced redundant JSON clones and rescans with borrowed-slice/COW/memoized paths across `clustivo-analysis`, `clustivo-types`, `clustivo-terminal`, `clustivo-k8s`, `clustivo-platform`, `clustivo-core`, and `clustivo-gui` (including concurrent metrics/Prometheus polling, `init_buffer.shrink_to(0)`, `IncrementalHubbleAnomalies`, atomic `RingInner`, `spawn_blocking` TLS loading, and `JoinSet`-tracked MCP connections).
+
+### Fixed
+
+- **Auto-Update Deep Audit Hardening (`clustivo-platform`, `clustivo-core`, `clustivo-gui`)**: Raised macOS post-update watchdog from `15s` to `30s` to avoid false rollbacks on slow first launches; switched smoke/origin command pipe draining to EOF over bounded `sync_channel(1)` + `recv_timeout(500ms)` (preventing grandchild hangs and `SIGPIPE`); required `4×` free-space headroom for `.dmg`/archives across staging, `$TMPDIR`, and `.app` parent directory; switched Unix free-space probing to `libc::statvfs`; wired live `WAKE_UPDATE_CHECK` cancel/re-arm on settings changes and `CLUSTIVO_NO_UPDATE_CHECK` gating on channel switches; added `ensure_non_option_cli_path` before `/usr/bin/open -n`.
+- **FluxCD Favorites Double Icon**: Removed duplicate leading `★ ` prefix in the sidebar so only `ICON_STAR` renders.
+- **Metrics, Exec, Terminal & Cache Correctness**: Improved `PodMetrics` partial-failure resilience and `exec` container-not-found diagnostics; fixed empty-sentinel `Vec::new()` blocking real terminal chunks on capacity-1 channels; released `DashMap` read guards before regex/fuzzy log filtering; fixed `SNAPSHOT_SUMMARY_CACHE`, `SANITIZER_FACET_CACHE`, and `PULSE_EVENTS_CACHE` keying; preserved legitimate `ownerReferences` edges in `attack_paths.rs`; fixed CNPG `Pooler` and OpenEverest v2 `BackupStorage` field mapping; fixed `Pods` quick-jump view selection and multi-cluster widget key collisions; tightened pre-connect error suppression to match the exact `Connecting` cluster ID.
+
 ## [0.3.4] - 2026-12-25
 
 Hotfix and UX polish release for macOS auto-update, port-forwarding, multi-namespace live loading, table auto-scroll, and the sidebar Activity & Log footer.

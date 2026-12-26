@@ -176,18 +176,24 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
     .build(k)
     .key("table-webhooks-btn");
 
-    let operators_btn = Button::new(tr(lang, "nav.operators"))
-        .variant(if gui.selected_operator_kind.is_some() {
+    let operators_btn = Button::new(if gui.operators_panel_expanded {
+        format!("{} ●", tr(lang, "nav.operators"))
+    } else {
+        tr(lang, "nav.operators").to_owned()
+    })
+    .variant(
+        if gui.operators_panel_expanded || gui.selected_operator_kind.is_some() {
             ButtonVariant::Submit
         } else {
             ButtonVariant::Ghost
-        })
-        .control_size(ControlSize::Small)
-        .on_press(move |s: &mut S, tx: &mut Tx| {
-            dispatch(s, tx, GuiAction::InspectOperators);
-        })
-        .build(k)
-        .key("table-operators-btn");
+        },
+    )
+    .control_size(ControlSize::Small)
+    .on_press(move |s: &mut S, tx: &mut Tx| {
+        dispatch(s, tx, GuiAction::ToggleOperatorsPanel);
+    })
+    .build(k)
+    .key("table-operators-btn");
 
     let wide_btn = Button::new(if gui.table_wide_mode {
         format!("{} ●", tr(lang, "views.wide_mode"))
@@ -299,18 +305,122 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
         );
     }
 
-    filter_primary = filter_primary
-        .child(chip_pill(
-            &format!(
-                "{total_rows} {}",
-                if sweep_mode {
-                    "resources"
-                } else {
-                    gui.active_kind.plural.as_str()
+    filter_primary = filter_primary.child(chip_pill(
+        &format!(
+            "{total_rows} {}",
+            if sweep_mode {
+                "resources"
+            } else {
+                gui.active_kind.plural.as_str()
+            }
+        ),
+        theme,
+    ));
+
+    if gui.active_kind.namespaced && !sweep_mode {
+        let mut ns_bar = row().min_w(0.0).gap(4.0).flex_wrap().shrink().center_y();
+        match &gui.namespace_scope {
+            clustivo_types::NamespaceScope::All => {
+                ns_bar = ns_bar.child(
+                    Button::new(tr(lang, "shell.ns_filter_all"))
+                        .variant(if gui.ns_picker_open {
+                            ButtonVariant::Submit
+                        } else {
+                            ButtonVariant::Outline
+                        })
+                        .control_size(ControlSize::Small)
+                        .help(tr(lang, "shell.ns_scope_hint"))
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::ToggleNamespacePicker);
+                        })
+                        .build(k)
+                        .key("table-ns-scope-btn"),
+                );
+            }
+            clustivo_types::NamespaceScope::Named(ns) => {
+                let ns_rm = ns.clone();
+                ns_bar = ns_bar
+                    .child(removable_ns_scope_chip(
+                        &format!("table-ns-chip-{ns}"),
+                        ns,
+                        theme,
+                        move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::ToggleNamespaceInMultiScope(ns_rm.clone()));
+                        },
+                    ))
+                    .child(
+                        Button::new(tr(lang, "shell.ns_add_btn"))
+                            .variant(if gui.ns_picker_open {
+                                ButtonVariant::Submit
+                            } else {
+                                ButtonVariant::Outline
+                            })
+                            .control_size(ControlSize::Small)
+                            .help(tr(lang, "shell.ns_scope_hint"))
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::ToggleNamespacePicker);
+                            })
+                            .build(k)
+                            .key("table-ns-scope-btn"),
+                    );
+            }
+            clustivo_types::NamespaceScope::Multiple(list) => {
+                const MAX_INLINE_NS_CHIPS: usize = 3;
+                for ns in list.iter().take(MAX_INLINE_NS_CHIPS) {
+                    let ns_rm = ns.clone();
+                    ns_bar = ns_bar.child(removable_ns_scope_chip(
+                        &format!("table-ns-chip-{ns}"),
+                        ns,
+                        theme,
+                        move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::ToggleNamespaceInMultiScope(ns_rm.clone()));
+                        },
+                    ));
                 }
-            ),
-            theme,
-        ))
+                if list.len() > MAX_INLINE_NS_CHIPS {
+                    let extra = list.len() - MAX_INLINE_NS_CHIPS;
+                    ns_bar = ns_bar.child(chip_pill(&format!("+{extra}"), theme));
+                }
+                ns_bar = ns_bar
+                    .child(
+                        Button::new(tr(lang, "shell.ns_add_btn"))
+                            .variant(if gui.ns_picker_open {
+                                ButtonVariant::Submit
+                            } else {
+                                ButtonVariant::Outline
+                            })
+                            .control_size(ControlSize::Small)
+                            .help(format!(
+                                "{} ({})",
+                                tr(lang, "shell.ns_scope_hint"),
+                                list.join(", ")
+                            ))
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::ToggleNamespacePicker);
+                            })
+                            .build(k)
+                            .key("table-ns-scope-btn"),
+                    )
+                    .child(
+                        Button::new(tr(lang, "shell.ns_clear_filter"))
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::SelectNamespace(clustivo_types::NamespaceScope::All),
+                                );
+                            })
+                            .build(k)
+                            .key("table-ns-clear-btn"),
+                    );
+            }
+        }
+        filter_primary = filter_primary.child(ns_bar);
+    }
+
+    filter_primary = filter_primary
         .child(spacer())
         .child(
             el().w(1.0)
@@ -1119,6 +1229,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
             .map(|cid| (cid.0.clone(), gui.cluster_display_name(cid)))
             .collect(),
     );
+    let active_ns_scope_for_cell = gui.namespace_scope.clone();
     let node_kubelet_stats: Rc<HashMap<(ClusterId, String), KubeletNodeStats>> =
         Rc::new(if kind_name == "Node" {
             gui.clusters
@@ -1665,7 +1776,59 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
             }
             match col_id {
                 "name" => {
-                    if row_data.hidden_matches.is_empty() {
+                    if rec.key.kind.kind == "Namespace" && row_data.hidden_matches.is_empty() {
+                        let ns_target = rec.key.name.clone();
+                        let pods_label = tr(lang, "shell.ns_open_pods");
+                        Cell::el(
+                            row()
+                                .w_full()
+                                .min_w(0.0)
+                                .gap(6.0)
+                                .center_y()
+                                .child(
+                                    text(rec.key.name.clone())
+                                        .font(theme_cloned.ty_mono_num)
+                                        .color(theme_cloned.kit.c.text_base)
+                                        .truncate()
+                                        .grow(1.0)
+                                        .shrink()
+                                        .min_w(0.0),
+                                )
+                                .child(
+                                    Button::new(pods_label)
+                                        .variant(ButtonVariant::Ghost)
+                                        .control_size(ControlSize::Small)
+                                        .help(format!(
+                                            "Load only Pods from namespace `{}` via API",
+                                            rec.key.name
+                                        ))
+                                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                                            dispatch(
+                                                s,
+                                                tx,
+                                                GuiAction::SelectNamespace(
+                                                    clustivo_types::NamespaceScope::Named(
+                                                        ns_target.clone(),
+                                                    ),
+                                                ),
+                                            );
+                                            dispatch(
+                                                s,
+                                                tx,
+                                                GuiAction::SelectResourceKind(
+                                                    clustivo_types::ResourceKindRef::pod(),
+                                                ),
+                                            );
+                                        })
+                                        .build(&theme_cloned.kit)
+                                        .key(format!(
+                                            "table-ns-open-pods-{}-{}",
+                                            rec.key.cluster_id.0, rec.key.name
+                                        ))
+                                        .shrink_by(0.0),
+                                ),
+                        )
+                    } else if row_data.hidden_matches.is_empty() {
                         Cell::text(rec.key.name.clone()).mono()
                     } else {
                         // T4-11: Reserve room for Name before showing hidden-match chips;
@@ -1721,10 +1884,70 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                     Cell::el(color_coded_scope_chip(&display, &theme_cloned))
                 }
                 "namespace" => {
-                    // T4-48: Color-coded Namespace chip
+                    // T4-48: Clickable color-coded Namespace chip — click filters API to this NS;
+                    // Cmd/Ctrl/Shift+click toggles in multi-namespace API watch scope.
                     match rec.key.namespace.as_deref() {
                         Some(ns) if !ns.is_empty() => {
-                            Cell::el(color_coded_scope_chip(ns, &theme_cloned))
+                            let ns_click = ns.to_owned();
+                            let is_active_ns = match &active_ns_scope_for_cell {
+                                clustivo_types::NamespaceScope::Named(n) => n == ns,
+                                clustivo_types::NamespaceScope::Multiple(v) => {
+                                    v.iter().any(|x| x == ns)
+                                }
+                                clustivo_types::NamespaceScope::All => false,
+                            };
+                            let ns_key_id = if !rec.key.uid.0.is_empty() {
+                                format!("table-cell-ns-{}", rec.key.uid.0)
+                            } else {
+                                format!(
+                                    "table-cell-ns-{}/{ns}/{}",
+                                    rec.key.cluster_id.0, rec.key.name
+                                )
+                            };
+                            let mut chip = color_coded_scope_chip(ns, &theme_cloned)
+                                .key(ns_key_id)
+                                .role("button")
+                                .label(format!("Filter namespace {ns}"))
+                                .help(
+                                    "Click: load only this namespace via API · Cmd/Ctrl+Click: multi-select namespaces · Click active single namespace to show all",
+                                )
+                                .cursor(Cursor::Pointer)
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
+                                    let mods = tx.mods();
+                                    if mods.cmd || mods.ctrl || mods.shift {
+                                        dispatch(
+                                            s,
+                                            tx,
+                                            GuiAction::ToggleNamespaceInMultiScope(
+                                                ns_click.clone(),
+                                            ),
+                                        );
+                                    } else if s.gui().namespace_scope
+                                        == clustivo_types::NamespaceScope::Named(ns_click.clone())
+                                    {
+                                        dispatch(
+                                            s,
+                                            tx,
+                                            GuiAction::SelectNamespace(
+                                                clustivo_types::NamespaceScope::All,
+                                            ),
+                                        );
+                                    } else {
+                                        dispatch(
+                                            s,
+                                            tx,
+                                            GuiAction::SelectNamespace(
+                                                clustivo_types::NamespaceScope::Named(
+                                                    ns_click.clone(),
+                                                ),
+                                            ),
+                                        );
+                                    }
+                                });
+                            if is_active_ns {
+                                chip = chip.fill(theme_cloned.kit.c.pressed);
+                            }
+                            Cell::el(theme_cloned.kit.interactive(chip))
                         }
                         _ => Cell::text("—").muted(),
                     }
@@ -2143,7 +2366,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                     Cell::text(msg)
                 }
                 "event_actions" => {
-                    let event_md = crate::state::format_event_context_markdown(rec);
+                    let ev_key = rec.key.clone();
                     let row_key = if !rec.key.uid.0.is_empty() {
                         format!("table-copy-event-{}", rec.key.uid.0)
                     } else {
@@ -2155,12 +2378,16 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
                             .on_press(move |s: &mut S, tx: &mut Tx| {
+                                let Some(found) = s.gui().find_record(&ev_key) else {
+                                    return;
+                                };
+                                let event_md = crate::state::format_event_context_markdown(found);
                                 dispatch(
                                     s,
                                     tx,
                                     GuiAction::CopyText {
                                         label: "Event".to_owned(),
-                                        text: event_md.clone(),
+                                        text: event_md,
                                         sensitive: false,
                                     },
                                 );
@@ -2467,7 +2694,106 @@ fn render_webhooks_audit_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option
     if gui.webhooks_panel_expanded
         && let Some(r) = report
     {
+        let selected_keys: Vec<String> = r
+            .entries
+            .iter()
+            .map(crate::state::webhook_entry_key)
+            .filter(|key| gui.selected_webhook_entries.contains(key))
+            .collect();
+        let selected_count = selected_keys.len();
+        let issue_keys: Vec<String> = r
+            .entries
+            .iter()
+            .filter(|e| e.risk != WebhookRiskLevel::Healthy)
+            .map(crate::state::webhook_entry_key)
+            .collect();
+        let has_issues = !issue_keys.is_empty();
+        let sel_for_copy = selected_keys.clone();
+        let sel_for_ai = selected_keys;
+        let issues_for_copy = issue_keys;
+
+        let bulk_bar = row()
+            .key("webhooks-bulk-toolbar")
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .flex_wrap()
+            .shrink()
+            .center_y()
+            .child(
+                Button::new("Select Issues")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .disabled(!has_issues)
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SelectAllWebhookIssues);
+                    })
+                    .build(k)
+                    .key("webhooks-select-issues-btn"),
+            )
+            .child(
+                Button::new("Select All")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .disabled(r.entries.is_empty())
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SelectAllWebhooks);
+                    })
+                    .build(k)
+                    .key("webhooks-select-all-btn"),
+            )
+            .child(
+                Button::new("Clear")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .disabled(selected_count == 0)
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ClearWebhookSelection);
+                    })
+                    .build(k)
+                    .key("webhooks-clear-selection-btn"),
+            )
+            .child(
+                Button::new(format!("Copy Selected ({selected_count})"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .disabled(selected_count == 0)
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::CopyWebhookIssues(sel_for_copy.clone()));
+                    })
+                    .build(k)
+                    .key("webhooks-copy-selected-btn"),
+            )
+            .child(
+                Button::new(format!("Send Selected to AI ({selected_count})"))
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .disabled(selected_count == 0)
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SendWebhookIssuesToAi(sel_for_ai.clone()));
+                    })
+                    .build(k)
+                    .key("webhooks-send-selected-ai-btn"),
+            )
+            .child(
+                Button::new("Copy All Issues")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .disabled(!has_issues)
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::CopyWebhookIssues(issues_for_copy.clone()));
+                    })
+                    .build(k)
+                    .key("webhooks-copy-all-issues-btn"),
+            );
+        panel = panel.child(bulk_bar);
+
         for entry in &r.entries {
+            let entry_key = crate::state::webhook_entry_key(entry);
+            let is_checked = gui.selected_webhook_entries.contains(&entry_key);
+            let key_toggle = entry_key.clone();
+            let key_copy = entry_key.clone();
+            let key_ai = entry_key.clone();
             let kind_short = match entry.kind {
                 WebhookKind::MutatingWebhookConfiguration => "Mutating",
                 WebhookKind::ValidatingWebhookConfiguration => "Validating",
@@ -2493,6 +2819,33 @@ fn render_webhooks_audit_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option
             } else {
                 format!("{} ready ep", entry.ready_endpoints)
             };
+            let checkbox = k.interactive(
+                row()
+                    .key(format!("webhook-cb-{entry_key}"))
+                    .role("checkbox")
+                    .label(format!(
+                        "{} {} / {}",
+                        if is_checked { "Deselect" } else { "Select" },
+                        entry.config_name,
+                        entry.webhook_name
+                    ))
+                    .size(22.0, 22.0)
+                    .center()
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ToggleWebhookSelection(key_toggle.clone()));
+                    })
+                    .child(
+                        text(if is_checked { "☑" } else { "☐" })
+                            .font(k.ty.text_small)
+                            .color(if is_checked {
+                                k.c.text_accent
+                            } else {
+                                k.c.text_muted
+                            })
+                            .a11y_hidden(),
+                    ),
+            );
             let mut row_el = row()
                 .w_full()
                 .min_w(0.0)
@@ -2505,6 +2858,7 @@ fn render_webhooks_audit_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option
                 .radius(6.0)
                 .fill(k.c.layer_01)
                 .border(1.0, risk_colors.border)
+                .child(checkbox)
                 .child(status_pill(kind_short, risk_colors, theme))
                 .child(
                     text(format!("{} / {}", entry.config_name, entry.webhook_name))
@@ -2518,7 +2872,32 @@ fn render_webhooks_audit_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option
                     &format!("failurePolicy: {}", entry.failure_policy),
                     theme,
                 ))
-                .child(status_pill(&ep_badge, risk_colors, theme));
+                .child(status_pill(&ep_badge, risk_colors, theme))
+                .child(spacer())
+                .child(
+                    Button::new("Copy")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::CopyWebhookIssues(vec![key_copy.clone()]));
+                        })
+                        .build(k)
+                        .key(format!("webhook-copy-{entry_key}")),
+                )
+                .child(
+                    Button::new("Ask AI")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::SendWebhookIssuesToAi(vec![key_ai.clone()]),
+                            );
+                        })
+                        .build(k)
+                        .key(format!("webhook-ask-ai-{entry_key}")),
+                );
 
             if !entry.finding.is_empty() {
                 row_el = row_el.child(
@@ -2549,7 +2928,7 @@ fn render_operators_microview_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> O
         .map(|c| c.operator_summaries.as_slice())
         .unwrap_or(&[]);
 
-    if summaries.is_empty() {
+    if !gui.operators_panel_expanded {
         return None;
     }
 
@@ -2591,16 +2970,28 @@ fn render_operators_microview_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> O
         );
     }
 
-    strip = strip.child(spacer()).child(
-        Button::new(tr(lang, "operators.inspect"))
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Small)
-            .on_press(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::InspectOperators);
-            })
-            .build(k)
-            .key("operators-rescan-btn"),
-    );
+    strip = strip
+        .child(spacer())
+        .child(
+            Button::new(tr(lang, "operators.inspect"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::InspectOperators);
+                })
+                .build(k)
+                .key("operators-rescan-btn"),
+        )
+        .child(
+            Button::new("Close")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleOperatorsPanel);
+                })
+                .build(k)
+                .key("operators-close-btn"),
+        );
 
     let mut wrapper = col()
         .key("operators-microview-strip")
@@ -2612,6 +3003,18 @@ fn render_operators_microview_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> O
         .fill(k.c.bg_deep)
         .border(1.0, k.c.border_muted)
         .child(strip);
+
+    if summaries.is_empty() {
+        wrapper = wrapper.child(
+            text("Scanning or no ecosystem operators detected on this cluster (Cert-Manager, Istio, Cilium, Prometheus, Kyverno, etc.). Click Rescan to check again.")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+        return Some(wrapper);
+    }
 
     if let Some(sel_op) = gui.selected_operator_kind
         && let Some(summary) = summaries.iter().find(|s| s.operator == sel_op)
@@ -2742,7 +3145,9 @@ fn color_coded_scope_chip(label: &str, theme: &ClustivoTheme) -> El {
         theme.pod_colors[(hash as usize) % theme.pod_colors.len()]
     };
     row()
-        .shrink_by(0.0)
+        .shrink()
+        .min_w(0.0)
+        .max_w(180.0)
         .center_y()
         .gap(5.0)
         .px(6.0)
@@ -2759,6 +3164,32 @@ fn color_coded_scope_chip(label: &str, theme: &ClustivoTheme) -> El {
                 .shrink()
                 .min_w(0.0),
         )
+}
+
+/// Interactive removable Namespace scope chip used inline in the Workloads filter bar.
+fn removable_ns_scope_chip<S: GuiHost>(
+    key: &str,
+    ns: &str,
+    theme: &ClustivoTheme,
+    on_remove: impl Fn(&mut S, &mut Tx) + 'static,
+) -> El {
+    let k = &theme.kit;
+    let chip = color_coded_scope_chip(ns, theme)
+        .key(key)
+        .role("button")
+        .label(format!("Remove namespace {ns} filter"))
+        .help(format!(
+            "Click to remove `{ns}` from active namespace API filter"
+        ))
+        .cursor(Cursor::Pointer)
+        .on_press(on_remove)
+        .child(
+            text("×")
+                .font(theme.ty_mono_num)
+                .color(k.c.text_muted)
+                .a11y_hidden(),
+        );
+    k.interactive(chip)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

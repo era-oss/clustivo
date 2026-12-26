@@ -22,25 +22,26 @@ use clustivo_types::{
     ArgoSyncOptions, AttackPathReport, AutoFixPatchProposal, AutoScalingReport, BreakGlassDuration,
     BreakGlassUnlockState, CapacityRow, CapacityRowLevel, CapiInventoryReport, ChangeTimelineEntry,
     ChangeTimelineKind, CloudIamReport, CloudProviderKind, ClusterCatalogEntry,
-    ClusterConnectionState, ClusterEnvironment, ClusterId, ClusterWorkspaceDef, ColumnFilterExpr,
-    ComplianceFramework, ComplianceScorecard, ConfigSnapshotDiff, ConfigSnapshotMeta,
-    ContainerTailChunk, ControlPlaneHealth, CoreCommand, CoreEvent, CorrelatedIncident,
-    CrossplaneMutationAction, CrossplaneReport, CustomGvkViewConfig, CustomThemeSpec,
-    DaemonStatusInfo, DetectedEcosystemModules, DeviceResourcesReport, DiagnosticExportFormat,
-    DiscoveredCloudCluster, DnsProbeReport, DnsProbeSeverity, DrainOptions, EphemeralContainerSpec,
-    ErrorKind, EsoDashboardReport, FalcoWebhookReceiverState, FavoriteResourceRef,
-    FederationReport, FluxDashboardReport, GitOpsFleetMatrix, GitOpsPrRequest, GitOpsPrResult,
-    GitOpsProvenanceChain, GitOpsTool, GlobalSearchQuery, HealthLevel, HelmChartReadme,
-    HelmChartSearchHit, HelmDiffLine, HelmDiffLineKind, HelmInstallSpec, HelmReleaseDetail,
-    HelmReleaseSummary, HelmRepoEntry, HelmRevisionDiff, HelmTemplateDryRunResult, HelmUpgradeSpec,
-    HttpBenchmarkResult, HubbleFlowBatch, HubbleStreamFilter, ImageInventoryReport, KeymapBinding,
-    KubeconfigAuthHealthReport, KubeletNodeStats, Language, LocalClusterActionResult,
-    LocalClusterActionSpec, LocalClusterProviderStatus, LocalDevClusterInfo, LocalDriftEntry,
-    LogChunk, LogLine, LogSeverity, LogStreamId, LogStreamSpec, LogTarget, McpServerState,
-    MetricsSeries, NamespaceScope, NodeTaintLabelPatch, NodeTopology, ObjectKey, OpenApiSchemaDoc,
-    OpenCostAllocation, OperatorKind, OperatorMicroViewSummary, OptimizationPlan,
-    OrphanDeleteResult, OrphanSweepReport, OtlpReceiverConfig, PipelineHubReport, PlatformProfile,
-    PluginActionDef, PluginExecutionResult, PodStartupWaterfall, PodTriageCard,
+    ClusterConnectionState, ClusterEnvironment, ClusterId, ClusterWorkspaceDef,
+    CnpgDashboardReport, ColumnFilterExpr, ComplianceFramework, ComplianceScorecard,
+    ConfigSnapshotDiff, ConfigSnapshotMeta, ContainerTailChunk, ControlPlaneHealth, CoreCommand,
+    CoreEvent, CorrelatedIncident, CrossplaneMutationAction, CrossplaneReport, CustomGvkViewConfig,
+    CustomThemeSpec, DaemonStatusInfo, DetectedEcosystemModules, DeviceResourcesReport,
+    DiagnosticExportFormat, DiscoveredCloudCluster, DnsProbeReport, DnsProbeSeverity, DrainOptions,
+    EphemeralContainerSpec, ErrorKind, EsoDashboardReport, FalcoWebhookReceiverState,
+    FavoriteResourceRef, FederationReport, FluxDashboardReport, GitOpsFleetMatrix, GitOpsPrRequest,
+    GitOpsPrResult, GitOpsProvenanceChain, GitOpsTool, GlobalSearchQuery, HealthLevel,
+    HelmChartReadme, HelmChartSearchHit, HelmDiffLine, HelmDiffLineKind, HelmInstallSpec,
+    HelmReleaseDetail, HelmReleaseSummary, HelmRepoEntry, HelmRevisionDiff,
+    HelmTemplateDryRunResult, HelmUpgradeSpec, HttpBenchmarkResult, HubbleFlowBatch,
+    HubbleStreamFilter, ImageInventoryReport, KeymapBinding, KubeconfigAuthHealthReport,
+    KubeletNodeStats, Language, LocalClusterActionResult, LocalClusterActionSpec,
+    LocalClusterProviderStatus, LocalDevClusterInfo, LocalDriftEntry, LogChunk, LogLine,
+    LogSeverity, LogStreamId, LogStreamSpec, LogTarget, McpServerState, MetricsSeries,
+    NamespaceScope, NodeTaintLabelPatch, NodeTopology, ObjectKey, OpenApiSchemaDoc,
+    OpenCostAllocation, OpenEverestDashboardReport, OperatorKind, OperatorMicroViewSummary,
+    OptimizationPlan, OrphanDeleteResult, OrphanSweepReport, OtlpReceiverConfig, PipelineHubReport,
+    PlatformProfile, PluginActionDef, PluginExecutionResult, PodStartupWaterfall, PodTriageCard,
     PolicyEvaluationReport, PolicyReportSummary, PortForwardId, PortForwardSpec, PortForwardState,
     PortForwardStatus, PortForwardTarget, ProgressiveDeliveryAction, PromQlQueryKind,
     PromQlQueryResult, PromQlQuerySpec, PrometheusAlert, PvcDiskUsageRow, RbacEffectiveSummary,
@@ -62,26 +63,27 @@ use clustivo_types::{
 pub use crate::state_models::{
     ArgoCdSubTab, AuthHealthFilter, AuthHealthViewState, AutoScalingAttentionFilter,
     BottomDockPreset, BreakGlassModalState, CapacitySubTab, CatalogSortBy, CatalogStatusFilter,
-    CatalogSubTab, CatalogViewMode, ConflictMergeState, ContainerFileBrowserState,
+    CatalogSubTab, CatalogViewMode, CnpgSubTab, ConflictMergeState, ContainerFileBrowserState,
     CrossplaneReadinessFilter, CrossplaneSubTab, DeviceResourcesSubTab, DiffSubMode,
     DirtyYamlGuardAction, DnsProbeSubTab, DnsProbeViewState, DrainDialogState,
     ExternalSecretsSubTab, FluxCdSubTab, FluxLineageDisplayMode, FluxStatusFilter,
     GlobalSearchModalState, HeatmapColorBy, HeatmapGroupBy, InspectorPresentationMode,
     InspectorYamlSubMode, JsonPathBarState, LARGE_YAML_DEBOUNCE_THRESHOLD_BYTES,
-    LogContainerOption, LogsPresentationMode, PersistedUiWorkspaceState, PodResizeModalState,
-    PromQlSubTab, PromQlWindowMode, RbacPerm, SecretEditRow, SecuritySubTab, SettingsSubTab,
-    SidebarPinnedItem, SidebarSectionId, SignInHint, StructuredResourceForm, SweepAllState,
-    TimelineSubTab, TracesViewState, TrafficInterceptModalState, TrivyScanMode, WhatIfActionMode,
-    WhatIfUiState, WorkspaceTab, YamlCrossRef, active_view_from_slug, active_view_to_slug,
-    apply_form_to_json_value, apply_form_to_yaml, build_rightsizing_patch_yaml,
-    collect_dynamic_extra_columns, crd_domain_for_group, csv_escape_cell, default_promql_snippets,
-    derive_workload_name_from_raw_json, expand_external_link_template,
-    expand_external_link_template_full, expand_external_link_template_with_context,
-    export_jsonpath_csv_safe, export_topology_pdf, export_topology_svg, extract_node_taints,
-    extract_pod_containers, extract_pod_log_containers, extract_pod_resizable_containers,
-    extract_yaml_cross_refs, format_utc_hms, match_traffic_edge, merge_helm_schema_field_into_yaml,
-    parse_log_timestamp_epoch_ms, parse_sign_in_hint, parse_yaml_to_form, remove_filter_chip,
-    strip_distro_version, tokenize_filter_chips, validate_yaml_syntax,
+    LogContainerOption, LogsPresentationMode, OpenEverestSubTab, PersistedUiWorkspaceState,
+    PodResizeModalState, PromQlSubTab, PromQlWindowMode, RbacPerm, SecretEditRow, SecuritySubTab,
+    SettingsSubTab, SidebarPinnedItem, SidebarSectionId, SignInHint, StructuredResourceForm,
+    SweepAllState, TimelineSubTab, TracesViewState, TrafficInterceptModalState, TrivyScanMode,
+    WhatIfActionMode, WhatIfUiState, WorkspaceTab, YamlCrossRef, active_view_from_slug,
+    active_view_to_slug, apply_form_to_json_value, apply_form_to_yaml,
+    build_rightsizing_patch_yaml, collect_dynamic_extra_columns, crd_domain_for_group,
+    csv_escape_cell, default_promql_snippets, derive_workload_name_from_raw_json,
+    expand_external_link_template, expand_external_link_template_full,
+    expand_external_link_template_with_context, export_jsonpath_csv_safe, export_topology_pdf,
+    export_topology_svg, extract_node_taints, extract_pod_containers, extract_pod_log_containers,
+    extract_pod_resizable_containers, extract_yaml_cross_refs, format_utc_hms, match_traffic_edge,
+    merge_helm_schema_field_into_yaml, parse_log_timestamp_epoch_ms, parse_sign_in_hint,
+    parse_yaml_to_form, remove_filter_chip, strip_distro_version, tokenize_filter_chips,
+    validate_yaml_syntax,
 };
 
 #[cfg(feature = "rune-ui")]
@@ -343,6 +345,8 @@ pub enum ActiveView {
     ArgoCd,
     FluxCd,
     ExternalSecrets,
+    Cnpg,
+    OpenEverest,
     Crossplane,
     WhatIf,
     Traces,
@@ -351,7 +355,7 @@ pub enum ActiveView {
 }
 
 impl ActiveView {
-    pub const ALL: [Self; 44] = [
+    pub const ALL: [Self; 46] = [
         Self::Catalog,
         Self::Fleet,
         Self::Pulse,
@@ -391,6 +395,8 @@ impl ActiveView {
         Self::ArgoCd,
         Self::FluxCd,
         Self::ExternalSecrets,
+        Self::Cnpg,
+        Self::OpenEverest,
         Self::Crossplane,
         Self::WhatIf,
         Self::Traces,
@@ -442,6 +448,8 @@ impl ActiveView {
             | Self::ArgoCd
             | Self::FluxCd
             | Self::ExternalSecrets
+            | Self::Cnpg
+            | Self::OpenEverest
             | Self::Crossplane
             | Self::WhatIf
             | Self::DnsProbe => ViewScope::Cluster,
@@ -490,6 +498,8 @@ impl ActiveView {
             Self::ArgoCd => "nav.argocd",
             Self::FluxCd => "nav.fluxcd",
             Self::ExternalSecrets => "nav.external_secrets",
+            Self::Cnpg => "nav.cnpg",
+            Self::OpenEverest => "nav.openeverest",
             Self::Crossplane => "nav.crossplane",
             Self::WhatIf => "nav.what_if",
             Self::Traces => "nav.traces",
@@ -555,6 +565,8 @@ impl ActiveView {
             Self::ArgoCd => "Argo CD",
             Self::FluxCd => "Flux CD",
             Self::ExternalSecrets => "External Secrets",
+            Self::Cnpg => "CloudNativePG",
+            Self::OpenEverest => "OpenEverest",
             Self::Crossplane => "Crossplane DAG",
             Self::WhatIf => "What-If Impact",
             Self::Traces => "OTLP Traces",
@@ -1247,6 +1259,8 @@ pub enum TaskSlot {
     ArgoCdInspect,
     FluxCdInspect,
     ExternalSecretsInspect,
+    CnpgInspect,
+    OpenEverestInspect,
     CrossplaneInspect,
     WhatIfSimulate,
     // v0.2.0 Expansion Slots
@@ -1346,6 +1360,8 @@ pub struct ClusterRuntimeState {
     pub argocd: Option<ArgoCdDashboardReport>,
     pub fluxcd: Option<FluxDashboardReport>,
     pub external_secrets: Option<EsoDashboardReport>,
+    pub cnpg: Option<CnpgDashboardReport>,
+    pub open_everest: Option<OpenEverestDashboardReport>,
     pub crossplane: Option<CrossplaneReport>,
     pub what_if_report: Option<WhatIfImpactReport>,
     // v0.2.0 Cluster-Scoped Caches
@@ -1428,6 +1444,8 @@ impl ClusterRuntimeState {
         self.argocd = None;
         self.fluxcd = None;
         self.external_secrets = None;
+        self.cnpg = None;
+        self.open_everest = None;
         self.crossplane = None;
         self.what_if_report = None;
         self.image_inventory = None;
@@ -1936,6 +1954,81 @@ impl TerminalDockState {
     }
 }
 
+/// Computes a stable selection key for a [`clustivo_types::WebhookAuditEntry`].
+#[must_use]
+pub fn webhook_entry_key(entry: &clustivo_types::WebhookAuditEntry) -> String {
+    let kind_tag = match entry.kind {
+        clustivo_types::WebhookKind::ValidatingWebhookConfiguration => "validating",
+        clustivo_types::WebhookKind::MutatingWebhookConfiguration => "mutating",
+        clustivo_types::WebhookKind::ValidatingAdmissionPolicy => "vap",
+        clustivo_types::WebhookKind::MutatingAdmissionPolicy => "map",
+        clustivo_types::WebhookKind::MutatingAdmissionPolicyBinding => "mapb",
+    };
+    format!("{kind_tag}:{}:{}", entry.config_name, entry.webhook_name)
+}
+
+/// Formats selected admission webhook audit entries into secret-redacted Markdown suitable for
+/// clipboard export or **Send to AI** (`#208`).
+#[must_use]
+pub fn format_webhook_entries_markdown(
+    cluster_name: &str,
+    entries: &[&clustivo_types::WebhookAuditEntry],
+) -> String {
+    let mut raw = format!(
+        "### Admission Webhook Audit — `{cluster_name}` ({} entr{})\n",
+        entries.len(),
+        if entries.len() == 1 { "y" } else { "ies" }
+    );
+    for entry in entries {
+        let kind_label = match entry.kind {
+            clustivo_types::WebhookKind::ValidatingWebhookConfiguration => {
+                "ValidatingWebhookConfiguration"
+            }
+            clustivo_types::WebhookKind::MutatingWebhookConfiguration => {
+                "MutatingWebhookConfiguration"
+            }
+            clustivo_types::WebhookKind::ValidatingAdmissionPolicy => "ValidatingAdmissionPolicy",
+            clustivo_types::WebhookKind::MutatingAdmissionPolicy => "MutatingAdmissionPolicy",
+            clustivo_types::WebhookKind::MutatingAdmissionPolicyBinding => {
+                "MutatingAdmissionPolicyBinding"
+            }
+        };
+        let risk_label = match entry.risk {
+            clustivo_types::WebhookRiskLevel::Critical => "CRITICAL",
+            clustivo_types::WebhookRiskLevel::Warning => "WARNING",
+            clustivo_types::WebhookRiskLevel::Healthy => "HEALTHY",
+        };
+        let svc = match (&entry.service_namespace, &entry.service_name) {
+            (Some(ns), Some(name)) => format!("{ns}/{name}"),
+            (None, Some(name)) => name.clone(),
+            _ => "—".to_owned(),
+        };
+        raw.push_str(&format!(
+            "\n#### [{risk_label}] {kind_label} `{}` / `{}`\n\
+             - **Failure Policy:** `{}`\n\
+             - **Service:** `{svc}` (exists: {}, ready endpoints: {})\n",
+            entry.config_name,
+            entry.webhook_name,
+            entry.failure_policy,
+            entry.service_exists,
+            entry.ready_endpoints
+        ));
+        if let Some(t) = entry.timeout_seconds {
+            raw.push_str(&format!("- **Timeout:** `{t}s`\n"));
+        }
+        if !entry.finding.trim().is_empty() {
+            raw.push_str(&format!("- **Finding:** {}\n", entry.finding.trim()));
+        }
+        if !entry.remediation.trim().is_empty() {
+            raw.push_str(&format!(
+                "- **Remediation:** {}\n",
+                entry.remediation.trim()
+            ));
+        }
+    }
+    SafetyGuard::redact_text_secrets(&raw)
+}
+
 /// Formats a Kubernetes `Event` [`ResourceRecord`] into structured, secret-redacted Markdown
 /// shared by **Copy Event** and **Ask AI** (`#109`).
 #[must_use]
@@ -2429,8 +2522,15 @@ pub enum GuiAction {
     SubmitNodeTaintRemove(String),
     InspectWebhooks,
     ToggleWebhooksPanel,
+    ToggleOperatorsPanel,
     InspectOperators,
     SelectOperatorMicroView(Option<OperatorKind>),
+    ToggleWebhookSelection(String),
+    SelectAllWebhookIssues,
+    SelectAllWebhooks,
+    ClearWebhookSelection,
+    CopyWebhookIssues(Vec<String>),
+    SendWebhookIssuesToAi(Vec<String>),
     RunOperatorQuickAction {
         key: ObjectKey,
         action: String,
@@ -2639,6 +2739,10 @@ pub enum GuiAction {
     SetArgoStatusFilter(FluxStatusFilter),
     InspectExternalSecrets,
     SetExternalSecretsSubTab(ExternalSecretsSubTab),
+    InspectCnpg,
+    SetCnpgSubTab(CnpgSubTab),
+    InspectOpenEverest,
+    SetOpenEverestSubTab(OpenEverestSubTab),
     // v0.3.0 Crossplane DAG & Pre-Flight What-If Actions
     InspectCrossplane,
     SetCrossplaneSubTab(CrossplaneSubTab),
@@ -2889,10 +2993,30 @@ struct PaletteItemsCacheKey {
     tabs_len: usize,
 }
 
+#[cfg(feature = "rune-ui")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SidebarKindsCacheKey {
+    cluster_id: Option<ClusterId>,
+    kinds_len: usize,
+    kinds_hash: u64,
+    query: String,
+    is_dev_persona: bool,
+    lang: Language,
+}
+
+/// Pre-filtered and sorted sidebar resource kinds shared across frames via `Arc`.
+#[cfg(feature = "rune-ui")]
+pub(crate) struct SidebarKindsSnapshot {
+    pub by_category: BTreeMap<ResourceCategory, Vec<ResourceKindRef>>,
+    pub total_filter_matches: usize,
+}
+
 #[derive(Default)]
 struct GuiQueryCache {
     filtered_resources: Option<(FilteredResourcesCacheKey, Vec<FilteredResourceRow>)>,
     palette_items: Option<(PaletteItemsCacheKey, Vec<CommandPaletteItem>)>,
+    #[cfg(feature = "rune-ui")]
+    sidebar_kinds: Option<(SidebarKindsCacheKey, std::sync::Arc<SidebarKindsSnapshot>)>,
     #[cfg(feature = "rune-ui")]
     yaml_diff_hash: Option<u64>,
     #[cfg(feature = "rune-ui")]
@@ -3040,7 +3164,9 @@ pub struct GuiState {
     pub inspector_click_outside_close: bool,
     pub persisted_column_widths: BTreeMap<String, f32>,
     pub webhooks_panel_expanded: bool,
+    pub operators_panel_expanded: bool,
     pub selected_operator_kind: Option<OperatorKind>,
+    pub selected_webhook_entries: BTreeSet<String>,
 
     // Round 1 Shell, Tabs, Split Pane, Table, Catalog/Fleet & M2/M3 States
     pub sidebar_icon_rail: bool,
@@ -3202,6 +3328,8 @@ pub struct GuiState {
     pub argocd_sub_tab: ArgoCdSubTab,
     pub fluxcd_sub_tab: FluxCdSubTab,
     pub external_secrets_sub_tab: ExternalSecretsSubTab,
+    pub cnpg_sub_tab: CnpgSubTab,
+    pub openeverest_sub_tab: OpenEverestSubTab,
     // v0.3.0 Crossplane DAG & Pre-Flight What-If UI State
     pub crossplane_sub_tab: CrossplaneSubTab,
     pub crossplane_readiness_filter: CrossplaneReadinessFilter,
@@ -3392,7 +3520,9 @@ impl GuiState {
             inspector_click_outside_close: true,
             persisted_column_widths: BTreeMap::new(),
             webhooks_panel_expanded: false,
+            operators_panel_expanded: false,
             selected_operator_kind: None,
+            selected_webhook_entries: BTreeSet::new(),
             sidebar_icon_rail: false,
             sidebar_flyout_group: None,
             crds_section_expanded: false,
@@ -3549,6 +3679,8 @@ impl GuiState {
             argocd_sub_tab: ArgoCdSubTab::Dashboard,
             fluxcd_sub_tab: FluxCdSubTab::Dashboard,
             external_secrets_sub_tab: ExternalSecretsSubTab::Dashboard,
+            cnpg_sub_tab: CnpgSubTab::Dashboard,
+            openeverest_sub_tab: OpenEverestSubTab::Dashboard,
             favorites: Vec::new(),
             flux_search_query: String::new(),
             flux_status_filter: FluxStatusFilter::All,
@@ -3636,6 +3768,15 @@ impl GuiState {
                 m.flux_cd = true;
             } else if g == "external-secrets.io" || g == "generators.external-secrets.io" {
                 m.external_secrets = true;
+            } else if g == "postgresql.cnpg.io" {
+                m.cnpg = true;
+            } else if g == "core.openeverest.io"
+                || g == "backup.openeverest.io"
+                || g == "monitoring.openeverest.io"
+                || g == "extensions.openeverest.io"
+                || g == "everest.percona.com"
+            {
+                m.open_everest = true;
             } else if g == "resource.k8s.io" {
                 m.dra_or_gpu = true;
             } else if g == "keda.sh" {
@@ -4243,16 +4384,23 @@ impl GuiState {
     }
 
     /// Hydrates cached `Pod` and `Node` `ResourceRecord`s inside `cs.resources_by_kind` from
-    /// `cs.metrics` (`pod:<ns>/<name>:cpu|memory` and `node:<name>:cpu|memory`), preserving live
-    /// CPU millicores and memory bytes across Watch updates.
+    /// `cs.metrics` (`pod:<ns>/<name>:cpu|memory` and `node:<name>:cpu|memory`), clearing values
+    /// for pods/nodes absent from the latest poll so scaled-to-0 workloads never display ghosts.
     pub fn apply_metrics_to_cluster_resources(cs: &mut ClusterRuntimeState) {
-        if cs.metrics.is_empty() || cs.resources_by_kind.is_empty() {
+        if cs.resources_by_kind.is_empty() {
+            return;
+        }
+        let has_pod_or_node = cs.resources_by_kind.keys().any(|k| {
+            k == "/v1/Pod" || k.ends_with("/Pod") || k == "/v1/Node" || k.ends_with("/Node")
+        });
+        if !has_pod_or_node {
             return;
         }
         let metrics = &cs.metrics;
         let resources_by_kind = &mut cs.resources_by_kind;
-        let mut pod_cpu: HashMap<(&str, &str), u64> = HashMap::new();
-        let mut pod_mem: HashMap<(&str, &str), u64> = HashMap::new();
+        let est = metrics.len() / 2;
+        let mut pod_cpu: HashMap<(&str, &str), u64> = HashMap::with_capacity(est);
+        let mut pod_mem: HashMap<(&str, &str), u64> = HashMap::with_capacity(est);
         let mut node_cpu: HashMap<&str, u64> = HashMap::new();
         let mut node_mem: HashMap<&str, u64> = HashMap::new();
 
@@ -4286,10 +4434,6 @@ impl GuiState {
             }
         }
 
-        if pod_cpu.is_empty() && pod_mem.is_empty() && node_cpu.is_empty() && node_mem.is_empty() {
-            return;
-        }
-
         for (canonical, records) in resources_by_kind {
             if canonical == "/v1/Pod" || canonical.ends_with("/Pod") {
                 for rec in records.iter_mut() {
@@ -4298,11 +4442,13 @@ impl GuiState {
                     }
                     let ns = rec.key.namespace.as_deref().unwrap_or("default");
                     let lookup = (ns, rec.key.name.as_str());
-                    if let Some(&cpu) = pod_cpu.get(&lookup) {
-                        rec.cpu_usage_m = Some(cpu);
+                    let next_cpu = pod_cpu.get(&lookup).copied();
+                    let next_mem = pod_mem.get(&lookup).copied();
+                    if rec.cpu_usage_m != next_cpu {
+                        rec.cpu_usage_m = next_cpu;
                     }
-                    if let Some(&mem) = pod_mem.get(&lookup) {
-                        rec.mem_usage_bytes = Some(mem);
+                    if rec.mem_usage_bytes != next_mem {
+                        rec.mem_usage_bytes = next_mem;
                     }
                 }
             } else if canonical == "/v1/Node" || canonical.ends_with("/Node") {
@@ -4310,11 +4456,13 @@ impl GuiState {
                     if rec.key.kind.kind != "Node" {
                         continue;
                     }
-                    if let Some(&cpu) = node_cpu.get(rec.key.name.as_str()) {
-                        rec.cpu_usage_m = Some(cpu);
+                    let next_cpu = node_cpu.get(rec.key.name.as_str()).copied();
+                    let next_mem = node_mem.get(rec.key.name.as_str()).copied();
+                    if rec.cpu_usage_m != next_cpu {
+                        rec.cpu_usage_m = next_cpu;
                     }
-                    if let Some(&mem) = node_mem.get(rec.key.name.as_str()) {
-                        rec.mem_usage_bytes = Some(mem);
+                    if rec.mem_usage_bytes != next_mem {
+                        rec.mem_usage_bytes = next_mem;
                     }
                 }
             }
@@ -5972,7 +6120,7 @@ impl GuiState {
                         });
                         cmds.push(CoreCommand::PollMetrics {
                             cluster_id: cid.clone(),
-                            namespace: None,
+                            namespace: ns.clone(),
                         });
                     }
                     if already_connected {
@@ -6032,7 +6180,7 @@ impl GuiState {
                         });
                         cmds.push(CoreCommand::PollMetrics {
                             cluster_id: cid,
-                            namespace: None,
+                            namespace: self.selected_single_namespace(),
                         });
                     }
                 }
@@ -6149,6 +6297,7 @@ impl GuiState {
                 }
                 "operators" | "ops" => {
                     self.active_view = ActiveView::Workloads;
+                    self.operators_panel_expanded = true;
                     if let Some(cid) = active_cid {
                         cmds.push(CoreCommand::InspectOperators { cluster_id: cid });
                     }
@@ -6339,6 +6488,24 @@ impl GuiState {
                     self.active_view = ActiveView::ExternalSecrets;
                     if let Some(cid) = active_cid {
                         cmds.push(CoreCommand::InspectExternalSecrets {
+                            cluster_id: cid,
+                            namespace: self.selected_single_namespace(),
+                        });
+                    }
+                }
+                "cnpg" | "cloudnativepg" | "postgres" => {
+                    self.active_view = ActiveView::Cnpg;
+                    if let Some(cid) = active_cid {
+                        cmds.push(CoreCommand::InspectCnpg {
+                            cluster_id: cid,
+                            namespace: self.selected_single_namespace(),
+                        });
+                    }
+                }
+                "openeverest" | "everest" => {
+                    self.active_view = ActiveView::OpenEverest;
+                    if let Some(cid) = active_cid {
+                        cmds.push(CoreCommand::InspectOpenEverest {
                             cluster_id: cid,
                             namespace: self.selected_single_namespace(),
                         });
@@ -7661,6 +7828,45 @@ impl GuiState {
         }
     }
 
+    /// Returns cached grouped/sorted sidebar resource kinds, avoiding per-frame allocations & sorts.
+    #[cfg(feature = "rune-ui")]
+    pub(crate) fn cached_sidebar_kinds(
+        &self,
+        cluster_id: Option<&ClusterId>,
+        kinds: &[ResourceKindRef],
+        query: &str,
+        is_dev_persona: bool,
+        lang: Language,
+        build: impl FnOnce() -> SidebarKindsSnapshot,
+    ) -> std::sync::Arc<SidebarKindsSnapshot> {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for rk in kinds {
+            rk.group.hash(&mut h);
+            rk.version.hash(&mut h);
+            rk.kind.hash(&mut h);
+            rk.category.hash(&mut h);
+        }
+        let key = SidebarKindsCacheKey {
+            cluster_id: cluster_id.cloned(),
+            kinds_len: kinds.len(),
+            kinds_hash: h.finish(),
+            query: query.to_owned(),
+            is_dev_persona,
+            lang,
+        };
+        if let Ok(guard) = self.query_cache.lock()
+            && let Some((ref cached_key, ref snap)) = guard.sidebar_kinds
+            && *cached_key == key
+        {
+            return std::sync::Arc::clone(snap);
+        }
+        let snap = std::sync::Arc::new(build());
+        if let Ok(mut guard) = self.query_cache.lock() {
+            guard.sidebar_kinds = Some((key, std::sync::Arc::clone(&snap)));
+        }
+        snap
+    }
+
     /// Invalidates the cached `widgets.yaml_diff` hash after any direct write to `yaml_diff`.
     #[cfg(feature = "rune-ui")]
     pub fn invalidate_yaml_diff_cache(&self) {
@@ -8864,6 +9070,12 @@ impl GuiState {
                 }
             }
             CoreEvent::WebhooksReady { cluster_id, report } => {
+                if self.active_cluster.as_ref() == Some(&cluster_id) {
+                    let valid_keys: HashSet<String> =
+                        report.entries.iter().map(webhook_entry_key).collect();
+                    self.selected_webhook_entries
+                        .retain(|k| valid_keys.contains(k));
+                }
                 let cs = self.clusters.entry(cluster_id).or_default();
                 cs.webhook_report = Some(report);
             }
@@ -8871,6 +9083,13 @@ impl GuiState {
                 cluster_id,
                 summaries,
             } => {
+                if self.active_cluster.as_ref() == Some(&cluster_id)
+                    && self.operators_panel_expanded
+                    && self.selected_operator_kind.is_none()
+                    && let Some(first) = summaries.first()
+                {
+                    self.selected_operator_kind = Some(first.operator);
+                }
                 let cs = self.clusters.entry(cluster_id).or_default();
                 cs.operator_summaries = summaries;
             }
@@ -9229,6 +9448,18 @@ impl GuiState {
                 let cs = self.clusters.entry(cid).or_default();
                 cs.external_secrets = Some(report);
             }
+            CoreEvent::CnpgDashboardReady(report) => {
+                let report = *report;
+                let cid = report.cluster_id.clone();
+                let cs = self.clusters.entry(cid).or_default();
+                cs.cnpg = Some(report);
+            }
+            CoreEvent::OpenEverestDashboardReady(report) => {
+                let report = *report;
+                let cid = report.cluster_id.clone();
+                let cs = self.clusters.entry(cid).or_default();
+                cs.open_everest = Some(report);
+            }
             CoreEvent::CrossplaneReportReady(report) => {
                 let report = *report;
                 let cid = report.cluster_id.clone();
@@ -9409,10 +9640,42 @@ impl GuiState {
                     #[cfg(feature = "rune-ui")]
                     self.set_yaml_diff_cached("409-conflict-merge.yaml", &live, &mine);
                 }
-                if !matches!(
+                let msg_lower = err.message.to_ascii_lowercase();
+                let is_preconnect_race = err.kind == ErrorKind::Network
+                    && err.message.contains("cluster ")
+                    && err.message.contains(" is not connected")
+                    && {
+                        let named_cid = err.message.find("is not connected").and_then(|idx| {
+                            let prefix = err.message[..idx].trim_end();
+                            let raw = prefix
+                                .rsplit_once("cluster")
+                                .map(|(_, tail)| tail.trim())
+                                .unwrap_or("");
+                            let cleaned = raw
+                                .trim_matches(|c: char| matches!(c, '\'' | '"' | '`' | ':' | ','))
+                                .trim();
+                            (!cleaned.is_empty()).then(|| ClusterId::from(cleaned))
+                        });
+                        match named_cid {
+                            Some(cid) => self.clusters.get(&cid).is_some_and(|cs| {
+                                matches!(
+                                    cs.entry.connection_state,
+                                    ClusterConnectionState::Connecting
+                                )
+                            }),
+                            None => false,
+                        }
+                    };
+                let suppress_synthetic = matches!(
                     err.kind,
                     ErrorKind::Cancelled | ErrorKind::UpdateCheckUnavailable
-                ) {
+                ) || (err.kind == ErrorKind::NotFound
+                    && (msg_lower.contains("container not found")
+                        || msg_lower.contains("is not valid for pod")
+                        || (msg_lower.contains("terminal session ")
+                            && msg_lower.contains(" not active"))))
+                    || is_preconnect_race;
+                if !suppress_synthetic {
                     let ts = self.reference_now_ms.unwrap_or_else(now_epoch_ms);
                     let synthetic = AppErrorLogEntry {
                         id: 0,

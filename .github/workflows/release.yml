@@ -3,6 +3,10 @@ name: Release
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.tag || github.ref }}
+  cancel-in-progress: false
+
 on:
   push:
     tags:
@@ -287,6 +291,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-${{ matrix.target }}
+          cache-on-failure: true
 
       - name: Install Linux GUI and build dependencies
         if: runner.os == 'Linux'
@@ -871,6 +876,22 @@ jobs:
             done
           )
 
+      - name: Backfill SHA-256 digests into packaging manifests
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          SRC_TAR="/tmp/clustivo-${TAG}-src.tar.gz"
+          git archive --format=tar.gz --prefix="clustivo-${TAG#v}/" -o "$SRC_TAR" HEAD
+          bash scripts/backfill-release-checksums.sh "$TAG" target/distrib/SHA256SUMS /tmp/clustivo-packaging "$SRC_TAR"
+          rm -f "$SRC_TAR"
+
+      - name: Upload checksummed packaging manifests
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packaging-manifests-${{ needs.plan.outputs.tag }}
+          path: /tmp/clustivo-packaging/packaging/**
+
       - name: Attest SLSA Build Provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -1015,7 +1036,7 @@ jobs:
     needs: [plan, build-local-artifacts, build-global-artifacts]
     if: needs.plan.outputs.dry_run != 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     permissions:
       contents: write
     steps:
@@ -1114,4 +1135,53 @@ jobs:
           name: ${{ needs.plan.outputs.tag }}
           body_path: release-notes.md
           prerelease: ${{ needs.plan.outputs.is_prerelease == 'true' }}
-          files: target/distrib/*
+
+      - name: Upload release assets with retry and completeness check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          assets=(target/distrib/*)
+          if [ "${#assets[@]}" -eq 0 ]; then
+            echo "::error::No release assets found in target/distrib/" >&2
+            exit 1
+          fi
+          echo "Uploading ${#assets[@]} assets to release ${TAG}..."
+          for asset in "${assets[@]}"; do
+            [ -f "$asset" ] || continue
+            name="$(basename "$asset")"
+            ok=0
+            for attempt in 1 2 3 4; do
+              if gh release upload "$TAG" "$asset" --clobber; then
+                ok=1
+                break
+              fi
+              wait_secs=$((attempt * 10))
+              echo "::warning::Upload failed for ${name} (attempt ${attempt}/4); retrying in ${wait_secs}s..." >&2
+              sleep "$wait_secs"
+            done
+            if [ "$ok" -ne 1 ]; then
+              echo "::error::Failed to upload ${name} after 4 attempts." >&2
+              exit 1
+            fi
+          done
+          expected_names=()
+          for asset in "${assets[@]}"; do
+            [ -f "$asset" ] && expected_names+=("$(basename "$asset")")
+          done
+          if [ "${#expected_names[@]}" -eq 0 ]; then
+            echo "::error::No regular files found in target/distrib/" >&2
+            exit 1
+          fi
+          remote_names="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
+          missing="$(comm -23 <(printf '%s\n' "${expected_names[@]}" | sort -u) <(printf '%s\n' "$remote_names" | sort -u))"
+          expected_count="${#expected_names[@]}"
+          remote_count="$(printf '%s\n' "$remote_names" | awk 'NF' | wc -l | tr -d ' ')"
+          echo "Release ${TAG} has ${remote_count} remote assets (${expected_count} expected)."
+          if [ -n "$missing" ]; then
+            echo "::error::Incomplete release asset upload; missing:" >&2
+            printf '%s\n' "$missing" >&2
+            exit 1
+          fi

@@ -742,6 +742,15 @@ fn extract_column_text(record: &ResourceRecord, column: &str, now_epoch_ms: i64)
 }
 
 fn eval_str_predicate(actual: &str, op: FilterOp, value: &str) -> bool {
+    eval_str_predicate_with_num(actual, op, value, value.parse::<f64>().ok())
+}
+
+fn eval_str_predicate_with_num(
+    actual: &str,
+    op: FilterOp,
+    value: &str,
+    value_num: Option<f64>,
+) -> bool {
     match op {
         FilterOp::Eq => actual.eq_ignore_ascii_case(value),
         FilterOp::Neq => !actual.eq_ignore_ascii_case(value),
@@ -754,7 +763,7 @@ fn eval_str_predicate(actual: &str, op: FilterOp, value: &str) -> bool {
             .map(|re| !re.is_match(actual))
             .unwrap_or(false),
         FilterOp::Gt | FilterOp::Ge | FilterOp::Lt | FilterOp::Le => {
-            if let (Ok(a), Ok(b)) = (actual.parse::<f64>(), value.parse::<f64>()) {
+            if let (Ok(a), Some(b)) = (actual.parse::<f64>(), value_num) {
                 match op {
                     FilterOp::Gt => a > b,
                     FilterOp::Ge => a >= b,
@@ -787,7 +796,16 @@ fn eval_map_predicate(
             FilterOp::Neq | FilterOp::NotContains | FilterOp::NotRegex
         );
     }
-    let entry_matches = |k: &str, v: &str, pos_op: FilterOp| match pos_op {
+    let value_num = if matches!(
+        op,
+        FilterOp::Gt | FilterOp::Ge | FilterOp::Lt | FilterOp::Le
+    ) {
+        value.parse::<f64>().ok()
+    } else {
+        None
+    };
+    let mut kv_buf = String::new();
+    let mut entry_matches = |k: &str, v: &str, pos_op: FilterOp| match pos_op {
         FilterOp::Eq => {
             k.eq_ignore_ascii_case(value)
                 || v.eq_ignore_ascii_case(value)
@@ -799,9 +817,17 @@ fn eval_map_predicate(
                 || contains_concat_ascii_ci(k, b'=', v, value)
         }
         other => {
-            eval_str_predicate(k, other, value)
-                || eval_str_predicate(v, other, value)
-                || eval_str_predicate(&format!("{k}={v}"), other, value)
+            if eval_str_predicate_with_num(k, other, value, value_num)
+                || eval_str_predicate_with_num(v, other, value, value_num)
+            {
+                return true;
+            }
+            kv_buf.clear();
+            kv_buf.reserve(k.len() + 1 + v.len());
+            kv_buf.push_str(k);
+            kv_buf.push('=');
+            kv_buf.push_str(v);
+            eval_str_predicate_with_num(&kv_buf, other, value, value_num)
         }
     };
     match op {
@@ -901,6 +927,65 @@ fn eval_predicate(
             "annotations" => return eval_map_predicate(&record.annotations, op, value),
             _ => {}
         }
+    }
+
+    // Zero-allocation fast path for borrowed string columns and single-map label/annotation keys.
+    if let Some(label_key) = column
+        .strip_prefix("label.")
+        .or_else(|| column.strip_prefix("labels."))
+    {
+        return match record.labels.get(label_key) {
+            Some(actual) => eval_str_predicate(actual, op, value),
+            None => matches!(
+                op,
+                FilterOp::Neq | FilterOp::NotContains | FilterOp::NotRegex
+            ),
+        };
+    }
+    if let Some(ann_key) = column
+        .strip_prefix("annotation.")
+        .or_else(|| column.strip_prefix("annotations."))
+    {
+        return match record.annotations.get(ann_key) {
+            Some(actual) => eval_str_predicate(actual, op, value),
+            None => matches!(
+                op,
+                FilterOp::Neq | FilterOp::NotContains | FilterOp::NotRegex
+            ),
+        };
+    }
+    let borrowed: Option<&str> = match norm.as_ref() {
+        "name" => Some(record.key.name.as_str()),
+        "namespace" => record.key.namespace.as_deref(),
+        "status" => Some(effective_status(record)),
+        "kind" => Some(record.key.kind.kind.as_str()),
+        "cluster" => Some(record.key.cluster_id.0.as_str()),
+        "node" => record.node_name.as_deref(),
+        "ip" => record.pod_ip.as_deref(),
+        "health" | "restarts" | "ready" | "cpu" | "memory" | "age" | "image" | "labels"
+        | "annotations" | "serviceaccount" => None,
+        other => {
+            return match record
+                .extra_columns
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(other) || k.eq_ignore_ascii_case(column))
+            {
+                Some((_, actual)) => eval_str_predicate(actual, op, value),
+                None => matches!(
+                    op,
+                    FilterOp::Neq | FilterOp::NotContains | FilterOp::NotRegex
+                ),
+            };
+        }
+    };
+    if let Some(actual) = borrowed {
+        return eval_str_predicate(actual, op, value);
+    }
+    if matches!(norm.as_ref(), "namespace" | "node" | "ip") {
+        return matches!(
+            op,
+            FilterOp::Neq | FilterOp::NotContains | FilterOp::NotRegex
+        );
     }
 
     let Some(actual) = extract_column_text(record, column, now_epoch_ms) else {

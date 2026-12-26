@@ -318,7 +318,9 @@ impl LocalMcpServer {
 
         let accept_task = tokio::spawn(async move {
             let _listener_guard = listener_guard;
+            let mut conn_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
             loop {
+                while conn_tasks.try_join_next().is_some() {}
                 tokio::select! {
                     biased;
                     () = loop_token.cancelled() => break,
@@ -347,7 +349,7 @@ impl LocalMcpServer {
                         let reqs = Arc::clone(&request_count);
                         let conn_cancel = loop_token.child_token();
                         let auth = Arc::clone(&auth_secret);
-                        tokio::spawn(async move {
+                        conn_tasks.spawn(async move {
                             struct ClientCountGuard(Arc<AtomicU32>);
                             impl Drop for ClientCountGuard {
                                 fn drop(&mut self) {
@@ -375,6 +377,15 @@ impl LocalMcpServer {
                 }
             }
             drop(listener);
+            // Bound graceful connection drain on shutdown so active tasks never linger indefinitely.
+            if tokio::time::timeout(MCP_SHUTDOWN_WAIT_TIMEOUT, async {
+                while conn_tasks.join_next().await.is_some() {}
+            })
+            .await
+            .is_err()
+            {
+                conn_tasks.abort_all();
+            }
         });
 
         *life = Some(McpRunningHandle {
@@ -741,7 +752,10 @@ async fn handle_connection(
     request_count.fetch_add(1, Ordering::SeqCst);
 
     // Offload snapshot reads + heavy CPU analysis (`run_sanitizer`, `build_topology`) off Tokio
-    // async worker threads (`CONC-15`).
+    // async worker threads (`CONC-15`). Skip spawning if already cancelled.
+    if cancel.is_cancelled() {
+        return Ok(());
+    }
     let ds_bg = Arc::clone(&data_source);
     let cfg_bg = Arc::clone(&config);
     let response_json = tokio::select! {

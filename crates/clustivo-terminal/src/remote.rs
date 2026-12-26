@@ -202,16 +202,23 @@ impl RemoteStreamTransport {
                             sig.mark_dirty();
                         }
                         if let Some(tx) = &output_tx {
-                            match tx.try_send(chunk.to_vec()) {
-                                Ok(()) => missed_tx_notify = false,
-                                Err(mpsc::error::TrySendError::Full(_)) => {
-                                    missed_tx_notify = true;
-                                    tracing::trace!(
-                                        "remote output channel full; coalescing notification"
-                                    );
-                                }
-                                Err(mpsc::error::TrySendError::Closed(_)) => {
-                                    missed_tx_notify = false;
+                            if tx.capacity() == 0 {
+                                missed_tx_notify = true;
+                                tracing::trace!(
+                                    "remote output channel full; skipping allocation and coalescing notification"
+                                );
+                            } else {
+                                match tx.try_send(chunk.to_vec()) {
+                                    Ok(()) => missed_tx_notify = false,
+                                    Err(mpsc::error::TrySendError::Full(_)) => {
+                                        missed_tx_notify = true;
+                                        tracing::trace!(
+                                            "remote output channel full; coalescing notification"
+                                        );
+                                    }
+                                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                                        missed_tx_notify = false;
+                                    }
                                 }
                             }
                         }

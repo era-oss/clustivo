@@ -348,6 +348,7 @@ struct EmulatorInner {
     processor: Processor,
     size: TerminalSize,
     events: Arc<Mutex<EventState>>,
+    revision: u64,
 }
 
 /// Thread-safe terminal emulator backed by `alacritty_terminal 0.26.0`.
@@ -408,18 +409,32 @@ impl TerminalSession {
                 processor: Processor::new(),
                 size: normalized,
                 events,
+                revision: 1,
             })),
         }
     }
 
     /// Feeds raw VT/ANSI output bytes into the emulator state machine.
     pub fn process_bytes(&self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
         if let Ok(mut inner) = self.inner.lock() {
             let EmulatorInner {
-                term, processor, ..
+                term,
+                processor,
+                revision,
+                ..
             } = &mut *inner;
             processor.advance(term, bytes);
+            *revision = revision.wrapping_add(1);
         }
+    }
+
+    /// Returns the monotonic mutation revision counter for change-gated snapshot polling.
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.inner.lock().map(|inner| inner.revision).unwrap_or(0)
     }
 
     /// Resizes the emulator grid cleanly.
@@ -428,18 +443,25 @@ impl TerminalSession {
             cols: size.cols.max(1),
             rows: size.rows.max(1),
         };
-        if let Ok(mut inner) = self.inner.lock() {
+        if let Ok(mut inner) = self.inner.lock()
+            && inner.size != normalized
+        {
             inner.size = normalized;
             inner
                 .term
                 .resize(TermSizeDims::from_terminal_size(normalized));
+            inner.revision = inner.revision.wrapping_add(1);
         }
     }
 
     /// Scrolls the viewport relative to scrollback (`> 0` scrolls up into history).
     pub fn scroll_display(&self, delta_lines: i32) {
+        if delta_lines == 0 {
+            return;
+        }
         if let Ok(mut inner) = self.inner.lock() {
             inner.term.scroll_display(Scroll::Delta(delta_lines));
+            inner.revision = inner.revision.wrapping_add(1);
         }
     }
 
@@ -447,6 +469,7 @@ impl TerminalSession {
     pub fn scroll_to_bottom(&self) {
         if let Ok(mut inner) = self.inner.lock() {
             inner.term.scroll_display(Scroll::Bottom);
+            inner.revision = inner.revision.wrapping_add(1);
         }
     }
 
@@ -474,13 +497,16 @@ impl TerminalSession {
             let mut sel = Selection::new(SelectionType::Simple, start, Side::Left);
             sel.update(end, Side::Right);
             inner.term.selection = Some(sel);
+            inner.revision = inner.revision.wrapping_add(1);
         }
     }
 
     /// Clears any active selection.
     pub fn clear_selection(&self) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.term.selection = None;
+        if let Ok(mut inner) = self.inner.lock()
+            && inner.term.selection.take().is_some()
+        {
+            inner.revision = inner.revision.wrapping_add(1);
         }
     }
 
@@ -612,6 +638,17 @@ impl TerminalSession {
         }
     }
 
+    /// Exports the compact [`VtGridSnapshot`] only if the emulator's revision differs from
+    /// `last_revision`, avoiding full `cols * rows` grid clones on idle ticks.
+    #[must_use]
+    pub fn vt_snapshot_if_changed(&self, last_revision: u64) -> Option<(u64, VtGridSnapshot)> {
+        let inner = self.inner.lock().ok()?;
+        if inner.revision == last_revision {
+            return None;
+        }
+        Some((inner.revision, build_vt_snapshot(&inner)))
+    }
+
     /// Exports the compact [`VtGridSnapshot`] DTO suitable for `CoreEvent::TerminalFrameUpdated`,
     /// skipping fields discarded by [`VtGridSnapshot`] (selection range, scrollback metrics,
     /// and cursor shape mapping).
@@ -620,65 +657,67 @@ impl TerminalSession {
         let Ok(inner) = self.inner.lock() else {
             return VtGridSnapshot::default();
         };
-        let grid = inner.term.grid();
-        let cols = usize::from(inner.size.cols);
-        let rows_count = usize::from(inner.size.rows);
-        let display_offset = grid.display_offset();
-        let mode = inner.term.mode();
+        build_vt_snapshot(&inner)
+    }
+}
 
-        let mut cells = if cols == 0 || rows_count == 0 {
-            Vec::new()
-        } else {
-            Vec::with_capacity(rows_count.saturating_mul(cols))
-        };
-        if cols > 0 && rows_count > 0 {
-            for row_idx in 0..rows_count {
-                let line_idx = Line(
-                    i32::try_from(row_idx).unwrap_or(0)
-                        - i32::try_from(display_offset).unwrap_or(0),
-                );
-                let grid_row = &grid[line_idx];
-                for col_idx in 0..cols {
-                    let cell = &grid_row[Column(col_idx)];
-                    cells.push(VtCell {
-                        ch: cell.c,
-                        fg: map_color(cell.fg, true),
-                        bg: map_color(cell.bg, false),
-                        flags: map_flags(cell.flags, cell.fg),
-                    });
-                }
+fn build_vt_snapshot(inner: &EmulatorInner) -> VtGridSnapshot {
+    let grid = inner.term.grid();
+    let cols = usize::from(inner.size.cols);
+    let rows_count = usize::from(inner.size.rows);
+    let display_offset = grid.display_offset();
+    let mode = inner.term.mode();
+
+    let mut cells = if cols == 0 || rows_count == 0 {
+        Vec::new()
+    } else {
+        Vec::with_capacity(rows_count.saturating_mul(cols))
+    };
+    if cols > 0 && rows_count > 0 {
+        for row_idx in 0..rows_count {
+            let line_idx = Line(
+                i32::try_from(row_idx).unwrap_or(0) - i32::try_from(display_offset).unwrap_or(0),
+            );
+            let grid_row = &grid[line_idx];
+            for col_idx in 0..cols {
+                let cell = &grid_row[Column(col_idx)];
+                cells.push(VtCell {
+                    ch: cell.c,
+                    fg: map_color(cell.fg, true),
+                    bg: map_color(cell.bg, false),
+                    flags: map_flags(cell.flags, cell.fg),
+                });
             }
         }
+    }
 
-        let render_cursor = inner.term.renderable_content().cursor;
-        let cursor_point = render_cursor.point;
-        let cursor_col = u16::try_from(cursor_point.column.0).unwrap_or(0);
-        let cursor_row = u16::try_from(
-            (cursor_point.line.0 + i32::try_from(display_offset).unwrap_or(0)).max(0),
-        )
-        .unwrap_or(0);
-        let cursor_visible =
-            mode.contains(TermMode::SHOW_CURSOR) && render_cursor.shape != CursorShape::Hidden;
+    let render_cursor = inner.term.renderable_content().cursor;
+    let cursor_point = render_cursor.point;
+    let cursor_col = u16::try_from(cursor_point.column.0).unwrap_or(0);
+    let cursor_row =
+        u16::try_from((cursor_point.line.0 + i32::try_from(display_offset).unwrap_or(0)).max(0))
+            .unwrap_or(0);
+    let cursor_visible =
+        mode.contains(TermMode::SHOW_CURSOR) && render_cursor.shape != CursorShape::Hidden;
 
-        let title = inner
-            .events
-            .lock()
-            .map(|ev| ev.title.clone())
-            .unwrap_or_default();
+    let title = inner
+        .events
+        .lock()
+        .map(|ev| ev.title.clone())
+        .unwrap_or_default();
 
-        VtGridSnapshot {
-            size: inner.size,
-            cursor: VtCursor {
-                col: cursor_col,
-                row: cursor_row,
-                visible: cursor_visible,
-            },
-            title,
-            alt_screen: mode.contains(TermMode::ALT_SCREEN),
-            bracketed_paste: mode.contains(TermMode::BRACKETED_PASTE),
-            app_cursor: mode.contains(TermMode::APP_CURSOR),
-            cells,
-        }
+    VtGridSnapshot {
+        size: inner.size,
+        cursor: VtCursor {
+            col: cursor_col,
+            row: cursor_row,
+            visible: cursor_visible,
+        },
+        title,
+        alt_screen: mode.contains(TermMode::ALT_SCREEN),
+        bracketed_paste: mode.contains(TermMode::BRACKETED_PASTE),
+        app_cursor: mode.contains(TermMode::APP_CURSOR),
+        cells,
     }
 }
 
@@ -897,5 +936,25 @@ mod tests {
         let blank = snap.cell(2, 10).expect("blank cell");
         assert_eq!(blank.fg, VtColor::DefaultFg);
         assert_eq!(blank.bg, VtColor::DefaultBg);
+    }
+
+    #[test]
+    fn vt_snapshot_if_changed_skips_idle_copies() {
+        let session = TerminalSession::new(TerminalSize { cols: 20, rows: 4 });
+        let (rev1, _snap1) = session
+            .vt_snapshot_if_changed(0)
+            .expect("initial snapshot must be emitted");
+        assert!(session.vt_snapshot_if_changed(rev1).is_none());
+
+        session.process_bytes(b"");
+        assert!(session.vt_snapshot_if_changed(rev1).is_none());
+
+        session.process_bytes(b"x");
+        let (rev2, snap2) = session
+            .vt_snapshot_if_changed(rev1)
+            .expect("mutation must advance revision");
+        assert_ne!(rev1, rev2);
+        assert_eq!(snap2.cell(0, 0).expect("x").ch, 'x');
+        assert!(session.vt_snapshot_if_changed(rev2).is_none());
     }
 }

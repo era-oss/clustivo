@@ -698,7 +698,39 @@ fn is_live_readonly_macos_volume(bundle: &Path) -> bool {
     }
 }
 
+/// Queries available free bytes on the filesystem containing `dir` via `libc::statvfs` on Unix
+/// (avoiding spawning `df` subprocesses). Returns `None` on non-Unix or on `statvfs` failure.
+#[cfg(unix)]
+#[must_use]
+pub fn probe_available_disk_bytes_statvfs(dir: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `libc::statvfs` is a plain C POD struct where all-zero bytes are valid.
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c_path` is a valid NUL-terminated path and `stat` is a properly aligned writable
+    // `libc::statvfs` struct.
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return None;
+    }
+    // `f_bavail` and `f_frsize` are `u32` on macOS/32-bit Unix and `u64` on Linux x86_64.
+    #[allow(clippy::useless_conversion)]
+    let avail = u64::from(stat.f_bavail);
+    #[allow(clippy::useless_conversion)]
+    let frsize = u64::from(stat.f_frsize);
+    Some(avail.saturating_mul(frsize))
+}
+
+#[cfg(not(unix))]
+#[must_use]
+pub fn probe_available_disk_bytes_statvfs(_dir: &Path) -> Option<u64> {
+    None
+}
+
 fn probe_command_output(program: &str, args: &[&str], timeout: Duration) -> Option<(bool, String)> {
+    use std::io::Read as _;
+
     let mut child = std_command_no_window(program)
         .args(args)
         .stdin(Stdio::null())
@@ -706,25 +738,59 @@ fn probe_command_output(program: &str, args: &[&str], timeout: Duration) -> Opti
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
+    let mut stdout = child.stdout.take()?;
+    // Drain stdout concurrently to EOF over a bounded channel so >64 KiB output cannot deadlock
+    // the OS pipe buffer and a surviving grandchild holding stdout open can never hang `join()`.
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Option<Vec<u8>>>(1);
+    std::thread::spawn(move || {
+        const MAX_PROBE_STDOUT_BYTES: usize = 256 * 1024;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut read_ok = true;
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if buf.len() < MAX_PROBE_STDOUT_BYTES {
+                        let room = MAX_PROBE_STDOUT_BYTES - buf.len();
+                        buf.extend_from_slice(&chunk[..n.min(room)]);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    read_ok = false;
+                    break;
+                }
+            }
+        }
+        drop(tx.send(read_ok.then_some(buf)));
+    });
+
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => {
-                let out = child.wait_with_output().ok()?;
+            Ok(Some(status)) => {
+                let bytes = rx.recv_timeout(Duration::from_millis(500)).ok().flatten()?;
                 return Some((
-                    out.status.success(),
-                    String::from_utf8_lossy(&out.stdout).into_owned(),
+                    status.success(),
+                    String::from_utf8_lossy(&bytes).into_owned(),
                 ));
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
                     drop(child.kill());
                     drop(child.wait());
+                    drop(rx);
                     return None;
                 }
                 std::thread::park_timeout(Duration::from_millis(15));
             }
-            Err(_) => return None,
+            Err(_) => {
+                drop(child.kill());
+                drop(child.wait());
+                drop(rx);
+                return None;
+            }
         }
     }
 }

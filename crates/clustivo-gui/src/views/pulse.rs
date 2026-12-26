@@ -10,7 +10,62 @@
 //! - CPU/Memory Time-Series trend, Workload Health & Sanitizer score, Active Alerts,
 //!   Correlated Incidents, and Degraded Workloads Triage
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
+
+type PulseEventsCacheKey = (String, u64, usize, u64, bool, i64);
+type PulseEventsCacheVal = (PulseEventBurst, Vec<OverviewEventRow>);
+
+thread_local! {
+    static PULSE_EVENTS_CACHE: RefCell<Option<(PulseEventsCacheKey, PulseEventsCacheVal)>> =
+        const { RefCell::new(None) };
+}
+
+fn cached_pulse_events_and_burst(
+    cs: &ClusterRuntimeState,
+    ns_scope: &NamespaceScope,
+    warnings_only: bool,
+    now_ms: i64,
+    limit: usize,
+) -> (PulseEventBurst, Vec<OverviewEventRow>) {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    match ns_scope {
+        NamespaceScope::All => 0u8.hash(&mut h),
+        NamespaceScope::Named(ns) => {
+            1u8.hash(&mut h);
+            ns.hash(&mut h);
+        }
+        NamespaceScope::Multiple(list) => {
+            2u8.hash(&mut h);
+            list.hash(&mut h);
+        }
+    }
+    if let Some(last) = cs.timeline_entries.last() {
+        last.id.hash(&mut h);
+        last.timestamp_epoch_ms.hash(&mut h);
+    }
+    let key: PulseEventsCacheKey = (
+        cs.entry.cluster_id.0.clone(),
+        cs.resources_revision,
+        cs.timeline_entries.len(),
+        h.finish(),
+        warnings_only,
+        now_ms.div_euclid(15_000),
+    );
+    PULSE_EVENTS_CACHE.with(|slot| {
+        if let Some((cached_key, cached_val)) = slot.borrow().as_ref()
+            && *cached_key == key
+        {
+            return cached_val.clone();
+        }
+        let burst = compute_pulse_event_burst(cs, ns_scope, warnings_only, now_ms);
+        let rows = collect_overview_events(cs, ns_scope, warnings_only, limit);
+        let out = (burst, rows);
+        *slot.borrow_mut() = Some((key, out.clone()));
+        out
+    })
+}
 
 use clustivo_i18n::{format_bytes, format_millicores, tr, tr_fmt};
 use clustivo_types::{
@@ -2427,7 +2482,8 @@ fn render_cluster_events_card<S: GuiHost>(
     let lang = ctx.lang;
     let dispatch = ctx.dispatch;
 
-    let hist = compute_pulse_event_burst(cs, &gui.namespace_scope, warnings_only, ctx.now_ms);
+    let (hist, feed_rows) =
+        cached_pulse_events_and_burst(cs, &gui.namespace_scope, warnings_only, ctx.now_ms, 12);
 
     let mut events_card = card_shell(theme)
         .key("pulse-cluster-events-card")
@@ -2564,7 +2620,6 @@ fn render_cluster_events_card<S: GuiHost>(
     events_card = events_card.child(burst_meta).child(burst_chart);
 
     // Collect live Kubernetes Event records (newest-first), falling back to timeline entries
-    let feed_rows = collect_overview_events(cs, &gui.namespace_scope, warnings_only, 12);
     if feed_rows.is_empty() {
         events_card = events_card.child(
             text(if warnings_only {
@@ -2732,6 +2787,7 @@ fn render_event_burst_histogram(
         .child(cols_row)
 }
 
+#[derive(Clone)]
 struct OverviewEventRow {
     reason: String,
     involved_display: String,
@@ -3105,6 +3161,7 @@ fn format_series_point(lang: clustivo_types::Language, unit: MetricUnit, value: 
     }
 }
 
+#[derive(Clone)]
 struct PulseEventBurst {
     buckets: Vec<(String, u32)>,
     total_normal: u32,

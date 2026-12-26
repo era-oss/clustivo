@@ -4,6 +4,7 @@
 //! This crate has zero async runtime, zero I/O, and zero UI dependencies.
 
 pub mod autoscaling;
+pub mod cnpg;
 pub mod command;
 pub mod config;
 pub mod crossplane;
@@ -21,6 +22,7 @@ pub mod intelligence;
 pub mod logs;
 pub mod metrics;
 pub mod obs_net;
+pub mod openeverest;
 pub mod ops;
 pub mod portforward;
 pub mod quantity;
@@ -36,6 +38,10 @@ pub use autoscaling::{
     AutoScalingKpis, AutoScalingOperatorState, AutoScalingOperatorStatus, AutoScalingOverallStatus,
     AutoScalingReport, DetectedEcosystemModules, NodePoolScalingRow, NodePoolStatus,
     ScalingActivityEvent, ScalingAttentionCategory, ScalingAttentionItem,
+};
+pub use cnpg::{
+    CnpgBackupRow, CnpgCatalogRow, CnpgClusterRow, CnpgDashboardReport, CnpgDatabaseRow, CnpgKpis,
+    CnpgPoolerRow, CnpgScheduledBackupRow,
 };
 pub use command::{CoreCommand, CoreEvent, RedactedSecret};
 pub use config::{
@@ -137,6 +143,11 @@ pub use obs_net::{
     OtlpReceiverConfig, OtlpReceiverStatus, ServiceDnsMatrixRow, ServiceTraceStats,
     TraceAnalyticsReport, TraceSpan, TraceSpanEvent, TraceSpanKind, TraceSpanStatus, TraceSummary,
     TraceWaterfallRow,
+};
+pub use openeverest::{
+    OpenEverestBackupRow, OpenEverestComponentSummary, OpenEverestDashboardReport,
+    OpenEverestExtensionRow, OpenEverestInstanceRow, OpenEverestKpis, OpenEverestProviderRow,
+    OpenEverestRestoreRow, OpenEverestStorageRow,
 };
 pub use ops::{
     AppProject, AppProjectSelector, AuditHistoryItem, ConfigSnapshotDiff, ConfigSnapshotDiffEntry,

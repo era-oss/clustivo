@@ -1475,6 +1475,8 @@ impl CoreBackend for MockCoreBackend {
             | CoreCommand::LoadFavorites
             | CoreCommand::ToggleFavorite(_)
             | CoreCommand::InspectExternalSecrets { .. }
+            | CoreCommand::InspectCnpg { .. }
+            | CoreCommand::InspectOpenEverest { .. }
             | CoreCommand::ExternalSecretForceRefresh { .. }) => {
                 self.execute_lens_2026_command(other, events).await
             }

@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::autoscaling::{AutoScalingReport, DetectedEcosystemModules};
+use crate::cnpg::CnpgDashboardReport;
 use crate::config::{
     AppConfig, BreakGlassDuration, BreakGlassUnlockState, ClusterWorkspaceDef,
     ExternalPrometheusConfig, FavoriteResourceRef, KeymapBinding,
@@ -55,6 +56,7 @@ use crate::obs_net::{
     ActiveDnsProbeSpec, DnsProbeReport, KubeconfigAuthHealthReport, OtlpReceiverConfig,
     TraceAnalyticsReport,
 };
+use crate::openeverest::OpenEverestDashboardReport;
 use crate::ops::{
     AppProject, AuditHistoryItem, ConfigSnapshotDiff, ConfigSnapshotMeta, ContainerFileContent,
     ContainerFileEntry, DrainOptions, DrainReport, EphemeralContainerSpec, GlobalSearchHit,
@@ -870,6 +872,14 @@ pub enum CoreCommand {
     ExternalSecretForceRefresh {
         key: ObjectKey,
     },
+    InspectCnpg {
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+    },
+    InspectOpenEverest {
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+    },
 
     // v0.2.0 Expansion (F-21.1–F-21.8, F-22.1–F-22.4)
     BuildImageInventory {
@@ -1200,6 +1210,8 @@ impl CoreCommand {
             | Self::InspectArgoCd { .. }
             | Self::InspectFluxCd { .. }
             | Self::InspectExternalSecrets { .. }
+            | Self::InspectCnpg { .. }
+            | Self::InspectOpenEverest { .. }
             | Self::InspectCrossplane { .. }
             | Self::RunWhatIfSimulation(_)
             | Self::BuildImageInventory { .. }
@@ -1309,6 +1321,8 @@ impl CoreCommand {
             | Self::InspectArgoCd { cluster_id, .. }
             | Self::InspectFluxCd { cluster_id, .. }
             | Self::InspectExternalSecrets { cluster_id, .. }
+            | Self::InspectCnpg { cluster_id, .. }
+            | Self::InspectOpenEverest { cluster_id, .. }
             | Self::InspectCrossplane { cluster_id, .. }
             | Self::BuildImageInventory { cluster_id, .. }
             | Self::CheckOutdatedImagesAndCharts { cluster_id, .. }
@@ -1824,6 +1838,8 @@ pub enum CoreEvent {
         chain: Box<GitOpsProvenanceChain>,
     },
     ExternalSecretsDashboardReady(Box<EsoDashboardReport>),
+    CnpgDashboardReady(Box<CnpgDashboardReport>),
+    OpenEverestDashboardReady(Box<OpenEverestDashboardReport>),
 
     // v0.2.0 Expansion Events (F-21.1–F-21.8, F-22.1–F-22.4)
     ImageInventoryReady(Box<ImageInventoryReport>),
@@ -2416,6 +2432,10 @@ impl std::fmt::Debug for CoreEvent {
                 .debug_tuple("ExternalSecretsDashboardReady")
                 .field(v)
                 .finish(),
+            Self::CnpgDashboardReady(v) => f.debug_tuple("CnpgDashboardReady").field(v).finish(),
+            Self::OpenEverestDashboardReady(v) => {
+                f.debug_tuple("OpenEverestDashboardReady").field(v).finish()
+            }
             Self::ImageInventoryReady(v) => f.debug_tuple("ImageInventoryReady").field(v).finish(),
             Self::ComplianceScorecardReady(v) => {
                 f.debug_tuple("ComplianceScorecardReady").field(v).finish()

@@ -430,6 +430,10 @@ impl LocalStore {
         // Also ensure composite index exists for namespace-filtered timeline queries.
         conn.execute_batch(
             "
+            CREATE INDEX IF NOT EXISTS idx_audit_log_time
+                ON audit_log (created_at_epoch_ms DESC, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_timeline_events_time
+                ON timeline_events (timestamp_epoch_ms);
             CREATE INDEX IF NOT EXISTS idx_timeline_events_cluster_ns_time
                 ON timeline_events (cluster_id, namespace, timestamp_epoch_ms DESC);
             CREATE TABLE IF NOT EXISTS favorite_resources (

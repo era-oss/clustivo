@@ -1148,7 +1148,6 @@ fn render_about_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     } else {
         &ICON_CLUSTIVO_BRAND_LIGHT
     };
-    let sys_info_md = format_system_info_markdown(gui);
 
     let meta_grid = row()
         .w_full()
@@ -1256,12 +1255,13 @@ fn render_about_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut S, tx: &mut Tx| {
+                            let sys_info_md = format_system_info_markdown(s.gui());
                             dispatch(
                                 s,
                                 tx,
                                 GuiAction::CopyText {
                                     label: "System Info".to_owned(),
-                                    text: sys_info_md.clone(),
+                                    text: sys_info_md,
                                     sensitive: false,
                                 },
                             );

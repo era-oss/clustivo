@@ -65,6 +65,8 @@ struct RingInner {
     /// Spans grouped by trace ID.
     spans_by_trace: BTreeMap<String, Vec<TraceSpan>>,
     total_spans: usize,
+    namespace_counts: BTreeMap<String, usize>,
+    pod_counts: BTreeMap<String, usize>,
 }
 
 fn decrement_index_count(map: &mut BTreeMap<String, usize>, key: &str) {
@@ -100,19 +102,46 @@ impl RingInner {
             trace_order: VecDeque::new(),
             spans_by_trace: BTreeMap::new(),
             total_spans: 0,
+            namespace_counts: BTreeMap::new(),
+            pod_counts: BTreeMap::new(),
         }
     }
 
-    fn enforce_caps(&mut self) -> (u64, Vec<TraceSpan>) {
+    fn record_span_indices(&mut self, span: &TraceSpan) {
+        if let Some(ns) = span_ns_attr(span) {
+            let ns_t = ns.trim();
+            if self.namespace_counts.contains_key(ns_t) || self.namespace_counts.len() < 256 {
+                *self.namespace_counts.entry(ns_t.to_owned()).or_insert(0) += 1;
+            }
+        }
+        if let Some(pod) = span_pod_attr(span) {
+            let pod_t = pod.trim();
+            if self.pod_counts.contains_key(pod_t) || self.pod_counts.len() < 512 {
+                *self.pod_counts.entry(pod_t.to_owned()).or_insert(0) += 1;
+            }
+        }
+    }
+
+    fn unrecord_span_indices(&mut self, span: &TraceSpan) {
+        if let Some(ns) = span_ns_attr(span) {
+            decrement_index_count(&mut self.namespace_counts, ns.trim());
+        }
+        if let Some(pod) = span_pod_attr(span) {
+            decrement_index_count(&mut self.pod_counts, pod.trim());
+        }
+    }
+
+    fn enforce_caps(&mut self) -> u64 {
         let mut dropped = 0_u64;
-        let mut evicted = Vec::new();
         while self.spans_by_trace.len() > self.max_traces || self.total_spans > self.max_spans {
             if let Some(oldest_tid) = self.trace_order.pop_front() {
                 if let Some(removed) = self.spans_by_trace.remove(&oldest_tid) {
                     let n = removed.len();
                     self.total_spans = self.total_spans.saturating_sub(n);
                     dropped = dropped.saturating_add(n as u64);
-                    evicted.extend(removed);
+                    for span in &removed {
+                        self.unrecord_span_indices(span);
+                    }
                 }
             } else {
                 break;
@@ -121,16 +150,19 @@ impl RingInner {
         // Edge case: a single trace has more spans than max_spans -> trim oldest spans in that trace.
         if self.total_spans > self.max_spans
             && let Some(only_tid) = self.trace_order.front().cloned()
-            && let Some(vec) = self.spans_by_trace.get_mut(&only_tid)
-            && vec.len() > self.max_spans
+            && let Some(mut vec) = self.spans_by_trace.remove(&only_tid)
         {
-            let excess = vec.len() - self.max_spans;
-            let trimmed: Vec<TraceSpan> = vec.drain(..excess).collect();
-            self.total_spans = self.total_spans.saturating_sub(excess);
-            dropped = dropped.saturating_add(excess as u64);
-            evicted.extend(trimmed);
+            if vec.len() > self.max_spans {
+                let excess = vec.len() - self.max_spans;
+                for span in vec.drain(..excess) {
+                    self.unrecord_span_indices(&span);
+                }
+                self.total_spans = self.total_spans.saturating_sub(excess);
+                dropped = dropped.saturating_add(excess as u64);
+            }
+            self.spans_by_trace.insert(only_tid, vec);
         }
-        (dropped, evicted)
+        dropped
     }
 }
 
@@ -146,8 +178,6 @@ pub struct OtlpTraceRing {
     grpc_errors: AtomicU64,
     http_errors: AtomicU64,
     last_span_epoch_ms: std::sync::atomic::AtomicI64,
-    namespace_counts: RwLock<BTreeMap<String, usize>>,
-    pod_counts: RwLock<BTreeMap<String, usize>>,
 }
 
 impl Default for OtlpTraceRing {
@@ -173,8 +203,6 @@ impl OtlpTraceRing {
             grpc_errors: AtomicU64::new(0),
             http_errors: AtomicU64::new(0),
             last_span_epoch_ms: std::sync::atomic::AtomicI64::new(0),
-            namespace_counts: RwLock::new(BTreeMap::new()),
-            pod_counts: RwLock::new(BTreeMap::new()),
         }
     }
 
@@ -185,24 +213,7 @@ impl OtlpTraceRing {
         if let Ok(mut guard) = self.inner.write() {
             guard.max_spans = clamped_spans;
             guard.max_traces = clamped_traces;
-            let (dropped, evicted) = guard.enforce_caps();
-            drop(guard);
-            if !evicted.is_empty() {
-                if let Ok(mut ns_idx) = self.namespace_counts.write() {
-                    for span in &evicted {
-                        if let Some(ns) = span_ns_attr(span) {
-                            decrement_index_count(&mut ns_idx, ns.trim());
-                        }
-                    }
-                }
-                if let Ok(mut pod_idx) = self.pod_counts.write() {
-                    for span in &evicted {
-                        if let Some(pod) = span_pod_attr(span) {
-                            decrement_index_count(&mut pod_idx, pod.trim());
-                        }
-                    }
-                }
-            }
+            let dropped = guard.enforce_caps();
             if dropped > 0 {
                 self.dropped_spans.fetch_add(dropped, Ordering::Relaxed);
                 self.generation.fetch_add(1, Ordering::Release);
@@ -228,29 +239,9 @@ impl OtlpTraceRing {
         let now_ms = crate::real_helpers::current_epoch_ms();
         self.last_span_epoch_ms.store(now_ms, Ordering::Relaxed);
 
-        if let Ok(mut ns_idx) = self.namespace_counts.write() {
-            for span in &redacted {
-                if let Some(ns) = span_ns_attr(span) {
-                    let ns_t = ns.trim();
-                    if ns_idx.contains_key(ns_t) || ns_idx.len() < 256 {
-                        *ns_idx.entry(ns_t.to_owned()).or_insert(0) += 1;
-                    }
-                }
-            }
-        }
-        if let Ok(mut pod_idx) = self.pod_counts.write() {
-            for span in &redacted {
-                if let Some(pod) = span_pod_attr(span) {
-                    let pod_t = pod.trim();
-                    if pod_idx.contains_key(pod_t) || pod_idx.len() < 512 {
-                        *pod_idx.entry(pod_t.to_owned()).or_insert(0) += 1;
-                    }
-                }
-            }
-        }
-
         if let Ok(mut guard) = self.inner.write() {
             for span in redacted {
+                guard.record_span_indices(&span);
                 let tid = span.trace_id.clone();
                 if !guard.spans_by_trace.contains_key(&tid) {
                     guard.trace_order.push_back(tid.clone());
@@ -258,24 +249,7 @@ impl OtlpTraceRing {
                 guard.spans_by_trace.entry(tid).or_default().push(span);
                 guard.total_spans += 1;
             }
-            let (dropped, evicted) = guard.enforce_caps();
-            drop(guard);
-            if !evicted.is_empty() {
-                if let Ok(mut ns_idx) = self.namespace_counts.write() {
-                    for span in &evicted {
-                        if let Some(ns) = span_ns_attr(span) {
-                            decrement_index_count(&mut ns_idx, ns.trim());
-                        }
-                    }
-                }
-                if let Ok(mut pod_idx) = self.pod_counts.write() {
-                    for span in &evicted {
-                        if let Some(pod) = span_pod_attr(span) {
-                            decrement_index_count(&mut pod_idx, pod.trim());
-                        }
-                    }
-                }
-            }
+            let dropped = guard.enforce_caps();
             if dropped > 0 {
                 self.dropped_spans.fetch_add(dropped, Ordering::Relaxed);
             }
@@ -284,19 +258,15 @@ impl OtlpTraceRing {
         count
     }
 
-    /// Empties all buffered spans and traces.
+    /// Empties all buffered spans and traces atomically with their indices.
     pub fn clear(&self) {
         if let Ok(mut guard) = self.inner.write() {
             guard.trace_order.clear();
             guard.spans_by_trace.clear();
+            guard.namespace_counts.clear();
+            guard.pod_counts.clear();
             guard.total_spans = 0;
             self.generation.fetch_add(1, Ordering::Release);
-        }
-        if let Ok(mut ns_idx) = self.namespace_counts.write() {
-            ns_idx.clear();
-        }
-        if let Ok(mut pod_idx) = self.pod_counts.write() {
-            pod_idx.clear();
         }
     }
 
@@ -378,17 +348,17 @@ impl OtlpTraceRing {
 
     #[must_use]
     pub fn namespace_span_counts(&self) -> BTreeMap<String, usize> {
-        self.namespace_counts
+        self.inner
             .read()
-            .map(|g| g.clone())
+            .map(|g| g.namespace_counts.clone())
             .unwrap_or_default()
     }
 
     #[must_use]
     pub fn pod_span_counts(&self) -> BTreeMap<String, usize> {
-        self.pod_counts
+        self.inner
             .read()
-            .map(|g| g.clone())
+            .map(|g| g.pod_counts.clone())
             .unwrap_or_default()
     }
 }

@@ -32,9 +32,9 @@ pub const DEFAULT_PARENT_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_CRASH_WATCHDOG_DURATION: Duration = Duration::from_secs(3);
 
 /// Post-launch confirmation watchdog duration for macOS `.app` bundle relaunches via
-/// `/usr/bin/open -n` (`15 seconds`), comfortably exceeding [`POST_UPDATE_LOCK_RETRY_MAX`] (`5s`)
-/// and LaunchServices/Gatekeeper cold-start latency (`DR-46`).
-pub const DEFAULT_MACOS_APP_WATCHDOG_DURATION: Duration = Duration::from_secs(15);
+/// `/usr/bin/open -n` (`30 seconds`), comfortably exceeding [`POST_UPDATE_LOCK_RETRY_MAX`] (`5s`)
+/// and cold Gatekeeper/LaunchServices startup latency (`DR-46`).
+pub const DEFAULT_MACOS_APP_WATCHDOG_DURATION: Duration = Duration::from_secs(30);
 
 /// Single-instance lock retry budget for normal launches (`3 seconds`).
 pub const NORMAL_LAUNCH_LOCK_RETRY_MAX: Duration = Duration::from_secs(3);
@@ -240,12 +240,65 @@ pub fn run_version_smoke_probe(staged_bin: &Path) -> Result<(), AppError> {
             ))
         })?;
 
+    // Drain stdout and stderr concurrently to EOF (discarding bytes past `MAX_PIPE_BYTES` to avoid
+    // triggering `SIGPIPE` on large output) and report over bounded channels so a surviving
+    // grandchild holding a pipe open can never deadlock `join()`.
+    let spawn_pipe_drainer = |pipe: Option<std::process::ChildStdout>,
+                              err_pipe: Option<std::process::ChildStderr>|
+     -> std::sync::mpsc::Receiver<Option<Vec<u8>>> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            const MAX_PIPE_BYTES: usize = 64 * 1024;
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut read_ok = true;
+            let mut drain = |reader: &mut dyn std::io::Read| {
+                loop {
+                    match reader.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if buf.len() < MAX_PIPE_BYTES {
+                                let room = MAX_PIPE_BYTES - buf.len();
+                                buf.extend_from_slice(&chunk[..n.min(room)]);
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            read_ok = false;
+                            break;
+                        }
+                    }
+                }
+            };
+            if let Some(mut p) = pipe {
+                drain(&mut p);
+            }
+            if let Some(mut p) = err_pipe {
+                drain(&mut p);
+            }
+            drop(tx.send(read_ok.then_some(buf)));
+        });
+        rx
+    };
+    let stdout_rx = spawn_pipe_drainer(child.stdout.take(), None);
+    let stderr_rx = spawn_pipe_drainer(None, child.stderr.take());
+
     let deadline = Instant::now() + SMOKE_PROBE_TIMEOUT;
     loop {
         if let Some(status) = child.try_wait()? {
-            let output = child.wait_with_output()?;
+            let drain_wait = Duration::from_millis(500);
+            let stdout_bytes = stdout_rx
+                .recv_timeout(drain_wait)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let stderr_bytes = stderr_rx
+                .recv_timeout(drain_wait)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
             if !status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
+                let stderr = String::from_utf8_lossy(&stderr_bytes);
                 return Err(AppError::validation(format!(
                     "staged binary `{}` failed pre-quit `--version` smoke probe (exit {:?}): {}",
                     staged_bin.display(),
@@ -253,7 +306,7 @@ pub fn run_version_smoke_probe(staged_bin: &Path) -> Result<(), AppError> {
                     stderr.trim()
                 )));
             }
-            if output.stdout.is_empty() {
+            if stdout_bytes.is_empty() {
                 return Err(AppError::validation(format!(
                     "staged binary `{}` emitted empty stdout on `--version` smoke probe",
                     staged_bin.display()
@@ -264,6 +317,8 @@ pub fn run_version_smoke_probe(staged_bin: &Path) -> Result<(), AppError> {
         if Instant::now() >= deadline {
             drop(child.kill());
             drop(child.wait());
+            drop(stdout_rx);
+            drop(stderr_rx);
             return Err(AppError::internal(format!(
                 "staged binary `{}` timed out during `--version` smoke probe",
                 staged_bin.display()
@@ -1435,6 +1490,7 @@ fn monitor_macos_app_relaunch_watchdog(
 
 fn spawn_relaunched_target(exe: &Path, args: &[String]) -> Result<Child, AppError> {
     let mut cmd = if cfg!(target_os = "macos") && is_macos_app_bundle_path(exe) {
+        ensure_non_option_cli_path(exe, "relaunch_target")?;
         let mut c = Command::new("/usr/bin/open");
         c.arg("-n").arg(exe);
         if !args.is_empty() {
@@ -2583,14 +2639,14 @@ fn main() {{
     }
 
     #[test]
-    fn macos_app_default_watchdog_budget_is_15s_while_binary_stays_3s() {
+    fn macos_app_default_watchdog_budget_is_30s_while_binary_stays_3s() {
         assert_eq!(DEFAULT_CRASH_WATCHDOG_DURATION, Duration::from_secs(3));
-        assert_eq!(DEFAULT_MACOS_APP_WATCHDOG_DURATION, Duration::from_secs(15));
+        assert_eq!(DEFAULT_MACOS_APP_WATCHDOG_DURATION, Duration::from_secs(30));
         assert!(DEFAULT_MACOS_APP_WATCHDOG_DURATION > POST_UPDATE_LOCK_RETRY_MAX);
 
         assert_eq!(
             effective_relaunch_watchdog_duration(true, DEFAULT_CRASH_WATCHDOG_DURATION),
-            Duration::from_secs(15)
+            Duration::from_secs(30)
         );
         assert_eq!(
             effective_relaunch_watchdog_duration(false, DEFAULT_CRASH_WATCHDOG_DURATION),

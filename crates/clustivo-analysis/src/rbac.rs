@@ -71,8 +71,18 @@ pub fn build_rbac_subject_tree(snapshot: &ClusterSnapshot) -> RbacSubjectTree {
 
     // Fold rules from matching label-selected ClusterRoles into aggregated ClusterRoles
     // whose compiled `rules` list is empty in the snapshot.
+    // Pre-parse selectors once per aggregated ClusterRole and look up candidates by `&str`.
+    let rules_by_cluster_role_name: HashMap<&str, Arc<[RbacRuleEntry]>> = cluster_roles
+        .iter()
+        .filter_map(|r| {
+            let key = (None, "ClusterRole".to_owned(), r.key.name.clone());
+            role_rules
+                .get(&key)
+                .map(|rules| (r.key.name.as_str(), Arc::clone(rules)))
+        })
+        .collect();
     for agg in aggregated_cluster_roles {
-        let Some(selectors) = agg
+        let Some(raw_selectors) = agg
             .summary_json
             .as_ref()
             .and_then(|j| j.pointer("/aggregationRule/clusterRoleSelectors"))
@@ -80,18 +90,23 @@ pub fn build_rbac_subject_tree(snapshot: &ClusterSnapshot) -> RbacSubjectTree {
         else {
             continue;
         };
+        let parsed_selectors: Vec<crate::helpers::LabelSelectorSpec> = raw_selectors
+            .iter()
+            .filter_map(crate::helpers::LabelSelectorSpec::from_k8s_selector_json)
+            .collect();
+        if parsed_selectors.is_empty() {
+            continue;
+        }
         let mut merged_rules = Vec::new();
         for candidate in &cluster_roles {
             if candidate.key.name == agg.key.name {
                 continue;
             }
-            let matches_any = selectors.iter().any(|sel| {
-                crate::helpers::LabelSelectorSpec::from_k8s_selector_json(sel)
-                    .is_some_and(|spec| spec.matches(&candidate.labels))
-            });
-            if matches_any
+            if parsed_selectors
+                .iter()
+                .any(|spec| spec.matches(&candidate.labels))
                 && let Some(cand_rules) =
-                    role_rules.get(&(None, "ClusterRole".to_owned(), candidate.key.name.clone()))
+                    rules_by_cluster_role_name.get(candidate.key.name.as_str())
             {
                 merged_rules.extend(cand_rules.iter().cloned());
             }

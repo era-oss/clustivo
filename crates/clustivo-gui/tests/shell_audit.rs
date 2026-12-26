@@ -280,6 +280,7 @@ fn r2_d1_webhooks_operators_terminal_close_logs_sync_and_inspector_form_render_c
                 Env::new(true, 1.0),
             );
             rt.state.webhooks_panel_expanded = state.webhooks_panel_expanded;
+            rt.state.operators_panel_expanded = true;
             rt.state.clusters = state.clusters.clone();
             rt.state.selected_operator_kind = state.selected_operator_kind;
             rt.state.bottom_dock_open = true;

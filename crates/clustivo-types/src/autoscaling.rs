@@ -40,6 +40,12 @@ pub struct DetectedEcosystemModules {
     /// True when Crossplane CRDs (`apiextensions.crossplane.io`, `pkg.crossplane.io`) exist.
     #[serde(default)]
     pub crossplane: bool,
+    /// True when CloudNativePG (`postgresql.cnpg.io`) CRDs exist.
+    #[serde(default)]
+    pub cnpg: bool,
+    /// True when OpenEverest v2 (`*.openeverest.io`) or legacy v1 (`everest.percona.com`) CRDs exist.
+    #[serde(default)]
+    pub open_everest: bool,
 }
 
 impl DetectedEcosystemModules {

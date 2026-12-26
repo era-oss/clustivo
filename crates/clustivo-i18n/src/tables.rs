@@ -1104,6 +1104,10 @@ define_i18n_catalog! {
         "Loading all namespaces",
         "Đang tải tất cả namespace"
     ),
+    ShellNsFilterAll => ("shell.ns_filter_all", "NS: All ▾", "NS: Tất cả ▾"),
+    ShellNsAddBtn => ("shell.ns_add_btn", "+ NS ▾", "+ NS ▾"),
+    ShellNsDone => ("shell.ns_done", "Done", "Xong"),
+    ShellNsOpenPods => ("shell.ns_open_pods", "Pods →", "Pods →"),
     InspectorBack => ("inspector.back", "Back", "Quay Lại"),
     InspectorTlsExpiry => (
         "inspector.tls_expiry",
@@ -2478,6 +2482,8 @@ define_i18n_catalog! {
     NavArgoCd => ("nav.argocd", "Argo CD", "Argo CD"),
     NavFluxCd => ("nav.fluxcd", "Flux CD", "Flux CD"),
     NavExternalSecrets => ("nav.external_secrets", "External Secrets", "External Secrets"),
+    NavCnpg => ("nav.cnpg", "CloudNativePG", "CloudNativePG"),
+    NavOpenEverest => ("nav.openeverest", "OpenEverest", "OpenEverest"),
 
     // Auto Scaling Dashboard
     AutoScalingTitle => (
@@ -2634,6 +2640,34 @@ define_i18n_catalog! {
         "External Secrets Operator is not installed on this cluster",
         "External Secrets Operator chưa được cài trên cụm này"
     ),
+
+    // CloudNativePG (CNPG)
+    CnpgTabDashboard => ("cnpg.tab_dashboard", "Dashboard", "Tổng quan"),
+    CnpgTabClusters => ("cnpg.tab_clusters", "Clusters", "Clusters"),
+    CnpgTabBackups => ("cnpg.tab_backups", "Backups", "Sao lưu"),
+    CnpgTabPoolers => ("cnpg.tab_poolers", "Poolers", "Poolers"),
+    CnpgTabDatabases => ("cnpg.tab_databases", "Databases", "Cơ sở dữ liệu"),
+    CnpgNotInstalledTitle => (
+        "cnpg.not_installed_title",
+        "CloudNativePG is not installed on this cluster",
+        "CloudNativePG chưa được cài trên cụm này"
+    ),
+    CnpgScheduledTitle => ("cnpg.scheduled_title", "Scheduled Backups", "Lịch sao lưu"),
+    CnpgCatalogsTitle => ("cnpg.catalogs_title", "Image Catalogs", "Danh mục Image"),
+
+    // OpenEverest v2
+    EverestTabDashboard => ("everest.tab_dashboard", "Dashboard", "Tổng quan"),
+    EverestTabInstances => ("everest.tab_instances", "Instances", "Instances"),
+    EverestTabProviders => ("everest.tab_providers", "Providers", "Providers"),
+    EverestTabBackups => ("everest.tab_backups", "Backups & Restores", "Sao lưu & Khôi phục"),
+    EverestTabExtensions => ("everest.tab_extensions", "Monitoring & Plugins", "Giám sát & Plugin"),
+    EverestNotInstalledTitle => (
+        "everest.not_installed_title",
+        "OpenEverest is not installed on this cluster",
+        "OpenEverest chưa được cài trên cụm này"
+    ),
+    EverestStoragesTitle => ("everest.storages_title", "Backup Storages", "Kho sao lưu"),
+    EverestRestoresTitle => ("everest.restores_title", "Restores", "Khôi phục"),
 
     // Shared conditional module helper
     ModuleOpenOverview => (

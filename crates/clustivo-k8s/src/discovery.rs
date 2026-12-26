@@ -1985,6 +1985,408 @@ pub async fn fetch_eso_resources(
     })
 }
 
+/// Raw CloudNativePG (`postgresql.cnpg.io/v1`) resources fetched gracefully on demand.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CnpgRawSnapshot {
+    pub detected: bool,
+    pub api_version: Option<String>,
+    pub clusters: Vec<serde_json::Value>,
+    pub backups: Vec<serde_json::Value>,
+    pub scheduled_backups: Vec<serde_json::Value>,
+    pub poolers: Vec<serde_json::Value>,
+    pub databases: Vec<serde_json::Value>,
+    pub catalogs: Vec<serde_json::Value>,
+}
+
+/// Gracefully probes and fetches CloudNativePG (`postgresql.cnpg.io/v1`) resources.
+pub async fn fetch_cnpg_resources(
+    client: &Client,
+    namespace: Option<&str>,
+    discovery: Option<&DiscoveryCache>,
+) -> Result<CnpgRawSnapshot, AppError> {
+    const CNPG_VERS: &[&str] = &["v1"];
+    let (
+        (c_ver, clusters),
+        (b_ver, backups),
+        (sb_ver, scheduled_backups),
+        (p_ver, poolers),
+        (d_ver, databases),
+        (_ic_ver, image_catalogs),
+        (_cic_ver, cluster_image_catalogs),
+    ) = tokio::try_join!(
+        list_optional_if_discovered_tracked(
+            client,
+            discovery,
+            "postgresql.cnpg.io",
+            CNPG_VERS,
+            "Cluster",
+            "clusters",
+            namespace,
+        ),
+        list_optional_if_discovered_tracked(
+            client,
+            discovery,
+            "postgresql.cnpg.io",
+            CNPG_VERS,
+            "Backup",
+            "backups",
+            namespace,
+        ),
+        list_optional_if_discovered_tracked(
+            client,
+            discovery,
+            "postgresql.cnpg.io",
+            CNPG_VERS,
+            "ScheduledBackup",
+            "scheduledbackups",
+            namespace,
+        ),
+        list_optional_if_discovered_tracked(
+            client,
+            discovery,
+            "postgresql.cnpg.io",
+            CNPG_VERS,
+            "Pooler",
+            "poolers",
+            namespace,
+        ),
+        list_optional_if_discovered_tracked(
+            client,
+            discovery,
+            "postgresql.cnpg.io",
+            CNPG_VERS,
+            "Database",
+            "databases",
+            namespace,
+        ),
+        list_optional_if_discovered_tracked(
+            client,
+            discovery,
+            "postgresql.cnpg.io",
+            CNPG_VERS,
+            "ImageCatalog",
+            "imagecatalogs",
+            namespace,
+        ),
+        list_optional_if_discovered_tracked(
+            client,
+            discovery,
+            "postgresql.cnpg.io",
+            CNPG_VERS,
+            "ClusterImageCatalog",
+            "clusterimagecatalogs",
+            None,
+        ),
+    )?;
+
+    let mut catalogs = Vec::with_capacity(image_catalogs.len() + cluster_image_catalogs.len());
+    catalogs.extend(image_catalogs);
+    catalogs.extend(cluster_image_catalogs);
+
+    let api_version = pick_preferred_version(
+        CNPG_VERS,
+        [
+            c_ver.as_deref(),
+            b_ver.as_deref(),
+            sb_ver.as_deref(),
+            p_ver.as_deref(),
+            d_ver.as_deref(),
+        ],
+    );
+    let detected = !clusters.is_empty()
+        || !backups.is_empty()
+        || !scheduled_backups.is_empty()
+        || !poolers.is_empty()
+        || !databases.is_empty()
+        || !catalogs.is_empty();
+
+    Ok(CnpgRawSnapshot {
+        detected,
+        api_version,
+        clusters,
+        backups,
+        scheduled_backups,
+        poolers,
+        databases,
+        catalogs,
+    })
+}
+
+/// Raw OpenEverest v2 (`*.openeverest.io/v1alpha1`) resources with v1 (`everest.percona.com/v1alpha1`)
+/// fallback when v2 APIs are absent.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OpenEverestRawSnapshot {
+    pub detected: bool,
+    pub is_v2: bool,
+    pub api_version: Option<String>,
+    pub instances: Vec<serde_json::Value>,
+    pub providers: Vec<serde_json::Value>,
+    pub backups: Vec<serde_json::Value>,
+    pub restores: Vec<serde_json::Value>,
+    pub storages: Vec<serde_json::Value>,
+    pub extensions: Vec<serde_json::Value>,
+}
+
+/// Gracefully probes and fetches OpenEverest v2 (`core.openeverest.io`, `backup.openeverest.io`,
+/// `monitoring.openeverest.io`, `extensions.openeverest.io`) resources, falling back to legacy
+/// v1 (`everest.percona.com`) when v2 APIs are not installed.
+pub async fn fetch_openeverest_resources(
+    client: &Client,
+    namespace: Option<&str>,
+    discovery: Option<&DiscoveryCache>,
+) -> Result<OpenEverestRawSnapshot, AppError> {
+    const OE_VERS: &[&str] = &["v1alpha1"];
+
+    let (
+        (inst_ver, instances_v2),
+        (prov_ver, providers_v2),
+        (_b_ver, backups_v2),
+        (_r_ver, restores_v2),
+        (_bs_ver, storages_v2),
+        (_bsc_ver, storage_classes_v2),
+    ) = tokio::try_join!(
+        list_optional_if_discovered_tracked(
+            client,
+            discovery,
+            "core.openeverest.io",
+            OE_VERS,
+            "Instance",
+            "instances",
+            namespace,
+        ),
+        list_optional_if_discovered_tracked(
+            client,
+            discovery,
+            "core.openeverest.io",
+            OE_VERS,
+            "Provider",
+            "providers",
+            None,
+        ),
+        list_optional_if_discovered_tracked(
+            client,
+            discovery,
+            "backup.openeverest.io",
+            OE_VERS,
+            "Backup",
+            "backups",
+            namespace,
+        ),
+        list_optional_if_discovered_tracked(
+            client,
+            discovery,
+            "backup.openeverest.io",
+            OE_VERS,
+            "Restore",
+            "restores",
+            namespace,
+        ),
+        list_optional_if_discovered_tracked(
+            client,
+            discovery,
+            "backup.openeverest.io",
+            OE_VERS,
+            "BackupStorage",
+            "backupstorages",
+            namespace,
+        ),
+        list_optional_if_discovered_tracked(
+            client,
+            discovery,
+            "backup.openeverest.io",
+            OE_VERS,
+            "BackupStorageClass",
+            "backupstorageclasses",
+            None,
+        ),
+    )?;
+
+    // Isolate optional monitoring/extension CRD fetches so a hard error on an optional CRD never
+    // aborts core OpenEverest v2 discovery or blocks v1 fallback.
+    let (mb_res, mc_res, md_res, pl_res, ie_res) = tokio::join!(
+        list_optional_if_discovered_tracked(
+            client,
+            discovery,
+            "monitoring.openeverest.io",
+            OE_VERS,
+            "MonitoringBinding",
+            "monitoringbindings",
+            namespace,
+        ),
+        list_optional_if_discovered_tracked(
+            client,
+            discovery,
+            "monitoring.openeverest.io",
+            OE_VERS,
+            "MonitoringClass",
+            "monitoringclasses",
+            None,
+        ),
+        list_optional_if_discovered_tracked(
+            client,
+            discovery,
+            "monitoring.openeverest.io",
+            OE_VERS,
+            "MonitoringDestination",
+            "monitoringdestinations",
+            namespace,
+        ),
+        list_optional_if_discovered_tracked(
+            client,
+            discovery,
+            "extensions.openeverest.io",
+            OE_VERS,
+            "Plugin",
+            "plugins",
+            None,
+        ),
+        list_optional_if_discovered_tracked(
+            client,
+            discovery,
+            "extensions.openeverest.io",
+            OE_VERS,
+            "InstalledExtension",
+            "installedextensions",
+            None,
+        ),
+    );
+    let unwrap_opt =
+        |label: &str, res: Result<(Option<String>, Vec<serde_json::Value>), AppError>| match res {
+            Ok((_, items)) => items,
+            Err(err) => {
+                tracing::debug!(
+                    crd = label,
+                    error = %err.message,
+                    "optional OpenEverest v2 extension CRD fetch failed; continuing"
+                );
+                Vec::new()
+            }
+        };
+    let mon_bindings = unwrap_opt("MonitoringBinding", mb_res);
+    let mon_classes = unwrap_opt("MonitoringClass", mc_res);
+    let mon_dests = unwrap_opt("MonitoringDestination", md_res);
+    let plugins = unwrap_opt("Plugin", pl_res);
+    let installed_ext = unwrap_opt("InstalledExtension", ie_res);
+
+    let mut storages = Vec::with_capacity(storages_v2.len() + storage_classes_v2.len());
+    storages.extend(storages_v2);
+    storages.extend(storage_classes_v2);
+
+    let mut extensions = Vec::with_capacity(
+        mon_bindings.len()
+            + mon_classes.len()
+            + mon_dests.len()
+            + plugins.len()
+            + installed_ext.len(),
+    );
+    extensions.extend(mon_bindings);
+    extensions.extend(mon_classes);
+    extensions.extend(mon_dests);
+    extensions.extend(plugins);
+    extensions.extend(installed_ext);
+
+    let has_v2 = !instances_v2.is_empty()
+        || !providers_v2.is_empty()
+        || !backups_v2.is_empty()
+        || !restores_v2.is_empty()
+        || !storages.is_empty()
+        || !extensions.is_empty();
+
+    if has_v2 {
+        return Ok(OpenEverestRawSnapshot {
+            detected: true,
+            is_v2: true,
+            api_version: pick_preferred_version(
+                OE_VERS,
+                [inst_ver.as_deref(), prov_ver.as_deref()],
+            )
+            .or_else(|| Some("v1alpha1".to_owned())),
+            instances: instances_v2,
+            providers: providers_v2,
+            backups: backups_v2,
+            restores: restores_v2,
+            storages,
+            extensions,
+        });
+    }
+
+    // Legacy OpenEverest v1 fallback (`everest.percona.com/v1alpha1`)
+    let (
+        (v1_inst_ver, v1_instances),
+        (v1_eng_ver, v1_engines),
+        (_v1_b_ver, v1_backups),
+        (_v1_r_ver, v1_restores),
+        (_v1_s_ver, v1_storages),
+    ) = tokio::try_join!(
+        list_optional_if_discovered_tracked(
+            client,
+            discovery,
+            "everest.percona.com",
+            OE_VERS,
+            "DatabaseCluster",
+            "databaseclusters",
+            namespace,
+        ),
+        list_optional_if_discovered_tracked(
+            client,
+            discovery,
+            "everest.percona.com",
+            OE_VERS,
+            "DatabaseEngine",
+            "databaseengines",
+            namespace,
+        ),
+        list_optional_if_discovered_tracked(
+            client,
+            discovery,
+            "everest.percona.com",
+            OE_VERS,
+            "DatabaseClusterBackup",
+            "databaseclusterbackups",
+            namespace,
+        ),
+        list_optional_if_discovered_tracked(
+            client,
+            discovery,
+            "everest.percona.com",
+            OE_VERS,
+            "DatabaseClusterRestore",
+            "databaseclusterrestores",
+            namespace,
+        ),
+        list_optional_if_discovered_tracked(
+            client,
+            discovery,
+            "everest.percona.com",
+            OE_VERS,
+            "BackupStorage",
+            "backupstorages",
+            namespace,
+        ),
+    )?;
+
+    let detected = !v1_instances.is_empty()
+        || !v1_engines.is_empty()
+        || !v1_backups.is_empty()
+        || !v1_restores.is_empty()
+        || !v1_storages.is_empty();
+
+    Ok(OpenEverestRawSnapshot {
+        detected,
+        is_v2: false,
+        api_version: pick_preferred_version(
+            OE_VERS,
+            [v1_inst_ver.as_deref(), v1_eng_ver.as_deref()],
+        ),
+        instances: v1_instances,
+        providers: v1_engines,
+        backups: v1_backups,
+        restores: v1_restores,
+        storages: v1_storages,
+        extensions: Vec::new(),
+    })
+}
+
 /// Raw Cluster API (`cluster.x-k8s.io/*` & `controlplane.cluster.x-k8s.io/*`) objects fetched
 /// gracefully on demand (`F-23.5`).
 #[derive(Clone, Debug, Default, PartialEq)]

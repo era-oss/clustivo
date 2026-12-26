@@ -309,6 +309,11 @@ async fn enrich_container_not_found_error(
     }
     let hint = match pods.get(pod_name).await {
         Ok(pod) => {
+            let phase = pod
+                .status
+                .as_ref()
+                .and_then(|s| s.phase.as_deref())
+                .unwrap_or("");
             let mut names = Vec::new();
             if let Some(spec) = pod.spec {
                 names.extend(spec.containers.into_iter().map(|c| c.name));
@@ -319,10 +324,57 @@ async fn enrich_container_not_found_error(
                     names.extend(ephem.into_iter().map(|c| c.name));
                 }
             }
-            if names.is_empty() {
-                None
-            } else {
-                Some(format!("Available containers: {}", names.join(", ")))
+            let status_note = pod
+                .status
+                .as_ref()
+                .and_then(|st| st.container_statuses.as_ref())
+                .and_then(|cs| {
+                    cs.iter().find_map(|c| {
+                        let cname_lower = c.name.to_ascii_lowercase();
+                        let c_quoted = format!("\"{cname_lower}\"");
+                        let c_unquoted = format!("container {cname_lower}");
+                        let matched_unquoted =
+                            lower_msg.match_indices(&c_unquoted).any(|(idx, _)| {
+                                let after = lower_msg.as_bytes().get(idx + c_unquoted.len());
+                                matches!(
+                                    after,
+                                    None | Some(b' ' | b':' | b',' | b')' | b']' | b'\'' | b'"')
+                                )
+                            });
+                        if !lower_msg.contains(&c_quoted) && !matched_unquoted {
+                            return None;
+                        }
+                        let state = c.state.as_ref()?;
+                        if let Some(term) = &state.terminated {
+                            let reason = term.reason.as_deref().unwrap_or("Terminated");
+                            return Some(format!(
+                                "Container `{}` is no longer running ({reason}, exit code {}).",
+                                c.name, term.exit_code
+                            ));
+                        }
+                        if let Some(wait) = &state.waiting {
+                            let reason = wait.reason.as_deref().unwrap_or("Waiting");
+                            return Some(format!(
+                                "Container `{}` is not running yet ({reason}).",
+                                c.name
+                            ));
+                        }
+                        None
+                    })
+                })
+                .or_else(|| {
+                    matches!(phase, "Succeeded" | "Failed" | "Pending").then(|| {
+                        format!("Pod {namespace}/{pod_name} is in phase `{phase}` (exec requires a running container).")
+                    })
+                });
+            match (status_note, names.is_empty()) {
+                (Some(note), false) => Some(format!(
+                    "{note}\nAvailable containers: {}",
+                    names.join(", ")
+                )),
+                (Some(note), true) => Some(note),
+                (None, false) => Some(format!("Available containers: {}", names.join(", "))),
+                (None, true) => None,
             }
         }
         Err(kube::Error::Api(status)) if status.code == 404 => Some(format!(

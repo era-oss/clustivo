@@ -8,13 +8,14 @@ use std::time::Duration;
 
 use clustivo_analysis::{
     DEFAULT_TLS_EXPIRY_WARN_DAYS, SanitizerOptions, TopologyOptions,
-    analyze_attack_paths_with_scope, analyze_autoscaling_raw, analyze_cloud_iam,
-    analyze_device_resources_raw, analyze_external_secrets_raw, analyze_webhook_objects,
-    assess_drain_pdb_risks, build_change_timeline, build_correlated_incidents, build_node_topology,
-    build_rbac_subject_tree, build_topology, compute_pod_startup_waterfall, compute_pvc_disk_usage,
-    compute_reachability, compute_rightsizing_recommendations, compute_yaml_blame,
-    correlate_timeline, default_pod_security_policy_pack, detect_local_dev_clusters,
-    detect_operators, diff_cluster_snapshots, evaluate_policy_pack, export_sarif_2_1_0_string,
+    analyze_attack_paths_with_scope, analyze_autoscaling_raw, analyze_cloud_iam, analyze_cnpg_raw,
+    analyze_device_resources_raw, analyze_external_secrets_raw, analyze_openeverest_raw,
+    analyze_webhook_objects, assess_drain_pdb_risks, build_change_timeline,
+    build_correlated_incidents, build_node_topology, build_rbac_subject_tree, build_topology,
+    compute_pod_startup_waterfall, compute_pvc_disk_usage, compute_reachability,
+    compute_rightsizing_recommendations, compute_yaml_blame, correlate_timeline,
+    default_pod_security_policy_pack, detect_local_dev_clusters, detect_operators,
+    diff_cluster_snapshots, evaluate_policy_pack, export_sarif_2_1_0_string,
     extract_workload_idp_cards, global_search_snapshots, inspect_cluster_api, inspect_federation,
     inspect_pipelines, inspect_tls_certs, lint_helm_template_sources, lint_kustomization_yaml,
     lint_rendered_manifests, list_yaml_templates, parse_falco_event_json,
@@ -34,12 +35,14 @@ use clustivo_k8s::metrics::{
     ExternalPrometheusClientCert, promql_cpu_cfs_throttling, promql_oom_kills,
 };
 use clustivo_k8s::{
-    ArgoCdRawSnapshot, AutoScalingRawSnapshot, DraRawSnapshot, EsoRawSnapshot, FluxRawSnapshot,
-    RuntimeSecurityPodKind, apply_pod_resize, fetch_argocd_resources, fetch_autoscaling_resources,
-    fetch_capi_resources, fetch_dra_resources, fetch_eso_resources, fetch_federation_resources,
-    fetch_flux_resources_with_discovery, fetch_pipeline_resources, fetch_policy_reports,
-    fetch_prometheus_volume_stats, fetch_runtime_security_resources, find_runtime_security_pods,
-    preview_pod_resize, query_hubble_l7_metrics, update_pvc_volume_attributes_class,
+    ArgoCdRawSnapshot, AutoScalingRawSnapshot, CnpgRawSnapshot, DraRawSnapshot, EsoRawSnapshot,
+    FluxRawSnapshot, OpenEverestRawSnapshot, RuntimeSecurityPodKind, apply_pod_resize,
+    fetch_argocd_resources, fetch_autoscaling_resources, fetch_capi_resources,
+    fetch_cnpg_resources, fetch_dra_resources, fetch_eso_resources, fetch_federation_resources,
+    fetch_flux_resources_with_discovery, fetch_openeverest_resources, fetch_pipeline_resources,
+    fetch_policy_reports, fetch_prometheus_volume_stats, fetch_runtime_security_resources,
+    find_runtime_security_pods, preview_pod_resize, query_hubble_l7_metrics,
+    update_pvc_volume_attributes_class,
 };
 use clustivo_platform::process::resolve_login_shell_path;
 use clustivo_platform::{
@@ -3334,6 +3337,8 @@ impl RealCoreBackend {
             | CoreCommand::InspectAutoScaling { .. }
             | CoreCommand::InspectDeviceResources { .. }
             | CoreCommand::InspectExternalSecrets { .. }
+            | CoreCommand::InspectCnpg { .. }
+            | CoreCommand::InspectOpenEverest { .. }
             | CoreCommand::InspectCrossplane { .. }
             | CoreCommand::InspectAiWorkloads { .. }
             | CoreCommand::BuildImageInventory { .. }
@@ -5418,7 +5423,7 @@ impl RealCoreBackend {
         cancel: &CancellationToken,
     ) -> Result<(), AppError> {
         let session = self.pool.session(&cluster_id)?;
-        let targets = find_runtime_security_pods(&session.client).await?;
+        let mut targets = find_runtime_security_pods(&session.client).await?;
         let gen_id = self.next_runtime_stream_gen();
         let child_cancel = cancel.child_token();
         if let Ok(mut guard) = self.runtime_stream_cancels().write()
@@ -5448,6 +5453,18 @@ impl RealCoreBackend {
             return self
                 .handle_inspect_runtime_security(cluster_id, namespace, events)
                 .await;
+        }
+
+        // Cap simultaneous DaemonSet agent pod log streams to avoid FD/API-server spikes on large clusters.
+        const MAX_RUNTIME_SEC_POD_STREAMS: usize = 12;
+        if targets.len() > MAX_RUNTIME_SEC_POD_STREAMS {
+            tracing::warn!(
+                cluster = %cluster_id,
+                discovered = targets.len(),
+                cap = MAX_RUNTIME_SEC_POD_STREAMS,
+                "capping Falco/Tetragon pod log stream fan-out"
+            );
+            targets.truncate(MAX_RUNTIME_SEC_POD_STREAMS);
         }
 
         let (alert_tx, mut alert_rx) = mpsc::channel::<RuntimeSecurityAlert>(128);
@@ -6791,6 +6808,85 @@ impl RealCoreBackend {
         drop(
             events
                 .send(CoreEvent::ExternalSecretsDashboardReady(Box::new(report)))
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn handle_inspect_cnpg(
+        &self,
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let raw = if let Ok(session) = self.pool.session(&cluster_id) {
+            fetch_cnpg_resources(
+                &session.client,
+                namespace.as_deref(),
+                Some(&session.discovery),
+            )
+            .await?
+        } else {
+            CnpgRawSnapshot::default()
+        };
+        let report = tokio::task::spawn_blocking(move || {
+            analyze_cnpg_raw(
+                &cluster_id,
+                namespace.as_deref(),
+                raw.api_version,
+                &raw.clusters,
+                &raw.backups,
+                &raw.scheduled_backups,
+                &raw.poolers,
+                &raw.databases,
+                &raw.catalogs,
+            )
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("CloudNativePG analysis task failed: {e}")))?;
+        drop(
+            events
+                .send(CoreEvent::CnpgDashboardReady(Box::new(report)))
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn handle_inspect_openeverest(
+        &self,
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let raw = if let Ok(session) = self.pool.session(&cluster_id) {
+            fetch_openeverest_resources(
+                &session.client,
+                namespace.as_deref(),
+                Some(&session.discovery),
+            )
+            .await?
+        } else {
+            OpenEverestRawSnapshot::default()
+        };
+        let report = tokio::task::spawn_blocking(move || {
+            analyze_openeverest_raw(
+                &cluster_id,
+                namespace.as_deref(),
+                raw.api_version,
+                raw.is_v2,
+                &raw.instances,
+                &raw.providers,
+                &raw.backups,
+                &raw.restores,
+                &raw.storages,
+                &raw.extensions,
+            )
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("OpenEverest analysis task failed: {e}")))?;
+        drop(
+            events
+                .send(CoreEvent::OpenEverestDashboardReady(Box::new(report)))
                 .await,
         );
         Ok(())

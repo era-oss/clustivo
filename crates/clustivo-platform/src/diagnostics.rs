@@ -380,13 +380,26 @@ pub fn scrub_platform_secrets(raw: &str) -> String {
             yaml_block_parent_indent = Some(block_indent);
         }
 
-        let mut s = scrub_url_userinfo(line);
-        s = scrub_sensitive_query_params(&s);
-        s = scrub_http_auth_schemes(&s);
-        s = scrub_known_token_prefixes(&s);
-        s = scrub_jwts(&s);
-        s = scrub_sensitive_kv_pairs(&s);
-        out_lines.push(s);
+        let mut s = std::borrow::Cow::Borrowed(line);
+        if s.contains("://") && s.contains('@') {
+            s = std::borrow::Cow::Owned(scrub_url_userinfo(&s));
+        }
+        if s.contains('?') || s.contains('&') {
+            s = std::borrow::Cow::Owned(scrub_sensitive_query_params(&s));
+        }
+        if line_has_http_auth_scheme(&s) {
+            s = std::borrow::Cow::Owned(scrub_http_auth_schemes(&s));
+        }
+        if line_has_known_token_prefix(&s) {
+            s = std::borrow::Cow::Owned(scrub_known_token_prefixes(&s));
+        }
+        if s.contains("eyJ") {
+            s = std::borrow::Cow::Owned(scrub_jwts(&s));
+        }
+        if s.contains('=') || s.contains(':') {
+            s = std::borrow::Cow::Owned(scrub_sensitive_kv_pairs(&s));
+        }
+        out_lines.push(s.into_owned());
     }
 
     let mut joined = out_lines.join("\n");
@@ -394,6 +407,35 @@ pub fn scrub_platform_secrets(raw: &str) -> String {
         joined.push('\n');
     }
     joined
+}
+
+fn line_has_http_auth_scheme(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    bytes.windows(7).any(|w| w.eq_ignore_ascii_case(b"bearer "))
+        || bytes.windows(6).any(|w| w.eq_ignore_ascii_case(b"basic "))
+}
+
+fn line_has_known_token_prefix(line: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "k8s-aws-v1.",
+        "github_pat_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "sk-",
+        "gsk_",
+        "xai-",
+        "hf_",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "AIza",
+        "AKIA",
+        "ASIA",
+    ];
+    MARKERS.iter().any(|m| line.contains(m))
 }
 
 fn leading_indent_bytes(line: &str) -> usize {
