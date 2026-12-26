@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.7] - 2026-12-26
+
+Bugfix release eliminating two global false positives in the Admission Webhooks audit engine across live clusters.
+
+### Fixed
+
+- **Admission Webhooks Reporting `ready endpoints: 0` on `EndpointSlice`-Backed Services (`clustivo-analysis`, `clustivo-core`)**: Fixed `EndpointSlice` metadata loss caused by `kube::api::DynamicObject` keeping `metadata` outside `data`. `ensure_record_json` now injects `metadata.labels` from `rec.labels` without clobbering existing keys (zero extra `ResourceRecord` RAM), `handle_inspect_webhooks` now runs `ensure_record_json(&rec)` on `list_namespaces_fallback` `EndpointSlice` results instead of pushing bare `summary_json` (which dropped `metadata.namespace`, `metadata.name`, and `kubernetes.io/service-name` while suppressing the legacy `Endpoints` fallback), and `analyze_webhooks` now reads `kubernetes.io/service-name` directly from `rec.labels` as a fallback. Added regression tests including a non-`default` `EndpointSlice`-only webhook E2E test.
+- **VAP/MAP False Positive `kube-system` Warnings (`clustivo-k8s`, `clustivo-analysis`, `clustivo-core`)**: Added `ValidatingAdmissionPolicyBinding` fetching (`v1` with `v1beta1` fallback and graceful `403`/`404` handling) and wired bindings into `analyze_webhook_objects` and `analyze_webhooks`. Policies are now recognized as excluding `kube-system` when either the policy itself or all bindings targeting it exclude `kube-system` via `spec.matchResources.namespaceSelector` (or cluster-scoped rules), `MutatingAdmissionPolicyBinding` inherits its policy's exclusion, and `excludes_kube_system` now handles `matchExpressions` `In`/`Exists` on non-system custom opt-in labels while still warning if `matchLabels` explicitly targets `kube-system`.
+
 ## [0.3.6] - 2026-12-26
 
 Bugfix and UX polish release for live `Controlled By` ownership metadata, the multi-select Namespace Picker popover, and transient watch error classification.

@@ -2181,9 +2181,12 @@ fn handle_resource_crud(
 
     match (req.method.as_str(), &route.name) {
         ("GET", None) => {
-            if route
+            if (route
                 .collection_key
                 .ends_with("/validatingadmissionpolicies")
+                || route
+                    .collection_key
+                    .ends_with("/validatingadmissionpolicybindings"))
                 && let Some(code) = ctx.state.read().ok().and_then(|g| g.vap_status_override)
             {
                 let reason = match code {

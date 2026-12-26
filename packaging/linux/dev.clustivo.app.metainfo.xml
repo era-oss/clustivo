@@ -51,6 +51,18 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.3.7" date="2026-12-26">
+      <description>
+        <p>
+          Clustivo 0.3.7 fixes two global Admission Webhooks audit false
+          positives across live clusters: EndpointSlice service-name labels and
+          namespace metadata are now preserved during auditing so ready
+          endpoints are counted accurately, and ValidatingAdmissionPolicyBinding
+          exclusions plus label-equality matchExpressions are now honored for
+          kube-system safety checks.
+        </p>
+      </description>
+    </release>
     <release version="0.3.6" date="2026-12-26">
       <description>
         <p>

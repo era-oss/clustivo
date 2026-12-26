@@ -107,10 +107,11 @@ use crate::real::RealCoreBackend;
 use crate::real_helpers::{
     RealMcpDataSource, build_helm_cli_scope, build_local_pty_env_and_path,
     collect_gitops_apps_from_snapshot, compute_node_cfs_throttled_percent, convert_node_topology,
-    current_epoch_ms, decoded_secret_entries_to_event_fields, extract_all_snapshot_manifests,
-    extract_snapshot_objects_of_kind, format_rfc3339_utc, label_prom_series,
-    load_sanitizer_suppressions, normalize_keymap_bindings, redact_snapshot_for_storage,
-    resolve_user_home_dir, secret_entries_to_base64_updates_and_removals,
+    current_epoch_ms, decoded_secret_entries_to_event_fields, ensure_record_json,
+    extract_all_snapshot_manifests, extract_snapshot_objects_of_kind, format_rfc3339_utc,
+    label_prom_series, load_sanitizer_suppressions, normalize_keymap_bindings,
+    redact_snapshot_for_storage, resolve_user_home_dir,
+    secret_entries_to_base64_updates_and_removals,
 };
 use crate::runtime_sec::{FALCO_WEBHOOK_BIND_ADDR, build_runtime_security_report};
 use crate::safety::{MutationAction, REDACTED_MARKER, SafetyGuard};
@@ -2891,12 +2892,14 @@ impl RealCoreBackend {
             webhook_snap.mutating_webhooks.len()
                 + webhook_snap.validating_webhooks.len()
                 + webhook_snap.validating_admission_policies.len()
+                + webhook_snap.validating_admission_policy_bindings.len()
                 + webhook_snap.mutating_admission_policies.len()
                 + webhook_snap.mutating_admission_policy_bindings.len(),
         );
         webhook_objs.extend(webhook_snap.mutating_webhooks);
         webhook_objs.extend(webhook_snap.validating_webhooks);
         webhook_objs.extend(webhook_snap.validating_admission_policies);
+        webhook_objs.extend(webhook_snap.validating_admission_policy_bindings);
         // Append K8s 1.32–1.34 MutatingAdmissionPolicy & Binding objects (`T3-14`, `F-05.8`, `F-20.3`).
         webhook_objs.extend(webhook_snap.mutating_admission_policies);
         webhook_objs.extend(webhook_snap.mutating_admission_policy_bindings);
@@ -3019,11 +3022,14 @@ impl RealCoreBackend {
                         .namespace
                         .clone()
                         .unwrap_or_else(|| "default".to_owned());
+                    // Use `ensure_record_json` so `metadata.name`, `metadata.namespace`, and
+                    // `metadata.labels["kubernetes.io/service-name"]` survive DynamicObject
+                    // projection when analyzed by `analyze_webhook_objects`.
                     if referenced_svcs.contains(&(ns.clone(), svc_name.clone()))
-                        && let Some(val) = rec.summary_json
+                        && let Some(val) = ensure_record_json(&rec)
                     {
                         known_ep_targets.insert((ns, svc_name));
-                        endpoint_slices.push((*val).clone());
+                        endpoint_slices.push(val);
                     }
                 }
             }

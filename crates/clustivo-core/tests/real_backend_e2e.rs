@@ -1459,6 +1459,82 @@ async fn round2_real_backend_safety_auto_prod_kubelet_cfs_gpu_and_all_ten_comman
             }
         }),
     );
+    server.upsert_object(
+        "/apis/admissionregistration.k8s.io/v1/validatingadmissionpolicybindings",
+        json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingAdmissionPolicyBinding",
+            "metadata": { "name": "deny-privileged-pods-binding" },
+            "spec": {
+                "policyName": "deny-privileged-pods",
+                "matchResources": {
+                    "namespaceSelector": {
+                        "matchExpressions": [{
+                            "key": "kubernetes.io/metadata.name",
+                            "operator": "NotIn",
+                            "values": ["kube-system", "kube-public"]
+                        }]
+                    }
+                }
+            }
+        }),
+    );
+    // Non-default namespace webhook backed solely by EndpointSlice (no legacy Endpoints).
+    server.upsert_object(
+        "/api/v1/services",
+        json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": { "name": "cnpg-webhook-service", "namespace": "cnpg-system" },
+            "spec": { "clusterIP": "10.96.44.50", "ports": [{ "port": 443 }] }
+        }),
+    );
+    server.upsert_object(
+        "/apis/discovery.k8s.io/v1/endpointslices",
+        json!({
+            "apiVersion": "discovery.k8s.io/v1",
+            "kind": "EndpointSlice",
+            "metadata": {
+                "name": "cnpg-webhook-service-abc",
+                "namespace": "cnpg-system",
+                "labels": { "kubernetes.io/service-name": "cnpg-webhook-service" }
+            },
+            "addressType": "IPv4",
+            "endpoints": [
+                { "addresses": ["10.244.1.20"], "conditions": { "ready": true } },
+                { "addresses": ["10.244.1.21"] }
+            ]
+        }),
+    );
+    server.upsert_object(
+        "/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations",
+        json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingWebhookConfiguration",
+            "metadata": { "name": "cnpg-slice-only-webhook" },
+            "webhooks": [{
+                "name": "vcluster.cnpg.io",
+                "failurePolicy": "Fail",
+                "timeoutSeconds": 5,
+                "namespaceSelector": {
+                    "matchExpressions": [{
+                        "key": "kubernetes.io/metadata.name",
+                        "operator": "NotIn",
+                        "values": ["kube-system"]
+                    }]
+                },
+                "clientConfig": {
+                    "service": { "namespace": "cnpg-system", "name": "cnpg-webhook-service", "port": 443 }
+                },
+                "rules": [{
+                    "apiGroups": ["postgresql.cnpg.io"],
+                    "apiVersions": ["v1"],
+                    "operations": ["CREATE"],
+                    "resources": ["clusters"]
+                }]
+            }]
+        }),
+    );
 
     let tmp = tempfile::tempdir().unwrap();
     let paths = StandardPaths::for_home(tmp.path().join("home"));
@@ -1680,12 +1756,14 @@ async fn round2_real_backend_safety_auto_prod_kubelet_cfs_gpu_and_all_ten_comman
             && e.risk == WebhookRiskLevel::Healthy
             && e.ready_endpoints == 2
     }));
-    assert!(
-        report
-            .entries
-            .iter()
-            .any(|e| e.config_name == "deny-privileged-pods")
-    );
+    assert!(report.entries.iter().any(|e| {
+        e.config_name == "deny-privileged-pods" && e.risk == WebhookRiskLevel::Healthy
+    }));
+    assert!(report.entries.iter().any(|e| {
+        e.config_name == "cnpg-slice-only-webhook"
+            && e.risk == WebhookRiskLevel::Healthy
+            && e.ready_endpoints == 2
+    }));
 
     // 2g. InspectOperators runs live against RealCoreBackend snapshot & discovered kinds!
     let (tx, mut rx) = mpsc::channel(8);

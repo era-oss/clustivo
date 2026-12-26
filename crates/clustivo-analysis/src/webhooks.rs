@@ -41,6 +41,7 @@ pub fn analyze_webhooks(snapshot: &ClusterSnapshot, now_epoch_ms: i64) -> Webhoo
         "MutatingWebhookConfiguration",
         "ValidatingWebhookConfiguration",
         "ValidatingAdmissionPolicy",
+        "ValidatingAdmissionPolicyBinding",
         "MutatingAdmissionPolicy",
         "MutatingAdmissionPolicyBinding",
     ] {
@@ -63,10 +64,17 @@ pub fn analyze_webhooks(snapshot: &ClusterSnapshot, now_epoch_ms: i64) -> Webhoo
         services.push((obj, rec.key.name.as_str(), rec.key.namespace.as_deref()));
     }
 
-    let mut endpoint_slices: Vec<(&Value, &str, Option<&str>)> = Vec::new();
+    let mut endpoint_slices: Vec<(&Value, &str, Option<&str>, Option<&str>)> = Vec::new();
     for rec in resources_of_kind(snapshot, "EndpointSlice") {
         if let Some(json) = rec.summary_json.as_deref() {
-            endpoint_slices.push((json, rec.key.name.as_str(), rec.key.namespace.as_deref()));
+            endpoint_slices.push((
+                json,
+                rec.key.name.as_str(),
+                rec.key.namespace.as_deref(),
+                rec.labels
+                    .get("kubernetes.io/service-name")
+                    .map(String::as_str),
+            ));
         }
     }
 
@@ -116,13 +124,14 @@ pub fn analyze_webhook_objects(
             Some((obj, name, json_str(obj, &["metadata", "namespace"])))
         })
         .collect();
-    let slice_refs: Vec<(&Value, &str, Option<&str>)> = endpoint_slices
+    let slice_refs: Vec<(&Value, &str, Option<&str>, Option<&str>)> = endpoint_slices
         .iter()
         .map(|obj| {
             (
                 obj,
                 json_str(obj, &["metadata", "name"]).unwrap_or(""),
                 json_str(obj, &["metadata", "namespace"]),
+                json_str(obj, &["metadata", "labels", "kubernetes.io/service-name"]),
             )
         })
         .collect();
@@ -148,16 +157,42 @@ fn analyze_webhook_refs(
     cluster_id: &ClusterId,
     webhook_configs: &[(&Value, &str, &str, Option<&str>)],
     services: &[(&Value, &str, Option<&str>)],
-    endpoint_slices: &[(&Value, &str, Option<&str>)],
+    endpoint_slices: &[(&Value, &str, Option<&str>, Option<&str>)],
     endpoints: &[(&Value, &str, Option<&str>)],
     now_epoch_ms: i64,
 ) -> WebhookAuditReport {
     let svc_index = build_service_index(services, endpoint_slices, endpoints);
-    let mutating_policy_names: HashSet<String> = webhook_configs
-        .iter()
-        .filter(|(_, k, _, _)| *k == "MutatingAdmissionPolicy")
-        .map(|(_, _, name, _)| (*name).to_owned())
-        .collect();
+    let mut mutating_policies_by_name: HashMap<&str, &Value> = HashMap::new();
+    let mut vap_bindings_by_policy: HashMap<&str, Vec<&Value>> = HashMap::new();
+    let mut map_bindings_by_policy: HashMap<&str, Vec<&Value>> = HashMap::new();
+    for &(obj, k, name, _) in webhook_configs {
+        match k {
+            "MutatingAdmissionPolicy" => {
+                mutating_policies_by_name.insert(name, obj);
+            }
+            "ValidatingAdmissionPolicyBinding" => {
+                if let Some(policy_name) =
+                    json_str(obj, &["spec", "policyName"]).filter(|s| !s.is_empty())
+                {
+                    vap_bindings_by_policy
+                        .entry(policy_name)
+                        .or_default()
+                        .push(obj);
+                }
+            }
+            "MutatingAdmissionPolicyBinding" => {
+                if let Some(policy_name) =
+                    json_str(obj, &["spec", "policyName"]).filter(|s| !s.is_empty())
+                {
+                    map_bindings_by_policy
+                        .entry(policy_name)
+                        .or_default()
+                        .push(obj);
+                }
+            }
+            _ => {}
+        }
+    }
     let mut entries = Vec::new();
 
     for &(obj, raw_kind, fallback_name, _) in webhook_configs {
@@ -183,13 +218,27 @@ fn analyze_webhook_refs(
                 );
             }
             WebhookKind::ValidatingAdmissionPolicy => {
-                audit_validating_admission_policy(obj, &mut entries);
+                let name = json_str(obj, &["metadata", "name"]).unwrap_or(fallback_name);
+                let bindings = vap_bindings_by_policy
+                    .get(name)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                audit_validating_admission_policy(obj, bindings, &mut entries);
             }
             WebhookKind::MutatingAdmissionPolicy => {
-                audit_mutating_admission_policy(obj, &mut entries);
+                let name = json_str(obj, &["metadata", "name"]).unwrap_or(fallback_name);
+                let bindings = map_bindings_by_policy
+                    .get(name)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                audit_mutating_admission_policy(obj, bindings, &mut entries);
             }
             WebhookKind::MutatingAdmissionPolicyBinding => {
-                audit_mutating_admission_policy_binding(obj, &mutating_policy_names, &mut entries);
+                audit_mutating_admission_policy_binding(
+                    obj,
+                    &mutating_policies_by_name,
+                    &mut entries,
+                );
             }
         }
     }
@@ -221,7 +270,7 @@ fn analyze_webhook_refs(
 
 fn build_service_index(
     services: &[(&Value, &str, Option<&str>)],
-    endpoint_slices: &[(&Value, &str, Option<&str>)],
+    endpoint_slices: &[(&Value, &str, Option<&str>, Option<&str>)],
     endpoints: &[(&Value, &str, Option<&str>)],
 ) -> HashMap<(String, String), ServiceEndpointInfo> {
     let mut index: HashMap<(String, String), ServiceEndpointInfo> = HashMap::new();
@@ -246,9 +295,11 @@ fn build_service_index(
     let mut slice_anon_ready: HashMap<(String, String), u32> = HashMap::new();
     let mut services_with_slices: HashSet<(String, String)> = HashSet::new();
 
-    for &(slice, _, ns_opt) in endpoint_slices {
+    for &(slice, _, ns_opt, label_svc_name) in endpoint_slices {
         let ns = ns_opt.unwrap_or("default").to_owned();
-        let Some(svc_name) = json_str(slice, &["metadata", "labels", "kubernetes.io/service-name"])
+        let Some(svc_name) = label_svc_name
+            .filter(|s| !s.is_empty())
+            .or_else(|| json_str(slice, &["metadata", "labels", "kubernetes.io/service-name"]))
         else {
             continue;
         };
@@ -562,7 +613,11 @@ fn audit_webhook_config(
     }
 }
 
-fn audit_validating_admission_policy(obj: &Value, entries: &mut Vec<WebhookAuditEntry>) {
+fn audit_validating_admission_policy(
+    obj: &Value,
+    bindings: &[&Value],
+    entries: &mut Vec<WebhookAuditEntry>,
+) {
     let config_name = json_str(obj, &["metadata", "name"])
         .unwrap_or("<unnamed>")
         .to_owned();
@@ -591,7 +646,8 @@ fn audit_validating_admission_policy(obj: &Value, entries: &mut Vec<WebhookAudit
         ns_selector,
         &rules,
         json_at(obj, &["spec", "matchConstraints", "resourceRules"]),
-    ) {
+    ) && !all_bindings_exclude_kube_system(bindings)
+    {
         escalate(&mut risk, WebhookRiskLevel::Warning);
         findings.push(
             "May evaluate against kube-system without explicit namespaceSelector exclusion"
@@ -636,7 +692,11 @@ fn audit_validating_admission_policy(obj: &Value, entries: &mut Vec<WebhookAudit
     });
 }
 
-fn audit_mutating_admission_policy(obj: &Value, entries: &mut Vec<WebhookAuditEntry>) {
+fn audit_mutating_admission_policy(
+    obj: &Value,
+    bindings: &[&Value],
+    entries: &mut Vec<WebhookAuditEntry>,
+) {
     let config_name = json_str(obj, &["metadata", "name"])
         .unwrap_or("<unnamed>")
         .to_owned();
@@ -666,7 +726,8 @@ fn audit_mutating_admission_policy(obj: &Value, entries: &mut Vec<WebhookAuditEn
         ns_selector,
         &rules,
         json_at(obj, &["spec", "matchConstraints", "resourceRules"]),
-    ) {
+    ) && !all_bindings_exclude_kube_system(bindings)
+    {
         escalate(&mut risk, WebhookRiskLevel::Warning);
         findings.push(
             "May mutate kube-system resources without explicit namespaceSelector exclusion"
@@ -786,7 +847,7 @@ fn audit_mutating_admission_policy(obj: &Value, entries: &mut Vec<WebhookAuditEn
 
 fn audit_mutating_admission_policy_binding(
     obj: &Value,
-    known_policies: &HashSet<String>,
+    known_policies: &HashMap<&str, &Value>,
     entries: &mut Vec<WebhookAuditEntry>,
 ) {
     let config_name = json_str(obj, &["metadata", "name"])
@@ -807,11 +868,17 @@ fn audit_mutating_admission_policy_binding(
     let mut findings = Vec::new();
     let mut remediations = Vec::new();
 
+    let referenced_policy = if policy_name.is_empty() {
+        None
+    } else {
+        known_policies.get(policy_name.as_str()).copied()
+    };
+
     if policy_name.is_empty() {
         escalate(&mut risk, WebhookRiskLevel::Critical);
         findings.push("MutatingAdmissionPolicyBinding has empty spec.policyName".to_owned());
         remediations.push("Set spec.policyName to a valid MutatingAdmissionPolicy".to_owned());
-    } else if !known_policies.is_empty() && !known_policies.contains(&policy_name) {
+    } else if !known_policies.is_empty() && referenced_policy.is_none() {
         escalate(&mut risk, WebhookRiskLevel::Warning);
         findings.push(format!(
             "Binding references missing MutatingAdmissionPolicy '{policy_name}'"
@@ -828,11 +895,18 @@ fn audit_mutating_admission_policy_binding(
             .push("Scope spec.matchResources.resourceRules to explicit resources".to_owned());
     }
 
-    if intercepts_kube_system(
-        ns_selector,
-        &rules,
-        json_at(obj, &["spec", "matchResources", "resourceRules"]),
-    ) {
+    let policy_excludes_ks = referenced_policy.is_some_and(|p| {
+        let p_ns_sel = json_at(p, &["spec", "matchConstraints", "namespaceSelector"]);
+        let p_raw_rules = json_at(p, &["spec", "matchConstraints", "resourceRules"]);
+        all_rules_cluster_scoped(p_raw_rules) || excludes_kube_system(p_ns_sel)
+    });
+    if !policy_excludes_ks
+        && intercepts_kube_system(
+            ns_selector,
+            &rules,
+            json_at(obj, &["spec", "matchResources", "resourceRules"]),
+        )
+    {
         escalate(&mut risk, WebhookRiskLevel::Warning);
         findings.push(
             "Binding may target kube-system without explicit namespaceSelector exclusion"
@@ -928,6 +1002,26 @@ fn has_wildcard_rule(rules: &[WebhookRuleSummary]) -> bool {
     })
 }
 
+fn all_rules_cluster_scoped(raw_rules: Option<&Value>) -> bool {
+    raw_rules.and_then(Value::as_array).is_some_and(|arr| {
+        !arr.is_empty()
+            && arr.iter().all(|r| {
+                r.get("scope")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("Cluster"))
+            })
+    })
+}
+
+fn all_bindings_exclude_kube_system(bindings: &[&Value]) -> bool {
+    !bindings.is_empty()
+        && bindings.iter().all(|b| {
+            let b_ns_sel = json_at(b, &["spec", "matchResources", "namespaceSelector"]);
+            let b_raw_rules = json_at(b, &["spec", "matchResources", "resourceRules"]);
+            all_rules_cluster_scoped(b_raw_rules) || excludes_kube_system(b_ns_sel)
+        })
+}
+
 fn intercepts_kube_system(
     namespace_selector: Option<&Value>,
     rules: &[WebhookRuleSummary],
@@ -938,14 +1032,7 @@ fn intercepts_kube_system(
     }
 
     // If every rule explicitly sets `scope: Cluster`, namespace interception doesn't apply.
-    if let Some(arr) = raw_rules.and_then(Value::as_array)
-        && !arr.is_empty()
-        && arr.iter().all(|r| {
-            r.get("scope")
-                .and_then(Value::as_str)
-                .is_some_and(|s| s.eq_ignore_ascii_case("Cluster"))
-        })
-    {
+    if all_rules_cluster_scoped(raw_rules) {
         return false;
     }
 
@@ -957,9 +1044,18 @@ fn excludes_kube_system(namespace_selector: Option<&Value>) -> bool {
         return false;
     };
 
-    // Check matchLabels targeting a specific namespace other than kube-system, or opt-in
-    // custom labels (e.g. `istio-injection: enabled`) not present on `kube-system`.
+    // If matchLabels explicitly pins the namespace name to `kube-system`, do not treat it as
+    // excluded even when other custom labels are also listed.
     if let Some(ml) = sel.get("matchLabels").and_then(Value::as_object) {
+        let targets_kube_system = ml.iter().any(|(k, v)| {
+            (k == "kubernetes.io/metadata.name" || k == "name") && v.as_str() == Some("kube-system")
+        });
+        if targets_kube_system {
+            return false;
+        }
+        // Check matchLabels targeting a specific namespace other than kube-system, or opt-in
+        // custom labels (e.g. `istio-injection: enabled`, `env: production`,
+        // `platform.passiontech.dev/k0smotron-cp: "true"`) not present on `kube-system`.
         for (k, v) in ml {
             let Some(val) = v.as_str() else {
                 continue;
@@ -974,32 +1070,62 @@ fn excludes_kube_system(namespace_selector: Option<&Value>) -> bool {
         }
     }
 
-    // Check matchExpressions excluding kube-system via NotIn.
+    // Check `all` only when every value is a valid non-empty string and none matches a known
+    // kube-system label.
     if let Some(exprs) = sel.get("matchExpressions").and_then(Value::as_array) {
         for expr in exprs {
             let key = expr.get("key").and_then(Value::as_str).unwrap_or("");
             let op = expr.get("operator").and_then(Value::as_str).unwrap_or("");
-            if (key == "kubernetes.io/metadata.name" || key == "name") && op == "NotIn" {
-                let excludes = expr
-                    .get("values")
-                    .and_then(Value::as_array)
-                    .is_some_and(|vals| vals.iter().any(|v| v.as_str() == Some("kube-system")));
-                if excludes {
+            if key.is_empty() {
+                continue;
+            }
+            if key == "kubernetes.io/metadata.name" || key == "name" {
+                if op == "NotIn" {
+                    let excludes = expr
+                        .get("values")
+                        .and_then(Value::as_array)
+                        .is_some_and(|vals| vals.iter().any(|v| v.as_str() == Some("kube-system")));
+                    if excludes {
+                        return true;
+                    }
+                }
+                if op == "In"
+                    && let Some(vals) = expr.get("values").and_then(Value::as_array)
+                    && !vals.is_empty()
+                    && vals.iter().all(|v| v.as_str() != Some("kube-system"))
+                {
                     return true;
                 }
-            }
-            if (key == "kubernetes.io/metadata.name" || key == "name")
-                && op == "In"
-                && let Some(vals) = expr.get("values").and_then(Value::as_array)
-                && !vals.is_empty()
-                && vals.iter().all(|v| v.as_str() != Some("kube-system"))
-            {
+            } else if op == "In" {
+                if let Some(vals) = expr.get("values").and_then(Value::as_array)
+                    && !vals.is_empty()
+                    && vals.iter().all(|v| {
+                        v.as_str()
+                            .is_some_and(|val| !is_known_kube_system_label(key, val))
+                    })
+                {
+                    return true;
+                }
+            } else if op == "Exists" && !is_known_kube_system_label_key(key) {
                 return true;
             }
         }
     }
 
     false
+}
+
+fn is_known_kube_system_label_key(key: &str) -> bool {
+    matches!(
+        key,
+        "kubernetes.io/metadata.name"
+            | "name"
+            | "pod-security.kubernetes.io/enforce"
+            | "pod-security.kubernetes.io/audit"
+            | "pod-security.kubernetes.io/warn"
+            | "kubernetes.io/cluster-service"
+            | "control-plane"
+    )
 }
 
 fn is_known_kube_system_label(key: &str, val: &str) -> bool {
@@ -1077,5 +1203,303 @@ mod tests {
         assert!(entry.finding.contains("sideEffects"));
         assert!(entry.finding.contains("self-deadlock"));
         assert!(entry.finding.contains("objectSelector"));
+    }
+
+    #[test]
+    fn vap_and_map_respect_binding_namespace_selector_and_label_equality_selectors() {
+        let cluster_id = ClusterId::new("ops");
+        let objs = vec![
+            // VAP with no matchConstraints.namespaceSelector, protected by VAPB excluding kube-system.
+            json!({
+                "kind": "ValidatingAdmissionPolicy",
+                "metadata": { "name": "vap-binding-excluded" },
+                "spec": {
+                    "failurePolicy": "Fail",
+                    "matchConstraints": {
+                        "resourceRules": [{
+                            "apiGroups": ["apps"],
+                            "apiVersions": ["v1"],
+                            "resources": ["deployments"],
+                            "operations": ["CREATE", "UPDATE"]
+                        }]
+                    },
+                    "validations": [{ "expression": "object.spec.replicas >= 1" }]
+                }
+            }),
+            json!({
+                "kind": "ValidatingAdmissionPolicyBinding",
+                "metadata": { "name": "vap-binding-excluded-binding" },
+                "spec": {
+                    "policyName": "vap-binding-excluded",
+                    "matchResources": {
+                        "namespaceSelector": {
+                            "matchExpressions": [{
+                                "key": "kubernetes.io/metadata.name",
+                                "operator": "NotIn",
+                                "values": ["kube-system", "kube-public", "flux-system"]
+                            }]
+                        }
+                    }
+                }
+            }),
+            // VAP with 2 bindings where one does NOT exclude kube-system -> must still warn.
+            json!({
+                "kind": "ValidatingAdmissionPolicy",
+                "metadata": { "name": "vap-mixed-bindings" },
+                "spec": {
+                    "failurePolicy": "Fail",
+                    "matchConstraints": {
+                        "resourceRules": [{
+                            "apiGroups": [""],
+                            "apiVersions": ["v1"],
+                            "resources": ["pods"],
+                            "operations": ["CREATE"]
+                        }]
+                    },
+                    "validations": [{ "expression": "true" }]
+                }
+            }),
+            json!({
+                "kind": "ValidatingAdmissionPolicyBinding",
+                "metadata": { "name": "vap-mixed-safe" },
+                "spec": {
+                    "policyName": "vap-mixed-bindings",
+                    "matchResources": {
+                        "namespaceSelector": { "matchLabels": { "env": "production" } }
+                    }
+                }
+            }),
+            json!({
+                "kind": "ValidatingAdmissionPolicyBinding",
+                "metadata": { "name": "vap-mixed-broad" },
+                "spec": {
+                    "policyName": "vap-mixed-bindings",
+                    "matchResources": {}
+                }
+            }),
+            // VAP using matchExpressions In on a custom opt-in label.
+            json!({
+                "kind": "ValidatingAdmissionPolicy",
+                "metadata": { "name": "vap-k0smotron-cp" },
+                "spec": {
+                    "failurePolicy": "Fail",
+                    "matchConstraints": {
+                        "namespaceSelector": {
+                            "matchExpressions": [{
+                                "key": "platform.passiontech.dev/k0smotron-cp",
+                                "operator": "In",
+                                "values": ["true"]
+                            }]
+                        },
+                        "resourceRules": [{
+                            "apiGroups": [""],
+                            "apiVersions": ["v1"],
+                            "resources": ["pods"],
+                            "operations": ["CREATE"]
+                        }]
+                    },
+                    "validations": [{ "expression": "true" }]
+                }
+            }),
+            // MAP using matchExpressions In on env=production + unbound check not triggered.
+            json!({
+                "kind": "MutatingAdmissionPolicy",
+                "metadata": { "name": "map-env-prod" },
+                "spec": {
+                    "failurePolicy": "Fail",
+                    "matchConstraints": {
+                        "namespaceSelector": {
+                            "matchExpressions": [{
+                                "key": "env",
+                                "operator": "In",
+                                "values": ["production"]
+                            }]
+                        },
+                        "resourceRules": [{
+                            "apiGroups": [""],
+                            "apiVersions": ["v1"],
+                            "resources": ["pods"],
+                            "operations": ["CREATE"]
+                        }]
+                    },
+                    "mutations": [{
+                        "patchType": "ApplyConfiguration",
+                        "applyConfiguration": {
+                            "expression": "Object{metadata: Object.metadata{labels: {'env': 'production'}}}"
+                        }
+                    }]
+                }
+            }),
+            // MAPB without its own namespaceSelector inherits policy exclusion.
+            json!({
+                "kind": "MutatingAdmissionPolicyBinding",
+                "metadata": { "name": "map-env-prod-binding" },
+                "spec": {
+                    "policyName": "map-env-prod"
+                }
+            }),
+            // Explicitly targeting kube-system in matchLabels must still warn even with extra labels.
+            json!({
+                "kind": "ValidatingAdmissionPolicy",
+                "metadata": { "name": "vap-explicit-ks" },
+                "spec": {
+                    "failurePolicy": "Fail",
+                    "matchConstraints": {
+                        "namespaceSelector": {
+                            "matchLabels": {
+                                "kubernetes.io/metadata.name": "kube-system",
+                                "env": "production"
+                            }
+                        },
+                        "resourceRules": [{
+                            "apiGroups": [""],
+                            "apiVersions": ["v1"],
+                            "resources": ["pods"],
+                            "operations": ["CREATE"]
+                        }]
+                    },
+                    "validations": [{ "expression": "true" }]
+                }
+            }),
+        ];
+
+        let report = analyze_webhook_objects(&cluster_id, &objs, &[], &[], &[], 1_700_000_000_000);
+        assert_eq!(report.critical_count, 0);
+        assert_eq!(report.warning_count, 2);
+
+        let by_name = |name: &str| {
+            report
+                .entries
+                .iter()
+                .find(|e| e.config_name == name)
+                .expect("missing entry")
+        };
+        assert_eq!(
+            by_name("vap-binding-excluded").risk,
+            WebhookRiskLevel::Healthy
+        );
+        assert_eq!(by_name("vap-k0smotron-cp").risk, WebhookRiskLevel::Healthy);
+        assert_eq!(by_name("map-env-prod").risk, WebhookRiskLevel::Healthy);
+        assert_eq!(
+            by_name("map-env-prod-binding").risk,
+            WebhookRiskLevel::Healthy
+        );
+        assert_eq!(
+            by_name("vap-mixed-bindings").risk,
+            WebhookRiskLevel::Warning
+        );
+        assert!(
+            by_name("vap-mixed-bindings")
+                .finding
+                .contains("kube-system")
+        );
+        assert_eq!(by_name("vap-explicit-ks").risk, WebhookRiskLevel::Warning);
+    }
+
+    #[test]
+    fn analyze_webhooks_reads_endpoint_slice_service_label_from_record_labels() {
+        let mut snap = ClusterSnapshot {
+            cluster_id: ClusterId::new("dbx"),
+            ..ClusterSnapshot::default()
+        };
+        let wh_kind = clustivo_types::ResourceKindRef {
+            group: "admissionregistration.k8s.io".to_owned(),
+            version: "v1".to_owned(),
+            kind: "ValidatingWebhookConfiguration".to_owned(),
+            plural: "validatingwebhookconfigurations".to_owned(),
+            namespaced: false,
+            ..clustivo_types::ResourceKindRef::default()
+        };
+        let es_kind = clustivo_types::ResourceKindRef {
+            group: "discovery.k8s.io".to_owned(),
+            version: "v1".to_owned(),
+            kind: "EndpointSlice".to_owned(),
+            plural: "endpointslices".to_owned(),
+            namespaced: true,
+            ..clustivo_types::ResourceKindRef::default()
+        };
+
+        snap.kind_records_mut(wh_kind.canonical_key())
+            .push(clustivo_types::ResourceRecord {
+                key: clustivo_types::ObjectKey {
+                    cluster_id: ClusterId::new("dbx"),
+                    kind: wh_kind,
+                    namespace: None,
+                    name: "cnpg-webhook".to_owned(),
+                    uid: clustivo_types::ResourceUid::new("wh-1"),
+                },
+                summary_json: Some(std::sync::Arc::new(json!({
+                    "webhooks": [{
+                        "name": "vcluster.cnpg.io",
+                        "failurePolicy": "Fail",
+                        "timeoutSeconds": 5,
+                        "clientConfig": {
+                            "service": { "namespace": "cnpg-system", "name": "cnpg-webhook-service", "port": 443 }
+                        },
+                        "namespaceSelector": {
+                            "matchExpressions": [{
+                                "key": "kubernetes.io/metadata.name",
+                                "operator": "NotIn",
+                                "values": ["kube-system"]
+                            }]
+                        },
+                        "rules": [{
+                            "apiGroups": ["postgresql.cnpg.io"],
+                            "apiVersions": ["v1"],
+                            "resources": ["clusters"],
+                            "operations": ["CREATE"]
+                        }]
+                    }]
+                }))),
+                ..clustivo_types::ResourceRecord::default()
+            });
+
+        let svc_kind = clustivo_types::ResourceKindRef::service();
+        snap.kind_records_mut(svc_kind.canonical_key())
+            .push(clustivo_types::ResourceRecord {
+                key: clustivo_types::ObjectKey {
+                    cluster_id: ClusterId::new("dbx"),
+                    kind: svc_kind,
+                    namespace: Some("cnpg-system".to_owned()),
+                    name: "cnpg-webhook-service".to_owned(),
+                    uid: clustivo_types::ResourceUid::new("svc-1"),
+                },
+                summary_json: Some(std::sync::Arc::new(json!({
+                    "spec": { "type": "ClusterIP" }
+                }))),
+                ..clustivo_types::ResourceRecord::default()
+            });
+
+        // Mimic real kube::api::DynamicObject projection where `metadata` is NOT inside `summary_json`.
+        let mut es_labels = BTreeMap::new();
+        es_labels.insert(
+            "kubernetes.io/service-name".to_owned(),
+            "cnpg-webhook-service".to_owned(),
+        );
+        snap.kind_records_mut(es_kind.canonical_key())
+            .push(clustivo_types::ResourceRecord {
+                key: clustivo_types::ObjectKey {
+                    cluster_id: ClusterId::new("dbx"),
+                    kind: es_kind,
+                    namespace: Some("cnpg-system".to_owned()),
+                    name: "cnpg-webhook-service-abc".to_owned(),
+                    uid: clustivo_types::ResourceUid::new("es-1"),
+                },
+                labels: es_labels,
+                summary_json: Some(std::sync::Arc::new(json!({
+                    "addressType": "IPv4",
+                    "endpoints": [
+                        { "addresses": ["10.244.0.10"], "conditions": { "ready": true } },
+                        { "addresses": ["10.244.0.11"] }
+                    ]
+                }))),
+                ..clustivo_types::ResourceRecord::default()
+            });
+
+        let report = analyze_webhooks(&snap, 1_700_000_000_000);
+        assert_eq!(report.critical_count, 0);
+        assert_eq!(report.warning_count, 0);
+        assert_eq!(report.entries[0].ready_endpoints, 2);
+        assert_eq!(report.entries[0].risk, WebhookRiskLevel::Healthy);
     }
 }
