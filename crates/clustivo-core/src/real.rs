@@ -58,12 +58,14 @@ use crate::real_helpers::{
     catalog_for_config, compute_used_by_refs, current_epoch_ms,
     decoded_secret_entries_to_event_fields, extract_ephemeral_kubeconfig_details_from_paths,
     format_resource_export, format_rfc3339_utc, hydrate_metrics_onto_snapshot, link_cancellation,
-    load_helm_releases_for_cluster, load_sanitizer_suppressions, merge_metrics_series_in_place,
-    redact_helm_release_detail, refresh_service_ready_ratios, strip_leading_rfc3339_timestamp,
-    strip_volatile_yaml_fields,
+    load_helm_releases_for_cluster, load_sanitizer_suppressions,
+    merge_metrics_series_with_scope_in_place, redact_helm_release_detail,
+    refresh_service_ready_ratios, strip_leading_rfc3339_timestamp, strip_volatile_yaml_fields,
 };
 use crate::runtime_sec::{FalcoWebhookReceiver, RuntimeAlertRing};
-use crate::safety::{BreakGlassStore, MutationAction, SafetyGuard};
+use crate::safety::{
+    BreakGlassStore, ImpersonationStore, MutationAction, ReplayStore, SafetyGuard,
+};
 use crate::updater::{UpdateEngine, resolve_updater_proxy_url};
 use crate::web_server::WebConsoleServer;
 
@@ -92,7 +94,7 @@ pub struct RealCoreBackend {
     profile: PlatformProfile,
     config: Arc<RwLock<AppConfig>>,
     pub(crate) pool: Arc<ClusterPool>,
-    store: Arc<LocalStore>,
+    pub(crate) store: Arc<LocalStore>,
     keychain: Arc<dyn KeychainBackend>,
     terminals: TerminalManager,
     logs: Arc<LogEngine>,
@@ -108,8 +110,11 @@ pub struct RealCoreBackend {
     security_cache: RwLock<BTreeMap<ClusterId, Vec<SecurityReportSummary>>>,
     metrics_cache: RwLock<BTreeMap<ClusterId, Vec<MetricsSeries>>>,
     ai_approvals: AiApprovalStore,
+    ro_proxy_audit: Arc<crate::k8s_ro_proxy::SharedRoProxyAuditSink>,
     mcp_server: LocalMcpServer,
     break_glass: Arc<BreakGlassStore>,
+    impersonation: Arc<ImpersonationStore>,
+    replay_store: Arc<ReplayStore>,
     break_glass_gen_seq: AtomicU64,
     break_glass_timers: Arc<RwLock<BTreeMap<ClusterId, (u64, CancellationToken)>>>,
     web_server: Arc<WebConsoleServer>,
@@ -300,6 +305,8 @@ impl Drop for RealCoreBackend {
                 tok.cancel();
             }
         }
+        self.impersonation.clear_all();
+        self.replay_store.clear();
         if let Ok(mut guard) = self.runtime_stream_cancels.write() {
             for (_, (_, tok)) in std::mem::take(&mut *guard) {
                 tok.cancel();
@@ -422,8 +429,11 @@ impl RealCoreBackend {
             security_cache: RwLock::new(BTreeMap::new()),
             metrics_cache: RwLock::new(BTreeMap::new()),
             ai_approvals: AiApprovalStore::new(),
+            ro_proxy_audit: crate::k8s_ro_proxy::SharedRoProxyAuditSink::new(),
             mcp_server: LocalMcpServer::new(),
             break_glass: Arc::new(BreakGlassStore::new()),
+            impersonation: Arc::new(ImpersonationStore::new()),
+            replay_store: Arc::new(ReplayStore::new()),
             break_glass_gen_seq: AtomicU64::new(0),
             break_glass_timers: Arc::new(RwLock::new(BTreeMap::new())),
             web_server: Arc::new(WebConsoleServer::new()),
@@ -595,7 +605,7 @@ impl RealCoreBackend {
             cluster_id: cluster_id.clone(),
             cluster_name: cluster_id.0.clone(),
             connection_state: self.pool.connection_state(cluster_id),
-            read_only: SafetyGuard::is_effective_read_only(cluster_id, &self.config()),
+            read_only: self.is_effective_read_only_now(cluster_id, &self.config()),
             captured_at_epoch_ms: current_epoch_ms(),
             ..ClusterSnapshot::default()
         };
@@ -640,6 +650,10 @@ impl RealCoreBackend {
         &self.ai_approvals
     }
 
+    pub(crate) fn ro_proxy_audit_sink(&self) -> Arc<crate::k8s_ro_proxy::SharedRoProxyAuditSink> {
+        Arc::clone(&self.ro_proxy_audit)
+    }
+
     pub(crate) fn mcp_server(&self) -> &LocalMcpServer {
         &self.mcp_server
     }
@@ -648,6 +662,24 @@ impl RealCoreBackend {
     #[must_use]
     pub fn break_glass(&self) -> &Arc<BreakGlassStore> {
         &self.break_glass
+    }
+
+    /// Exposes the ephemeral RAM-only [`ImpersonationStore`] (`P0-1`).
+    #[must_use]
+    pub fn impersonation(&self) -> &Arc<ImpersonationStore> {
+        &self.impersonation
+    }
+
+    /// Exposes the ephemeral RAM-only [`ReplayStore`] for mounted Offline Case Replays (`P2-3`).
+    #[must_use]
+    pub fn replay_store(&self) -> &Arc<ReplayStore> {
+        &self.replay_store
+    }
+
+    pub(crate) fn remove_snapshot_shard(&self, cluster_id: &ClusterId) {
+        if let Ok(mut guard) = self.snapshots.write() {
+            guard.remove(cluster_id);
+        }
     }
 
     /// Returns currently active (non-expired) Break-Glass unlock states (`F-20.8`).
@@ -682,17 +714,19 @@ impl RealCoreBackend {
         }
     }
 
-    /// Evaluates whether `cluster_id` is effectively read-only under `cfg` and active Break-Glass
-    /// unlocks (NEVER bypassing `cfg.global_read_only`).
+    /// Evaluates whether `cluster_id` is effectively read-only under `cfg`, active Break-Glass
+    /// unlocks, and ephemeral RBAC impersonation (NEVER bypassing `cfg.global_read_only` or
+    /// forced read-only impersonation).
     pub(crate) fn is_effective_read_only_now(
         &self,
         cluster_id: &ClusterId,
         cfg: &AppConfig,
     ) -> bool {
-        SafetyGuard::is_effective_read_only_with_break_glass(
+        SafetyGuard::is_effective_read_only_full(
             cluster_id,
             cfg,
             &self.break_glass,
+            &self.impersonation,
             current_epoch_ms(),
         )
     }
@@ -770,6 +804,7 @@ impl RealCoreBackend {
             log_streams: Arc::clone(&self.log_streams),
             last_catalog: Arc::clone(&self.last_catalog),
             break_glass: Arc::clone(&self.break_glass),
+            impersonation: Arc::clone(&self.impersonation),
             hermetic_kubeconfig_paths: self.hermetic_kubeconfig_paths.load(Ordering::SeqCst),
             explicit_kubeconfig_override: Arc::clone(&self.explicit_kubeconfig_override),
         })
@@ -903,9 +938,18 @@ impl RealCoreBackend {
         cluster_id: &ClusterId,
         incoming: Vec<MetricsSeries>,
     ) -> Vec<MetricsSeries> {
+        self.merge_and_store_metrics_with_scope(cluster_id, incoming, false)
+    }
+
+    pub(crate) fn merge_and_store_metrics_with_scope(
+        &self,
+        cluster_id: &ClusterId,
+        incoming: Vec<MetricsSeries>,
+        is_cluster_wide_poll: bool,
+    ) -> Vec<MetricsSeries> {
         if let Ok(mut guard) = self.metrics_cache.write() {
             let entry = guard.entry(cluster_id.clone()).or_default();
-            merge_metrics_series_in_place(entry, incoming);
+            merge_metrics_series_with_scope_in_place(entry, incoming, is_cluster_wide_poll);
             entry.clone()
         } else {
             incoming
@@ -977,6 +1021,8 @@ impl RealCoreBackend {
         let pool_arc = Arc::clone(&self.pool);
         let last_catalog_arc = Arc::clone(&self.last_catalog);
         let break_glass_arc = Arc::clone(&self.break_glass);
+        let impersonation_arc = Arc::clone(&self.impersonation);
+        let replay_store_arc = Arc::clone(&self.replay_store);
         let hermetic = self.hermetic_kubeconfig_paths.load(Ordering::SeqCst);
         let explicit_override = Arc::clone(&self.explicit_kubeconfig_override);
         tokio::spawn(async move {
@@ -986,6 +1032,8 @@ impl RealCoreBackend {
                 pool_arc,
                 last_catalog_arc,
                 break_glass_arc,
+                impersonation_arc,
+                replay_store_arc,
                 hermetic,
                 explicit_override,
                 events,
@@ -1002,6 +1050,8 @@ impl RealCoreBackend {
         pool_arc: Arc<ClusterPool>,
         last_catalog_arc: Arc<RwLock<Vec<ClusterCatalogEntry>>>,
         break_glass_arc: Arc<BreakGlassStore>,
+        impersonation_arc: Arc<ImpersonationStore>,
+        replay_store_arc: Arc<ReplayStore>,
         hermetic_kubeconfig_paths: bool,
         explicit_override: Arc<RwLock<Option<Vec<PathBuf>>>>,
         events: mpsc::Sender<CoreEvent>,
@@ -1070,10 +1120,11 @@ impl RealCoreBackend {
                             {
                                 e.display_name = name.clone();
                             }
-                            e.read_only = SafetyGuard::is_effective_read_only_with_break_glass(
+                            e.read_only = SafetyGuard::is_effective_read_only_full(
                                 &e.cluster_id,
                                 &cfg,
                                 &break_glass_arc,
+                                &impersonation_arc,
                                 now_ms,
                             );
                             e.connection_state = pool_arc.connection_state(&e.cluster_id);
@@ -1083,10 +1134,13 @@ impl RealCoreBackend {
                     if let Ok(mut guard) = last_catalog_arc.write() {
                         *guard = entries.clone();
                     }
+                    let mut emitted = entries;
+                    emitted.retain(|e| !SafetyGuard::is_replay_cluster_id(&e.cluster_id));
+                    emitted.extend(crate::case_replay::replay_catalog_entries(&replay_store_arc));
                     let sent = tokio::select! {
                         biased;
                         () = cancel.cancelled() => false,
-                        res = events.send(CoreEvent::CatalogUpdated(entries)) => res.is_ok(),
+                        res = events.send(CoreEvent::CatalogUpdated(emitted)) => res.is_ok(),
                     };
                     if !sent {
                         break;
@@ -1169,13 +1223,23 @@ impl RealCoreBackend {
         self.store.list_audit_entries(cluster_id, limit)
     }
 
-    /// Persists a redacted mutation audit record into the local SQLite store.
+    /// Persists a redacted mutation audit record into the local SQLite store, tagging any active
+    /// ephemeral RBAC `impersonated_as` identity (`P0-1`).
     pub fn audit_mutation(
         &self,
         cmd: &CoreCommand,
         summary: &str,
     ) -> Result<Option<i64>, AppError> {
-        SafetyGuard::record_mutation_audit(&self.store, cmd, summary, current_epoch_ms())
+        let impersonated_as = cmd
+            .target_cluster_id()
+            .and_then(|cid| self.impersonation.impersonated_as_label(cid));
+        SafetyGuard::record_mutation_audit_with_impersonation(
+            &self.store,
+            cmd,
+            summary,
+            current_epoch_ms(),
+            impersonated_as.as_deref(),
+        )
     }
 
     /// Cordons a Node (enforcing [`SafetyGuard`] and writing a SQLite audit record).
@@ -1185,23 +1249,26 @@ impl RealCoreBackend {
         node_name: &str,
     ) -> Result<(), AppError> {
         let cfg = self.config();
-        SafetyGuard::check_mutation_action_with_break_glass(
+        SafetyGuard::check_mutation_action_full(
             MutationAction::CordonNode,
             cluster_id,
             Some(node_name),
             None,
             &cfg,
             &self.break_glass,
+            &self.impersonation,
             current_epoch_ms(),
         )?;
+        let imp = self.impersonation.impersonated_as_label(cluster_id);
         self.pool.cordon_node(cluster_id, node_name).await?;
-        drop(SafetyGuard::record_action_audit(
+        drop(SafetyGuard::record_action_audit_with_impersonation(
             &self.store,
             cluster_id,
             MutationAction::CordonNode,
             &format!("Node/{node_name}"),
             "Marked node unschedulable",
             current_epoch_ms(),
+            imp.as_deref(),
         ));
         Ok(())
     }
@@ -1213,23 +1280,26 @@ impl RealCoreBackend {
         node_name: &str,
     ) -> Result<(), AppError> {
         let cfg = self.config();
-        SafetyGuard::check_mutation_action_with_break_glass(
+        SafetyGuard::check_mutation_action_full(
             MutationAction::CordonNode,
             cluster_id,
             Some(node_name),
             None,
             &cfg,
             &self.break_glass,
+            &self.impersonation,
             current_epoch_ms(),
         )?;
+        let imp = self.impersonation.impersonated_as_label(cluster_id);
         self.pool.uncordon_node(cluster_id, node_name).await?;
-        drop(SafetyGuard::record_action_audit(
+        drop(SafetyGuard::record_action_audit_with_impersonation(
             &self.store,
             cluster_id,
             MutationAction::CordonNode,
             &format!("Node/{node_name}"),
             "Marked node schedulable",
             current_epoch_ms(),
+            imp.as_deref(),
         ));
         Ok(())
     }
@@ -1243,17 +1313,19 @@ impl RealCoreBackend {
         confirmation_name: Option<&str>,
     ) -> Result<DrainReport, AppError> {
         let cfg = self.config();
-        SafetyGuard::check_mutation_action_with_break_glass(
+        SafetyGuard::check_mutation_action_full(
             MutationAction::DrainNode,
             cluster_id,
             Some(node_name),
             confirmation_name,
             &cfg,
             &self.break_glass,
+            &self.impersonation,
             current_epoch_ms(),
         )?;
+        let imp = self.impersonation.impersonated_as_label(cluster_id);
         let report = self.pool.drain_node(cluster_id, node_name, options).await?;
-        drop(SafetyGuard::record_action_audit(
+        drop(SafetyGuard::record_action_audit_with_impersonation(
             &self.store,
             cluster_id,
             MutationAction::DrainNode,
@@ -1265,6 +1337,7 @@ impl RealCoreBackend {
                 report.pdb_blocked_pods.len()
             ),
             current_epoch_ms(),
+            imp.as_deref(),
         ));
         Ok(report)
     }
@@ -1277,21 +1350,23 @@ impl RealCoreBackend {
         remove_keys: &[String],
     ) -> Result<BTreeMap<String, String>, AppError> {
         let cfg = self.config();
-        SafetyGuard::check_mutation_action_with_break_glass(
+        SafetyGuard::check_mutation_action_full(
             MutationAction::SecretEdit,
             &key.cluster_id,
             Some(&key.name),
             None,
             &cfg,
             &self.break_glass,
+            &self.impersonation,
             current_epoch_ms(),
         )?;
+        let imp = self.impersonation.impersonated_as_label(&key.cluster_id);
         let result = self
             .pool
             .patch_secret_data(key, updates, remove_keys)
             .await?;
         let key_names: Vec<&str> = updates.keys().map(String::as_str).collect();
-        drop(SafetyGuard::record_action_audit(
+        drop(SafetyGuard::record_action_audit_with_impersonation(
             &self.store,
             &key.cluster_id,
             MutationAction::SecretEdit,
@@ -1301,6 +1376,7 @@ impl RealCoreBackend {
                 remove_keys.len()
             ),
             current_epoch_ms(),
+            imp.as_deref(),
         ));
         Ok(result)
     }
@@ -1316,26 +1392,29 @@ impl RealCoreBackend {
     ) -> Result<HelmCommandOutput, AppError> {
         let cfg = self.config();
         if !options.dry_run {
-            SafetyGuard::check_mutation_action_with_break_glass(
+            SafetyGuard::check_mutation_action_full(
                 MutationAction::HelmUpgrade,
                 cluster_id,
                 Some(release_name),
                 None,
                 &cfg,
                 &self.break_glass,
+                &self.impersonation,
                 current_epoch_ms(),
             )?;
         }
+        let imp = self.impersonation.impersonated_as_label(cluster_id);
         let cli = HelmCli::new();
         let output = cli.upgrade(scope, release_name, chart, options).await?;
         if !options.dry_run {
-            drop(SafetyGuard::record_action_audit(
+            drop(SafetyGuard::record_action_audit_with_impersonation(
                 &self.store,
                 cluster_id,
                 MutationAction::HelmUpgrade,
                 &format!("HelmRelease/{release_name}"),
                 &format!("upgraded chart={chart}"),
                 current_epoch_ms(),
+                imp.as_deref(),
             ));
         }
         Ok(output)
@@ -1350,26 +1429,29 @@ impl RealCoreBackend {
         revision: u32,
     ) -> Result<HelmCommandOutput, AppError> {
         let cfg = self.config();
-        SafetyGuard::check_mutation_action_with_break_glass(
+        SafetyGuard::check_mutation_action_full(
             MutationAction::HelmRollback,
             cluster_id,
             Some(release_name),
             None,
             &cfg,
             &self.break_glass,
+            &self.impersonation,
             current_epoch_ms(),
         )?;
+        let imp = self.impersonation.impersonated_as_label(cluster_id);
         let cli = HelmCli::new();
         let output = cli
             .rollback(scope, release_name, revision, false, false)
             .await?;
-        drop(SafetyGuard::record_action_audit(
+        drop(SafetyGuard::record_action_audit_with_impersonation(
             &self.store,
             cluster_id,
             MutationAction::HelmRollback,
             &format!("HelmRelease/{release_name}"),
             &format!("rolled back to rev {revision}"),
             current_epoch_ms(),
+            imp.as_deref(),
         ));
         Ok(output)
     }
@@ -1384,26 +1466,29 @@ impl RealCoreBackend {
         confirmation_name: Option<&str>,
     ) -> Result<HelmCommandOutput, AppError> {
         let cfg = self.config();
-        SafetyGuard::check_mutation_action_with_break_glass(
+        SafetyGuard::check_mutation_action_full(
             MutationAction::HelmUninstall,
             cluster_id,
             Some(release_name),
             confirmation_name,
             &cfg,
             &self.break_glass,
+            &self.impersonation,
             current_epoch_ms(),
         )?;
+        let imp = self.impersonation.impersonated_as_label(cluster_id);
         let cli = HelmCli::new();
         let output = cli
             .uninstall(scope, release_name, keep_history, false)
             .await?;
-        drop(SafetyGuard::record_action_audit(
+        drop(SafetyGuard::record_action_audit_with_impersonation(
             &self.store,
             cluster_id,
             MutationAction::HelmUninstall,
             &format!("HelmRelease/{release_name}"),
             &format!("uninstalled keep_history={keep_history}"),
             current_epoch_ms(),
+            imp.as_deref(),
         ));
         Ok(output)
     }
@@ -1444,13 +1529,14 @@ impl RealCoreBackend {
         hard_refresh: bool,
     ) -> Result<Value, AppError> {
         let cfg = self.config();
-        SafetyGuard::check_mutation_action_with_break_glass(
+        SafetyGuard::check_mutation_action_full(
             MutationAction::GitOpsReconcile,
             cluster_id,
             Some(resource_name),
             None,
             &cfg,
             &self.break_glass,
+            &self.impersonation,
             current_epoch_ms(),
         )?;
         let now_rfc3339 = format_rfc3339_utc(current_epoch_ms());
@@ -1469,13 +1555,14 @@ impl RealCoreBackend {
         suspend: bool,
     ) -> Result<Value, AppError> {
         let cfg = self.config();
-        SafetyGuard::check_mutation_action_with_break_glass(
+        SafetyGuard::check_mutation_action_full(
             MutationAction::GitOpsReconcile,
             cluster_id,
             Some(resource_name),
             None,
             &cfg,
             &self.break_glass,
+            &self.impersonation,
             current_epoch_ms(),
         )?;
         Ok(flux_suspend_patch(suspend))
@@ -1502,7 +1589,7 @@ impl RealCoreBackend {
             cluster_id: cluster_id.clone(),
             cluster_name: cluster_id.0.clone(),
             connection_state: self.pool.connection_state(cluster_id),
-            read_only: SafetyGuard::is_effective_read_only(cluster_id, &self.config()),
+            read_only: self.is_effective_read_only_now(cluster_id, &self.config()),
             captured_at_epoch_ms: current_epoch_ms(),
             ..ClusterSnapshot::default()
         };
@@ -1515,7 +1602,7 @@ impl RealCoreBackend {
                 cluster_id: cluster_id.clone(),
                 cluster_name: cluster_id.0.clone(),
                 connection_state: self.pool.connection_state(cluster_id),
-                read_only: SafetyGuard::is_effective_read_only(cluster_id, &self.config()),
+                read_only: self.is_effective_read_only_now(cluster_id, &self.config()),
                 captured_at_epoch_ms: current_epoch_ms(),
                 ..ClusterSnapshot::default()
             })
@@ -1813,9 +1900,11 @@ impl RealCoreBackend {
         if let Ok(mut guard) = self.last_catalog.write() {
             *guard = entries.clone();
         }
+        let emitted = self.merge_replay_catalog_entries(entries);
         // One-shot ReloadKubeconfigs MUST NOT clone `events` into a background watcher (`CONC-18`);
         // live watching is managed separately via `CoreBackend::watch_kubeconfig_catalog`.
-        drop(events.send(CoreEvent::CatalogUpdated(entries)).await);
+        drop(events.send(CoreEvent::CatalogUpdated(emitted)).await);
+        drop(self.handle_check_kubeconfig_permissions(events).await);
         Ok(())
     }
 
@@ -1935,7 +2024,8 @@ impl RealCoreBackend {
     fn configured_fallback_namespaces(&self, cluster_id: &ClusterId) -> Vec<String> {
         let mut out = Vec::new();
         if let Ok(session) = self.pool.session(cluster_id) {
-            let default_ns = session.client.default_namespace().trim();
+            let client = session.effective_client();
+            let default_ns = client.default_namespace().trim();
             if !default_ns.is_empty() {
                 out.push(default_ns.to_owned());
             }
@@ -2531,6 +2621,7 @@ impl RealCoreBackend {
                             default_namespace: namespace.clone(),
                             allowed_namespaces: cfg.ai_config.allowed_namespaces.clone(),
                             io_timeout: None,
+                            audit_sink: Some(self.ro_proxy_audit_sink()),
                         },
                         upstream,
                     )
@@ -2799,15 +2890,17 @@ impl RealCoreBackend {
                         "Opened privileged node debug pod `{ns}/{pod_name}` (image={image})"
                     );
                     let now_ms = current_epoch_ms();
+                    let imp = self.impersonation.impersonated_as_label(&cluster_id);
                     drop(
                         tokio::task::spawn_blocking(move || {
-                            SafetyGuard::record_action_audit(
+                            SafetyGuard::record_action_audit_with_impersonation(
                                 &store,
                                 &cid_audit,
                                 MutationAction::NodeDebugShell,
                                 &obj_ref,
                                 &detail,
                                 now_ms,
+                                imp.as_deref(),
                             )
                         })
                         .await,
@@ -3369,10 +3462,15 @@ impl RealCoreBackend {
         }
 
         // 2. Poll Kubernetes Metrics Server (`PodMetrics` + `NodeMetrics`).
-        if let Ok(ms_series) = self.pool.poll_metrics(&cluster_id, ns_filter).await
-            && !ms_series.is_empty()
-        {
-            series.extend(ms_series);
+        match self.pool.poll_metrics(&cluster_id, ns_filter).await {
+            Ok(ms_series) => {
+                if !ms_series.is_empty() {
+                    series.extend(ms_series);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(cluster = %cluster_id, error = %err, "metrics poll failed");
+            }
         }
 
         // 3. Fall back to in-cluster discovered Prometheus whenever per-Pod metrics are still
@@ -3511,7 +3609,8 @@ impl RealCoreBackend {
             }
         }
 
-        let series = self.merge_and_store_metrics(&cluster_id, series);
+        let series =
+            self.merge_and_store_metrics_with_scope(&cluster_id, series, ns_filter.is_none());
         // Hydrate PodMetrics & NodeMetrics onto cached `snapshot.resources_by_kind` (`T3-17`).
         let mut cached_nodes: Vec<String> = Vec::new();
         let shard = self.snapshot_shard(&cluster_id);
@@ -3877,6 +3976,8 @@ impl RealCoreBackend {
             tok.cancel();
         }
         let _ = self.break_glass.revoke(cluster_id);
+        let _ = self.impersonation.clear(cluster_id);
+        drop(self.pool.clear_session_impersonation(cluster_id));
         self.runtime_alerts.clear_cluster(cluster_id);
 
         // Delete matching privileged debug pods BEFORE disconnecting the cluster API client (`CONC-06`).
@@ -3928,21 +4029,35 @@ impl RealCoreBackend {
             .map(|cid| self.accepted_cluster_aliases(cid))
             .unwrap_or_default();
         let alias_refs: Vec<&str> = cluster_aliases.iter().map(String::as_str).collect();
-        SafetyGuard::check_command_with_break_glass_and_aliases(
+        if let Err(err) = SafetyGuard::check_command_full(
             &cmd,
             &current_cfg,
             &self.break_glass,
+            &self.impersonation,
             current_epoch_ms(),
             &alias_refs,
-        )?;
+        ) {
+            drop(self.audit_mutation(&cmd, &format!("BLOCKED: {}", err.message)));
+            return Err(err);
+        }
 
         match cmd {
             CoreCommand::ReloadKubeconfigs => self.handle_reload_kubeconfigs(&events).await,
             CoreCommand::ConnectCluster { cluster_id } => {
-                self.handle_connect_cluster(cluster_id, &events, &cancel)
-                    .await
+                if SafetyGuard::is_replay_cluster_id(&cluster_id) {
+                    self.handle_replay_connect_cluster(&cluster_id, &events)
+                        .await
+                } else {
+                    self.handle_connect_cluster(cluster_id, &events, &cancel)
+                        .await
+                }
             }
             CoreCommand::DisconnectCluster { cluster_id } => {
+                if SafetyGuard::is_replay_cluster_id(&cluster_id) {
+                    return self
+                        .handle_replay_disconnect_cluster(&cluster_id, &events)
+                        .await;
+                }
                 self.cleanup_cluster_resources(&cluster_id).await;
                 if let Ok(mut guard) = self.connected_clusters.write() {
                     guard.remove(&cluster_id);
@@ -4008,8 +4123,30 @@ impl RealCoreBackend {
                 namespace,
                 namespaces,
             } => {
+                let mut live_cluster_ids = Vec::with_capacity(cluster_ids.len());
+                for cid in cluster_ids {
+                    if SafetyGuard::is_replay_cluster_id(&cid) {
+                        self.handle_replay_watch_resource_kind(
+                            &cid,
+                            &kind,
+                            namespace.as_deref(),
+                            if namespaces.is_empty() {
+                                None
+                            } else {
+                                Some(namespaces.as_slice())
+                            },
+                            &events,
+                        )
+                        .await?;
+                    } else {
+                        live_cluster_ids.push(cid);
+                    }
+                }
+                if live_cluster_ids.is_empty() {
+                    return Ok(());
+                }
                 self.handle_watch_resource_kind(
-                    cluster_ids,
+                    live_cluster_ids,
                     kind,
                     namespace,
                     namespaces,
@@ -4032,6 +4169,11 @@ impl RealCoreBackend {
                 key,
                 strip_managed_fields,
             } => {
+                if SafetyGuard::is_replay_cluster_id(&key.cluster_id) {
+                    return self
+                        .handle_replay_fetch_resource_full(key, strip_managed_fields, &events)
+                        .await;
+                }
                 let (mut yaml, mut raw_json) = self
                     .pool
                     .fetch_resource_yaml(&key, strip_managed_fields)
@@ -4094,11 +4236,19 @@ impl RealCoreBackend {
                 let left = *left;
                 let right = *right;
                 let (mut left_yaml, left_json) =
-                    self.pool.fetch_resource_yaml(&left, strip_volatile).await?;
-                let (mut right_yaml, right_json) = self
-                    .pool
-                    .fetch_resource_yaml(&right, strip_volatile)
-                    .await?;
+                    if SafetyGuard::is_replay_cluster_id(&left.cluster_id) {
+                        self.fetch_replay_resource_yaml(&left, strip_volatile)?
+                    } else {
+                        self.pool.fetch_resource_yaml(&left, strip_volatile).await?
+                    };
+                let (mut right_yaml, right_json) =
+                    if SafetyGuard::is_replay_cluster_id(&right.cluster_id) {
+                        self.fetch_replay_resource_yaml(&right, strip_volatile)?
+                    } else {
+                        self.pool
+                            .fetch_resource_yaml(&right, strip_volatile)
+                            .await?
+                    };
                 if left.kind.kind == "Secret" {
                     left_yaml = json_to_yaml(&SafetyGuard::redact_json_secrets(&left_json))
                         .unwrap_or_else(|_| SafetyGuard::redact_yaml_secrets(&left_yaml));
@@ -4191,14 +4341,18 @@ impl RealCoreBackend {
                 } else {
                     outcome.resulting_yaml.as_str()
                 };
-                drop(SafetyGuard::record_mutation_audit_with_diff(
-                    &self.store,
-                    apply_cmd,
-                    &summary,
-                    before_yaml.as_deref(),
-                    Some(after_yaml),
-                    current_epoch_ms(),
-                ));
+                let imp = self.impersonation.impersonated_as_label(cluster_id);
+                drop(
+                    SafetyGuard::record_mutation_audit_with_diff_and_impersonation(
+                        &self.store,
+                        apply_cmd,
+                        &summary,
+                        before_yaml.as_deref(),
+                        Some(after_yaml),
+                        current_epoch_ms(),
+                        imp.as_deref(),
+                    ),
+                );
                 drop(
                     events
                         .send(CoreEvent::MutationCompleted {
@@ -4218,14 +4372,18 @@ impl RealCoreBackend {
                     prev_replicas.map_or_else(|| "unknown".to_owned(), |r| r.to_string())
                 );
                 let after_str = format!("spec:\n  replicas: {applied}\n");
-                drop(SafetyGuard::record_mutation_audit_with_diff(
-                    &self.store,
-                    scale_cmd,
-                    &summary,
-                    Some(&before_str),
-                    Some(&after_str),
-                    current_epoch_ms(),
-                ));
+                let imp = self.impersonation.impersonated_as_label(&key.cluster_id);
+                drop(
+                    SafetyGuard::record_mutation_audit_with_diff_and_impersonation(
+                        &self.store,
+                        scale_cmd,
+                        &summary,
+                        Some(&before_str),
+                        Some(&after_str),
+                        current_epoch_ms(),
+                        imp.as_deref(),
+                    ),
+                );
                 drop(
                     events
                         .send(CoreEvent::MutationCompleted {
@@ -4309,6 +4467,9 @@ impl RealCoreBackend {
             }
             CoreCommand::StartLogStream(spec) => {
                 let spec = *spec;
+                if SafetyGuard::is_replay_cluster_id(&spec.cluster_id) {
+                    return self.handle_replay_start_log_stream(&spec, &events).await;
+                }
                 // Validate connected session BEFORE spawning `fwd` or mutating `log_cancels` (`CONC-13`).
                 let session = self.pool.session(&spec.cluster_id)?;
                 let stream_id = spec.stream_id.clone();
@@ -4404,7 +4565,7 @@ impl RealCoreBackend {
                         let (linked, _link_guard) =
                             link_cancellation(&session.cancel, &child_cancel);
                         stream_logs_watching_rollout(
-                            session.client.clone(),
+                            session.effective_client(),
                             &session.discovery,
                             spec.clone(),
                             primary_tx,
@@ -4947,6 +5108,16 @@ impl RealCoreBackend {
 
             // --- Round 1 Extended Resources, Mutations & Node Operations ---
             CoreCommand::SweepAllResources { filter } => {
+                if !filter.cluster_ids.is_empty()
+                    && filter
+                        .cluster_ids
+                        .iter()
+                        .all(SafetyGuard::is_replay_cluster_id)
+                {
+                    return self
+                        .handle_replay_sweep_all_resources(&filter, &events)
+                        .await;
+                }
                 self.handle_sweep_all_resources(filter, &events).await
             }
             CoreCommand::RunJsonPathQuery {
@@ -5106,6 +5277,16 @@ impl RealCoreBackend {
                 namespace,
                 since_epoch_ms,
             } => {
+                if SafetyGuard::is_replay_cluster_id(&cluster_id) {
+                    return self
+                        .handle_replay_build_change_timeline(
+                            &cluster_id,
+                            namespace.as_deref(),
+                            since_epoch_ms,
+                            &events,
+                        )
+                        .await;
+                }
                 self.handle_build_change_timeline(cluster_id, namespace, since_epoch_ms, &events)
                     .await
             }
@@ -5674,6 +5855,11 @@ impl RealCoreBackend {
                     .await
             }
             CoreCommand::InspectWebhooks { cluster_id } => {
+                if SafetyGuard::is_replay_cluster_id(&cluster_id) {
+                    return self
+                        .handle_replay_inspect_webhooks(&cluster_id, &events)
+                        .await;
+                }
                 self.handle_inspect_webhooks(cluster_id, &events).await
             }
             CoreCommand::InspectOperators { cluster_id } => {
@@ -5795,6 +5981,43 @@ impl RealCoreBackend {
             | CoreCommand::CrossplaneMutateAnnotation { .. }
             | CoreCommand::RunWhatIfSimulation(_)) => {
                 self.execute_xplane_whatif_command(other, events).await
+            }
+            CoreCommand::RunRcaPlaybook(req)
+                if SafetyGuard::is_replay_cluster_id(&req.cluster_id) =>
+            {
+                self.handle_replay_run_rca_playbook(req, &events).await
+            }
+            other @ (CoreCommand::SetSessionImpersonation { .. }
+            | CoreCommand::ClearSessionImpersonation { .. }
+            | CoreCommand::InspectImageLayers { .. }
+            | CoreCommand::CompareEnvironments(_)
+            | CoreCommand::ExportCompareMatrix { .. }
+            | CoreCommand::RunRcaPlaybook(_)
+            | CoreCommand::ExportRcaDossier { .. }
+            | CoreCommand::InspectPodCertificateRequests { .. }
+            | CoreCommand::InspectKueueAndJobSet { .. }) => {
+                self.execute_p0_command(other, events, cancel).await
+            }
+            other @ (CoreCommand::CheckHelmLiveDrift { .. }
+            | CoreCommand::GetAiRoProxyAudit
+            | CoreCommand::RunHttpDiagnosticBench(_)
+            | CoreCommand::CheckKubeconfigPermissions) => {
+                self.execute_p1_command(other, events, cancel).await
+            }
+            other @ (CoreCommand::RefreshWasmCatalog { .. }
+            | CoreCommand::InstallWasmFromCatalog(_)
+            | CoreCommand::AddTrustedWasmPublisherKey { .. }
+            | CoreCommand::RemoveTrustedWasmPublisherKey { .. }
+            | CoreCommand::ListTrustedWasmPublisherKeys
+            | CoreCommand::ImportCloudBillingCsv(_)
+            | CoreCommand::ListBillingImports
+            | CoreCommand::ReconcileBillingImport { .. }
+            | CoreCommand::DeleteBillingImport { .. }
+            | CoreCommand::ExportBillingReconciliationCsv { .. }
+            | CoreCommand::ExportIncidentCase(_)
+            | CoreCommand::OpenIncidentCase { .. }
+            | CoreCommand::CloseIncidentCase { .. }) => {
+                self.execute_p2_command(other, events, cancel).await
             }
             other => self.execute_f20_f23_command(other, events, cancel).await,
         }
@@ -6379,6 +6602,8 @@ impl CoreBackend for RealCoreBackend {
                 tok.cancel();
             }
         }
+        self.impersonation.clear_all();
+        self.replay_store.clear();
         if let Ok(mut guard) = self.runtime_stream_cancels.write() {
             for (_, (_, tok)) in std::mem::take(&mut *guard) {
                 tok.cancel();
@@ -6482,6 +6707,8 @@ impl CoreBackend for RealCoreBackend {
             Arc::clone(&self.pool),
             Arc::clone(&self.last_catalog),
             Arc::clone(&self.break_glass),
+            Arc::clone(&self.impersonation),
+            Arc::clone(&self.replay_store),
             self.hermetic_kubeconfig_paths.load(Ordering::SeqCst),
             Arc::clone(&self.explicit_kubeconfig_override),
             events,
@@ -6519,12 +6746,13 @@ struct SharedRealWebBackend {
     profile: PlatformProfile,
     config: Arc<RwLock<AppConfig>>,
     pool: Arc<ClusterPool>,
-    store: Arc<LocalStore>,
+    pub(crate) store: Arc<LocalStore>,
     snapshots: SnapshotShardMap,
     logs: Arc<LogEngine>,
     log_streams: LogStreamIndex,
     last_catalog: Arc<RwLock<Vec<ClusterCatalogEntry>>>,
     break_glass: Arc<BreakGlassStore>,
+    impersonation: Arc<ImpersonationStore>,
     hermetic_kubeconfig_paths: bool,
     explicit_kubeconfig_override: Arc<RwLock<Option<Vec<PathBuf>>>>,
 }
@@ -6545,10 +6773,11 @@ impl SharedRealWebBackend {
             cluster_id: cluster_id.clone(),
             cluster_name: cluster_id.0.clone(),
             connection_state: self.pool.connection_state(cluster_id),
-            read_only: SafetyGuard::is_effective_read_only_with_break_glass(
+            read_only: SafetyGuard::is_effective_read_only_full(
                 cluster_id,
                 &self.config(),
                 &self.break_glass,
+                &self.impersonation,
                 current_epoch_ms(),
             ),
             captured_at_epoch_ms: current_epoch_ms(),
@@ -6567,10 +6796,11 @@ impl SharedRealWebBackend {
                 cluster_id: cluster_id.clone(),
                 cluster_name: cluster_id.0.clone(),
                 connection_state: self.pool.connection_state(cluster_id),
-                read_only: SafetyGuard::is_effective_read_only_with_break_glass(
+                read_only: SafetyGuard::is_effective_read_only_full(
                     cluster_id,
                     &self.config(),
                     &self.break_glass,
+                    &self.impersonation,
                     current_epoch_ms(),
                 ),
                 captured_at_epoch_ms: current_epoch_ms(),
@@ -6605,11 +6835,13 @@ impl CoreBackend for SharedRealWebBackend {
             return Err(AppError::cancelled());
         }
         let cfg = self.config();
-        SafetyGuard::check_command_with_break_glass(
+        SafetyGuard::check_command_full(
             &cmd,
             &cfg,
             &self.break_glass,
+            &self.impersonation,
             current_epoch_ms(),
+            &[],
         )?;
         match cmd {
             CoreCommand::ReloadKubeconfigs => {
@@ -6620,7 +6852,21 @@ impl CoreBackend for SharedRealWebBackend {
                     .map(|g| g.clone())
                     .unwrap_or_default();
                 let entries = if !cached.is_empty() {
+                    let now_ms = current_epoch_ms();
                     cached
+                        .into_iter()
+                        .map(|mut e| {
+                            e.read_only = SafetyGuard::is_effective_read_only_full(
+                                &e.cluster_id,
+                                &cfg,
+                                &self.break_glass,
+                                &self.impersonation,
+                                now_ms,
+                            );
+                            e.connection_state = self.pool.connection_state(&e.cluster_id);
+                            e
+                        })
+                        .collect()
                 } else {
                     let catalog = self.build_catalog(&cfg);
                     let contexts =
@@ -6635,10 +6881,11 @@ impl CoreBackend for SharedRealWebBackend {
                         .into_iter()
                         .map(|ctx| {
                             let mut e = ctx.entry;
-                            e.read_only = SafetyGuard::is_effective_read_only_with_break_glass(
+                            e.read_only = SafetyGuard::is_effective_read_only_full(
                                 &e.cluster_id,
                                 &cfg,
                                 &self.break_glass,
+                                &self.impersonation,
                                 now_ms,
                             );
                             e.connection_state = self.pool.connection_state(&e.cluster_id);
@@ -6658,6 +6905,12 @@ impl CoreBackend for SharedRealWebBackend {
                 key,
                 strip_managed_fields,
             } => {
+                if SafetyGuard::is_replay_cluster_id(&key.cluster_id) {
+                    return Err(AppError::not_found(format!(
+                        "Offline Case Replay `{}` is not served via the web backend",
+                        key.cluster_id
+                    )));
+                }
                 let (mut yaml, mut raw_json) = self
                     .pool
                     .fetch_resource_yaml(&key, strip_managed_fields)
@@ -6800,11 +7053,13 @@ impl CoreBackend for SharedRealWebBackend {
                     "Rollout restart triggered on {} ({ts})",
                     key.display_qualified()
                 );
-                drop(SafetyGuard::record_mutation_audit(
+                let imp = self.impersonation.impersonated_as_label(&key.cluster_id);
+                drop(SafetyGuard::record_mutation_audit_with_impersonation(
                     &self.store,
                     restart_cmd,
                     &summary,
                     current_epoch_ms(),
+                    imp.as_deref(),
                 ));
                 drop(
                     events
@@ -6819,11 +7074,13 @@ impl CoreBackend for SharedRealWebBackend {
             ref scale_cmd @ CoreCommand::ScaleWorkload { ref key, replicas } => {
                 let applied = self.pool.scale_workload(key, replicas).await?;
                 let summary = format!("Scaled {} to {applied} replicas", key.display_qualified());
-                drop(SafetyGuard::record_mutation_audit(
+                let imp = self.impersonation.impersonated_as_label(&key.cluster_id);
+                drop(SafetyGuard::record_mutation_audit_with_impersonation(
                     &self.store,
                     scale_cmd,
                     &summary,
                     current_epoch_ms(),
+                    imp.as_deref(),
                 ));
                 drop(
                     events

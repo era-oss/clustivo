@@ -1751,6 +1751,11 @@ pub fn parse_log_line_with_fields(
     let is_json = parsed_json.is_some();
     let severity = infer_severity(trimmed, parsed_json.as_ref());
     let fields = extract_structured_fields(parsed_json.as_ref());
+    let (trace_id, span_id, json_level) = if is_json {
+        clustivo_types::extract_json_log_fields(&plain_text)
+    } else {
+        (None, None, None)
+    };
 
     (
         LogLine {
@@ -1765,6 +1770,9 @@ pub fn parse_log_line_with_fields(
             is_json,
             pod_terminated: false,
             spans: Vec::new(),
+            trace_id,
+            span_id,
+            json_level,
         },
         fields,
     )

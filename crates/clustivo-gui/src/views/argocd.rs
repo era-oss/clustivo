@@ -5,7 +5,7 @@
 //! sourced from Kubernetes ConfigMaps and Secrets. All mutations flow through
 //! `GuiAction::RequestMutation(ConfirmActionKind::...)` so `SafetyGuard` is never bypassed.
 
-use clustivo_i18n::tr;
+use clustivo_i18n::{tr, tr_fmt};
 use clustivo_types::{
     ArgoAnalysisSummary, ArgoAppSetRow, ArgoCdDashboardReport, ArgoExperimentSummary,
     ArgoProjectRow, ArgoRolloutAction, ArgoRolloutStep, ArgoRolloutStrategy, ArgoRolloutSummary,
@@ -13,18 +13,26 @@ use clustivo_types::{
     ResourceKindRef, ResourceUid,
 };
 use rune::{
-    Color, El, LineCap, Path, ScrollSpec, Shape, Tx, canvas_with, col, el, row, spacer, text,
+    Color, El, Icon, LineCap, Path, ScrollSpec, Shape, Tx, canvas_with, col, el, icon, row, spacer,
+    text,
 };
 use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, StateColors, TextInput};
 
+use crate::components::status::{StatusGlyph, classify_status_glyph, status_pill};
+use crate::components::workbench::{empty_state_with_action, workbench_header};
 use crate::host::GuiHost;
+use crate::sidebar_icons::{ICON_ARGOCD, ICON_STAR};
 use crate::state::{
     ActiveView, ArgoCdSubTab, ConfirmActionKind, FluxStatusFilter, GuiAction, InspectorTab,
 };
-use crate::theme::ClustivoTheme;
+use crate::theme::{ClustivoTheme, radius, spacing};
 use crate::views::flux_dag::flux_item_matches_search_and_status;
-use crate::views::{
-    ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, kv_row, status_pill, view_header,
+use crate::views::{ViewRenderCtx, card_shell, chip_pill, h_divider, kv_row};
+
+static ICON_STAR_FILLED: Icon = Icon {
+    name: "clustivo-argocd-star-filled",
+    view: 16.0,
+    body: r#"<path d="M8 2.2L9.8 5.9L13.8 6.5L10.9 9.3L11.6 13.3L8 11.4L4.4 13.3L5.1 9.3L2.2 6.5L6.2 5.9L8 2.2Z" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="currentColor"/>"#,
 };
 
 fn sanitize_key(raw: &str) -> String {
@@ -91,6 +99,35 @@ fn health_colors(status: &str, theme: &ClustivoTheme) -> StateColors {
             theme.k8s.failed
         }
         _ => theme.k8s.neutral,
+    }
+}
+
+fn sync_glyph(status: &str) -> StatusGlyph {
+    match status.to_ascii_lowercase().as_str() {
+        "synced" => StatusGlyph::CircleFilled,
+        "outofsync" | "out_of_sync" | "out of sync" => StatusGlyph::Triangle,
+        "error" | "failed" => StatusGlyph::Diamond,
+        _ => StatusGlyph::CircleDashed,
+    }
+}
+
+fn health_glyph(status: &str) -> StatusGlyph {
+    match status.to_ascii_lowercase().as_str() {
+        "healthy" | "succeeded" | "successful" | "completed" => StatusGlyph::CircleFilled,
+        "progressing" | "suspended" | "paused" | "pending" | "running" => StatusGlyph::Triangle,
+        "degraded" | "missing" | "failed" | "error" | "aborted" | "inconclusive" => {
+            StatusGlyph::Diamond
+        }
+        _ => StatusGlyph::CircleDashed,
+    }
+}
+
+fn level_glyph(level: HealthLevel) -> StatusGlyph {
+    match level {
+        HealthLevel::Healthy => StatusGlyph::CircleFilled,
+        HealthLevel::Warning | HealthLevel::Pending => StatusGlyph::Triangle,
+        HealthLevel::Error => StatusGlyph::Diamond,
+        HealthLevel::Unknown => StatusGlyph::CircleDashed,
     }
 }
 
@@ -280,9 +317,15 @@ fn render_not_installed<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
-        .padding(16.0)
-        .gap(12.0)
-        .child(view_header("Argo CD", "GitOps", None, theme))
+        .padding(spacing::XL)
+        .gap(spacing::LG)
+        .child(workbench_header(
+            "Argo CD",
+            "GitOps",
+            Some(&ICON_ARGOCD),
+            None,
+            theme,
+        ))
         .child(
             card_shell(theme)
                 .key("argo-not-installed-card")
@@ -296,7 +339,7 @@ fn render_not_installed<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .min_w(0.0),
                 )
                 .child(
-                    text("No argoproj.io Application, ApplicationSet, AppProject, or Rollout CRDs were detected on this cluster. Clustivo stays 100% agentless and activates this module automatically when Argo CD or Rollouts is installed.")
+                    text(tr(lang, "argo.not_installed_body"))
                         .font(k.ty.small)
                         .color(k.c.text_muted)
                         .wrap()
@@ -338,8 +381,14 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .key("argo-refresh-btn");
 
     let subtitle = report_opt
-        .map(|r| format!("Namespace: {}", r.install_namespace))
-        .unwrap_or_else(|| "GitOps & Rollouts".to_owned());
+        .map(|r| {
+            tr_fmt(
+                lang,
+                "argo.namespace_subtitle",
+                &[("ns", &r.install_namespace)],
+            )
+        })
+        .unwrap_or_else(|| tr(lang, "argo.rollouts_subtitle").to_owned());
 
     let mut root = col()
         .key("view-argocd")
@@ -347,15 +396,26 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
-        .padding(16.0)
-        .gap(12.0)
-        .child(view_header("Argo CD", &subtitle, Some(refresh_btn), theme));
+        .padding(spacing::XL)
+        .gap(spacing::LG)
+        .child(workbench_header(
+            "Argo CD",
+            &subtitle,
+            Some(&ICON_ARGOCD),
+            Some(refresh_btn),
+            theme,
+        ));
 
     let Some(report) = report_opt else {
-        return root.child(empty_state(
+        return root.child(empty_state_with_action(
+            Some(&ICON_ARGOCD),
             "Argo CD",
-            "No Argo CD snapshot loaded yet. Click Refresh to inspect applications, rollouts, and read-only settings.",
+            tr(lang, "argo.empty_snapshot"),
+            Some(tr(lang, "shell.refresh")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::InspectArgoCd);
+            }),
         ));
     };
 
@@ -502,6 +562,7 @@ fn render_dashboard<S: GuiHost>(
 ) -> El {
     let theme = ctx.theme;
     let k = &theme.kit;
+    let lang = ctx.lang;
     let kpis = &report.kpis;
 
     let mut body = col()
@@ -576,7 +637,7 @@ fn render_dashboard<S: GuiHost>(
                 .shrink()
                 .center_y()
                 .child(
-                    text("Sync Status")
+                    text(tr(lang, "argo.sync_status_title"))
                         .font(theme.ty_section)
                         .color(k.c.text_base)
                         .truncate()
@@ -584,7 +645,14 @@ fn render_dashboard<S: GuiHost>(
                         .min_w(0.0),
                 )
                 .child(spacer())
-                .child(chip_pill(&format!("{sync_total} apps"), theme)),
+                .child(chip_pill(
+                    &tr_fmt(
+                        lang,
+                        "argo.apps_count",
+                        &[("count", &sync_total.to_string())],
+                    ),
+                    theme,
+                )),
         )
         .child(
             row()
@@ -598,7 +666,7 @@ fn render_dashboard<S: GuiHost>(
                     "argo-sync-donut",
                     sync_segs.clone(),
                     sync_pct,
-                    "Synced",
+                    tr(lang, "compare.status_synced"),
                     sync_accent,
                     k.c.bg_deep,
                     theme,
@@ -618,14 +686,14 @@ fn render_dashboard<S: GuiHost>(
                                 .shrink()
                                 .child(kpi_card(
                                     "argo-kpi-synced",
-                                    "Synced",
+                                    tr(lang, "compare.status_synced"),
                                     kpis.apps_synced,
                                     theme.k8s.running,
                                     theme,
                                 ))
                                 .child(kpi_card(
                                     "argo-kpi-outofsync",
-                                    "OutOfSync",
+                                    tr(lang, "argo.status_out_of_sync"),
                                     kpis.apps_out_of_sync,
                                     if kpis.apps_out_of_sync > 0 {
                                         theme.k8s.pending
@@ -636,7 +704,7 @@ fn render_dashboard<S: GuiHost>(
                                 ))
                                 .child(kpi_card(
                                     "argo-kpi-sync-unknown",
-                                    "Unknown",
+                                    tr(lang, "inspector.conditions.state_unknown"),
                                     kpis.apps_unknown_sync,
                                     theme.k8s.neutral,
                                     theme,
@@ -659,7 +727,7 @@ fn render_dashboard<S: GuiHost>(
                 .shrink()
                 .center_y()
                 .child(
-                    text("Health Status")
+                    text(tr(lang, "argo.health_status_title"))
                         .font(theme.ty_section)
                         .color(k.c.text_base)
                         .truncate()
@@ -667,7 +735,14 @@ fn render_dashboard<S: GuiHost>(
                         .min_w(0.0),
                 )
                 .child(spacer())
-                .child(chip_pill(&format!("{health_total} total"), theme)),
+                .child(chip_pill(
+                    &tr_fmt(
+                        lang,
+                        "argo.total_count",
+                        &[("count", &health_total.to_string())],
+                    ),
+                    theme,
+                )),
         )
         .child(
             row()
@@ -681,7 +756,7 @@ fn render_dashboard<S: GuiHost>(
                     "argo-health-donut",
                     health_segs.clone(),
                     health_pct,
-                    "Healthy",
+                    tr(lang, "autoscaling.status_healthy"),
                     health_accent,
                     k.c.bg_deep,
                     theme,
@@ -705,14 +780,14 @@ fn render_dashboard<S: GuiHost>(
                                 .shrink()
                                 .child(kpi_card(
                                     "argo-kpi-healthy",
-                                    "Healthy",
+                                    tr(lang, "autoscaling.status_healthy"),
                                     kpis.apps_healthy,
                                     theme.k8s.running,
                                     theme,
                                 ))
                                 .child(kpi_card(
                                     "argo-kpi-progressing",
-                                    "Progressing",
+                                    tr(lang, "argo.status_progressing"),
                                     kpis.apps_progressing,
                                     if kpis.apps_progressing > 0 {
                                         theme.k8s.pending
@@ -723,7 +798,7 @@ fn render_dashboard<S: GuiHost>(
                                 ))
                                 .child(kpi_card(
                                     "argo-kpi-degraded",
-                                    "Degraded",
+                                    tr(lang, "autoscaling.status_degraded"),
                                     kpis.apps_degraded,
                                     if kpis.apps_degraded > 0 {
                                         theme.k8s.failed
@@ -734,7 +809,7 @@ fn render_dashboard<S: GuiHost>(
                                 ))
                                 .child(kpi_card(
                                     "argo-kpi-suspended",
-                                    "Suspended",
+                                    tr(lang, "kueue.state_suspended"),
                                     kpis.apps_suspended,
                                     if kpis.apps_suspended > 0 {
                                         theme.k8s.pending
@@ -745,7 +820,7 @@ fn render_dashboard<S: GuiHost>(
                                 ))
                                 .child(kpi_card(
                                     "argo-kpi-missing",
-                                    "Missing",
+                                    tr(lang, "argo.status_missing"),
                                     kpis.apps_missing,
                                     if kpis.apps_missing > 0 {
                                         theme.k8s.failed
@@ -791,11 +866,19 @@ fn render_dashboard<S: GuiHost>(
                     )
                     .child(spacer())
                     .child(chip_pill(
-                        &format!("Analyses: {}", report.analyses.len()),
+                        &tr_fmt(
+                            lang,
+                            "argo.analyses_count",
+                            &[("count", &report.analyses.len().to_string())],
+                        ),
                         theme,
                     ))
                     .child(chip_pill(
-                        &format!("Experiments: {}", report.experiments.len()),
+                        &tr_fmt(
+                            lang,
+                            "argo.experiments_count",
+                            &[("count", &report.experiments.len().to_string())],
+                        ),
                         theme,
                     )),
             )
@@ -808,14 +891,14 @@ fn render_dashboard<S: GuiHost>(
                     .shrink()
                     .child(kpi_card(
                         "argo-kpi-rollouts-healthy",
-                        "Healthy",
+                        tr(lang, "autoscaling.status_healthy"),
                         kpis.rollouts_healthy,
                         theme.k8s.running,
                         theme,
                     ))
                     .child(kpi_card(
                         "argo-kpi-rollouts-paused",
-                        "Paused",
+                        tr(lang, "argo.status_paused"),
                         kpis.rollouts_paused,
                         if kpis.rollouts_paused > 0 {
                             theme.k8s.pending
@@ -826,7 +909,7 @@ fn render_dashboard<S: GuiHost>(
                     ))
                     .child(kpi_card(
                         "argo-kpi-rollouts-progressing",
-                        "Progressing",
+                        tr(lang, "argo.status_progressing"),
                         kpis.rollouts_progressing,
                         if kpis.rollouts_progressing > 0 {
                             theme.k8s.pending
@@ -837,7 +920,7 @@ fn render_dashboard<S: GuiHost>(
                     ))
                     .child(kpi_card(
                         "argo-kpi-rollouts-degraded",
-                        "Degraded",
+                        tr(lang, "autoscaling.status_degraded"),
                         kpis.rollouts_degraded,
                         if kpis.rollouts_degraded > 0 {
                             theme.k8s.failed
@@ -867,7 +950,7 @@ fn render_dashboard<S: GuiHost>(
             .shrink()
             .center_y()
             .child(
-                text("OutOfSync & Degraded Applications")
+                text(tr(lang, "argo.triage_title"))
                     .font(theme.ty_section)
                     .color(k.c.text_base)
                     .truncate()
@@ -879,7 +962,7 @@ fn render_dashboard<S: GuiHost>(
 
     if attention.is_empty() {
         triage_card = triage_card.child(
-            text("All detected Argo CD Applications are Synced and Healthy.")
+            text(tr(lang, "argo.triage_all_healthy"))
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .wrap()
@@ -912,10 +995,13 @@ fn render_argo_favorites<S: GuiHost>(
         .filter(|app| ctx.gui.is_favorite(&argo_app_object_key(ctx, app)))
         .collect();
     if favs.is_empty() {
-        return empty_state(
-            "★ Argo CD Watchlist Empty",
-            "Click ☆ on any Argo CD Application to pin it to your persistent local Watchlist.",
+        return empty_state_with_action(
+            Some(&ICON_STAR),
+            tr(ctx.lang, "argo.watchlist_empty_title"),
+            tr(ctx.lang, "argo.watchlist_empty_body"),
+            None,
             theme,
+            None::<fn(&mut S, &mut Tx)>,
         );
     }
     let mut list = card_shell(theme)
@@ -930,7 +1016,12 @@ fn render_argo_favorites<S: GuiHost>(
                 .shrink()
                 .center_y()
                 .child(
-                    text("★ Favorite Argo CD Applications")
+                    icon(&ICON_STAR_FILLED, 14.0)
+                        .color(k.c.text_accent)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(tr(ctx.lang, "argo.favorites_title"))
                         .font(theme.ty_section)
                         .color(k.c.text_base)
                         .truncate()
@@ -955,13 +1046,19 @@ fn render_applications<S: GuiHost>(
 ) -> El {
     let theme = ctx.theme;
     let k = &theme.kit;
+    let lang = ctx.lang;
     let dispatch = ctx.dispatch;
 
     if report.apps.is_empty() {
-        return empty_state(
-            "No Applications",
-            "No argoproj.io/v1alpha1 Application objects found in the selected scope.",
+        return empty_state_with_action(
+            Some(&ICON_ARGOCD),
+            tr(lang, "argo.no_apps_title"),
+            tr(lang, "argo.no_apps_body"),
+            Some(tr(lang, "shell.refresh")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::InspectArgoCd);
+            }),
         );
     }
 
@@ -993,8 +1090,8 @@ fn render_applications<S: GuiHost>(
         .collect();
 
     let search_input = TextInput::new(&ctx.gui.widgets.argo_search_edit)
-        .placeholder("Search Argo CD apps (use !term to exclude)...")
-        .label("Filter Argo CD applications")
+        .placeholder(tr(lang, "argo.search_placeholder"))
+        .label(tr(lang, "argo.search_label"))
         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.argo_search_edit)
         .on_change(move |s: &mut S, tx: &mut Tx| {
             let val = s.gui().widgets.argo_search_edit.text.clone();
@@ -1006,13 +1103,37 @@ fn render_applications<S: GuiHost>(
         .min_w(180.0);
 
     let mut chips_row = row().gap(4.0).flex_wrap().shrink().min_w(0.0).center_y();
-    for (f, lbl) in [
-        (FluxStatusFilter::All, "All"),
-        (FluxStatusFilter::Failing, "OutOfSync / Degraded"),
-        (FluxStatusFilter::Reconciling, "Progressing"),
-        (FluxStatusFilter::Suspended, "Suspended"),
-        (FluxStatusFilter::Ready, "Synced"),
-        (FluxStatusFilter::Favorites, "★ Favorites"),
+    for (f, key_suffix, lbl) in [
+        (
+            FluxStatusFilter::All,
+            "All",
+            tr(lang, "timeline.filter_all"),
+        ),
+        (
+            FluxStatusFilter::Failing,
+            "OutOfSync / Degraded",
+            tr(lang, "argo.filter_failing"),
+        ),
+        (
+            FluxStatusFilter::Reconciling,
+            "Progressing",
+            tr(lang, "argo.status_progressing"),
+        ),
+        (
+            FluxStatusFilter::Suspended,
+            "Suspended",
+            tr(lang, "kueue.state_suspended"),
+        ),
+        (
+            FluxStatusFilter::Ready,
+            "Synced",
+            tr(lang, "compare.status_synced"),
+        ),
+        (
+            FluxStatusFilter::Favorites,
+            "Favorites",
+            tr(lang, "flux.filter_favorites"),
+        ),
     ] {
         let active = ctx.gui.argo_status_filter == f;
         chips_row = chips_row.child(
@@ -1027,7 +1148,7 @@ fn render_applications<S: GuiHost>(
                     dispatch(s, tx, GuiAction::SetArgoStatusFilter(f));
                 })
                 .build(k)
-                .key(format!("argo-filter-{lbl}")),
+                .key(format!("argo-filter-{key_suffix}")),
         );
     }
 
@@ -1070,7 +1191,7 @@ fn render_applications<S: GuiHost>(
 
     if filtered.is_empty() {
         return list.child(
-            text("No Argo CD Applications match the current search or status filter.")
+            text(tr(lang, "argo.no_apps_match"))
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .wrap()
@@ -1122,23 +1243,56 @@ fn render_app_row<S: GuiHost>(
         .shrink()
         .center_y()
         .child(
-            Button::new(if is_fav { "★" } else { "☆" })
-                .variant(if is_fav {
-                    ButtonVariant::Submit
+            row()
+                .key(format!("{key_scope}-star"))
+                .role("button")
+                .label(if is_fav {
+                    tr(lang, "flux.fav_remove")
                 } else {
-                    ButtonVariant::Ghost
+                    tr(lang, "flux.fav_add")
                 })
-                .control_size(ControlSize::Small)
                 .help(if is_fav {
-                    "Remove from ★ Favorites watchlist"
+                    tr(lang, "flux.fav_remove")
                 } else {
-                    "Add to ★ Favorites watchlist"
+                    tr(lang, "flux.fav_add")
                 })
+                .size(24.0, 24.0)
+                .shrink_by(0.0)
+                .center()
+                .radius(radius::SM)
+                .fill(if is_fav {
+                    k.c.layer_02
+                } else {
+                    Color::TRANSPARENT
+                })
+                .border(
+                    1.0,
+                    if is_fav {
+                        k.c.border_focus
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                )
+                .focus_ring(2.0, 1.0, k.c.border_focus)
                 .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ToggleFavoriteResource(key_fav.clone()));
                 })
-                .build(k)
-                .key(format!("{key_scope}-star")),
+                .child(
+                    icon(
+                        if is_fav {
+                            &ICON_STAR_FILLED
+                        } else {
+                            &ICON_STAR
+                        },
+                        14.0,
+                    )
+                    .color(if is_fav {
+                        theme.k8s.pending.fg
+                    } else {
+                        k.c.text_muted
+                    })
+                    .a11y_hidden(),
+                ),
         )
         .child(
             text(format!("{}/{}", app.namespace, app.name))
@@ -1150,20 +1304,30 @@ fn render_app_row<S: GuiHost>(
         )
         .child(status_pill(
             &app.sync_status,
+            sync_glyph(&app.sync_status),
             sync_colors(&app.sync_status, theme),
             theme,
         ))
         .child(status_pill(
             &app.health_status,
+            health_glyph(&app.health_status),
             health_colors(&app.health_status, theme),
             theme,
         ));
 
     if app.suspended {
-        header = header.child(status_pill("Suspended", theme.k8s.pending, theme));
+        header = header.child(status_pill(
+            tr(lang, "kueue.state_suspended"),
+            StatusGlyph::Square,
+            theme.k8s.pending,
+            theme,
+        ));
     }
     if !app.revision.trim().is_empty() {
-        header = header.child(chip_pill(&format!("rev: {}", app.revision), theme));
+        header = header.child(chip_pill(
+            &tr_fmt(lang, "flux.rev_chip", &[("rev", &app.revision)]),
+            theme,
+        ));
     }
 
     let mut meta = col().w_full().min_w(0.0).gap(4.0).child(header);
@@ -1271,7 +1435,7 @@ fn render_app_row<S: GuiHost>(
                 .key(format!("{key_scope}-terminate")),
         )
         .child(
-            Button::new("Inspect")
+            Button::new(tr(lang, "table.inspect"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -1303,10 +1467,16 @@ fn render_app_sets<S: GuiHost>(report: &ArgoCdDashboardReport, ctx: &ViewRenderC
     let k = &theme.kit;
 
     if report.app_sets.is_empty() {
-        return empty_state(
-            "No Application Sets",
-            "No argoproj.io/v1alpha1 ApplicationSet objects found.",
+        let dispatch = ctx.dispatch;
+        return empty_state_with_action(
+            Some(&ICON_ARGOCD),
+            tr(ctx.lang, "argo.no_app_sets_title"),
+            tr(ctx.lang, "argo.no_app_sets_body"),
+            Some(tr(ctx.lang, "shell.refresh")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::InspectArgoCd);
+            }),
         );
     }
 
@@ -1360,17 +1530,22 @@ fn render_app_set_row<S: GuiHost>(
         )
         .child(status_pill(
             match set.health {
-                HealthLevel::Healthy => "Healthy",
-                HealthLevel::Warning => "Warning",
-                HealthLevel::Pending => "Pending",
-                HealthLevel::Error => "Degraded",
-                HealthLevel::Unknown => "Unknown",
+                HealthLevel::Healthy => tr(ctx.lang, "autoscaling.status_healthy"),
+                HealthLevel::Warning => tr(ctx.lang, "overview.ev_reason_warning"),
+                HealthLevel::Pending => tr(ctx.lang, "alerts.pending"),
+                HealthLevel::Error => tr(ctx.lang, "autoscaling.status_degraded"),
+                HealthLevel::Unknown => tr(ctx.lang, "inspector.conditions.state_unknown"),
             },
+            level_glyph(set.health),
             level_colors(set.health, theme),
             theme,
         ))
         .child(chip_pill(
-            &format!("{} apps", set.generated_app_count),
+            &tr_fmt(
+                ctx.lang,
+                "argo.apps_count",
+                &[("count", &set.generated_app_count.to_string())],
+            ),
             theme,
         ));
 
@@ -1379,7 +1554,7 @@ fn render_app_set_row<S: GuiHost>(
     }
 
     chips = chips.child(spacer()).child(
-        Button::new("Inspect")
+        Button::new(tr(ctx.lang, "table.inspect"))
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
             .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -1404,10 +1579,16 @@ fn render_projects<S: GuiHost>(report: &ArgoCdDashboardReport, ctx: &ViewRenderC
     let k = &theme.kit;
 
     if report.projects.is_empty() {
-        return empty_state(
-            "No Projects",
-            "No argoproj.io/v1alpha1 AppProject objects found.",
+        let dispatch = ctx.dispatch;
+        return empty_state_with_action(
+            Some(&ICON_ARGOCD),
+            tr(ctx.lang, "argo.no_projects_title"),
+            tr(ctx.lang, "argo.no_projects_body"),
+            Some(tr(ctx.lang, "shell.refresh")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::InspectArgoCd);
+            }),
         );
     }
 
@@ -1461,23 +1642,35 @@ fn render_project_row<S: GuiHost>(
         )
         .child(status_pill(
             match proj.health {
-                HealthLevel::Healthy => "Healthy",
-                HealthLevel::Warning => "Warning",
-                HealthLevel::Pending => "Pending",
-                HealthLevel::Error => "Error",
-                HealthLevel::Unknown => "Unknown",
+                HealthLevel::Healthy => tr(ctx.lang, "autoscaling.status_healthy"),
+                HealthLevel::Warning => tr(ctx.lang, "overview.ev_reason_warning"),
+                HealthLevel::Pending => tr(ctx.lang, "alerts.pending"),
+                HealthLevel::Error => tr(ctx.lang, "pf.state_error"),
+                HealthLevel::Unknown => tr(ctx.lang, "inspector.conditions.state_unknown"),
             },
+            level_glyph(proj.health),
             level_colors(proj.health, theme),
             theme,
         ))
         .child(chip_pill(
-            &format!("{} destinations", proj.destination_count),
+            &tr_fmt(
+                ctx.lang,
+                "argo.destinations_count",
+                &[("count", &proj.destination_count.to_string())],
+            ),
             theme,
         ))
-        .child(chip_pill(&format!("{} apps", proj.app_count), theme))
+        .child(chip_pill(
+            &tr_fmt(
+                ctx.lang,
+                "argo.apps_count",
+                &[("count", &proj.app_count.to_string())],
+            ),
+            theme,
+        ))
         .child(spacer())
         .child(
-            Button::new("Inspect")
+            Button::new(tr(ctx.lang, "table.inspect"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -1536,7 +1729,7 @@ fn render_rollouts<S: GuiHost>(
     if report.rollouts.is_empty() {
         body = body.child(
             card_shell(theme).child(
-                text("No argoproj.io/v1alpha1 Rollout objects found in the selected scope.")
+                text(tr(ctx.lang, "argo.no_rollouts_body"))
                     .font(k.ty.small)
                     .color(k.c.text_muted)
                     .wrap()
@@ -1560,7 +1753,7 @@ fn render_rollouts<S: GuiHost>(
             .shrink()
             .center_y()
             .child(
-                text("AnalysisRuns & AnalysisTemplates")
+                text(tr(ctx.lang, "argo.analyses_title"))
                     .font(theme.ty_section)
                     .color(k.c.text_base)
                     .truncate()
@@ -1571,7 +1764,7 @@ fn render_rollouts<S: GuiHost>(
     );
     if report.analyses.is_empty() {
         analyses_card = analyses_card.child(
-            text("No AnalysisRun or AnalysisTemplate objects detected.")
+            text(tr(ctx.lang, "argo.no_analyses_body"))
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .wrap()
@@ -1601,7 +1794,7 @@ fn render_rollouts<S: GuiHost>(
                 .shrink()
                 .center_y()
                 .child(
-                    text("Experiments")
+                    text(tr(ctx.lang, "argo.experiments_title"))
                         .font(theme.ty_section)
                         .color(k.c.text_base)
                         .truncate()
@@ -1612,7 +1805,7 @@ fn render_rollouts<S: GuiHost>(
         );
     if report.experiments.is_empty() {
         exp_card = exp_card.child(
-            text("No Experiment objects detected.")
+            text(tr(ctx.lang, "argo.no_experiments_body"))
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .wrap()
@@ -1631,14 +1824,14 @@ fn render_rollouts<S: GuiHost>(
 }
 
 fn render_rollout_step_pill(step: &ArgoRolloutStep, theme: &ClustivoTheme) -> El {
-    let icon = if step.completed {
-        "✓"
+    let glyph = if step.completed {
+        StatusGlyph::CircleFilled
     } else if step.paused {
-        "⏸"
+        StatusGlyph::Square
     } else if step.current {
-        "▶"
+        StatusGlyph::Triangle
     } else {
-        "○"
+        StatusGlyph::CircleDashed
     };
     let colors = if step.completed {
         theme.k8s.running
@@ -1648,19 +1841,11 @@ fn render_rollout_step_pill(step: &ArgoRolloutStep, theme: &ClustivoTheme) -> El
         theme.k8s.neutral
     };
     let label = if step.detail.trim().is_empty() {
-        format!("{icon} {}", step.kind)
+        step.kind.clone()
     } else {
-        format!("{icon} {} {}", step.kind, step.detail)
+        format!("{} {}", step.kind, step.detail)
     };
-    row()
-        .shrink_by(0.0)
-        .center_y()
-        .px(8.0)
-        .py(3.0)
-        .radius(6.0)
-        .fill(colors.bg)
-        .border(1.0, colors.border)
-        .child(text(label).font(theme.ty_mono_num).color(colors.fg))
+    status_pill(&label, glyph, colors, theme)
 }
 
 fn render_rollout_card<S: GuiHost>(
@@ -1680,9 +1865,9 @@ fn render_rollout_card<S: GuiHost>(
     );
 
     let strategy_label = match rollout.strategy {
-        ArgoRolloutStrategy::Canary => "Canary",
-        ArgoRolloutStrategy::BlueGreen => "Blue-Green",
-        ArgoRolloutStrategy::Unknown => "Unknown",
+        ArgoRolloutStrategy::Canary => tr(lang, "argo.strategy_canary"),
+        ArgoRolloutStrategy::BlueGreen => tr(lang, "argo.strategy_blue_green"),
+        ArgoRolloutStrategy::Unknown => tr(lang, "inspector.conditions.state_unknown"),
     };
 
     let mut header = row()
@@ -1703,27 +1888,48 @@ fn render_rollout_card<S: GuiHost>(
         .child(chip_pill(strategy_label, theme))
         .child(status_pill(
             &rollout.phase,
+            health_glyph(&rollout.phase),
             health_colors(&rollout.phase, theme),
             theme,
         ))
         .child(chip_pill(
-            &format!(
-                "replicas {}/{}/{}",
-                rollout.replicas_ready, rollout.replicas_updated, rollout.replicas_desired
+            &tr_fmt(
+                lang,
+                "argo.replicas_ratio",
+                &[
+                    ("ready", &rollout.replicas_ready.to_string()),
+                    ("updated", &rollout.replicas_updated.to_string()),
+                    ("desired", &rollout.replicas_desired.to_string()),
+                ],
             ),
             theme,
         ));
 
     if rollout.paused {
-        header = header.child(status_pill("Paused", theme.k8s.pending, theme));
+        header = header.child(status_pill(
+            tr(lang, "argo.status_paused"),
+            StatusGlyph::Square,
+            theme.k8s.pending,
+            theme,
+        ));
     }
     if let Some(weight) = rollout.canary_weight {
-        header = header.child(chip_pill(&format!("weight: {weight}%"), theme));
+        header = header.child(chip_pill(
+            &tr_fmt(lang, "argo.weight_chip", &[("weight", &weight.to_string())]),
+            theme,
+        ));
     }
     if rollout.total_steps > 0 {
         let cur = rollout.current_step_index.map_or(0, |i| i + 1);
         header = header.child(chip_pill(
-            &format!("step {cur}/{}", rollout.total_steps),
+            &tr_fmt(
+                lang,
+                "argo.step_chip",
+                &[
+                    ("cur", &cur.to_string()),
+                    ("total", &rollout.total_steps.to_string()),
+                ],
+            ),
             theme,
         ));
     }
@@ -1760,29 +1966,29 @@ fn render_rollout_card<S: GuiHost>(
                 .fill(k.c.layer_02)
                 .border(1.0, k.c.border_weak)
                 .child(kv_row(
-                    "Active Service",
+                    tr(lang, "argo.active_service"),
                     rollout.active_service.as_deref().unwrap_or("—"),
                     theme,
                 ))
                 .child(kv_row(
-                    "Preview Service",
+                    tr(lang, "argo.preview_service"),
                     rollout.preview_service.as_deref().unwrap_or("—"),
                     theme,
                 ))
                 .child(kv_row(
-                    "Auto Promotion",
+                    tr(lang, "argo.auto_promotion"),
                     match rollout.auto_promotion_enabled {
-                        Some(true) => "Enabled",
-                        Some(false) => "Manual",
+                        Some(true) => tr(lang, "argo.enabled"),
+                        Some(false) => tr(lang, "argo.manual"),
                         None => "—",
                     },
                     theme,
                 ));
             if let Some(img) = &rollout.stable_image {
-                bg_box = bg_box.child(kv_row("Stable Image", img, theme));
+                bg_box = bg_box.child(kv_row(tr(lang, "argo.stable_image"), img, theme));
             }
             if let Some(img) = &rollout.canary_image {
-                bg_box = bg_box.child(kv_row("Preview Image", img, theme));
+                bg_box = bg_box.child(kv_row(tr(lang, "argo.preview_image"), img, theme));
             }
             card = card.child(bg_box);
         }
@@ -1812,10 +2018,16 @@ fn render_rollout_card<S: GuiHost>(
             if rollout.stable_image.is_some() || rollout.canary_image.is_some() {
                 let mut imgs = row().w_full().min_w(0.0).gap(6.0).flex_wrap().shrink();
                 if let Some(img) = &rollout.stable_image {
-                    imgs = imgs.child(chip_pill(&format!("stable: {img}"), theme));
+                    imgs = imgs.child(chip_pill(
+                        &tr_fmt(lang, "argo.stable_chip", &[("img", img)]),
+                        theme,
+                    ));
                 }
                 if let Some(img) = &rollout.canary_image {
-                    imgs = imgs.child(chip_pill(&format!("canary: {img}"), theme));
+                    imgs = imgs.child(chip_pill(
+                        &tr_fmt(lang, "argo.canary_chip", &[("img", img)]),
+                        theme,
+                    ));
                 }
                 card = card.child(imgs);
             }
@@ -1882,7 +2094,7 @@ fn render_rollout_card<S: GuiHost>(
             ArgoRolloutAction::Restart,
         ))
         .child(
-            Button::new("Inspect")
+            Button::new(tr(lang, "table.inspect"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -1935,13 +2147,19 @@ fn render_analysis_row<S: GuiHost>(
         )
         .child(status_pill(
             &analysis.phase,
+            health_glyph(&analysis.phase),
             health_colors(&analysis.phase, theme),
             theme,
         ))
         .child(chip_pill(
-            &format!(
-                "metrics {} · pass {} · fail {}",
-                analysis.metric_count, analysis.pass_count, analysis.fail_count
+            &tr_fmt(
+                ctx.lang,
+                "argo.analysis_metrics",
+                &[
+                    ("total", &analysis.metric_count.to_string()),
+                    ("pass", &analysis.pass_count.to_string()),
+                    ("fail", &analysis.fail_count.to_string()),
+                ],
             ),
             theme,
         ));
@@ -1951,7 +2169,7 @@ fn render_analysis_row<S: GuiHost>(
     }
 
     r = r.child(spacer()).child(
-        Button::new("Inspect")
+        Button::new(tr(ctx.lang, "table.inspect"))
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
             .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -2010,16 +2228,21 @@ fn render_experiment_row<S: GuiHost>(
                 )
                 .child(status_pill(
                     &exp.phase,
+                    health_glyph(&exp.phase),
                     health_colors(&exp.phase, theme),
                     theme,
                 ))
                 .child(chip_pill(
-                    &format!("{} templates", exp.template_count),
+                    &tr_fmt(
+                        ctx.lang,
+                        "argo.templates_count",
+                        &[("count", &exp.template_count.to_string())],
+                    ),
                     theme,
                 ))
                 .child(spacer())
                 .child(
-                    Button::new("Inspect")
+                    Button::new(tr(ctx.lang, "table.inspect"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -2077,11 +2300,16 @@ fn render_settings<S: GuiHost>(report: &ArgoCdDashboardReport, ctx: &ViewRenderC
                         .shrink()
                         .center_y()
                         .child(chip_pill(
-                            &format!("namespace: {}", s.install_namespace),
+                            &tr_fmt(
+                                ctx.lang,
+                                "argo.namespace_subtitle",
+                                &[("ns", &s.install_namespace)],
+                            ),
                             theme,
                         ))
                         .child(status_pill(
-                            "Read-only · Redacted",
+                            tr(ctx.lang, "argo.read_only_redacted"),
+                            StatusGlyph::CircleDashed,
                             theme.k8s.neutral,
                             theme,
                         )),
@@ -2098,16 +2326,20 @@ fn render_settings<S: GuiHost>(report: &ArgoCdDashboardReport, ctx: &ViewRenderC
 
     // Repositories
     let mut repos_card = card_shell(theme).key("argo-settings-repos").gap(8.0).child(
-        text(format!("Repositories ({})", s.repositories.len()))
-            .font(theme.ty_section)
-            .color(k.c.text_base)
-            .truncate()
-            .shrink()
-            .min_w(0.0),
+        text(tr_fmt(
+            ctx.lang,
+            "argo.repos_title",
+            &[("count", &s.repositories.len().to_string())],
+        ))
+        .font(theme.ty_section)
+        .color(k.c.text_base)
+        .truncate()
+        .shrink()
+        .min_w(0.0),
     );
     if s.repositories.is_empty() {
         repos_card = repos_card.child(
-            text("No repository Secrets found.")
+            text(tr(ctx.lang, "argo.no_repos_body"))
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .wrap()
@@ -2128,16 +2360,29 @@ fn render_settings<S: GuiHost>(report: &ArgoCdDashboardReport, ctx: &ViewRenderC
                 .center_y()
                 .child(chip_pill(&repo.repo_type, theme));
             if let Some(proj) = &repo.project {
-                pills = pills.child(chip_pill(&format!("project: {proj}"), theme));
+                pills = pills.child(chip_pill(
+                    &tr_fmt(ctx.lang, "argo.project_chip", &[("proj", proj)]),
+                    theme,
+                ));
             }
             if repo.enable_oci {
                 pills = pills.child(chip_pill("OCI", theme));
             }
             if repo.insecure {
-                pills = pills.child(status_pill("insecure", theme.k8s.pending, theme));
+                pills = pills.child(status_pill(
+                    tr(ctx.lang, "argo.insecure"),
+                    StatusGlyph::Triangle,
+                    theme.k8s.pending,
+                    theme,
+                ));
             }
             if repo.is_creds_template {
-                pills = pills.child(status_pill("creds-template", theme.k8s.neutral, theme));
+                pills = pills.child(status_pill(
+                    "creds-template",
+                    classify_status_glyph("unknown", HealthLevel::Unknown),
+                    theme.k8s.neutral,
+                    theme,
+                ));
             }
             pills = pills.child(chip_pill(&repo.secret_name, theme));
             repos_card = repos_card.child(
@@ -2169,16 +2414,20 @@ fn render_settings<S: GuiHost>(report: &ArgoCdDashboardReport, ctx: &ViewRenderC
         .key("argo-settings-clusters")
         .gap(8.0)
         .child(
-            text(format!("Clusters ({})", s.clusters.len()))
-                .font(theme.ty_section)
-                .color(k.c.text_base)
-                .truncate()
-                .shrink()
-                .min_w(0.0),
+            text(tr_fmt(
+                ctx.lang,
+                "argo.clusters_title",
+                &[("count", &s.clusters.len().to_string())],
+            ))
+            .font(theme.ty_section)
+            .color(k.c.text_base)
+            .truncate()
+            .shrink()
+            .min_w(0.0),
         );
     if s.clusters.is_empty() {
         clusters_card = clusters_card.child(
-            text("No external cluster Secrets found.")
+            text(tr(ctx.lang, "argo.no_clusters_body"))
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .wrap()
@@ -2192,7 +2441,7 @@ fn render_settings<S: GuiHost>(report: &ArgoCdDashboardReport, ctx: &ViewRenderC
             }
             let mut ns_row = row().w_full().min_w(0.0).gap(6.0).flex_wrap().shrink();
             if cl.namespaces.is_empty() {
-                ns_row = ns_row.child(chip_pill("all namespaces", theme));
+                ns_row = ns_row.child(chip_pill(tr(ctx.lang, "argo.all_namespaces"), theme));
             } else {
                 for ns in &cl.namespaces {
                     ns_row = ns_row.child(chip_pill(ns, theme));
@@ -2238,7 +2487,7 @@ fn render_settings<S: GuiHost>(report: &ArgoCdDashboardReport, ctx: &ViewRenderC
     );
     if s.config_entries.is_empty() {
         cm_card = cm_card.child(
-            text("No entries found in argocd-cm.")
+            text(tr(ctx.lang, "argo.no_cm_entries"))
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .wrap()
@@ -2263,7 +2512,7 @@ fn render_settings<S: GuiHost>(report: &ArgoCdDashboardReport, ctx: &ViewRenderC
     );
     if s.rbac_entries.is_empty() {
         rbac_card = rbac_card.child(
-            text("No entries found in argocd-rbac-cm.")
+            text(tr(ctx.lang, "argo.no_rbac_entries"))
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .wrap()
@@ -2288,7 +2537,7 @@ fn render_settings<S: GuiHost>(report: &ArgoCdDashboardReport, ctx: &ViewRenderC
     );
     if s.gpg_key_ids.is_empty() {
         gpg_card = gpg_card.child(
-            text("No GPG key IDs configured.")
+            text(tr(ctx.lang, "argo.no_gpg_keys"))
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .wrap()

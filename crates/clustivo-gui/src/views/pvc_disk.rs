@@ -3,18 +3,21 @@
 //! Displays per-volume utilization bars, data source badges (`Prometheus` / `KubeletStats`),
 //! threshold warning pills, inode usage, RBAC fallback notice, and 1-click Safe Resize trigger.
 
-use clustivo_i18n::tr;
-use clustivo_types::{Language, MetricsSourceKind, PvcDiskUsageRow};
+use clustivo_i18n::{tr, tr_fmt};
+use clustivo_types::{ClusterConnectionState, Language, MetricsSourceKind, PvcDiskUsageRow};
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Progress, ScrollBar};
 
+use crate::components::skeleton::skeleton_table_rows;
+use crate::components::status::{
+    StatusGlyph, rbac_not_visible_badge, status_pill as ds_status_pill,
+};
+use crate::components::workbench::{KpiItem, empty_state_with_action, kpi_strip, workbench_header};
 use crate::correlation::{resolve_node_key, resolve_pod_key};
 use crate::host::GuiHost;
+use crate::sidebar_icons::ICON_STORAGE;
 use crate::state::{ConfirmActionKind, GuiAction, InspectorTab};
-use crate::views::{
-    ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, resource_jump_chip, status_pill,
-    view_header,
-};
+use crate::views::{ViewRenderCtx, card_shell, chip_pill, h_divider, resource_jump_chip};
 
 fn format_bytes(bytes: u64) -> String {
     const MIB: f64 = 1024.0 * 1024.0;
@@ -32,13 +35,13 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-fn source_label(src: MetricsSourceKind) -> &'static str {
+fn source_label(lang: Language, src: MetricsSourceKind) -> &'static str {
     match src {
-        MetricsSourceKind::PrometheusProxy => "Prometheus (Proxy)",
+        MetricsSourceKind::PrometheusProxy => tr(lang, "pvc_disk.src_prom_proxy"),
         MetricsSourceKind::PrometheusExternal => "Prometheus",
-        MetricsSourceKind::KubeletStats => "KubeletStats",
-        MetricsSourceKind::MetricsServer => "MetricsServer",
-        MetricsSourceKind::RequestsLimits => "RequestsLimits",
+        MetricsSourceKind::KubeletStats => tr(lang, "pvc_disk.src_kubelet"),
+        MetricsSourceKind::MetricsServer => tr(lang, "pvc_disk.src_metrics_server"),
+        MetricsSourceKind::RequestsLimits => tr(lang, "pvc_disk.src_req_limits"),
     }
 }
 
@@ -74,23 +77,43 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .min_h(0.0)
         .padding(16.0)
         .gap(12.0)
-        .child(view_header(
+        .child(workbench_header(
             tr(lang, "dfpv.title"),
             tr(lang, "dfpv.nav"),
+            Some(&ICON_STORAGE),
             Some(refresh_btn),
             theme,
         ));
 
+    let is_connecting = gui.active_cluster_state().is_some_and(|cs| {
+        matches!(
+            cs.entry.connection_state,
+            ClusterConnectionState::Connecting
+        )
+    });
     let rows = gui
         .active_cluster_state()
         .map(|cs| cs.pvc_disk_usage.as_slice())
         .unwrap_or(&[]);
 
     if rows.is_empty() {
-        return root.child(empty_state(
+        if is_connecting {
+            return root.child(skeleton_table_rows(
+                6,
+                ctx.reduced_motion,
+                theme,
+                tr(lang, "pvc_disk.loading"),
+            ));
+        }
+        return root.child(empty_state_with_action(
+            Some(&ICON_STORAGE),
             tr(lang, "dfpv.title"),
-            "No mounted PVC disk usage metrics collected yet. Click Refresh or run :dfpv.",
+            tr(lang, "pvc_disk.empty"),
+            Some(tr(lang, "shell.refresh")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ComputePvcDiskUsage);
+            }),
         ));
     }
 
@@ -110,50 +133,70 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         })
     });
 
-    let mut summary_row = row()
-        .key("pvc-disk-kpi-strip")
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .flex_wrap()
-        .shrink()
-        .center_y()
-        .child(chip_pill(&format!("Volumes: {}", rows.len()), theme))
-        .child(chip_pill(
-            &format!("Capacity: {}", format_bytes(total_cap)),
+    let vols_s = rows.len().to_string();
+    let cap_s = format_bytes(total_cap);
+    let used_s = format_bytes(total_used);
+    let crit_s = crit_count.to_string();
+    let warn_s = warn_count.to_string();
+    let mut summary_card = card_shell(theme).gap(8.0).child(
+        kpi_strip(
+            &[
+                KpiItem {
+                    key: "pvc-disk-kpi-volumes",
+                    label: tr(lang, "pvc_disk.kpi_volumes"),
+                    value: &vols_s,
+                    value_color: Some(k.c.text_base),
+                    active: false,
+                },
+                KpiItem {
+                    key: "pvc-disk-kpi-capacity",
+                    label: tr(lang, "common.kpi_capacity"),
+                    value: &cap_s,
+                    value_color: Some(k.c.info.fg),
+                    active: false,
+                },
+                KpiItem {
+                    key: "pvc-disk-kpi-used",
+                    label: tr(lang, "dfpv.used"),
+                    value: &used_s,
+                    value_color: Some(k.c.text_base),
+                    active: false,
+                },
+                KpiItem {
+                    key: "pvc-disk-kpi-critical",
+                    label: tr(lang, "pvc_disk.kpi_critical_90"),
+                    value: &crit_s,
+                    value_color: Some(if crit_count > 0 {
+                        theme.k8s.failed.fg
+                    } else {
+                        theme.k8s.neutral.fg
+                    }),
+                    active: false,
+                },
+                KpiItem {
+                    key: "pvc-disk-kpi-warning",
+                    label: tr(lang, "pvc_disk.kpi_warning_75"),
+                    value: &warn_s,
+                    value_color: Some(if warn_count > 0 {
+                        theme.k8s.pending.fg
+                    } else {
+                        theme.k8s.neutral.fg
+                    }),
+                    active: false,
+                },
+            ],
             theme,
-        ))
-        .child(chip_pill(
-            &format!("{}: {}", tr(lang, "dfpv.used"), format_bytes(total_used)),
-            theme,
-        ))
-        .child(status_pill(
-            &format!("Critical >=90%: {crit_count}"),
-            if crit_count > 0 {
-                theme.k8s.failed
-            } else {
-                theme.k8s.neutral
-            },
-            theme,
-        ))
-        .child(status_pill(
-            &format!("Warning >=75%: {warn_count}"),
-            if warn_count > 0 {
-                theme.k8s.pending
-            } else {
-                theme.k8s.neutral
-            },
-            theme,
-        ));
+        )
+        .key("pvc-disk-kpi-strip"),
+    );
 
     if has_fallback_note {
-        summary_row = summary_row.child(status_pill(
+        summary_card = summary_card.child(rbac_not_visible_badge(
             tr(lang, "dfpv.rbac_fallback"),
-            theme.k8s.pending,
+            tr(lang, "pvc_disk.missing_rbac"),
             theme,
         ));
     }
-
     let is_ro = gui.is_read_only(gui.active_cluster.as_ref());
     // BUG-11: Check if any VolumeAttributesClass exists on the cluster before enabling VAC edits.
     let has_vac_classes = gui.active_cluster_state().is_some_and(|cs| {
@@ -162,7 +205,6 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             .any(|(kind, recs)| kind.ends_with("/VolumeAttributesClass") && !recs.is_empty())
     }) || rows.iter().any(|r| r.volume_attributes_class.is_some());
 
-    let mut summary_card = card_shell(theme).gap(6.0).child(summary_row);
     if is_ro {
         summary_card = summary_card.child(
             text(tr(lang, "safety.read_only_blocked"))
@@ -174,16 +216,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         );
     } else if !has_vac_classes {
         summary_card = summary_card.child(
-            text(if lang == Language::Vi {
-                "Không tìm thấy VolumeAttributesClass nào trên cụm này (chỉnh sửa VAC bị vô hiệu hóa). Tạo VolumeAttributesClass trước khi gán cho PVC."
-            } else {
-                "No VolumeAttributesClass objects detected on this cluster (VAC modification disabled). Create a VolumeAttributesClass before assigning one to a PVC."
-            })
-            .font(k.ty.small)
-            .color(k.c.text_muted)
-            .wrap()
-            .w_full()
-            .min_w(0.0),
+            text(tr(lang, "pvc.no_vac_detected"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
         );
     }
     root = root.child(summary_card);
@@ -220,14 +258,30 @@ fn render_pvc_row<S: GuiHost>(
     let dispatch = ctx.dispatch;
     let pct = item.used_percent.unwrap_or(0.0).clamp(0.0, 100.0);
 
-    let (threshold_label, threshold_colors) = if item.used_percent.is_none() {
-        ("No usage data", theme.k8s.neutral)
+    let (threshold_label, threshold_glyph, threshold_colors) = if item.used_percent.is_none() {
+        (
+            tr(lang, "pvc_disk.no_usage_data"),
+            StatusGlyph::CircleDashed,
+            theme.k8s.neutral,
+        )
     } else if pct >= 90.0 {
-        ("Critical >=90%", theme.k8s.failed)
+        (
+            tr(lang, "pvc_disk.threshold_critical"),
+            StatusGlyph::Diamond,
+            theme.k8s.failed,
+        )
     } else if pct >= 75.0 {
-        ("Warning >=75%", theme.k8s.pending)
+        (
+            tr(lang, "pvc_disk.threshold_warning"),
+            StatusGlyph::Triangle,
+            theme.k8s.pending,
+        )
     } else {
-        ("Healthy", theme.k8s.running)
+        (
+            tr(lang, "autoscaling.status_healthy"),
+            StatusGlyph::CircleFilled,
+            theme.k8s.running,
+        )
     };
 
     let pvc_key_inspect = item.pvc_key.clone();
@@ -257,8 +311,13 @@ fn render_pvc_row<S: GuiHost>(
         .flex_wrap()
         .shrink()
         .center_y()
-        .child(status_pill(threshold_label, threshold_colors, theme))
-        .child(chip_pill(source_label(item.source), theme))
+        .child(ds_status_pill(
+            threshold_label,
+            threshold_glyph,
+            threshold_colors,
+            theme,
+        ))
+        .child(chip_pill(source_label(lang, item.source), theme))
         .child(chip_pill(
             &format!("{}: {used_str}", tr(lang, "dfpv.used")),
             theme,
@@ -268,7 +327,11 @@ fn render_pvc_row<S: GuiHost>(
             theme,
         ))
         .child(chip_pill(
-            &format!("Cap: {}", format_bytes(item.capacity_bytes)),
+            &tr_fmt(
+                lang,
+                "pvc_disk.cap_chip",
+                &[("val", &format_bytes(item.capacity_bytes))],
+            ),
             theme,
         ))
         .child(chip_pill(
@@ -300,21 +363,21 @@ fn render_pvc_row<S: GuiHost>(
         let pod_key_logs = pod_key.clone();
         mounted_row = mounted_row
             .child(resource_jump_chip(
-                &format!("Pod: {pod_name}"),
+                &tr_fmt(lang, "common.pod_chip", &[("pod", pod_name)]),
                 pod_key.clone(),
                 InspectorTab::Overview,
                 format!("pvc-disk-pod-inspect-{idx}"),
                 ctx,
             ))
             .child(resource_jump_chip(
-                "Files",
+                tr(lang, "inspector.files"),
                 pod_key,
                 InspectorTab::Files,
                 format!("pvc-disk-pod-files-{idx}"),
                 ctx,
             ))
             .child(
-                Button::new("Logs")
+                Button::new(tr(lang, "nav.logs"))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -336,7 +399,7 @@ fn render_pvc_row<S: GuiHost>(
     if let Some(node_name) = &item.node_name {
         let node_key = resolve_node_key(ctx.gui, &item.pvc_key.cluster_id, node_name);
         mounted_row = mounted_row.child(resource_jump_chip(
-            &format!("Node: {node_name}"),
+            &tr_fmt(lang, "pvc_disk.node_chip", &[("node", node_name)]),
             node_key,
             InspectorTab::Overview,
             format!("pvc-disk-node-inspect-{idx}"),
@@ -373,7 +436,7 @@ fn render_pvc_row<S: GuiHost>(
                 )
                 .child(spacer())
                 .child(
-                    Button::new("Inspect")
+                    Button::new(tr(lang, "table.inspect"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -393,11 +456,7 @@ fn render_pvc_row<S: GuiHost>(
                     let vac_a11y_hint = if is_ro {
                         tr(lang, "safety.read_only_blocked")
                     } else if !has_vac_classes {
-                        if lang == Language::Vi {
-                            "Không có VolumeAttributesClass trên cụm"
-                        } else {
-                            "No VolumeAttributesClass available on cluster"
-                        }
+                        tr(lang, "pvc.no_vac_available")
                     } else {
                         tr(lang, "pvc.vac_title")
                     };

@@ -3,21 +3,21 @@
 //! Displays Karmada, Open Cluster Management (OCM), and Rancher Fleet member clusters table and
 //! PropagationPolicy / Placement / GitRepo binding status rows.
 
-use clustivo_i18n::tr;
+use clustivo_i18n::{tr, tr_fmt};
 use clustivo_types::{
     FederatedMemberCluster, FederationBindingRow, FederationControllerKind, HealthLevel,
 };
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Progress, ScrollBar, StateColors};
 
+use crate::components::status::{StatusGlyph, status_pill};
+use crate::components::workbench::{KpiItem, empty_state_with_action, kpi_strip, workbench_header};
 use crate::correlation::resolve_federation_member_cluster_id;
 use crate::host::GuiHost;
+use crate::sidebar_icons::ICON_GLOBE;
 use crate::state::{ActiveView, GuiAction, InspectorTab};
-use crate::theme::ClustivoTheme;
-use crate::views::{
-    ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, resource_jump_chip, status_pill,
-    view_header,
-};
+use crate::theme::{ClustivoTheme, radius, spacing};
+use crate::views::{ViewRenderCtx, card_shell, chip_pill, h_divider, resource_jump_chip};
 
 fn controller_label(
     lang: clustivo_types::Language,
@@ -39,6 +39,15 @@ fn health_colors(health: HealthLevel, theme: &ClustivoTheme) -> StateColors {
     }
 }
 
+fn health_glyph(health: HealthLevel) -> StatusGlyph {
+    match health {
+        HealthLevel::Healthy => StatusGlyph::CircleFilled,
+        HealthLevel::Warning | HealthLevel::Pending => StatusGlyph::Triangle,
+        HealthLevel::Error => StatusGlyph::Diamond,
+        HealthLevel::Unknown => StatusGlyph::CircleDashed,
+    }
+}
+
 pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> El {
     let gui = ctx.gui;
     let theme = ctx.theme;
@@ -52,7 +61,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .shrink()
         .min_w(0.0)
         .child(
-            Button::new("Fleet Hub")
+            Button::new(tr(lang, "federation.fleet_hub"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -78,11 +87,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
-        .padding(16.0)
-        .gap(12.0)
-        .child(view_header(
+        .padding(spacing::XL)
+        .gap(spacing::LG)
+        .child(workbench_header(
             tr(lang, "federation.title"),
             tr(lang, "federation.nav"),
+            Some(&ICON_GLOBE),
             Some(trailing),
             theme,
         ));
@@ -91,29 +101,67 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .active_cluster_state()
         .and_then(|cs| cs.federation.as_ref())
     else {
-        return root.child(empty_state(
+        return root.child(empty_state_with_action(
+            Some(&ICON_GLOBE),
             tr(lang, "federation.title"),
-            "No Karmada, OCM, or Rancher Fleet controllers scanned yet.",
+            tr(lang, "federation.empty_detail"),
+            Some(tr(lang, "shell.refresh")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::InspectFederation);
+            }),
         ));
     };
 
     let ready_members = report.member_clusters.iter().filter(|m| m.ready).count();
+    let total_members = report.member_clusters.len();
+    let ready_ratio = format!("{ready_members}/{total_members}");
+    let bindings_str = report.bindings.len().to_string();
+    let controllers_str = report.detected_controllers.len().to_string();
+    let all_ready = ready_members == total_members && total_members > 0;
+    let kpis = [
+        KpiItem {
+            key: "federation-kpi-ready",
+            label: tr(lang, "federation.ready_clusters"),
+            value: &ready_ratio,
+            value_color: Some(if all_ready {
+                theme.k8s.running.fg
+            } else {
+                theme.k8s.pending.fg
+            }),
+            active: false,
+        },
+        KpiItem {
+            key: "federation-kpi-bindings",
+            label: tr(lang, "federation.bindings"),
+            value: &bindings_str,
+            value_color: None,
+            active: false,
+        },
+        KpiItem {
+            key: "federation-kpi-controllers",
+            label: tr(lang, "federation.kpi_controllers"),
+            value: &controllers_str,
+            value_color: None,
+            active: false,
+        },
+    ];
     let mut summary_strip = row()
         .key("federation-summary-strip")
         .w_full()
         .min_w(0.0)
-        .gap(6.0)
+        .gap(spacing::SM)
         .flex_wrap()
         .shrink()
         .center_y()
         .child(status_pill(
-            &format!(
-                "{}: {ready_members}/{}",
-                tr(lang, "federation.ready_clusters"),
-                report.member_clusters.len()
-            ),
-            if ready_members == report.member_clusters.len() && !report.member_clusters.is_empty() {
+            &format!("{}: {ready_ratio}", tr(lang, "federation.ready_clusters")),
+            if all_ready {
+                StatusGlyph::CircleFilled
+            } else {
+                StatusGlyph::Triangle
+            },
+            if all_ready {
                 theme.k8s.running
             } else {
                 theme.k8s.pending
@@ -121,18 +169,16 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             theme,
         ))
         .child(chip_pill(
-            &format!(
-                "{}: {}",
-                tr(lang, "federation.bindings"),
-                report.bindings.len()
-            ),
+            &format!("{}: {bindings_str}", tr(lang, "federation.bindings")),
             theme,
         ));
 
     for ctrl in &report.detected_controllers {
         summary_strip = summary_strip.child(chip_pill(controller_label(lang, *ctrl), theme));
     }
-    root = root.child(card_shell(theme).child(summary_strip));
+    root = root
+        .child(kpi_strip(&kpis, theme))
+        .child(card_shell(theme).radius(radius::LG).child(summary_strip));
 
     let mut body = col().w_full().min_w(0.0).gap(12.0);
 
@@ -150,7 +196,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         );
     if report.member_clusters.is_empty() {
         members_card = members_card.child(
-            text("No federated member clusters reported.")
+            text(tr(lang, "federation.no_members"))
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .wrap()
@@ -178,7 +224,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         );
     if report.bindings.is_empty() {
         bindings_card = bindings_card.child(
-            text("No propagation policies, placements, or Fleet GitRepo bindings found.")
+            text(tr(lang, "federation.no_bindings"))
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .wrap()
@@ -223,7 +269,12 @@ fn render_member_row<S: GuiHost>(
         .shrink()
         .center_y()
         .child(status_pill(
-            if m.ready { "Ready" } else { "NotReady" },
+            if m.ready {
+                tr(lang, "col.ready")
+            } else {
+                tr(lang, "federation.not_ready")
+            },
+            health_glyph(m.health),
             health_colors(m.health, theme),
             theme,
         ))
@@ -246,7 +297,7 @@ fn render_member_row<S: GuiHost>(
 
     let dispatch = ctx.dispatch;
     meta = meta.child(spacer()).child(resource_jump_chip(
-        "Inspect",
+        tr(lang, "table.inspect"),
         m.key.clone(),
         InspectorTab::Overview,
         format!("federation-member-inspect-{idx}"),
@@ -254,7 +305,7 @@ fn render_member_row<S: GuiHost>(
     ));
     if let Some(target_cid) = resolve_federation_member_cluster_id(ctx.gui, &m.member_name) {
         meta = meta.child(
-            Button::new("Switch Cluster")
+            Button::new(tr(lang, "federation.switch_cluster"))
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -308,7 +359,15 @@ fn render_binding_row<S: GuiHost>(
         .shrink()
         .center_y()
         .child(status_pill(
-            &format!("{}/{} ready", b.ready_clusters, b.desired_clusters),
+            &tr_fmt(
+                lang,
+                "federation.ready_ratio",
+                &[
+                    ("ready", &b.ready_clusters.to_string()),
+                    ("desired", &b.desired_clusters.to_string()),
+                ],
+            ),
+            health_glyph(b.health),
             health_colors(b.health, theme),
             theme,
         ))
@@ -324,7 +383,7 @@ fn render_binding_row<S: GuiHost>(
         .child(chip_pill(&b.target_resource, theme))
         .child(spacer())
         .child(resource_jump_chip(
-            "Inspect",
+            tr(lang, "table.inspect"),
             b.key.clone(),
             InspectorTab::Overview,
             format!("federation-binding-inspect-{idx}"),

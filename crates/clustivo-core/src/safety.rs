@@ -2,14 +2,16 @@
 //! secret redaction for audit/AI/export contexts, and SQLite audit trail persistence.
 
 use std::collections::BTreeMap;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use clustivo_analysis::render_minimal_unified_diff;
 use clustivo_platform::LocalStore;
 use clustivo_types::{
-    AppConfig, AppError, BreakGlassDuration, BreakGlassUnlockState, ClusterCatalogEntry,
-    ClusterEnvironment, ClusterId, ClusterUserSettings, CoreCommand, LocalClusterActionKind,
-    LocalClusterProvider, TerminalTarget, TrafficInterceptMode,
+    AppConfig, AppError, BreakGlassDuration, BreakGlassUnlockState, CaseRedactedLogExcerpt,
+    ClusterCatalogEntry, ClusterEnvironment, ClusterId, ClusterSnapshot, ClusterUserSettings,
+    CoreCommand, ErrorKind, IncidentCaseBundle, LocalClusterActionKind, LocalClusterProvider,
+    OpenedCaseReplaySummary, REPLAY_CLUSTER_ID_PREFIX, SessionImpersonationState, TerminalTarget,
+    TrafficInterceptMode,
 };
 use serde_json::Value;
 
@@ -60,6 +62,7 @@ pub enum MutationAction {
     UpdatePvcVolumeAttributesClass,
     TrafficInterceptLaunch { steal: bool },
     LocalVClusterAction,
+    LocalDevPodAction,
     VeleroTriggerBackup,
     FlaggerCanaryAction { high_risk: bool },
     UploadContainerFile,
@@ -99,6 +102,7 @@ impl MutationAction {
             Self::UpdatePvcVolumeAttributesClass => "update_pvc_volume_attributes_class",
             Self::TrafficInterceptLaunch { .. } => "traffic_intercept_launch",
             Self::LocalVClusterAction => "local_vcluster_action",
+            Self::LocalDevPodAction => "local_devpod_action",
             Self::VeleroTriggerBackup => "velero_trigger_backup",
             Self::FlaggerCanaryAction { .. } => "flagger_canary_action",
             Self::UploadContainerFile => "upload_container_file",
@@ -190,6 +194,12 @@ impl MutationAction {
             {
                 Some(Self::LocalVClusterAction)
             }
+            CoreCommand::RunLocalClusterAction(spec)
+                if matches!(spec.provider, LocalClusterProvider::DevPod)
+                    && !matches!(spec.action, LocalClusterActionKind::ImportKubeconfig) =>
+            {
+                Some(Self::LocalDevPodAction)
+            }
             CoreCommand::VeleroTriggerBackup { .. } => Some(Self::VeleroTriggerBackup),
             CoreCommand::FlaggerCanaryAction { action, .. } => Some(Self::FlaggerCanaryAction {
                 high_risk: matches!(
@@ -198,6 +208,10 @@ impl MutationAction {
                         | clustivo_types::ProgressiveDeliveryAction::Abort
                 ),
             }),
+            CoreCommand::ListContainerFiles { .. }
+            | CoreCommand::ReadContainerFile { .. }
+            | CoreCommand::TailContainerFile { .. }
+            | CoreCommand::DownloadContainerTarArchive { .. } => Some(Self::PodExec),
             CoreCommand::UploadContainerFile { .. } => Some(Self::UploadContainerFile),
             CoreCommand::RunDnsProbeActive(_) => Some(Self::ActiveDnsDebugProbe),
             _ => None,
@@ -222,11 +236,13 @@ impl MutationAction {
             | Self::ResizePodInPlace
             | Self::UpdatePvcVolumeAttributesClass
             | Self::LocalVClusterAction
+            | Self::LocalDevPodAction
             | Self::ArgoRolloutHighRisk
             | Self::CrossplaneMutate
             | Self::ActiveDnsDebugProbe => is_production,
             Self::FlaggerCanaryAction { high_risk } => is_production && high_risk,
-            Self::VeleroTriggerBackup | Self::UploadContainerFile => false,
+            Self::UploadContainerFile => is_production,
+            Self::VeleroTriggerBackup => false,
             Self::ApplyYaml {
                 force_conflicts: false,
             }
@@ -326,6 +342,11 @@ impl BreakGlassStore {
         config: &AppConfig,
         now_epoch_ms: i64,
     ) -> Result<BreakGlassUnlockState, AppError> {
+        if SafetyGuard::is_replay_cluster_id(cluster_id) {
+            return Err(AppError::read_only_blocked(
+                "Offline Case Replay bundles are permanently read-only and cannot be unlocked via Break-Glass.",
+            ));
+        }
         if config.global_read_only {
             return Err(AppError::read_only_blocked(
                 "Global Read-Only mode cannot be bypassed by Break-Glass unlock.",
@@ -386,12 +407,275 @@ impl BreakGlassStore {
     }
 }
 
+/// Thread-safe ephemeral in-memory RBAC impersonation registry (`P0-1`).
+///
+/// **CRITICAL INVARIANT:** Impersonation state is **NEVER** persisted to disk or kubeconfig.
+/// Whenever a cluster has an active impersonation spec with `allow_mutations == false`,
+/// mutations are **forced Read-Only** even on Development clusters or during an active
+/// Break-Glass unlock.
+#[derive(Debug, Default)]
+pub struct ImpersonationStore {
+    states: RwLock<BTreeMap<ClusterId, SessionImpersonationState>>,
+}
+
+impl ImpersonationStore {
+    /// Creates an empty ephemeral impersonation store.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Inserts or replaces the active impersonation state for `state.cluster_id`.
+    /// Removes the entry when `state.spec` is `None`.
+    pub fn set(&self, state: SessionImpersonationState) {
+        if let Ok(mut guard) = self.states.write() {
+            if state.spec.is_some() {
+                guard.insert(state.cluster_id.clone(), state);
+            } else {
+                guard.remove(&state.cluster_id);
+            }
+        }
+    }
+
+    /// Clears and returns the active impersonation state for `cluster_id`, if any.
+    pub fn clear(&self, cluster_id: &ClusterId) -> Option<SessionImpersonationState> {
+        self.states
+            .write()
+            .ok()
+            .and_then(|mut guard| guard.remove(cluster_id))
+    }
+
+    /// Clears all active impersonation states (e.g. on backend shutdown).
+    pub fn clear_all(&self) {
+        if let Ok(mut guard) = self.states.write() {
+            guard.clear();
+        }
+    }
+
+    /// Returns the active [`SessionImpersonationState`] for `cluster_id`, if any.
+    #[must_use]
+    pub fn get(&self, cluster_id: &ClusterId) -> Option<SessionImpersonationState> {
+        self.states
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(cluster_id).cloned())
+    }
+
+    /// Returns `true` when `cluster_id` has active impersonation with `allow_mutations == false`.
+    #[must_use]
+    pub fn is_forcing_read_only(&self, cluster_id: &ClusterId) -> bool {
+        self.states
+            .read()
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .get(cluster_id)
+                    .map(|s| s.spec.as_ref().is_some_and(|spec| !spec.allow_mutations))
+            })
+            .unwrap_or(false)
+    }
+
+    /// Returns the display summary label of the impersonated identity for SQLite audit logs.
+    #[must_use]
+    pub fn impersonated_as_label(&self, cluster_id: &ClusterId) -> Option<String> {
+        self.states.read().ok().and_then(|guard| {
+            guard
+                .get(cluster_id)
+                .and_then(|s| s.spec.as_ref())
+                .map(|spec| spec.display_summary())
+        })
+    }
+}
+
+/// Mounted read-only offline incident case replay entry held strictly in RAM (`P2-3`).
+#[derive(Clone, Debug)]
+pub struct MountedCaseReplay {
+    pub summary: OpenedCaseReplaySummary,
+    pub bundle: IncidentCaseBundle,
+}
+
+/// Thread-safe, RAM-only registry of mounted Offline Case Replay bundles (`P2-3`).
+///
+/// **CRITICAL INVARIANTS:**
+/// 1. NEVER persisted to `config.toml`, SQLite, or `kubeconfig`.
+/// 2. Every `replay:*` cluster is **unconditionally Read-Only** — cannot be unlocked by
+///    [`BreakGlassStore`], [`ImpersonationStore`], or `AppConfig.cluster_overrides`.
+#[derive(Debug, Default)]
+pub struct ReplayStore {
+    cases: RwLock<BTreeMap<ClusterId, Arc<MountedCaseReplay>>>,
+}
+
+impl ReplayStore {
+    /// Creates an empty ephemeral replay store.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Mounts a validated offline case bundle strictly in memory, keyed by `replay:<case_id>`.
+    ///
+    /// Fails closed if `summary.replay_cluster_id` lacks the [`REPLAY_CLUSTER_ID_PREFIX`] prefix
+    /// and unconditionally forces `bundle.snapshot.read_only = true`.
+    pub fn open(
+        &self,
+        summary: OpenedCaseReplaySummary,
+        mut bundle: IncidentCaseBundle,
+    ) -> Result<Arc<MountedCaseReplay>, AppError> {
+        if !SafetyGuard::is_replay_cluster_id(&summary.replay_cluster_id) {
+            return Err(AppError::validation(format!(
+                "invalid replay cluster id `{}`: must start with `{REPLAY_CLUSTER_ID_PREFIX}`",
+                summary.replay_cluster_id
+            )));
+        }
+        bundle.snapshot.read_only = true;
+        let cluster_id = summary.replay_cluster_id.clone();
+        let entry = Arc::new(MountedCaseReplay { summary, bundle });
+        let mut guard = self
+            .cases
+            .write()
+            .map_err(|_| AppError::internal("replay store lock poisoned"))?;
+        guard.insert(cluster_id, Arc::clone(&entry));
+        Ok(entry)
+    }
+
+    /// Returns the mounted replay entry for `cluster_id`, if present.
+    #[must_use]
+    pub fn get(&self, cluster_id: &ClusterId) -> Option<Arc<MountedCaseReplay>> {
+        self.cases
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(cluster_id).cloned())
+    }
+
+    /// Returns `true` when `cluster_id` is currently mounted in this store.
+    #[must_use]
+    pub fn is_open(&self, cluster_id: &ClusterId) -> bool {
+        self.cases
+            .read()
+            .ok()
+            .is_some_and(|guard| guard.contains_key(cluster_id))
+    }
+
+    /// Unmounts and returns the replay entry for `cluster_id`, if present.
+    pub fn close(&self, cluster_id: &ClusterId) -> Option<Arc<MountedCaseReplay>> {
+        self.cases
+            .write()
+            .ok()
+            .and_then(|mut guard| guard.remove(cluster_id))
+    }
+
+    /// Returns summaries of all currently mounted offline case replays ordered by `ClusterId`.
+    #[must_use]
+    pub fn list(&self) -> Vec<OpenedCaseReplaySummary> {
+        self.cases
+            .read()
+            .ok()
+            .map(|guard| guard.values().map(|entry| entry.summary.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Returns a cloned read-only [`ClusterSnapshot`] for the mounted replay `cluster_id`.
+    #[must_use]
+    pub fn snapshot(&self, cluster_id: &ClusterId) -> Option<ClusterSnapshot> {
+        self.cases.read().ok().and_then(|guard| {
+            guard.get(cluster_id).map(|entry| {
+                let mut snap = entry.bundle.snapshot.clone();
+                snap.read_only = true;
+                snap
+            })
+        })
+    }
+
+    /// Returns all redacted log excerpts embedded in the mounted replay `cluster_id`.
+    #[must_use]
+    pub fn logs_for(&self, cluster_id: &ClusterId) -> Vec<CaseRedactedLogExcerpt> {
+        self.cases
+            .read()
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .get(cluster_id)
+                    .map(|entry| entry.bundle.redacted_logs.clone())
+            })
+            .unwrap_or_default()
+    }
+
+    /// Returns redacted log excerpts matching optional `namespace` and `pod_name` filters.
+    #[must_use]
+    pub fn logs_for_pod(
+        &self,
+        cluster_id: &ClusterId,
+        namespace: Option<&str>,
+        pod_name: Option<&str>,
+    ) -> Vec<CaseRedactedLogExcerpt> {
+        self.cases
+            .read()
+            .ok()
+            .and_then(|guard| {
+                guard.get(cluster_id).map(|entry| {
+                    entry
+                        .bundle
+                        .redacted_logs
+                        .iter()
+                        .filter(|excerpt| {
+                            namespace.is_none_or(|ns| excerpt.namespace == ns)
+                                && pod_name.is_none_or(|pod| excerpt.pod_name == pod)
+                        })
+                        .cloned()
+                        .collect()
+                })
+            })
+            .unwrap_or_default()
+    }
+
+    /// Unmounts all offline case replays (e.g. on backend shutdown).
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.cases.write() {
+            guard.clear();
+        }
+    }
+}
+
 /// Centralized mutation safety gate enforcing global/per-cluster Read-Only locks,
 /// destructive-action confirmation tiers, secret redaction, and SQLite audit logging.
 #[derive(Debug, Default)]
 pub struct SafetyGuard;
 
 impl SafetyGuard {
+    /// Returns `true` when `cluster_id` identifies a mounted Offline Case Replay bundle (`P2-3`).
+    ///
+    /// Replay clusters are **unconditionally Read-Only** across all `SafetyGuard` checks, even
+    /// when `global_read_only == false` or a Break-Glass unlock exists.
+    #[must_use]
+    pub fn is_replay_cluster_id(cluster_id: &ClusterId) -> bool {
+        cluster_id.as_str().starts_with(REPLAY_CLUSTER_ID_PREFIX)
+    }
+
+    /// Returns the action label to hard-block when `cmd` targets a `replay:*` cluster ID.
+    ///
+    /// Covers every [`MutationAction`] as well as non-mutation live exec, terminal, port-forward,
+    /// dry-run apply, secret reveal, impersonation, and Break-Glass unlock commands.
+    #[must_use]
+    pub(crate) fn replay_blocked_action(cmd: &CoreCommand) -> Option<&'static str> {
+        if let Some(action) = MutationAction::from_command(cmd) {
+            return Some(action.as_str());
+        }
+        match cmd {
+            CoreCommand::OpenTerminal { .. } => Some("open_terminal"),
+            CoreCommand::AttachPod { .. } => Some("pod_attach"),
+            CoreCommand::StartPortForward(_) => Some("start_port_forward"),
+            CoreCommand::DryRunApplyYaml { .. } => Some("dry_run_apply_yaml"),
+            CoreCommand::RevealSecret { .. } => Some("reveal_secret"),
+            CoreCommand::UnlockClusterTemporarily { .. } => Some("unlock_cluster_temporarily"),
+            CoreCommand::SetSessionImpersonation { .. } => Some("set_session_impersonation"),
+            CoreCommand::DrainNode { .. } => Some("drain_node"),
+            CoreCommand::HelmInstall(_) => Some("helm_install"),
+            CoreCommand::HelmUpgrade(_) => Some("helm_upgrade"),
+            CoreCommand::GitOpsSync { .. } => Some("gitops_sync"),
+            CoreCommand::RunDnsProbeActive(_) => Some("active_dns_debug_probe"),
+            _ => None,
+        }
+    }
     /// Returns `true` if a cluster/context name contains a production environment token
     /// (`prod`, `production`, `prd`, or `live`) delimited by `-`, `_`, `.`, `/`, `:`, or whitespace.
     #[must_use]
@@ -422,7 +706,7 @@ impl SafetyGuard {
     /// cluster (keeping dev/local clusters writable by default).
     #[must_use]
     pub fn is_effective_read_only(cluster_id: &ClusterId, config: &AppConfig) -> bool {
-        if config.global_read_only {
+        if Self::is_replay_cluster_id(cluster_id) || config.global_read_only {
             return true;
         }
         if let Some(ov) = config.cluster_overrides.get(cluster_id) {
@@ -444,13 +728,51 @@ impl SafetyGuard {
         break_glass: &BreakGlassStore,
         now_epoch_ms: i64,
     ) -> bool {
-        if config.global_read_only {
+        if Self::is_replay_cluster_id(cluster_id) || config.global_read_only {
             return true;
         }
         if break_glass.is_unlocked_at(cluster_id, now_epoch_ms) {
             return false;
         }
         Self::is_effective_read_only(cluster_id, config)
+    }
+
+    /// Break-Glass- and Impersonation-aware read-only evaluation (`F-20.8`, `P0-1`).
+    ///
+    /// **CRITICAL INVARIANT:**
+    /// - `config.global_read_only == true` ALWAYS returns `true`.
+    /// - Active impersonation with `allow_mutations == false` ALWAYS returns `true`
+    ///   (forcing Read-Only even on Development clusters or with an active Break-Glass unlock).
+    #[must_use]
+    pub fn is_effective_read_only_full(
+        cluster_id: &ClusterId,
+        config: &AppConfig,
+        break_glass: &BreakGlassStore,
+        impersonation: &ImpersonationStore,
+        now_epoch_ms: i64,
+    ) -> bool {
+        if Self::is_replay_cluster_id(cluster_id)
+            || config.global_read_only
+            || impersonation.is_forcing_read_only(cluster_id)
+        {
+            return true;
+        }
+        Self::is_effective_read_only_with_break_glass(cluster_id, config, break_glass, now_epoch_ms)
+    }
+
+    /// Strictly blocks non-cluster outbound network requests when `config.air_gapped == true` (`P0-2`).
+    ///
+    /// Local archive paths (e.g. `ImageInspectSource::LocalArchive`) bypass this check.
+    pub fn check_network_egress(feature_action: &str, config: &AppConfig) -> Result<(), AppError> {
+        if config.air_gapped {
+            return Err(AppError::new(
+                ErrorKind::Forbidden,
+                format!(
+                    "{feature_action} is blocked because Air-Gapped mode is enabled (disable Air-Gapped mode in Settings or use a local archive)."
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// Auto-detects Production clusters discovered in `entries` into per-cluster
@@ -570,12 +892,62 @@ impl SafetyGuard {
         Self::check_command_inner(cmd, config, unlocked, accepted_cluster_names)
     }
 
+    /// Validates `cmd` against `config`, active Break-Glass unlocks, ephemeral RBAC impersonation
+    /// (`P0-1`), and accepted cluster display / context name aliases.
+    ///
+    /// **CRITICAL INVARIANT:** Active impersonation with `allow_mutations == false` ALWAYS blocks
+    /// mutations (even on Dev clusters or with an active Break-Glass unlock).
+    pub fn check_command_full(
+        cmd: &CoreCommand,
+        config: &AppConfig,
+        break_glass: &BreakGlassStore,
+        impersonation: &ImpersonationStore,
+        now_epoch_ms: i64,
+        accepted_cluster_names: &[&str],
+    ) -> Result<(), AppError> {
+        if let Some(cid) = cmd.target_cluster_id()
+            && Self::is_replay_cluster_id(cid)
+            && let Some(action) = Self::replay_blocked_action(cmd)
+        {
+            return Err(AppError::read_only_blocked(format!(
+                "action `{action}` blocked: `{cid}` is an Offline Case Replay bundle (strictly read-only)"
+            )));
+        }
+        if let Some(action) = MutationAction::from_command(cmd)
+            && let Some(cid) = cmd.target_cluster_id()
+            && impersonation.is_forcing_read_only(cid)
+        {
+            let who = impersonation
+                .impersonated_as_label(cid)
+                .unwrap_or_else(|| "unknown".to_owned());
+            return Err(AppError::read_only_blocked(format!(
+                "mutation `{}` blocked: cluster `{cid}` is impersonating `{who}` in forced read-only mode",
+                action.as_str()
+            )));
+        }
+        Self::check_command_with_break_glass_and_aliases(
+            cmd,
+            config,
+            break_glass,
+            now_epoch_ms,
+            accepted_cluster_names,
+        )
+    }
+
     fn check_command_inner(
         cmd: &CoreCommand,
         config: &AppConfig,
         is_break_glass_unlocked: bool,
         accepted_cluster_names: &[&str],
     ) -> Result<(), AppError> {
+        if let Some(cid) = cmd.target_cluster_id()
+            && Self::is_replay_cluster_id(cid)
+            && let Some(action) = Self::replay_blocked_action(cmd)
+        {
+            return Err(AppError::read_only_blocked(format!(
+                "action `{action}` blocked: `{cid}` is an Offline Case Replay bundle (strictly read-only)"
+            )));
+        }
         let Some(action) = MutationAction::from_command(cmd) else {
             return Ok(());
         };
@@ -769,6 +1141,12 @@ impl SafetyGuard {
         config: &AppConfig,
         is_break_glass_unlocked: bool,
     ) -> Result<(), AppError> {
+        if Self::is_replay_cluster_id(cluster_id) {
+            return Err(AppError::read_only_blocked(format!(
+                "mutation `{}` blocked: `{cluster_id}` is an Offline Case Replay bundle (strictly read-only)",
+                action.as_str()
+            )));
+        }
         if config.global_read_only {
             return Err(AppError::read_only_blocked(format!(
                 "mutation `{}` blocked: global read-only mode is enabled",
@@ -802,29 +1180,56 @@ impl SafetyGuard {
         confirmation_name: Option<&str>,
         config: &AppConfig,
     ) -> Result<(), AppError> {
-        if config.global_read_only {
+        Self::check_mutation_action_with_unlock_flag(
+            action,
+            cluster_id,
+            resource_name,
+            confirmation_name,
+            config,
+            false,
+        )
+    }
+
+    /// Validates any [`MutationAction`] against Read-Only locks, Break-Glass unlocks, ephemeral
+    /// RBAC impersonation (`P0-1`), and Production confirmation rules.
+    ///
+    /// **CRITICAL INVARIANT:** Active impersonation with `allow_mutations == false` ALWAYS blocks
+    /// mutations even on Dev clusters or when Break-Glass is unlocked.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_mutation_action_full(
+        action: MutationAction,
+        cluster_id: &ClusterId,
+        resource_name: Option<&str>,
+        confirmation_name: Option<&str>,
+        config: &AppConfig,
+        break_glass: &BreakGlassStore,
+        impersonation: &ImpersonationStore,
+        now_epoch_ms: i64,
+    ) -> Result<(), AppError> {
+        if Self::is_replay_cluster_id(cluster_id) {
             return Err(AppError::read_only_blocked(format!(
-                "mutation `{}` blocked: global read-only mode is enabled",
+                "mutation `{}` blocked: `{cluster_id}` is an Offline Case Replay bundle (strictly read-only)",
                 action.as_str()
             )));
         }
-        if Self::is_effective_read_only(cluster_id, config) {
+        if impersonation.is_forcing_read_only(cluster_id) {
+            let who = impersonation
+                .impersonated_as_label(cluster_id)
+                .unwrap_or_else(|| "unknown".to_owned());
             return Err(AppError::read_only_blocked(format!(
-                "mutation `{}` blocked: cluster `{cluster_id}` is in read-only mode",
+                "mutation `{}` blocked: cluster `{cluster_id}` is impersonating `{who}` in forced read-only mode",
                 action.as_str()
             )));
         }
-        let is_prod = Self::is_effective_production(cluster_id, config);
-        if action.is_high_risk_in(is_prod) {
-            let expected = resource_name.unwrap_or(cluster_id.as_str());
-            if confirmation_name != Some(expected) {
-                return Err(AppError::confirmation_required(format!(
-                    "type `{expected}` to confirm `{}` in cluster `{cluster_id}`",
-                    action.as_str()
-                )));
-            }
-        }
-        Ok(())
+        Self::check_mutation_action_with_break_glass(
+            action,
+            cluster_id,
+            resource_name,
+            confirmation_name,
+            config,
+            break_glass,
+            now_epoch_ms,
+        )
     }
 
     /// Validates any [`MutationAction`] while honoring an active time-boxed Break-Glass unlock.
@@ -840,6 +1245,12 @@ impl SafetyGuard {
         break_glass: &BreakGlassStore,
         now_epoch_ms: i64,
     ) -> Result<(), AppError> {
+        if Self::is_replay_cluster_id(cluster_id) {
+            return Err(AppError::read_only_blocked(format!(
+                "mutation `{}` blocked: `{cluster_id}` is an Offline Case Replay bundle (strictly read-only)",
+                action.as_str()
+            )));
+        }
         if config.global_read_only {
             return Err(AppError::read_only_blocked(format!(
                 "mutation `{}` blocked: global read-only mode is enabled",
@@ -1012,6 +1423,18 @@ impl SafetyGuard {
         cmd: &CoreCommand,
         summary: &str,
         now_epoch_ms: i64,
+    ) -> Result<Option<i64>, AppError> {
+        Self::record_mutation_audit_with_impersonation(store, cmd, summary, now_epoch_ms, None)
+    }
+
+    /// Writes a redacted mutation audit record to `store` recording any active RBAC
+    /// `impersonated_as` identity (`P0-1`).
+    pub fn record_mutation_audit_with_impersonation(
+        store: &LocalStore,
+        cmd: &CoreCommand,
+        summary: &str,
+        now_epoch_ms: i64,
+        impersonated_as: Option<&str>,
     ) -> Result<Option<i64>, AppError> {
         let Some(action) = MutationAction::from_command(cmd) else {
             return Ok(None);
@@ -1216,15 +1639,106 @@ impl SafetyGuard {
                 ),
                 Self::redact_text_secrets(summary),
             ),
-            CoreCommand::RunLocalClusterAction(spec) => (
-                format!("vCluster/{}", spec.cluster_name),
-                Self::redact_text_secrets(summary),
+            CoreCommand::ListContainerFiles {
+                key,
+                container,
+                path,
+            } => (
+                format!("Pod/{}", key.display_qualified()),
+                Self::redact_text_secrets(&format!(
+                    "{summary} (container={container}, path={path})"
+                )),
+            ),
+            CoreCommand::ReadContainerFile {
+                key,
+                container,
+                path,
+                max_bytes,
+            } => (
+                format!("Pod/{}", key.display_qualified()),
+                Self::redact_text_secrets(&format!(
+                    "{summary} (container={container}, path={path}, max_bytes={max_bytes})"
+                )),
+            ),
+            CoreCommand::TailContainerFile {
+                key,
+                container,
+                path,
+            } => (
+                format!("Pod/{}", key.display_qualified()),
+                Self::redact_text_secrets(&format!(
+                    "{summary} (container={container}, path={path})"
+                )),
+            ),
+            CoreCommand::DownloadContainerTarArchive {
+                key,
+                container,
+                paths,
+                output_path,
+            } => (
+                format!("Pod/{}", key.display_qualified()),
+                Self::redact_text_secrets(&format!(
+                    "{summary} (container={container}, paths={paths:?}, output_path={output_path})"
+                )),
+            ),
+            CoreCommand::UploadContainerFile {
+                key,
+                container,
+                remote_path,
+                ..
+            } => (
+                format!("Pod/{}", key.display_qualified()),
+                Self::redact_text_secrets(&format!(
+                    "{summary} (container={container}, remote_path={remote_path}, content={REDACTED_MARKER})"
+                )),
+            ),
+            CoreCommand::RunLocalClusterAction(spec) => {
+                let prefix = match spec.provider {
+                    LocalClusterProvider::DevPod => "DevPod",
+                    _ => "vCluster",
+                };
+                (
+                    format!("{prefix}/{}", spec.cluster_name),
+                    Self::redact_text_secrets(summary),
+                )
+            }
+            CoreCommand::VeleroTriggerBackup {
+                namespace,
+                backup_name,
+                included_namespaces,
+                ..
+            } => (
+                format!("VeleroBackup/{namespace}/{backup_name}"),
+                Self::redact_text_secrets(&format!(
+                    "{summary} (included_namespaces={included_namespaces:?})"
+                )),
+            ),
+            CoreCommand::FlaggerCanaryAction { key, action } => (
+                format!("{}/{}", key.kind.kind, key.display_qualified()),
+                Self::redact_text_secrets(&format!("{summary} (action={action:?})")),
+            ),
+            CoreCommand::CrossplaneMutateAnnotation { key, action, .. } => (
+                format!("{}/{}", key.kind.kind, key.display_qualified()),
+                Self::redact_text_secrets(&format!("{summary} (action={})", action.as_str())),
+            ),
+            CoreCommand::RunDnsProbeActive(spec) => (
+                format!("DnsProbe/{}/{}", spec.namespace, spec.target_host),
+                Self::redact_text_secrets(&format!(
+                    "{summary} (port={:?}, image={})",
+                    spec.target_port, spec.debug_image
+                )),
             ),
             _ => return Ok(None),
         };
 
-        let row_id =
-            store.record_audit(cid, action.as_str(), &object_ref, &raw_diff, now_epoch_ms)?;
+        let row_id = store.record_audit_with_impersonation(
+            cid,
+            action.as_str(),
+            &object_ref,
+            &raw_diff,
+            now_epoch_ms,
+            impersonated_as,
+        )?;
         Ok(Some(row_id))
     }
 
@@ -1238,6 +1752,28 @@ impl SafetyGuard {
         after_text: Option<&str>,
         now_epoch_ms: i64,
     ) -> Result<Option<i64>, AppError> {
+        Self::record_mutation_audit_with_diff_and_impersonation(
+            store,
+            cmd,
+            summary,
+            before_text,
+            after_text,
+            now_epoch_ms,
+            None,
+        )
+    }
+
+    /// Writes a redacted mutation audit record attaching a minimal unified diff and recording
+    /// any active RBAC `impersonated_as` identity (`T3-36`, `P0-1`).
+    pub fn record_mutation_audit_with_diff_and_impersonation(
+        store: &LocalStore,
+        cmd: &CoreCommand,
+        summary: &str,
+        before_text: Option<&str>,
+        after_text: Option<&str>,
+        now_epoch_ms: i64,
+        impersonated_as: Option<&str>,
+    ) -> Result<Option<i64>, AppError> {
         let Some(action) = MutationAction::from_command(cmd) else {
             return Ok(None);
         };
@@ -1245,7 +1781,13 @@ impl SafetyGuard {
             return Ok(None);
         };
         let (Some(before), Some(after)) = (before_text, after_text) else {
-            return Self::record_mutation_audit(store, cmd, summary, now_epoch_ms);
+            return Self::record_mutation_audit_with_impersonation(
+                store,
+                cmd,
+                summary,
+                now_epoch_ms,
+                impersonated_as,
+            );
         };
         let object_ref = match cmd {
             CoreCommand::ApplyYaml { yaml, .. } => {
@@ -1255,7 +1797,15 @@ impl SafetyGuard {
                 format!("{}/{}", key.kind.kind, key.display_qualified())
             }
             CoreCommand::PatchNodeTaintsLabels { node_name, .. } => format!("Node/{node_name}"),
-            _ => return Self::record_mutation_audit(store, cmd, summary, now_epoch_ms),
+            _ => {
+                return Self::record_mutation_audit_with_impersonation(
+                    store,
+                    cmd,
+                    summary,
+                    now_epoch_ms,
+                    impersonated_as,
+                );
+            }
         };
         let unified = Self::build_redacted_unified_diff(&object_ref, before, after);
         let safe_summary = Self::redact_text_secrets(&Self::redact_yaml_secrets(summary));
@@ -1264,8 +1814,14 @@ impl SafetyGuard {
         } else {
             format!("{safe_summary}\n{unified}")
         };
-        let row_id =
-            store.record_audit(cid, action.as_str(), &object_ref, &payload, now_epoch_ms)?;
+        let row_id = store.record_audit_with_impersonation(
+            cid,
+            action.as_str(),
+            &object_ref,
+            &payload,
+            now_epoch_ms,
+            impersonated_as,
+        )?;
         Ok(Some(row_id))
     }
 
@@ -1297,13 +1853,36 @@ impl SafetyGuard {
         diff_summary: &str,
         now_epoch_ms: i64,
     ) -> Result<i64, AppError> {
+        Self::record_action_audit_with_impersonation(
+            store,
+            cluster_id,
+            action,
+            object_ref,
+            diff_summary,
+            now_epoch_ms,
+            None,
+        )
+    }
+
+    /// Writes a custom redacted audit entry directly to `store` recording any active RBAC
+    /// `impersonated_as` identity (`P0-1`).
+    pub fn record_action_audit_with_impersonation(
+        store: &LocalStore,
+        cluster_id: &ClusterId,
+        action: MutationAction,
+        object_ref: &str,
+        diff_summary: &str,
+        now_epoch_ms: i64,
+        impersonated_as: Option<&str>,
+    ) -> Result<i64, AppError> {
         let sanitized = Self::redact_text_secrets(&Self::redact_yaml_secrets(diff_summary));
-        store.record_audit(
+        store.record_audit_with_impersonation(
             cluster_id,
             action.as_str(),
             object_ref,
             &sanitized,
             now_epoch_ms,
+            impersonated_as,
         )
     }
 }
@@ -1354,11 +1933,18 @@ pub(crate) fn is_sensitive_key(key: &str) -> bool {
             | "signing_key"
             | "master_key"
             | "x-api-key"
+            | "credential"
+            | "credentials"
+            | "passphrase"
+            | "auth_key"
+            | "auth-key"
     ) {
         return true;
     }
     lower.contains("password")
         || lower.contains("passwd")
+        || lower.contains("credential")
+        || lower.contains("passphrase")
         || lower.contains("private_key")
         || lower.contains("private-key")
         || lower.contains("privatekey")

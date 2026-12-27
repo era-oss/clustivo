@@ -68,12 +68,9 @@ impl RealCoreBackend {
     ) -> Result<(), AppError> {
         let now_ms = current_epoch_ms();
         let raw = if let Ok(session) = self.pool.session(&cluster_id) {
-            fetch_crossplane_resources(
-                &session.client,
-                Some(&session.discovery),
-                namespace.as_deref(),
-            )
-            .await?
+            let client = session.effective_client();
+            fetch_crossplane_resources(&client, Some(&session.discovery), namespace.as_deref())
+                .await?
         } else {
             CrossplaneRawSnapshot::default()
         };
@@ -237,7 +234,14 @@ impl MockCoreBackend {
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
         let cfg = self.config();
-        SafetyGuard::check_command_with_break_glass(cmd, &cfg, &self.break_glass, mock_epoch_ms())?;
+        SafetyGuard::check_command_full(
+            cmd,
+            &cfg,
+            &self.break_glass,
+            &self.impersonation,
+            mock_epoch_ms(),
+            &[],
+        )?;
         let summary = format!(
             "Mock Crossplane {} applied to {}",
             action.as_str(),

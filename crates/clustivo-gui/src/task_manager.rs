@@ -441,7 +441,13 @@ impl GuiTaskManager {
                 TaskSlot::ClusterConnect(cid)
                 | TaskSlot::FleetRefresh(cid)
                 | TaskSlot::ResourceWatch(cid, _) => cid == cluster_id,
-                TaskSlot::ActiveTableWatch(_) => cancel_active_table_watches,
+                TaskSlot::ActiveTableWatch(_)
+                | TaskSlot::HelmLiveDrift
+                | TaskSlot::RcaPlaybook
+                | TaskSlot::KueueInspect
+                | TaskSlot::PodCertRequestsInspect
+                | TaskSlot::ImageLayersInspect
+                | TaskSlot::HttpDiagnosticBench => cancel_active_table_watches,
                 TaskSlot::MetricsPoll => cancel_metrics,
                 TaskSlot::LogStream(sid) => {
                     sid.0.contains(&mid_token) || sid.0.ends_with(&end_token)

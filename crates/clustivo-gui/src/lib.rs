@@ -5,6 +5,7 @@
 
 pub mod cli;
 pub mod command_parser;
+pub mod components;
 pub mod correlation;
 pub mod host;
 #[cfg(feature = "rune-ui")]

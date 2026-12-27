@@ -3,7 +3,7 @@
 //! Displays Tekton `PipelineRun` and Argo `Workflow` execution lists with step timeline spans,
 //! exit codes, 1-click step logs jump, and strictly validated `https://`-only IDP Deep Link cards.
 
-use clustivo_i18n::tr;
+use clustivo_i18n::{tr, tr_fmt};
 use clustivo_types::{
     HealthLevel, IdpDeepLinkCard, ObjectKey, PipelineEngineKind, PipelineRunSummary,
     PipelineStepSpan, ResourceKindRef,
@@ -11,12 +11,13 @@ use clustivo_types::{
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Progress, ScrollBar, StateColors};
 
+use crate::components::status::{StatusGlyph, classify_status_glyph, status_pill};
+use crate::components::workbench::{KpiItem, empty_state_with_action, kpi_strip, workbench_header};
 use crate::host::GuiHost;
+use crate::sidebar_icons::ICON_FLEET;
 use crate::state::GuiAction;
-use crate::theme::ClustivoTheme;
-use crate::views::{
-    ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, status_pill, view_header,
-};
+use crate::theme::{ClustivoTheme, radius, spacing};
+use crate::views::{ViewRenderCtx, card_shell, chip_pill, h_divider};
 
 fn engine_label(lang: clustivo_types::Language, engine: PipelineEngineKind) -> &'static str {
     match engine {
@@ -75,11 +76,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
-        .padding(16.0)
-        .gap(12.0)
-        .child(view_header(
+        .padding(spacing::XL)
+        .gap(spacing::LG)
+        .child(workbench_header(
             tr(lang, "pipelines.title"),
             tr(lang, "pipelines.nav"),
+            Some(&ICON_FLEET),
             Some(refresh_btn),
             theme,
         ));
@@ -88,39 +90,93 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .active_cluster_state()
         .and_then(|cs| cs.pipelines.as_ref())
     else {
-        return root.child(empty_state(
+        return root.child(empty_state_with_action(
+            Some(&ICON_FLEET),
             tr(lang, "pipelines.title"),
-            "No Tekton or Argo Workflow runs scanned yet. Click Refresh or run :pipelines.",
+            tr(lang, "pipelines.empty_detail"),
+            Some(tr(lang, "shell.refresh")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::InspectPipelines);
+            }),
         ));
     };
+
+    let runs_str = report.runs.len().to_string();
+    let failed_runs = report
+        .runs
+        .iter()
+        .filter(|r| {
+            let l = r.phase.to_ascii_lowercase();
+            l.contains("fail") || l.contains("error") || r.health == HealthLevel::Error
+        })
+        .count();
+    let failed_str = failed_runs.to_string();
+    let idp_str = report.idp_cards.len().to_string();
+    let engines_str = report.detected_engines.len().to_string();
+    let kpis = [
+        KpiItem {
+            key: "pipelines-kpi-runs",
+            label: tr(lang, "pipelines.kpi_runs"),
+            value: &runs_str,
+            value_color: None,
+            active: false,
+        },
+        KpiItem {
+            key: "pipelines-kpi-failed",
+            label: tr(lang, "pipelines.kpi_failed"),
+            value: &failed_str,
+            value_color: Some(if failed_runs > 0 {
+                theme.k8s.failed.fg
+            } else {
+                theme.k8s.running.fg
+            }),
+            active: false,
+        },
+        KpiItem {
+            key: "pipelines-kpi-idp",
+            label: tr(lang, "pipelines.idp_links"),
+            value: &idp_str,
+            value_color: None,
+            active: false,
+        },
+        KpiItem {
+            key: "pipelines-kpi-engines",
+            label: tr(lang, "pipelines.kpi_engines"),
+            value: &engines_str,
+            value_color: None,
+            active: false,
+        },
+    ];
 
     // Detected engines + summary strip
     let mut engines_row = row()
         .key("pipelines-engines-strip")
         .w_full()
         .min_w(0.0)
-        .gap(6.0)
+        .gap(spacing::SM)
         .flex_wrap()
         .shrink()
         .center_y()
-        .child(chip_pill(&format!("Runs: {}", report.runs.len()), theme))
         .child(chip_pill(
-            &format!(
-                "{}: {}",
-                tr(lang, "pipelines.idp_links"),
-                report.idp_cards.len()
-            ),
+            &tr_fmt(lang, "pipelines.runs_chip", &[("count", &runs_str)]),
+            theme,
+        ))
+        .child(chip_pill(
+            &format!("{}: {idp_str}", tr(lang, "pipelines.idp_links")),
             theme,
         ));
     for eng in &report.detected_engines {
         engines_row = engines_row.child(status_pill(
             engine_label(lang, *eng),
+            StatusGlyph::CircleFilled,
             theme.kit.c.info,
             theme,
         ));
     }
-    root = root.child(card_shell(theme).child(engines_row));
+    root = root
+        .child(kpi_strip(&kpis, theme))
+        .child(card_shell(theme).radius(radius::LG).child(engines_row));
 
     let mut body = col().w_full().min_w(0.0).gap(12.0);
 
@@ -131,10 +187,15 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .min_w(0.0)
         .gap(8.0);
     if report.runs.is_empty() {
-        runs_col = runs_col.child(empty_state(
-            "No Pipeline Runs",
-            "No Tekton PipelineRun or Argo Workflow objects detected in the selected scope.",
+        runs_col = runs_col.child(empty_state_with_action(
+            Some(&ICON_FLEET),
+            tr(lang, "pipelines.no_runs_title"),
+            tr(lang, "pipelines.no_runs_detail"),
+            Some(tr(lang, "shell.refresh")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::InspectPipelines);
+            }),
         ));
     } else {
         for (idx, run) in report.runs.iter().enumerate() {
@@ -174,7 +235,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
 
     if safe_cards.is_empty() {
         idp_section = idp_section.child(
-            text("No verified https:// IDP deep links discovered on workloads.")
+            text(tr(lang, "pipelines.no_idp_links"))
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .wrap()
@@ -204,7 +265,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             .flex_wrap()
                             .shrink()
                             .center_y()
-                            .child(status_pill(&card.provider_label, theme.kit.c.info, theme))
+                            .child(status_pill(
+                                &card.provider_label,
+                                StatusGlyph::CircleFilled,
+                                theme.kit.c.info,
+                                theme,
+                            ))
                             .child(chip_pill("https://", theme)),
                     )
                     .child(
@@ -229,7 +295,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         .min_w(0.0),
                     )
                     .child(
-                        Button::new("Open Link")
+                        Button::new(tr(lang, "pipelines.open_link"))
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Small)
                             .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -282,6 +348,7 @@ fn render_run_card<S: GuiHost>(
         .center_y()
         .child(status_pill(
             &run.phase,
+            classify_status_glyph(&run.phase, run.health),
             phase_colors(&run.phase, run.health, theme),
             theme,
         ))
@@ -297,7 +364,10 @@ fn render_run_card<S: GuiHost>(
         ));
 
     if let Some(rev) = &run.git_revision {
-        header = header.child(chip_pill(&format!("rev: {rev}"), theme));
+        header = header.child(chip_pill(
+            &tr_fmt(lang, "pipelines.rev_chip", &[("rev", rev)]),
+            theme,
+        ));
     }
 
     let run_uid = if run.key.uid.as_str().trim().is_empty() {
@@ -395,7 +465,12 @@ fn render_step_row<S: GuiHost>(
         .flex_wrap()
         .shrink()
         .center_y()
-        .child(status_pill(&step.phase, step_colors, theme))
+        .child(status_pill(
+            &step.phase,
+            classify_status_glyph(&step.phase, HealthLevel::Unknown),
+            step_colors,
+            theme,
+        ))
         .child(
             text(format!("{} / {}", step.task_name, step.step_name))
                 .font(theme.ty_mono_num)
@@ -412,18 +487,29 @@ fn render_step_row<S: GuiHost>(
         .map(str::trim)
         .filter(|c| !c.is_empty())
     {
-        meta_row = meta_row.child(chip_pill(&format!("container: {container}"), theme));
+        meta_row = meta_row.child(chip_pill(
+            &tr_fmt(lang, "pipelines.container_chip", &[("name", container)]),
+            theme,
+        ));
     }
 
     for dep in &step.depends_on {
         if !dep.trim().is_empty() {
-            meta_row = meta_row.child(chip_pill(&format!("after: {dep}"), theme));
+            meta_row = meta_row.child(chip_pill(
+                &tr_fmt(lang, "pipelines.after_chip", &[("dep", dep)]),
+                theme,
+            ));
         }
     }
 
     if let Some(code) = step.exit_code {
         meta_row = meta_row.child(status_pill(
-            &format!("exit {code}"),
+            &tr_fmt(lang, "pipelines.exit_code", &[("code", &code.to_string())]),
+            if code == 0 {
+                StatusGlyph::CircleFilled
+            } else {
+                StatusGlyph::Diamond
+            },
             if code == 0 {
                 theme.k8s.running
             } else {

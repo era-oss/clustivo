@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::identity::{ClusterId, ObjectKey};
+use crate::ops::LocalDriftEntry;
 use crate::resource::HealthLevel;
 
 /// Storage driver used by Helm v3 for a release revision.
@@ -1034,4 +1035,22 @@ pub struct FluxDashboardReport {
     pub recent_events: Vec<FluxEventRow>,
     #[serde(default)]
     pub reconciler_details: BTreeMap<String, FluxReconcilerDeepDive>,
+}
+
+/// Live drift report comparing a decoded Helm release revision against live cluster objects (`UPG-1`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelmLiveDriftReport {
+    pub cluster_id: ClusterId,
+    pub namespace: String,
+    pub release_name: String,
+    pub revision: u32,
+    #[serde(default)]
+    pub entries: Vec<LocalDriftEntry>,
+    pub in_sync_count: usize,
+    pub drifted_count: usize,
+    pub missing_in_cluster_count: usize,
+    pub redacted_secret_count: usize,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    pub checked_at_epoch_ms: i64,
 }

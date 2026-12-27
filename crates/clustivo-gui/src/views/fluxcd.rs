@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use clustivo_i18n::{format_age, format_bytes, tr};
+use clustivo_i18n::{format_age, format_bytes, tr, tr_fmt};
 use clustivo_types::{
     FluxDashboardReport, FluxEventRow, FluxImageAutomationSummary, FluxInputProviderSummary,
     FluxLineageEdge, FluxLineageNode, FluxManagedResourceStatus, FluxNotificationSummary,
@@ -16,22 +16,30 @@ use clustivo_types::{
     ResourceUid,
 };
 use rune::{
-    Color, El, LineCap, Path, ScrollSpec, Shape, Tx, canvas_with, col, el, row, spacer, text,
+    Color, El, Icon, LineCap, Path, ScrollSpec, Shape, Tx, canvas_with, col, el, icon, row, spacer,
+    text,
 };
 use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, StateColors, TextInput};
 
+use crate::components::status::{StatusGlyph, status_pill};
+use crate::components::workbench::{empty_state_with_action, workbench_header};
 use crate::host::GuiHost;
+use crate::sidebar_icons::{ICON_FLUXCD, ICON_STAR};
 use crate::state::{
     ActiveView, ConfirmActionKind, FluxCdSubTab, FluxLineageDisplayMode, FluxStatusFilter,
     GuiAction, InspectorTab,
 };
-use crate::theme::ClustivoTheme;
+use crate::theme::{ClustivoTheme, radius, spacing};
 use crate::views::flux_dag::{
     flux_event_matches_filter, flux_item_matches_search_and_status, render_controller_health_strip,
     render_flux_dag_canvas,
 };
-use crate::views::{
-    ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, status_pill, view_header,
+use crate::views::{ViewRenderCtx, card_shell, chip_pill, h_divider};
+
+static ICON_STAR_FILLED: Icon = Icon {
+    name: "clustivo-fluxcd-star-filled",
+    view: 16.0,
+    body: r#"<path d="M8 2.2L9.8 5.9L13.8 6.5L10.9 9.3L11.6 13.3L8 11.4L4.4 13.3L5.1 9.3L2.2 6.5L6.2 5.9L8 2.2Z" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="currentColor"/>"#,
 };
 
 fn sanitize_key(raw: &str) -> String {
@@ -113,23 +121,95 @@ fn favorite_star_button<S: GuiHost>(
     let is_fav = ctx.gui.is_favorite(&obj_key);
     let dispatch = ctx.dispatch;
     let k = &ctx.theme.kit;
-    Button::new(if is_fav { "★" } else { "☆" })
-        .variant(if is_fav {
-            ButtonVariant::Submit
+    let lang = ctx.lang;
+    row()
+        .key(btn_key.to_owned())
+        .role("button")
+        .label(if is_fav {
+            tr(lang, "flux.fav_remove")
         } else {
-            ButtonVariant::Ghost
+            tr(lang, "flux.fav_add")
         })
-        .control_size(ControlSize::Small)
         .help(if is_fav {
-            "Remove from ★ Favorites watchlist"
+            tr(lang, "flux.fav_remove")
         } else {
-            "Add to ★ Favorites watchlist"
+            tr(lang, "flux.fav_add")
         })
+        .size(24.0, 24.0)
+        .shrink_by(0.0)
+        .center()
+        .radius(radius::SM)
+        .fill(if is_fav {
+            k.c.layer_02
+        } else {
+            Color::TRANSPARENT
+        })
+        .border(
+            1.0,
+            if is_fav {
+                k.c.border_focus
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .focus_ring(2.0, 1.0, k.c.border_focus)
         .on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::ToggleFavoriteResource(obj_key.clone()));
         })
-        .build(k)
-        .key(btn_key.to_owned())
+        .child(
+            icon(
+                if is_fav {
+                    &ICON_STAR_FILLED
+                } else {
+                    &ICON_STAR
+                },
+                14.0,
+            )
+            .color(if is_fav {
+                ctx.theme.k8s.pending.fg
+            } else {
+                k.c.text_muted
+            })
+            .a11y_hidden(),
+        )
+}
+
+fn state_glyph(status: &str, health: HealthLevel, suspended: bool) -> StatusGlyph {
+    if suspended {
+        return StatusGlyph::Square;
+    }
+    let lower = status.to_ascii_lowercase();
+    if lower.contains("fail")
+        || lower.contains("error")
+        || lower.contains("false")
+        || lower.contains("degraded")
+        || lower.contains("outofsync")
+        || health == HealthLevel::Error
+    {
+        StatusGlyph::Diamond
+    } else if lower.contains("reconcil")
+        || lower.contains("progress")
+        || lower.contains("pend")
+        || lower.contains("suspend")
+        || lower.contains("terminating")
+        || lower.contains("terminated")
+        || health == HealthLevel::Pending
+        || health == HealthLevel::Warning
+    {
+        StatusGlyph::Triangle
+    } else if lower.contains("ready")
+        || lower.contains("sync")
+        || lower.contains("healthy")
+        || lower.contains("current")
+        || lower.contains("true")
+        || lower.contains("succeed")
+        || lower.contains("deployed")
+        || health == HealthLevel::Healthy
+    {
+        StatusGlyph::CircleFilled
+    } else {
+        StatusGlyph::CircleDashed
+    }
 }
 
 fn state_colors(
@@ -220,6 +300,7 @@ fn flux_donut_gauge(
     center_value: String,
     center_color: Color,
     track_color: Color,
+    lang: clustivo_types::Language,
     theme: &ClustivoTheme,
 ) -> El {
     let total: usize = segments.iter().map(|(c, _)| *c).sum();
@@ -251,9 +332,10 @@ fn flux_donut_gauge(
     .size(size, size)
     .a11y_hidden();
 
+    let ready_lbl = tr(lang, "col.ready");
     el().key(key.to_owned())
         .role("progressbar")
-        .label("Ready")
+        .label(ready_lbl)
         .size(size, size)
         .shrink_by(0.0)
         .child(canvas.absolute(0.0, 0.0))
@@ -267,7 +349,7 @@ fn flux_donut_gauge(
                         .font(theme.ty_mono_num)
                         .color(center_color),
                 )
-                .child(text("Ready").font(theme.ty_overline).color(sub_color)),
+                .child(text(ready_lbl).font(theme.ty_overline).color(sub_color)),
         )
 }
 
@@ -348,9 +430,15 @@ fn render_not_installed<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
-        .padding(16.0)
-        .gap(12.0)
-        .child(view_header("Flux CD", "GitOps Toolkit", None, theme))
+        .padding(spacing::XL)
+        .gap(spacing::LG)
+        .child(workbench_header(
+            "Flux CD",
+            "GitOps Toolkit",
+            Some(&ICON_FLUXCD),
+            None,
+            theme,
+        ))
         .child(
             card_shell(theme)
                 .key("flux-not-installed-card")
@@ -364,7 +452,7 @@ fn render_not_installed<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .min_w(0.0),
                 )
                 .child(
-                    text("No *.toolkit.fluxcd.io CRDs were detected on this cluster. Clustivo stays 100% agentless and activates this module automatically when Flux CD is installed.")
+                    text(tr(lang, "flux.not_installed_body"))
                         .font(k.ty.small)
                         .color(k.c.text_muted)
                         .wrap()
@@ -411,20 +499,26 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
-        .padding(16.0)
-        .gap(10.0)
-        .child(view_header(
+        .padding(spacing::XL)
+        .gap(spacing::MD)
+        .child(workbench_header(
             "Flux CD",
-            "GitOps Toolkit · Mission Control",
+            tr(lang, "flux.mission_control_subtitle"),
+            Some(&ICON_FLUXCD),
             Some(refresh_btn),
             theme,
         ));
 
     let Some(report) = report_opt else {
-        return root.child(empty_state(
+        return root.child(empty_state_with_action(
+            Some(&ICON_FLUXCD),
             "Flux CD",
-            "No Flux CD snapshot loaded yet. Click Refresh to inspect controllers, sources, reconcilers, inventory, lineage, and notifications.",
+            tr(lang, "flux.empty_snapshot"),
+            Some(tr(lang, "shell.refresh")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::InspectFluxCd);
+            }),
         ));
     };
 
@@ -642,11 +736,12 @@ fn render_flux_filter_bar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, show_source_ki
     let gui = ctx.gui;
     let theme = ctx.theme;
     let k = &theme.kit;
+    let lang = ctx.lang;
     let dispatch = ctx.dispatch;
 
     let search_input = TextInput::new(&gui.widgets.flux_search_edit)
-        .placeholder("Search name / ns / rev / error (use !term to exclude)...")
-        .label("Filter Flux resources")
+        .placeholder(tr(lang, "flux.search_placeholder"))
+        .label(tr(lang, "flux.search_label"))
         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.flux_search_edit)
         .on_change(move |s: &mut S, tx: &mut Tx| {
             let val = s.gui().widgets.flux_search_edit.text.clone();
@@ -658,12 +753,32 @@ fn render_flux_filter_bar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, show_source_ki
         .min_w(180.0);
 
     let chips = [
-        (FluxStatusFilter::All, "All"),
-        (FluxStatusFilter::Failing, "Failing"),
-        (FluxStatusFilter::Reconciling, "Reconciling"),
-        (FluxStatusFilter::Suspended, "Suspended"),
-        (FluxStatusFilter::Ready, "Ready"),
-        (FluxStatusFilter::Favorites, "★ Favorites"),
+        (
+            FluxStatusFilter::All,
+            "All",
+            tr(lang, "timeline.filter_all"),
+        ),
+        (
+            FluxStatusFilter::Failing,
+            "Failing",
+            tr(lang, "flux.filter_failing"),
+        ),
+        (
+            FluxStatusFilter::Reconciling,
+            "Reconciling",
+            tr(lang, "flux.filter_reconciling"),
+        ),
+        (
+            FluxStatusFilter::Suspended,
+            "Suspended",
+            tr(lang, "kueue.state_suspended"),
+        ),
+        (FluxStatusFilter::Ready, "Ready", tr(lang, "col.ready")),
+        (
+            FluxStatusFilter::Favorites,
+            "Favorites",
+            tr(lang, "flux.filter_favorites"),
+        ),
     ];
 
     let mut status_row = row()
@@ -673,7 +788,7 @@ fn render_flux_filter_bar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, show_source_ki
         .shrink()
         .min_w(0.0)
         .center_y();
-    for (f, lbl) in chips {
+    for (f, key_suffix, lbl) in chips {
         let active = gui.flux_status_filter == f;
         status_row = status_row.child(
             Button::new(lbl)
@@ -687,7 +802,7 @@ fn render_flux_filter_bar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, show_source_ki
                     dispatch(s, tx, GuiAction::SetFluxStatusFilter(f));
                 })
                 .build(k)
-                .key(format!("flux-filter-{lbl}")),
+                .key(format!("flux-filter-{key_suffix}")),
         );
     }
 
@@ -709,14 +824,15 @@ fn render_flux_filter_bar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, show_source_ki
         );
 
     if show_source_kinds {
-        let kinds: &[(&str, Option<&str>)] = &[
-            ("All Kinds", None),
-            ("Git", Some("GitRepository")),
-            ("OCI", Some("OCIRepository")),
-            ("HelmRepo", Some("HelmRepository")),
-            ("HelmChart", Some("HelmChart")),
-            ("Bucket", Some("Bucket")),
-            ("ExtArtifact", Some("ExternalArtifact")),
+        let all_kinds_lbl = tr(lang, "flux.filter_all_kinds");
+        let kinds: &[(&str, &str, Option<&str>)] = &[
+            ("All Kinds", all_kinds_lbl, None),
+            ("Git", "Git", Some("GitRepository")),
+            ("OCI", "OCI", Some("OCIRepository")),
+            ("HelmRepo", "HelmRepo", Some("HelmRepository")),
+            ("HelmChart", "HelmChart", Some("HelmChart")),
+            ("Bucket", "Bucket", Some("Bucket")),
+            ("ExtArtifact", "ExtArtifact", Some("ExternalArtifact")),
         ];
         let mut kind_row = row()
             .key("flux-source-kind-chips")
@@ -726,7 +842,7 @@ fn render_flux_filter_bar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, show_source_ki
             .flex_wrap()
             .shrink()
             .center_y();
-        for (lbl, kind_opt) in kinds {
+        for (key_suffix, lbl, kind_opt) in kinds {
             let active = gui.flux_source_kind_filter.as_deref() == *kind_opt;
             let next_val = kind_opt.map(str::to_owned);
             kind_row = kind_row.child(
@@ -741,7 +857,7 @@ fn render_flux_filter_bar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, show_source_ki
                         dispatch(s, tx, GuiAction::SetFluxSourceKindFilter(next_val.clone()));
                     })
                     .build(k)
-                    .key(format!("flux-src-kind-{lbl}")),
+                    .key(format!("flux-src-kind-{key_suffix}")),
             );
         }
         wrap = wrap.child(kind_row);
@@ -755,7 +871,7 @@ fn render_graph_tab<S: GuiHost>(report: &FluxDashboardReport, ctx: &ViewRenderCt
         .key("flux-full-graph-tab")
         .gap(8.0)
         .child(
-            text("Full-Stack GitOps Pipeline DAG (Source → Reconciler → Workloads → Pods)")
+            text(tr(ctx.lang, "flux.graph_heading"))
                 .font(ctx.theme.ty_section)
                 .color(ctx.theme.kit.c.text_base)
                 .wrap()
@@ -790,10 +906,13 @@ fn render_favorites_tab<S: GuiHost>(
         .collect();
 
     if fav_ks.is_empty() && fav_hr.is_empty() && fav_src.is_empty() {
-        return empty_state(
-            "★ Flux Watchlist Empty",
-            "Click ☆ on any Kustomization, HelmRelease, Source, or ResourceSet to pin it to your persistent local Watchlist.",
+        return empty_state_with_action(
+            Some(&ICON_STAR),
+            tr(ctx.lang, "flux.watchlist_empty_title"),
+            tr(ctx.lang, "flux.watchlist_empty_body"),
+            None,
             theme,
+            None::<fn(&mut S, &mut Tx)>,
         );
     }
 
@@ -809,7 +928,12 @@ fn render_favorites_tab<S: GuiHost>(
                 .shrink()
                 .center_y()
                 .child(
-                    text("★ Flux Favorites Watchlist")
+                    icon(&ICON_STAR_FILLED, 14.0)
+                        .color(k.c.text_accent)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(tr(ctx.lang, "flux.favorites_title"))
                         .font(theme.ty_section)
                         .color(k.c.text_base)
                         .truncate()
@@ -871,6 +995,7 @@ fn render_dashboard<S: GuiHost>(
 ) -> El {
     let theme = ctx.theme;
     let k = &theme.kit;
+    let lang = ctx.lang;
     let kpis = &report.kpis;
 
     let sources_accent = if kpis.sources_failed > 0 {
@@ -940,11 +1065,16 @@ fn render_dashboard<S: GuiHost>(
         .shrink()
         .child(domain_kpi_card(
             "flux-kpi-sources",
-            "Sources",
+            tr(lang, "flux.tab_sources"),
             kpis.sources_total,
-            format!(
-                "{} ready · {} fail · {} susp",
-                kpis.sources_ready, kpis.sources_failed, kpis.sources_suspended
+            tr_fmt(
+                lang,
+                "flux.sources_summary",
+                &[
+                    ("ready", &kpis.sources_ready.to_string()),
+                    ("failed", &kpis.sources_failed.to_string()),
+                    ("suspended", &kpis.sources_suspended.to_string()),
+                ],
             ),
             sources_accent,
             vec![
@@ -956,14 +1086,17 @@ fn render_dashboard<S: GuiHost>(
         ))
         .child(domain_kpi_card(
             "flux-kpi-kustomizations",
-            "Kustomizations",
+            tr(lang, "flux.tab_kustomizations"),
             kpis.kustomizations_total,
-            format!(
-                "{} ready · {} rec · {} fail · {} susp",
-                kpis.kustomizations_ready,
-                kpis.kustomizations_reconciling,
-                kpis.kustomizations_failed,
-                kpis.kustomizations_suspended
+            tr_fmt(
+                lang,
+                "flux.kust_summary",
+                &[
+                    ("ready", &kpis.kustomizations_ready.to_string()),
+                    ("reconciling", &kpis.kustomizations_reconciling.to_string()),
+                    ("failed", &kpis.kustomizations_failed.to_string()),
+                    ("suspended", &kpis.kustomizations_suspended.to_string()),
+                ],
             ),
             kust_accent,
             vec![
@@ -976,11 +1109,16 @@ fn render_dashboard<S: GuiHost>(
         ))
         .child(domain_kpi_card(
             "flux-kpi-helm-releases",
-            "Helm Releases",
+            tr(lang, "flux.tab_helm_releases"),
             kpis.helm_releases_total,
-            format!(
-                "{} ready · {} fail · {} susp",
-                kpis.helm_releases_ready, kpis.helm_releases_failed, kpis.helm_releases_suspended
+            tr_fmt(
+                lang,
+                "flux.sources_summary",
+                &[
+                    ("ready", &kpis.helm_releases_ready.to_string()),
+                    ("failed", &kpis.helm_releases_failed.to_string()),
+                    ("suspended", &kpis.helm_releases_suspended.to_string()),
+                ],
             ),
             hr_accent,
             vec![
@@ -994,13 +1132,16 @@ fn render_dashboard<S: GuiHost>(
     if kpis.resource_sets_total > 0 {
         kpi_cards = kpi_cards.child(domain_kpi_card(
             "flux-kpi-resource-sets",
-            "ResourceSets",
+            tr(lang, "flux.tab_resource_sets"),
             kpis.resource_sets_total,
-            format!(
-                "{} ready · {} fail · {} providers",
-                kpis.resource_sets_ready,
-                kpis.resource_sets_failed,
-                report.input_providers.len()
+            tr_fmt(
+                lang,
+                "flux.resource_sets_summary",
+                &[
+                    ("ready", &kpis.resource_sets_ready.to_string()),
+                    ("failed", &kpis.resource_sets_failed.to_string()),
+                    ("providers", &report.input_providers.len().to_string()),
+                ],
             ),
             if kpis.resource_sets_failed > 0 {
                 theme.k8s.failed
@@ -1016,9 +1157,9 @@ fn render_dashboard<S: GuiHost>(
     } else {
         kpi_cards = kpi_cards.child(domain_kpi_card(
             "flux-kpi-notifications",
-            "Notifications",
+            tr(lang, "flux.tab_notifications"),
             kpis.notifications_total,
-            "Alerts, Providers & Receivers".to_owned(),
+            tr(lang, "flux.notifications_summary").to_owned(),
             theme.k8s.neutral,
             vec![(kpis.notifications_total, k.c.info.fg)],
             theme,
@@ -1039,6 +1180,7 @@ fn render_dashboard<S: GuiHost>(
                 overall_pct,
                 overall_accent,
                 k.c.bg_deep,
+                lang,
                 theme,
             ))
             .child(kpi_cards),
@@ -1079,7 +1221,7 @@ fn render_dashboard<S: GuiHost>(
                 .shrink()
                 .center_y()
                 .child(
-                    text("Failed & Suspended Reconcilers")
+                    text(tr(lang, "flux.triage_title"))
                         .font(theme.ty_section)
                         .color(k.c.text_base)
                         .truncate()
@@ -1090,7 +1232,7 @@ fn render_dashboard<S: GuiHost>(
         );
     if attention.is_empty() {
         triage_card = triage_card.child(
-            text("All Flux Kustomizations and HelmReleases are healthy and active.")
+            text(tr(lang, "flux.triage_all_healthy"))
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .wrap()
@@ -1152,11 +1294,25 @@ fn render_lineage_card<S: GuiHost>(report: &FluxDashboardReport, ctx: &ViewRende
                     .shrink()
                     .min_w(0.0),
             )
-            .child(chip_pill(&format!("{} nodes", lineage.nodes.len()), theme))
-            .child(chip_pill(&format!("{} edges", lineage.edges.len()), theme))
+            .child(chip_pill(
+                &tr_fmt(
+                    ctx.lang,
+                    "flux.nodes_count",
+                    &[("count", &lineage.nodes.len().to_string())],
+                ),
+                theme,
+            ))
+            .child(chip_pill(
+                &tr_fmt(
+                    ctx.lang,
+                    "flux.edges_count",
+                    &[("count", &lineage.edges.len().to_string())],
+                ),
+                theme,
+            ))
             .child(spacer())
             .child(
-                Button::new("Graph")
+                Button::new(tr(ctx.lang, "flux.tab_graph"))
                     .variant(if mode == FluxLineageDisplayMode::Graph {
                         ButtonVariant::Submit
                     } else {
@@ -1174,7 +1330,7 @@ fn render_lineage_card<S: GuiHost>(report: &FluxDashboardReport, ctx: &ViewRende
                     .key("flux-lineage-mode-graph"),
             )
             .child(
-                Button::new("Tree")
+                Button::new(tr(ctx.lang, "flux.mode_tree"))
                     .variant(if mode == FluxLineageDisplayMode::Tree {
                         ButtonVariant::Submit
                     } else {
@@ -1195,7 +1351,7 @@ fn render_lineage_card<S: GuiHost>(report: &FluxDashboardReport, ctx: &ViewRende
 
     if lineage.nodes.is_empty() {
         return card.child(
-            text("No Source → Reconciler lineage relationships discovered yet.")
+            text(tr(ctx.lang, "flux.lineage_empty"))
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .wrap()
@@ -1311,14 +1467,7 @@ fn render_lineage_node_button<S: GuiHost>(
         .shrink()
         .center_y();
     if let Some(rel) = relation {
-        content = content
-            .child(
-                text("↳")
-                    .font(k.ty.small)
-                    .color(k.c.text_muted)
-                    .shrink_by(0.0),
-            )
-            .child(chip_pill(rel, theme));
+        content = content.child(chip_pill(rel, theme));
     }
     content = content
         .child(chip_pill(&node.kind, theme))
@@ -1330,12 +1479,27 @@ fn render_lineage_node_button<S: GuiHost>(
                 .shrink()
                 .min_w(0.0),
         )
-        .child(status_pill(&node.status, colors, theme));
+        .child(status_pill(
+            &node.status,
+            state_glyph(&node.status, node.health, node.suspended),
+            colors,
+            theme,
+        ));
     if node.suspended {
-        content = content.child(status_pill("Suspended", theme.k8s.pending, theme));
+        content = content.child(status_pill(
+            tr(ctx.lang, "kueue.state_suspended"),
+            StatusGlyph::Square,
+            theme.k8s.pending,
+            theme,
+        ));
     }
     if node.downstream_impacted && node.health != HealthLevel::Error {
-        content = content.child(status_pill("Impacted", theme.k8s.pending, theme));
+        content = content.child(status_pill(
+            tr(ctx.lang, "flux.impacted"),
+            StatusGlyph::Triangle,
+            theme.k8s.pending,
+            theme,
+        ));
     }
     if !node.detail.trim().is_empty() {
         content = content.child(
@@ -1348,7 +1512,7 @@ fn render_lineage_node_button<S: GuiHost>(
         );
     }
     content = content.child(spacer()).child(
-        Button::new("Inspect")
+        Button::new(tr(ctx.lang, "table.inspect"))
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
             .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -1397,8 +1561,8 @@ fn render_events_card<S: GuiHost>(report: &FluxDashboardReport, ctx: &ViewRender
         .collect();
 
     let ev_filter_input = TextInput::new(&gui.widgets.flux_event_filter_edit)
-        .placeholder("Filter events (e.g. !ReconciliationSucceeded -helm)...")
-        .label("Filter Flux events")
+        .placeholder(tr(ctx.lang, "flux.event_filter_placeholder"))
+        .label(tr(ctx.lang, "flux.event_filter_label"))
         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.flux_event_filter_edit)
         .on_change(move |s: &mut S, tx: &mut Tx| {
             let val = s.gui().widgets.flux_event_filter_edit.text.clone();
@@ -1410,9 +1574,9 @@ fn render_events_card<S: GuiHost>(report: &FluxDashboardReport, ctx: &ViewRender
         .min_w(180.0);
 
     let warn_btn = Button::new(if gui.flux_events_warnings_only {
-        "Warnings Only ●"
+        tr(ctx.lang, "flux.warnings_only_on")
     } else {
-        "Warnings Only"
+        tr(ctx.lang, "flux.warnings_only")
     })
     .variant(if gui.flux_events_warnings_only {
         ButtonVariant::Submit
@@ -1472,7 +1636,7 @@ fn render_events_card<S: GuiHost>(report: &FluxDashboardReport, ctx: &ViewRender
                 .shrink()
                 .center_y()
                 .child(
-                    text("Recent Flux Events")
+                    text(tr(ctx.lang, "flux.recent_events_title"))
                         .font(theme.ty_section)
                         .color(k.c.text_base)
                         .truncate()
@@ -1500,9 +1664,9 @@ fn render_events_card<S: GuiHost>(report: &FluxDashboardReport, ctx: &ViewRender
     if filtered.is_empty() {
         events_card = events_card.child(
             text(if report.recent_events.is_empty() {
-                "No recent Flux controller events captured."
+                tr(ctx.lang, "flux.no_events")
             } else {
-                "No Flux events match the active filter."
+                tr(ctx.lang, "flux.no_events_match")
             })
             .font(k.ty.small)
             .color(k.c.text_muted)
@@ -1539,12 +1703,17 @@ fn render_event_row<S: GuiHost>(
     } else {
         "—".to_owned()
     };
-    let ev_colors = if ev.event_type.eq_ignore_ascii_case("warning")
-        || ev.event_type.eq_ignore_ascii_case("error")
-    {
+    let ev_is_warn = ev.event_type.eq_ignore_ascii_case("warning")
+        || ev.event_type.eq_ignore_ascii_case("error");
+    let ev_colors = if ev_is_warn {
         theme.k8s.pending
     } else {
         theme.k8s.neutral
+    };
+    let ev_glyph = if ev_is_warn {
+        StatusGlyph::Triangle
+    } else {
+        StatusGlyph::CircleFilled
     };
     let target = match &ev.involved_namespace {
         Some(ns) if !ns.is_empty() => format!("{}: {ns}/{}", ev.involved_kind, ev.involved_name),
@@ -1571,10 +1740,10 @@ fn render_event_row<S: GuiHost>(
                 .flex_wrap()
                 .shrink()
                 .center_y()
-                .child(status_pill(&ev.event_type, ev_colors, theme))
+                .child(status_pill(&ev.event_type, ev_glyph, ev_colors, theme))
                 .child(chip_pill(&reason_label, theme))
                 .child(
-                    Button::new(format!("{target} ↗"))
+                    Button::new(target)
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -1656,7 +1825,17 @@ fn render_reconcilers<S: GuiHost>(
     let k = &theme.kit;
 
     if apps.is_empty() {
-        return empty_state(title, "No objects detected in the selected scope.", theme);
+        let dispatch = ctx.dispatch;
+        return empty_state_with_action(
+            Some(&ICON_FLUXCD),
+            title,
+            tr(ctx.lang, "flux.no_objects_scope"),
+            Some(tr(ctx.lang, "shell.refresh")),
+            theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::InspectFluxCd);
+            }),
+        );
     }
 
     let filtered: Vec<&GitOpsAppSummary> = apps
@@ -1712,7 +1891,7 @@ fn render_reconcilers<S: GuiHost>(
 
     if filtered.is_empty() {
         card = card.child(
-            text("No Flux reconcilers match the current search or status filter.")
+            text(tr(ctx.lang, "flux.no_reconcilers_match"))
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .wrap()
@@ -1791,11 +1970,13 @@ fn render_reconciler_row<S: GuiHost>(
         )
         .child(status_pill(
             &app.sync_status,
+            state_glyph(&app.sync_status, HealthLevel::Unknown, false),
             state_colors(&app.sync_status, HealthLevel::Unknown, false, theme),
             theme,
         ))
         .child(status_pill(
             &app.health_status,
+            state_glyph(&app.health_status, HealthLevel::Unknown, app.suspended),
             state_colors(
                 &app.health_status,
                 HealthLevel::Unknown,
@@ -1812,23 +1993,43 @@ fn render_reconciler_row<S: GuiHost>(
         ) {
             (Some(by), Some(at)) => {
                 let short_at = at.get(..10).unwrap_or(at);
-                format!("Suspended · by {by} ({short_at})")
+                tr_fmt(
+                    lang,
+                    "flux.suspended_by_at",
+                    &[("by", by), ("at", short_at)],
+                )
             }
-            (Some(by), None) => format!("Suspended · by {by}"),
-            (None, Some(at)) => format!("Suspended · {}", at.get(..10).unwrap_or(at)),
-            (None, None) => "Suspended".to_owned(),
+            (Some(by), None) => tr_fmt(lang, "flux.suspended_by", &[("by", by)]),
+            (None, Some(at)) => {
+                let short_at = at.get(..10).unwrap_or(at);
+                tr_fmt(lang, "flux.suspended_at", &[("at", short_at)])
+            }
+            (None, None) => tr(lang, "kueue.state_suspended").to_owned(),
         };
-        header = header.child(status_pill(&susp_label, theme.k8s.pending, theme));
+        header = header.child(status_pill(
+            &susp_label,
+            StatusGlyph::Square,
+            theme.k8s.pending,
+            theme,
+        ));
     }
 
     if let Some(d) = deep
         && d.has_revision_drift
     {
-        header = header.child(status_pill("DRIFT", theme.k8s.pending, theme));
+        header = header.child(status_pill(
+            tr(lang, "flux.drift_badge"),
+            StatusGlyph::Triangle,
+            theme.k8s.pending,
+            theme,
+        ));
     }
 
     if !app.revision.trim().is_empty() {
-        header = header.child(chip_pill(&format!("rev: {}", app.revision), theme));
+        header = header.child(chip_pill(
+            &tr_fmt(lang, "flux.rev_chip", &[("rev", &app.revision)]),
+            theme,
+        ));
     }
 
     let mut meta = col().w_full().min_w(0.0).gap(4.0).child(header);
@@ -1840,12 +2041,16 @@ fn render_reconciler_row<S: GuiHost>(
         let applied = d.last_applied_revision.as_deref().unwrap_or("none");
         let attempted = d.last_attempted_revision.as_deref().unwrap_or("none");
         meta = meta.child(
-            text(format!("Applied: {applied}  →  Attempted: {attempted}"))
-                .font(theme.ty_mono_num)
-                .color(theme.k8s.pending.fg)
-                .wrap()
-                .w_full()
-                .min_w(0.0),
+            text(tr_fmt(
+                lang,
+                "flux.applied_attempted",
+                &[("applied", applied), ("attempted", attempted)],
+            ))
+            .font(theme.ty_mono_num)
+            .color(theme.k8s.pending.fg)
+            .wrap()
+            .w_full()
+            .min_w(0.0),
         );
     }
 
@@ -1878,13 +2083,13 @@ fn render_reconciler_row<S: GuiHost>(
     let source_suspended = deep.is_some_and(|d| d.source_suspended);
     let pull_disabled = read_only || app.suspended || source_suspended || is_external_artifact;
     let pull_help = if read_only {
-        "Blocked by Read-Only Lock (SafetyGuard)"
+        tr(lang, "flux.blocked_read_only")
     } else if is_external_artifact {
-        "Upstream source is an ExternalArtifact (cannot be pulled directly)"
+        tr(lang, "flux.pull_external_artifact_help")
     } else if app.suspended || source_suspended {
-        "Suspended — resume before pulling upstream source"
+        tr(lang, "flux.pull_suspended_help")
     } else {
-        "Pull upstream SourceRef without force-reinstalling release"
+        tr(lang, "flux.pull_source_help")
     };
 
     let mut actions = row()
@@ -1957,9 +2162,9 @@ fn render_reconciler_row<S: GuiHost>(
             .control_size(ControlSize::Small)
             .disabled(read_only)
             .help(if app.suspended {
-                "Resume and trigger immediate reconciliation (reconcile.fluxcd.io/requestedAt)"
+                tr(lang, "flux.resume_help")
             } else {
-                "Suspend reconciliation with attribution annotation"
+                tr(lang, "flux.suspend_help")
             })
             .on_press(move |s: &mut S, tx: &mut Tx| {
                 dispatch(
@@ -2005,9 +2210,17 @@ fn render_reconciler_row<S: GuiHost>(
         let details_count = d.conditions.len() + d.history.len() + d.values_from.len();
         actions = actions.child(
             Button::new(if is_expanded {
-                format!("Details ({details_count}) ▾")
+                tr_fmt(
+                    lang,
+                    "flux.hide_details",
+                    &[("count", &details_count.to_string())],
+                )
             } else {
-                format!("Details ({details_count}) ▸")
+                tr_fmt(
+                    lang,
+                    "flux.show_details",
+                    &[("count", &details_count.to_string())],
+                )
             })
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
@@ -2024,7 +2237,7 @@ fn render_reconciler_row<S: GuiHost>(
     }
 
     actions = actions.child(
-        Button::new("Inspect")
+        Button::new(tr(ctx.lang, "table.inspect"))
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
             .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -2132,7 +2345,12 @@ fn render_managed_inventory_list<S: GuiHost>(
             .flex_wrap()
             .shrink()
             .center_y()
-            .child(status_pill(&item.kstatus, colors, theme))
+            .child(status_pill(
+                &item.kstatus,
+                state_glyph(&item.kstatus, item.health, false),
+                colors,
+                theme,
+            ))
             .child(
                 text(qualified)
                     .font(theme.ty_mono_num)
@@ -2150,7 +2368,7 @@ fn render_managed_inventory_list<S: GuiHost>(
             if is_workload {
                 let log_key = obj_key.clone();
                 inv_row = inv_row.child(
-                    Button::new("Logs")
+                    Button::new(tr(ctx.lang, "nav.logs"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -2170,7 +2388,7 @@ fn render_managed_inventory_list<S: GuiHost>(
             if can_restart {
                 let restart_key = obj_key.clone();
                 inv_row = inv_row.child(
-                    Button::new("Restart")
+                    Button::new(tr(ctx.lang, "daemon.btn.restart"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .disabled(read_only)
@@ -2188,7 +2406,7 @@ fn render_managed_inventory_list<S: GuiHost>(
                 );
             }
             inv_row = inv_row.child(
-                Button::new("Inspect")
+                Button::new(tr(ctx.lang, "table.inspect"))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -2242,23 +2460,35 @@ fn render_reconciler_deep_dive<S: GuiHost>(
         .shrink()
         .center_y();
     if let Some(iv) = &deep.interval {
-        meta_chips = meta_chips.child(chip_pill(&format!("Interval: {iv}"), theme));
+        meta_chips = meta_chips.child(chip_pill(
+            &tr_fmt(ctx.lang, "flux.interval_chip", &[("val", iv)]),
+            theme,
+        ));
     }
     if let Some(to) = &deep.timeout {
-        meta_chips = meta_chips.child(chip_pill(&format!("Timeout: {to}"), theme));
+        meta_chips = meta_chips.child(chip_pill(
+            &tr_fmt(ctx.lang, "flux.timeout_chip", &[("val", to)]),
+            theme,
+        ));
     }
     if let Some(tns) = &deep.target_namespace {
-        meta_chips = meta_chips.child(chip_pill(&format!("Target NS: {tns}"), theme));
+        meta_chips = meta_chips.child(chip_pill(
+            &tr_fmt(ctx.lang, "flux.target_ns_chip", &[("val", tns)]),
+            theme,
+        ));
     }
     if let Some(sa) = &deep.service_account {
-        meta_chips = meta_chips.child(chip_pill(&format!("SA: {sa}"), theme));
+        meta_chips = meta_chips.child(chip_pill(
+            &tr_fmt(ctx.lang, "flux.sa_chip", &[("val", sa)]),
+            theme,
+        ));
     }
     panel = panel.child(meta_chips);
 
     // Conditions timeline
     if !deep.conditions.is_empty() {
         let mut cond_col = col().w_full().min_w(0.0).gap(4.0).child(
-            text("Conditions")
+            text(tr(ctx.lang, "flux.conditions_title"))
                 .font(theme.ty_overline)
                 .color(k.c.text_muted),
         );
@@ -2273,7 +2503,12 @@ fn render_reconciler_deep_dive<S: GuiHost>(
                 .shrink()
                 .center_y()
                 .child(chip_pill(&cond.condition_type, theme))
-                .child(status_pill(&cond.status, c_col, theme));
+                .child(status_pill(
+                    &cond.status,
+                    state_glyph(&cond.status, HealthLevel::Unknown, false),
+                    c_col,
+                    theme,
+                ));
             if !cond.reason.is_empty() {
                 r = r.child(chip_pill(&cond.reason, theme));
             }
@@ -2303,7 +2538,7 @@ fn render_reconciler_deep_dive<S: GuiHost>(
     // HelmRelease reconciliation history (`status.history[]`) + Diff Revisions
     if !deep.history.is_empty() {
         let mut hist_col = col().w_full().min_w(0.0).gap(4.0).child(
-            text("Reconciliation History")
+            text(tr(ctx.lang, "flux.history_title"))
                 .font(theme.ty_overline)
                 .color(k.c.text_muted),
         );
@@ -2319,7 +2554,12 @@ fn render_reconciler_deep_dive<S: GuiHost>(
                 .shrink()
                 .center_y()
                 .child(chip_pill(&format!("v{}", h.version), theme))
-                .child(status_pill(&h.status, h_col, theme))
+                .child(status_pill(
+                    &h.status,
+                    state_glyph(&h.status, HealthLevel::Unknown, false),
+                    h_col,
+                    theme,
+                ))
                 .child(
                     text(format!("{}@{}", h.chart_name, h.chart_version))
                         .font(theme.ty_mono_num)
@@ -2329,7 +2569,14 @@ fn render_reconciler_deep_dive<S: GuiHost>(
                         .min_w(0.0),
                 );
             if !h.app_version.is_empty() {
-                h_row = h_row.child(chip_pill(&format!("app: {}", h.app_version), theme));
+                h_row = h_row.child(chip_pill(
+                    &tr_fmt(
+                        ctx.lang,
+                        "flux.app_version_chip",
+                        &[("ver", &h.app_version)],
+                    ),
+                    theme,
+                ));
             }
             if !short_digest.is_empty() {
                 h_row = h_row.child(chip_pill(short_digest, theme));
@@ -2343,24 +2590,28 @@ fn render_reconciler_deep_dive<S: GuiHost>(
                 let from_rev = prev.version;
                 let to_rev = h.version;
                 h_row = h_row.child(spacer()).child(
-                    Button::new(format!("Diff v{from_rev}→v{to_rev}"))
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(
-                                s,
-                                tx,
-                                GuiAction::DiffHelmRevisions {
-                                    namespace: ns.clone(),
-                                    name: name.clone(),
-                                    from_rev,
-                                    to_rev,
-                                },
-                            );
-                            dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Helm));
-                        })
-                        .build(k)
-                        .key(format!("{row_key}-hist-diff-{h_idx}")),
+                    Button::new(tr_fmt(
+                        ctx.lang,
+                        "flux.diff_revisions",
+                        &[("from", &from_rev.to_string()), ("to", &to_rev.to_string())],
+                    ))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::DiffHelmRevisions {
+                                namespace: ns.clone(),
+                                name: name.clone(),
+                                from_rev,
+                                to_rev,
+                            },
+                        );
+                        dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Helm));
+                    })
+                    .build(k)
+                    .key(format!("{row_key}-hist-diff-{h_idx}")),
                 );
             }
             hist_col = hist_col.child(h_row);
@@ -2371,7 +2622,7 @@ fn render_reconciler_deep_dive<S: GuiHost>(
     // Redacted `spec.valuesFrom[]` + redacted inline `spec.values`
     if !deep.values_from.is_empty() || deep.inline_values_redacted.is_some() {
         let mut val_col = col().w_full().min_w(0.0).gap(4.0).child(
-            text("Values & valuesFrom (Secrets Redacted)")
+            text(tr(ctx.lang, "flux.values_redacted_title"))
                 .font(theme.ty_overline)
                 .color(k.c.text_muted),
         );
@@ -2408,6 +2659,11 @@ fn render_reconciler_deep_dive<S: GuiHost>(
                     .child(status_pill(
                         &vf.kind,
                         if is_secret {
+                            StatusGlyph::Triangle
+                        } else {
+                            StatusGlyph::CircleDashed
+                        },
+                        if is_secret {
                             theme.k8s.pending
                         } else {
                             theme.k8s.neutral
@@ -2432,7 +2688,7 @@ fn render_reconciler_deep_dive<S: GuiHost>(
                     )
                     .child(spacer())
                     .child(
-                        Button::new("Inspect")
+                        Button::new(tr(ctx.lang, "table.inspect"))
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
                             .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -2495,7 +2751,7 @@ fn render_resource_sets<S: GuiHost>(
             .gap(6.0)
             .center_y()
             .child(
-                text("Flux Operator ResourceSets")
+                text(tr(ctx.lang, "flux.resource_sets_heading"))
                     .font(theme.ty_section)
                     .color(k.c.text_base)
                     .truncate()
@@ -2524,7 +2780,7 @@ fn render_resource_sets<S: GuiHost>(
                     .gap(6.0)
                     .center_y()
                     .child(
-                        text("ResourceSetInputProviders")
+                        text(tr(ctx.lang, "flux.input_providers_heading"))
                             .font(theme.ty_section)
                             .color(k.c.text_base)
                             .truncate()
@@ -2582,19 +2838,29 @@ fn render_resource_set_row<S: GuiHost>(
         )
         .child(status_pill(
             &rs.status,
+            state_glyph(&rs.status, rs.health, rs.suspended),
             state_colors(&rs.status, rs.health, rs.suspended, theme),
             theme,
         ))
-        .child(chip_pill(&format!("{} inputs", rs.input_count), theme));
+        .child(chip_pill(
+            &tr_fmt(
+                ctx.lang,
+                "flux.inputs_count",
+                &[("count", &rs.input_count.to_string())],
+            ),
+            theme,
+        ));
     if !rs.providers.is_empty() {
+        let provs = rs.providers.join(", ");
         hdr = hdr.child(chip_pill(
-            &format!("from: {}", rs.providers.join(", ")),
+            &tr_fmt(ctx.lang, "flux.from_providers", &[("providers", &provs)]),
             theme,
         ));
     }
     if let Some(sched) = &rs.schedule {
         hdr = hdr.child(status_pill(
-            &format!("Schedule: {sched}"),
+            &tr_fmt(ctx.lang, "flux.schedule_chip", &[("schedule", sched)]),
+            StatusGlyph::CircleDashed,
             theme.k8s.neutral,
             theme,
         ));
@@ -2649,7 +2915,7 @@ fn render_resource_set_row<S: GuiHost>(
             .key(format!("{row_key}-suspend")),
         )
         .child(
-            Button::new("Inspect")
+            Button::new(tr(ctx.lang, "table.inspect"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -2732,13 +2998,21 @@ fn render_input_provider_row<S: GuiHost>(
                 )
                 .child(status_pill(
                     &ip.status,
+                    state_glyph(&ip.status, ip.health, ip.suspended),
                     state_colors(&ip.status, ip.health, ip.suspended, theme),
                     theme,
                 ))
-                .child(chip_pill(&format!("{} exported", ip.exported_count), theme))
+                .child(chip_pill(
+                    &tr_fmt(
+                        ctx.lang,
+                        "flux.exported_count",
+                        &[("count", &ip.exported_count.to_string())],
+                    ),
+                    theme,
+                ))
                 .child(spacer())
                 .child(
-                    Button::new("Reconcile")
+                    Button::new(tr(ctx.lang, "flux.action_reconcile"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .disabled(read_only)
@@ -2756,7 +3030,7 @@ fn render_input_provider_row<S: GuiHost>(
                         .key(format!("flux-rsip-{idx}-reconcile")),
                 )
                 .child(
-                    Button::new("Inspect")
+                    Button::new(tr(ctx.lang, "table.inspect"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -2801,7 +3075,7 @@ fn render_image_automations<S: GuiHost>(
                 .gap(6.0)
                 .center_y()
                 .child(
-                    text("Flux Image Automation")
+                    text(tr(ctx.lang, "flux.image_auto_heading"))
                         .font(theme.ty_section)
                         .color(k.c.text_base)
                         .truncate()
@@ -2861,11 +3135,17 @@ fn render_image_auto_row<S: GuiHost>(
         )
         .child(status_pill(
             &ia.status,
+            state_glyph(&ia.status, ia.health, ia.suspended),
             state_colors(&ia.status, ia.health, ia.suspended, theme),
             theme,
         ));
     if let Some(tag) = &ia.latest_tag {
-        hdr = hdr.child(status_pill(tag, theme.k8s.running, theme));
+        hdr = hdr.child(status_pill(
+            tag,
+            StatusGlyph::CircleFilled,
+            theme.k8s.running,
+            theme,
+        ));
     }
     hdr = hdr
         .child(spacer())
@@ -2911,7 +3191,7 @@ fn render_image_auto_row<S: GuiHost>(
             .key(format!("{row_key}-suspend")),
         )
         .child(
-            Button::new("Inspect")
+            Button::new(tr(ctx.lang, "table.inspect"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -2966,10 +3246,16 @@ fn render_notifications<S: GuiHost>(
     let k = &theme.kit;
 
     if report.notifications.is_empty() {
-        return empty_state(
-            "No Notifications",
-            "No Flux Alert, Provider, or Receiver objects detected.",
+        let dispatch = ctx.dispatch;
+        return empty_state_with_action(
+            Some(&ICON_FLUXCD),
+            tr(ctx.lang, "flux.no_notifications_title"),
+            tr(ctx.lang, "flux.no_notifications_body"),
+            Some(tr(ctx.lang, "shell.refresh")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::InspectFluxCd);
+            }),
         );
     }
 
@@ -3066,12 +3352,13 @@ fn render_notification_row<S: GuiHost>(
                 )
                 .child(status_pill(
                     &notif.status,
+                    state_glyph(&notif.status, notif.health, notif.suspended),
                     state_colors(&notif.status, notif.health, notif.suspended, theme),
                     theme,
                 ))
                 .child(spacer())
                 .child(
-                    Button::new("Inspect")
+                    Button::new(tr(ctx.lang, "table.inspect"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -3126,10 +3413,16 @@ fn render_sources<S: GuiHost>(
     let k = &theme.kit;
 
     if report.sources.is_empty() {
-        return empty_state(
-            "No Sources",
-            "No GitRepository, HelmRepository, HelmChart, OCIRepository, Bucket, or ExternalArtifact objects detected.",
+        let dispatch = ctx.dispatch;
+        return empty_state_with_action(
+            Some(&ICON_FLUXCD),
+            tr(ctx.lang, "flux.no_sources_title"),
+            tr(ctx.lang, "flux.no_sources_body"),
+            Some(tr(ctx.lang, "shell.refresh")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::InspectFluxCd);
+            }),
         );
     }
 
@@ -3184,7 +3477,7 @@ fn render_sources<S: GuiHost>(
 
     if filtered.is_empty() {
         card = card.child(
-            text("No Flux sources match the active search or kind filter.")
+            text(tr(ctx.lang, "flux.no_sources_match"))
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .wrap()
@@ -3247,21 +3540,30 @@ fn render_source_row<S: GuiHost>(
         )
         .child(status_pill(
             &src.status,
+            state_glyph(&src.status, src.health, src.suspended),
             state_colors(&src.status, src.health, src.suspended, theme),
             theme,
         ));
     if src.suspended {
         let susp_label = match src.suspended_by.as_deref() {
-            Some(by) => format!("Suspended · by {by}"),
-            None => "Suspended".to_owned(),
+            Some(by) => tr_fmt(lang, "flux.suspended_by", &[("by", by)]),
+            None => tr(lang, "kueue.state_suspended").to_owned(),
         };
-        header = header.child(status_pill(&susp_label, theme.k8s.pending, theme));
+        header = header.child(status_pill(
+            &susp_label,
+            StatusGlyph::Square,
+            theme.k8s.pending,
+            theme,
+        ));
     }
     if let Some(sz) = src.artifact_size_bytes {
         header = header.child(chip_pill(&format_bytes(lang, sz), theme));
     }
     if !src.reference.trim().is_empty() {
-        header = header.child(chip_pill(&format!("ref: {}", src.reference), theme));
+        header = header.child(chip_pill(
+            &tr_fmt(lang, "flux.ref_chip", &[("val", &src.reference)]),
+            theme,
+        ));
     }
     if let Some(rev) = src
         .revision
@@ -3269,7 +3571,10 @@ fn render_source_row<S: GuiHost>(
         .map(str::trim)
         .filter(|r| !r.is_empty())
     {
-        header = header.child(chip_pill(&format!("rev: {rev}"), theme));
+        header = header.child(chip_pill(
+            &tr_fmt(lang, "flux.rev_chip", &[("rev", rev)]),
+            theme,
+        ));
     }
     if let Some(digest) = src.artifact_digest.as_deref().filter(|d| !d.is_empty()) {
         let short = digest.get(..18).unwrap_or(digest);
@@ -3289,11 +3594,11 @@ fn render_source_row<S: GuiHost>(
                 .control_size(ControlSize::Small)
                 .disabled(read_only || is_ext_artifact)
                 .help(if is_ext_artifact {
-                    "ExternalArtifact is managed by an ArtifactGenerator"
+                    tr(lang, "flux.ext_artifact_help")
                 } else if read_only {
-                    "Blocked by Read-Only Lock (SafetyGuard)"
+                    tr(lang, "flux.blocked_read_only")
                 } else {
-                    "Reconcile this Flux source now"
+                    tr(lang, "flux.reconcile_source_help")
                 })
                 .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(
@@ -3333,7 +3638,7 @@ fn render_source_row<S: GuiHost>(
         )
         .child(spacer())
         .child(
-            Button::new("Inspect")
+            Button::new(tr(ctx.lang, "table.inspect"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -3359,7 +3664,11 @@ fn render_source_row<S: GuiHost>(
         .child(header);
     if !src.url.trim().is_empty() {
         let meta_line = match src.last_updated.as_deref() {
-            Some(ts) => format!("{}  ·  updated {ts}", src.url),
+            Some(ts) => tr_fmt(
+                lang,
+                "flux.source_updated",
+                &[("url", &src.url), ("ts", ts)],
+            ),
             None => src.url.clone(),
         };
         item = item.child(

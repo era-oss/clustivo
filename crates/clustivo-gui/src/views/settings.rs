@@ -1,20 +1,73 @@
 //! Tabbed Settings Workbench (`F-01.9`, `F-01.10`, `F-02.4`, `F-07.4`, `F-10.4`, `F-14.2`,
 //! `F-15.1`, `F-15.3`, `F-15.4`, `F-16.4`, `F-17.6`).
 
-use clustivo_i18n::{format_age, tr, tr_fmt};
+use clustivo_i18n::{MsgKey, format_age, tr, tr_fmt, tr_key, tr_key_fmt};
 use clustivo_types::{
-    AiProviderKind, CloudProviderKind, ClusterWorkspaceDef, DiagnosticExportFormat, Language,
-    NetworkProfile, NetworkTransport, RedactedSecret, SidebarPersona, SshConfigHostSource,
-    ThemeKind, UpdateState, WasmExtensionInstallSpec, WasmHostDispatchRequest,
+    AiProviderKind, CloudProviderKind, ClusterWorkspaceDef, DiagnosticExportFormat,
+    KubeconfigPermissionFinding, KubeconfigPermissionStatus, Language, NetworkProfile,
+    NetworkTransport, RedactedSecret, SidebarPersona, SshConfigHostSource, ThemeKind, UpdateState,
+    WasmCatalogInstallRequest, WasmCatalogSource, WasmCatalogSourceKind, WasmExtensionInstallSpec,
+    WasmHostDispatchRequest,
 };
-use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
+use rune::{El, Icon, ScrollSpec, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, Switch, TextInput};
 
+use crate::components::icon_btn::{IconChromeButton, IconChromeVariant};
+use crate::components::status::{SafetyPillKind, StatusGlyph, safety_pill, status_pill};
+use crate::components::workbench::workbench_header;
 use crate::host::GuiHost;
+use crate::sidebar_icons::{ICON_CRD, ICON_FLEET, ICON_GLOBE, ICON_SETTINGS, ICON_UPDATES};
 use crate::state::{ActiveView, GuiAction, SettingsSubTab};
-use crate::views::{
-    ViewRenderCtx, card_shell, chip_pill, h_divider, kv_row, status_pill, view_header,
+use crate::theme::{radius, spacing};
+use crate::views::{ViewRenderCtx, card_shell, chip_pill, h_divider, kv_row};
+
+static ICON_CLOSE: Icon = Icon {
+    name: "clustivo-settings-close",
+    view: 16.0,
+    body: r#"<path d="M4.2 4.2L11.8 11.8M11.8 4.2L4.2 11.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" fill="none"/>"#,
 };
+
+static ICON_CHECK: Icon = Icon {
+    name: "clustivo-settings-check",
+    view: 16.0,
+    body: r#"<path d="M3.2 8.4L6.4 11.6L12.8 4.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+static ICON_SHIELD: Icon = Icon {
+    name: "clustivo-settings-shield",
+    view: 16.0,
+    body: r#"<path d="M8 1.9L13 3.9V7.8C13 10.9 10.9 13.1 8 14.2C5.1 13.1 3 10.9 3 7.8V3.9L8 1.9Z" stroke="currentColor" stroke-width="1.35" fill="none"/>"#,
+};
+
+static ICON_KEYBOARD: Icon = Icon {
+    name: "clustivo-settings-keyboard",
+    view: 16.0,
+    body: r#"<rect x="1.8" y="4" width="12.4" height="8" rx="1.4" stroke="currentColor" stroke-width="1.35" fill="none"/><path d="M4.5 6.8H5.5M7.5 6.8H8.5M10.5 6.8H11.5M5 9.5H11" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" fill="none"/>"#,
+};
+
+fn settings_sub_tab_icon(tab: SettingsSubTab) -> &'static Icon {
+    match tab {
+        SettingsSubTab::General => &ICON_SETTINGS,
+        SettingsSubTab::Safety => &ICON_SHIELD,
+        SettingsSubTab::Network => &ICON_GLOBE,
+        SettingsSubTab::Cloud => &ICON_FLEET,
+        SettingsSubTab::Keymaps => &ICON_KEYBOARD,
+        SettingsSubTab::Ecosystem => &ICON_CRD,
+        SettingsSubTab::Updates => &ICON_UPDATES,
+    }
+}
+
+fn settings_sub_tab_helper(tab: SettingsSubTab, lang: Language) -> &'static str {
+    match tab {
+        SettingsSubTab::General => tr(lang, "settings.helper.general"),
+        SettingsSubTab::Safety => tr(lang, "settings.helper.safety"),
+        SettingsSubTab::Network => tr(lang, "settings.helper.network"),
+        SettingsSubTab::Cloud => tr(lang, "settings.helper.cloud"),
+        SettingsSubTab::Keymaps => tr(lang, "settings.helper.keymaps"),
+        SettingsSubTab::Ecosystem => tr(lang, "settings.helper.ecosystem"),
+        SettingsSubTab::Updates => tr(lang, "settings.helper.updates"),
+    }
+}
 
 /// Allocates the next unused local SOCKS5 port (`>= 1080`) across existing SSH bastion
 /// [`NetworkProfile`] entries so simultaneous SSH bastions never collide on port `1080` (`BUG-P1-03`).
@@ -51,6 +104,55 @@ fn resolve_ssh_config_override(source: SshConfigHostSource, source_path: &str) -
     }
 }
 
+fn kubeconfig_perm_reason_label(lang: Language, reason: &str) -> &'static str {
+    match reason {
+        "world-readable" => tr_key(lang, MsgKey::KubeconfigPermReasonWorldReadable),
+        "world-writable" => tr_key(lang, MsgKey::KubeconfigPermReasonWorldWritable),
+        "group-readable" => tr_key(lang, MsgKey::KubeconfigPermReasonGroupReadable),
+        "group-writable" => tr_key(lang, MsgKey::KubeconfigPermReasonGroupWritable),
+        "other-exec" => tr_key(lang, MsgKey::KubeconfigPermReasonOtherExec),
+        "group-exec" => tr_key(lang, MsgKey::KubeconfigPermReasonGroupExec),
+        _ => tr_key(lang, MsgKey::KubeconfigPermReasonWorldReadable),
+    }
+}
+
+fn kubeconfig_perm_badge(
+    lang: Language,
+    finding: &KubeconfigPermissionFinding,
+    theme: &crate::theme::ClustivoTheme,
+) -> (String, StatusGlyph, rune_kit::StateColors) {
+    match finding.status {
+        KubeconfigPermissionStatus::Ok => (
+            tr_key(lang, MsgKey::KubeconfigPermOk).to_owned(),
+            StatusGlyph::CircleFilled,
+            theme.k8s.running,
+        ),
+        KubeconfigPermissionStatus::OverlyPermissive => {
+            let mode = finding.mode_octal.as_deref().unwrap_or("????");
+            let reason = finding
+                .reasons
+                .first()
+                .map(|r| kubeconfig_perm_reason_label(lang, r))
+                .unwrap_or(tr_key(lang, MsgKey::KubeconfigPermReasonWorldReadable));
+            (
+                format!("{mode} {reason}"),
+                StatusGlyph::Triangle,
+                theme.k8s.pending,
+            )
+        }
+        KubeconfigPermissionStatus::Unreadable => (
+            tr_key(lang, MsgKey::KubeconfigPermUnreadable).to_owned(),
+            StatusGlyph::Diamond,
+            theme.k8s.failed,
+        ),
+        KubeconfigPermissionStatus::NotApplicable => (
+            tr_key(lang, MsgKey::KubeconfigPermNa).to_owned(),
+            StatusGlyph::CircleDashed,
+            theme.k8s.neutral,
+        ),
+    }
+}
+
 fn cloud_provider_label(provider: CloudProviderKind, lang: Language) -> &'static str {
     match provider {
         CloudProviderKind::AwsEks => tr(lang, "enum.cloud.aws_eks"),
@@ -84,21 +186,88 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .build(k)
         .key("settings-save-btn");
 
-    let mut tab_bar = row().w_full().min_w(0.0).gap(5.0).flex_wrap().shrink();
+    // Vertical Sub-Navigation (176px) + readable max_w(760.0) form content column.
+    // Wraps gracefully above content when the pane becomes very narrow.
+    let mut sub_nav = col()
+        .key("settings-sub-nav")
+        .w(176.0)
+        .shrink()
+        .min_w(148.0)
+        .gap(spacing::XS);
     for tab in SettingsSubTab::ALL {
         let active = gui.settings_sub_tab == tab;
-        tab_bar = tab_bar.child(
-            Button::new(tab.label_for(lang))
-                .variant(if active {
-                    ButtonVariant::Submit
+        sub_nav = sub_nav.child(
+            row()
+                .key(format!("settings-nav-{tab:?}"))
+                .role("button")
+                .label(tab.label_for(lang))
+                .w_full()
+                .min_w(0.0)
+                .px(spacing::MD)
+                .py(7.0)
+                .gap(spacing::MD)
+                .center_y()
+                .radius(radius::MD)
+                .fill(if active {
+                    k.c.layer_02
                 } else {
-                    ButtonVariant::Outline
+                    rune::Color::TRANSPARENT
                 })
-                .control_size(ControlSize::Small)
+                .border(
+                    if active && theme.high_contrast {
+                        1.5
+                    } else {
+                        1.0
+                    },
+                    if active {
+                        k.c.border_weak
+                    } else {
+                        rune::Color::TRANSPARENT
+                    },
+                )
+                .focus_ring(2.0, 1.0, k.c.border_focus)
                 .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetSettingsSubTab(tab));
                 })
-                .build(k),
+                .child(
+                    el().w(2.0)
+                        .h(14.0)
+                        .radius(1.0)
+                        .fill(if active {
+                            k.c.text_accent
+                        } else {
+                            rune::Color::TRANSPARENT
+                        })
+                        .shrink_by(0.0)
+                        .a11y_hidden(),
+                )
+                .child(
+                    icon(settings_sub_tab_icon(tab), 14.0)
+                        .color(if active {
+                            k.c.text_accent
+                        } else {
+                            k.c.text_muted
+                        })
+                        .shrink_by(0.0)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(tab.label_for(lang))
+                        .font(if active {
+                            k.ty.small_medium
+                        } else {
+                            k.ty.small
+                        })
+                        .color(if active {
+                            k.c.text_base
+                        } else {
+                            k.c.text_muted
+                        })
+                        .truncate()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                ),
         );
     }
 
@@ -111,6 +280,45 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         SettingsSubTab::Ecosystem => render_ecosystem(ctx),
         SettingsSubTab::Updates => render_updates(ctx),
     };
+
+    let active_heading = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(spacing::XS)
+        .child(
+            text(gui.settings_sub_tab.label_for(lang))
+                .font(theme.ty_section)
+                .color(k.c.text_base)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(
+            text(settings_sub_tab_helper(gui.settings_sub_tab, lang))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+
+    let content_col = col()
+        .key("settings-content-column")
+        .grow(1.0)
+        .min_w(280.0)
+        .max_w(760.0)
+        .gap(spacing::LG)
+        .child(active_heading)
+        .child(body_tab);
+
+    let layout = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(spacing::XL)
+        .flex_wrap()
+        .shrink()
+        .child(sub_nav)
+        .child(content_col);
 
     col()
         .key("settings-view")
@@ -125,17 +333,19 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             col()
                 .w_full()
                 .min_w(0.0)
-                .padding(16.0)
-                .gap(12.0)
-                .child(view_header(
+                .px(16.0)
+                .pt(16.0)
+                .pb(48.0)
+                .gap(spacing::LG)
+                .child(workbench_header(
                     tr(lang, "nav.settings"),
                     "Appearance, SafetyGuard, Network/SSH, Cloud Wizards, Keymaps, Plugins/MCP & Updates",
+                    Some(&ICON_SETTINGS),
                     Some(save_btn),
                     theme,
                 ))
-                .child(tab_bar)
                 .child(h_divider(k.c.border_weak))
-                .child(body_tab),
+                .child(layout),
         )
         .scroll_bar(k)
 }
@@ -438,6 +648,13 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 )
                 .child(status_pill(
                     daemon_status_label,
+                    if ds.running {
+                        StatusGlyph::CircleFilled
+                    } else if gui.config.daemon_enabled {
+                        StatusGlyph::Triangle
+                    } else {
+                        StatusGlyph::CircleDashed
+                    },
                     daemon_status_colors,
                     theme,
                 )),
@@ -655,6 +872,11 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         tr(lang, "web_server.status_stopped")
                     },
                     if ws.running {
+                        StatusGlyph::CircleFilled
+                    } else {
+                        StatusGlyph::CircleDashed
+                    },
+                    if ws.running {
                         theme.k8s.running
                     } else {
                         theme.k8s.neutral
@@ -812,25 +1034,21 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     if ws.running {
         // BUG-P5-05: Copy live ephemeral Bearer token directly into auto-clearing clipboard.
         web_actions = web_actions.child(
-            Button::new(if lang == Language::Vi {
-                "Sao Chép Bearer Token"
-            } else {
-                "Copy Bearer Token"
-            })
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Small)
-            .on_press(move |s: &mut S, tx: &mut Tx| {
-                dispatch(
-                    s,
-                    tx,
-                    GuiAction::CopyEphemeralAuthToken {
-                        service: "web".to_owned(),
-                        as_mcp_json: false,
-                    },
-                );
-            })
-            .build(k)
-            .key("settings-web-copy-token-btn"),
+            Button::new(tr(lang, "settings.copy_bearer_token"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::CopyEphemeralAuthToken {
+                            service: "web".to_owned(),
+                            as_mcp_json: false,
+                        },
+                    );
+                })
+                .build(k)
+                .key("settings-web-copy-token-btn"),
         );
     }
     web_actions = web_actions.child(
@@ -951,33 +1169,61 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     theme,
                 ))
                 .child(spacer())
-                .child(
-                    Button::new(if is_active {
-                        "Active ✓"
-                    } else {
-                        tr(lang, "workspace.switch")
-                    })
-                    .variant(if is_active {
-                        ButtonVariant::Submit
-                    } else {
-                        ButtonVariant::Outline
-                    })
-                    .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut S, tx: &mut Tx| {
-                        let next = if is_active { None } else { Some(sw_id.clone()) };
-                        dispatch(s, tx, GuiAction::SelectClusterWorkspace(next));
-                    })
-                    .build(k),
-                )
-                .child(
-                    Button::new("×")
-                        .variant(ButtonVariant::Ghost)
+                .child(if is_active {
+                    row()
+                        .role("button")
+                        .label(tr(lang, "workspace.switch"))
+                        .shrink_by(0.0)
+                        .px(8.0)
+                        .py(4.0)
+                        .gap(4.0)
+                        .center_y()
+                        .radius(radius::MD)
+                        .fill(theme.k8s.running.bg)
+                        .border(1.0, theme.k8s.running.border)
+                        .focus_ring(2.0, 1.0, k.c.border_focus)
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SelectClusterWorkspace(None));
+                        })
+                        .child(
+                            icon(&ICON_CHECK, 12.0)
+                                .color(theme.k8s.running.fg)
+                                .a11y_hidden(),
+                        )
+                        .child(
+                            text("Active")
+                                .font(k.ty.small_medium)
+                                .color(theme.k8s.running.fg)
+                                .truncate()
+                                .shrink()
+                                .min_w(0.0),
+                        )
+                } else {
+                    Button::new(tr(lang, "workspace.switch"))
+                        .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::DeleteClusterWorkspace(rm_id.clone()));
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::SelectClusterWorkspace(Some(sw_id.clone())),
+                            );
                         })
                         .build(k)
-                        .label(tr(lang, "action.delete")),
+                })
+                .child(
+                    IconChromeButton::new(
+                        format!("settings-ws-rm-{}", ws_def.id),
+                        &ICON_CLOSE,
+                        tr(lang, "action.delete"),
+                        theme,
+                    )
+                    .variant(IconChromeVariant::Ghost)
+                    .icon_size(14.0)
+                    .box_size(26.0)
+                    .build(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::DeleteClusterWorkspace(rm_id.clone()));
+                    }),
                 ),
         );
     }
@@ -986,16 +1232,41 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let mut kube_paths_row = row().w_full().min_w(0.0).gap(6.0).flex_wrap().shrink();
     for (idx, p) in gui.config.kubeconfig_paths.iter().enumerate() {
         kube_paths_row = kube_paths_row.child(
-            Button::new(format!("{p} ×"))
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut S, tx: &mut Tx| {
-                    if idx < s.gui().config.kubeconfig_paths.len() {
-                        s.gui_mut().config.kubeconfig_paths.remove(idx);
-                        dispatch(s, tx, GuiAction::SaveSettings);
-                    }
-                })
-                .build(k),
+            row()
+                .shrink()
+                .min_w(0.0)
+                .px(8.0)
+                .py(3.0)
+                .gap(4.0)
+                .center_y()
+                .radius(radius::PILL)
+                .fill(k.c.layer_02)
+                .border(1.0, k.c.border_weak)
+                .child(
+                    text(p.clone())
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(
+                    IconChromeButton::new(
+                        format!("settings-kubeconfig-rm-{idx}"),
+                        &ICON_CLOSE,
+                        tr(lang, "action.delete"),
+                        theme,
+                    )
+                    .variant(IconChromeVariant::Ghost)
+                    .icon_size(14.0)
+                    .box_size(24.0)
+                    .build(move |s: &mut S, tx: &mut Tx| {
+                        if idx < s.gui().config.kubeconfig_paths.len() {
+                            s.gui_mut().config.kubeconfig_paths.remove(idx);
+                            dispatch(s, tx, GuiAction::SaveSettings);
+                        }
+                    }),
+                ),
         );
     }
     let mut rate_row = row()
@@ -1029,6 +1300,65 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 })
                 .build(k),
         );
+    }
+    let mut perms_rows = col()
+        .key("settings-kubeconfig-perms-section")
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0);
+    if !gui.kubeconfig_permission_findings.is_empty() {
+        perms_rows = perms_rows.child(
+            text(tr_key(lang, MsgKey::KubeconfigPermTitle))
+                .font(k.ty.small_medium)
+                .color(k.c.text_base)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        );
+        for (pidx, finding) in gui.kubeconfig_permission_findings.iter().enumerate() {
+            let (plbl, pglyph, pcolors) = kubeconfig_perm_badge(lang, finding, theme);
+            let mut prow = row()
+                .key(format!("settings-kubeconfig-perm-row-{pidx}"))
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    text(finding.display_path.clone())
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(status_pill(&plbl, pglyph, pcolors, theme));
+            if finding.status == KubeconfigPermissionStatus::OverlyPermissive
+                && let Some(ref cmd_text) = finding.remediation_command
+            {
+                let cmd_clone = cmd_text.clone();
+                prow = prow.child(
+                    Button::new(tr_key(lang, MsgKey::KubeconfigPermCopyChmod))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::CopyText {
+                                    label: tr_key(lang, MsgKey::KubeconfigPermCopyChmod).to_owned(),
+                                    text: cmd_clone.clone(),
+                                    sensitive: false,
+                                },
+                            );
+                        })
+                        .build(k)
+                        .key(format!("settings-copy-chmod-{pidx}")),
+                );
+            }
+            perms_rows = perms_rows.child(prow);
+        }
     }
     let kubeconfig_card = card_shell(theme)
         .key("settings-kubeconfig-paths-card")
@@ -1095,6 +1425,7 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 ),
         )
         .child(kube_paths_row)
+        .child(perms_rows)
         .child(rate_row);
 
     col()
@@ -1303,25 +1634,51 @@ fn render_v020_custom_gvks_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let mut chips = row().w_full().min_w(0.0).gap(6.0).flex_wrap().shrink();
     for gvk in pinned {
         let key = gvk.canonical_key();
-        let label = format!("{} ×", gvk.kind);
+        let kind_label = gvk.kind.clone();
         let cid_opt = active_cid.clone();
+        let rm_key = format!("settings-pinned-gvk-rm-{key}");
         chips = chips.child(
-            Button::new(label)
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut S, tx: &mut Tx| {
-                    if let Some(cid) = cid_opt.clone() {
-                        dispatch(
-                            s,
-                            tx,
-                            GuiAction::RemoveClusterPinnedGvk {
-                                cluster_id: cid,
-                                gvk_key: key.clone(),
-                            },
-                        );
-                    }
-                })
-                .build(k),
+            row()
+                .shrink()
+                .min_w(0.0)
+                .px(8.0)
+                .py(3.0)
+                .gap(4.0)
+                .center_y()
+                .radius(radius::PILL)
+                .fill(k.c.layer_02)
+                .border(1.0, k.c.border_weak)
+                .child(
+                    text(kind_label)
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(
+                    IconChromeButton::new(
+                        rm_key,
+                        &ICON_CLOSE,
+                        tr(ctx.lang, "action.delete"),
+                        theme,
+                    )
+                    .variant(IconChromeVariant::Ghost)
+                    .icon_size(14.0)
+                    .box_size(24.0)
+                    .build(move |s: &mut S, tx: &mut Tx| {
+                        if let Some(cid) = cid_opt.clone() {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::RemoveClusterPinnedGvk {
+                                    cluster_id: cid,
+                                    gvk_key: key.clone(),
+                                },
+                            );
+                        }
+                    }),
+                ),
         );
     }
 
@@ -1635,9 +1992,9 @@ fn render_safety<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     .min_w(0.0),
             );
         if prod {
-            r = r.child(status_pill(
+            r = r.child(safety_pill(
+                SafetyPillKind::ProdLocked,
                 tr(lang, "shell.prod_badge"),
-                theme.k8s.prod_lock,
                 theme,
             ));
         }
@@ -1656,6 +2013,89 @@ fn render_safety<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         );
         safety_card = safety_card.child(r);
     }
+
+    let air_gapped_on = gui.config.air_gapped;
+    let mut air_gapped_header = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .flex_wrap()
+        .shrink()
+        .center_y()
+        .child(
+            text(tr_key(lang, MsgKey::AirGappedSettingsToggle))
+                .font(k.ty.small_medium)
+                .color(k.c.text_base)
+                .wrap()
+                .grow(1.0)
+                .min_w(160.0),
+        );
+    if air_gapped_on {
+        air_gapped_header = air_gapped_header.child(status_pill(
+            tr_key(lang, MsgKey::AirGappedBannerTitle),
+            StatusGlyph::Triangle,
+            theme.k8s.pending,
+            theme,
+        ));
+    }
+    air_gapped_header = air_gapped_header.child(
+        Switch::new(air_gapped_on)
+            .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                let next = !s.gui().config.air_gapped;
+                dispatch(s, tx, GuiAction::ToggleAirGappedMode(next));
+            })
+            .build(k)
+            .label(tr_key(lang, MsgKey::AirGappedSettingsToggle))
+            .key("settings-air-gapped-toggle"),
+    );
+
+    let air_gapped_card = card_shell(theme)
+        .key("settings-air-gapped-card")
+        .gap(8.0)
+        .fill(if air_gapped_on {
+            theme.k8s.pending.bg
+        } else {
+            k.c.layer_01
+        })
+        .border(
+            1.0,
+            if air_gapped_on {
+                theme.k8s.pending.border
+            } else {
+                k.c.border_weak
+            },
+        )
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    text(tr_key(lang, MsgKey::AirGappedBannerTitle))
+                        .font(theme.ty_section)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(spacer())
+                .child(chip_pill(
+                    tr_key(lang, MsgKey::AirGappedLocalAllowedBadge),
+                    theme,
+                )),
+        )
+        .child(air_gapped_header)
+        .child(
+            text(tr_key(lang, MsgKey::AirGappedSettingsHelp))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
 
     let audit_card = card_shell(theme).gap(6.0).child(
         row()
@@ -1687,6 +2127,7 @@ fn render_safety<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .w_full()
         .gap(10.0)
         .child(safety_card)
+        .child(air_gapped_card)
         .child(audit_card)
 }
 
@@ -1759,7 +2200,12 @@ fn render_network<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         prof_row = prof_row
             .child(chip_pill(&format!("NO_PROXY: {no_proxy_txt}"), theme))
             .child(if p.keychain_secret_ref.is_some() {
-                status_pill("Keychain", theme.k8s.running, theme)
+                status_pill(
+                    "Keychain",
+                    StatusGlyph::CircleFilled,
+                    theme.k8s.running,
+                    theme,
+                )
             } else {
                 chip_pill("No secret", theme)
             })
@@ -1841,20 +2287,21 @@ fn render_network<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .child(
                     TextInput::new(&gui.widgets.settings_proxy_url_edit)
                         .placeholder("socks5://127.0.0.1:1080 or http://proxy:8080")
-                        .label("Proxy URL")
+                        .label(tr(lang, "settings.proxy_url_label"))
                         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.settings_proxy_url_edit)
                         .build(k)
                         .grow(1.0)
-                        .min_w(180.0),
+                        .min_w(240.0),
                 )
                 .child(
                     TextInput::new(&gui.widgets.settings_proxy_password_edit)
-                        .placeholder("Keychain password (optional)")
-                        .label("Proxy Keychain Password")
+                        .placeholder(tr(lang, "settings.proxy_keychain_placeholder"))
+                        .label(tr(lang, "settings.proxy_keychain_label"))
                         .secure()
                         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.settings_proxy_password_edit)
                         .build(k)
-                        .w(180.0),
+                        .grow(1.0)
+                        .min_w(225.0),
                 )
                 .child(
                     Button::new(tr(lang, "network.add_profile"))
@@ -2337,7 +2784,12 @@ fn render_cloud<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             }
             // T4-55: Show `already_imported` badge clearly
             if c.already_imported {
-                row_c = row_c.child(status_pill("Already Imported", theme.k8s.running, theme));
+                row_c = row_c.child(status_pill(
+                    "Already Imported",
+                    StatusGlyph::CircleFilled,
+                    theme.k8s.running,
+                    theme,
+                ));
             }
             row_c = row_c.child(
                 Button::new(tr(lang, "cloud.import"))
@@ -2451,14 +2903,18 @@ fn render_keymaps<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                             .min_w(0.0),
                     )
                     .child(
-                        Button::new("×")
-                            .variant(ButtonVariant::Ghost)
-                            .control_size(ControlSize::Small)
-                            .on_press(move |s: &mut S, tx: &mut Tx| {
-                                dispatch(s, tx, GuiAction::RemoveKeymapEntry(rm_act.clone()));
-                            })
-                            .build(k)
-                            .label(tr(lang, "action.delete")),
+                        IconChromeButton::new(
+                            format!("settings-keymap-rm-{rm_act}"),
+                            &ICON_CLOSE,
+                            tr(lang, "action.delete"),
+                            theme,
+                        )
+                        .variant(IconChromeVariant::Ghost)
+                        .icon_size(14.0)
+                        .box_size(26.0)
+                        .build(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::RemoveKeymapEntry(rm_act.clone()));
+                        }),
                     ),
             );
         }
@@ -2643,17 +3099,21 @@ fn render_keymaps<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                             .build(k),
                     )
                     .child(
-                        Button::new("×")
-                            .variant(ButtonVariant::Danger)
-                            .control_size(ControlSize::Small)
-                            .on_press(move |s: &mut S, tx: &mut Tx| {
-                                if idx < s.gui().config.external_links.len() {
-                                    s.gui_mut().config.external_links.remove(idx);
-                                    dispatch(s, tx, GuiAction::SaveSettings);
-                                }
-                            })
-                            .build(k)
-                            .label(tr(lang, "action.delete")),
+                        IconChromeButton::new(
+                            format!("settings-ext-link-rm-{idx}"),
+                            &ICON_CLOSE,
+                            tr(lang, "action.delete"),
+                            theme,
+                        )
+                        .variant(IconChromeVariant::Danger)
+                        .icon_size(14.0)
+                        .box_size(26.0)
+                        .build(move |s: &mut S, tx: &mut Tx| {
+                            if idx < s.gui().config.external_links.len() {
+                                s.gui_mut().config.external_links.remove(idx);
+                                dispatch(s, tx, GuiAction::SaveSettings);
+                            }
+                        }),
                     ),
             );
         }
@@ -2761,17 +3221,13 @@ fn render_keymaps<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .shrink()
                 .center_y()
                 .child(
-                    text(if lang == Language::Vi {
-                        "Bí Danh Lệnh k9s (aliases.toml)"
-                    } else {
-                        "K9s Command Aliases (aliases.toml)"
-                    })
-                    .font(theme.ty_section)
-                    .color(k.c.text_base)
-                    .truncate()
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0),
+                    text(tr(lang, "settings.aliases_title"))
+                        .font(theme.ty_section)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
                 )
                 .child(chip_pill(
                     &format!("global: {}", gui.global_aliases.len()),
@@ -2798,20 +3254,16 @@ fn render_keymaps<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .key("settings-aliases-reload-btn"),
                 )
                 .child(
-                    Button::new(if lang == Language::Vi {
-                        "Lưu aliases.toml"
-                    } else {
-                        "Save aliases.toml"
-                    })
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut S, tx: &mut Tx| {
-                        let global = s.gui().global_aliases.clone();
-                        let clusters = s.gui().cluster_aliases.clone();
-                        dispatch(s, tx, GuiAction::SaveAliases { global, clusters });
-                    })
-                    .build(k)
-                    .key("settings-aliases-save-btn"),
+                    Button::new(tr(lang, "settings.aliases_save_btn"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            let global = s.gui().global_aliases.clone();
+                            let clusters = s.gui().cluster_aliases.clone();
+                            dispatch(s, tx, GuiAction::SaveAliases { global, clusters });
+                        })
+                        .build(k)
+                        .key("settings-aliases-save-btn"),
                 ),
         )
         .child(
@@ -2823,23 +3275,19 @@ fn render_keymaps<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .shrink()
                 .center_y()
                 .child(
-                    Button::new(if lang == Language::Vi {
-                        "Toàn Cục ([global])"
-                    } else {
-                        "Global ([global])"
-                    })
-                    .variant(if !per_cluster_scope {
-                        ButtonVariant::Submit
-                    } else {
-                        ButtonVariant::Outline
-                    })
-                    .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut S, _tx: &mut Tx| {
-                        s.gui_mut().view_states.settings.alias_scope_per_cluster = false;
-                        s.gui_mut().bump_revision();
-                    })
-                    .build(k)
-                    .key("settings-aliases-scope-global-btn"),
+                    Button::new(tr(lang, "settings.aliases_scope_global"))
+                        .variant(if !per_cluster_scope {
+                            ButtonVariant::Submit
+                        } else {
+                            ButtonVariant::Outline
+                        })
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut S, _tx: &mut Tx| {
+                            s.gui_mut().view_states.settings.alias_scope_per_cluster = false;
+                            s.gui_mut().bump_revision();
+                        })
+                        .build(k)
+                        .key("settings-aliases-scope-global-btn"),
                 )
                 .child(
                     Button::new(match &active_cluster_disp {
@@ -2863,11 +3311,7 @@ fn render_keymaps<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .child(
                     TextInput::new(&gui.widgets.form_kv_key_edit)
                         .placeholder("pp")
-                        .label(if lang == Language::Vi {
-                            "Bí danh"
-                        } else {
-                            "Alias"
-                        })
+                        .label(tr(lang, "settings.alias_label"))
                         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.form_kv_key_edit)
                         .build(k)
                         .key("settings-alias-key-input")
@@ -2876,11 +3320,7 @@ fn render_keymaps<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .child(
                     TextInput::new(&gui.widgets.form_kv_val_edit)
                         .placeholder("pods")
-                        .label(if lang == Language::Vi {
-                            "Lệnh đích"
-                        } else {
-                            "Target Kind / Command"
-                        })
+                        .label(tr(lang, "settings.alias_target_label"))
                         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.form_kv_val_edit)
                         .build(k)
                         .key("settings-alias-target-input")
@@ -2888,50 +3328,42 @@ fn render_keymaps<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .min_w(140.0),
                 )
                 .child(
-                    Button::new(if lang == Language::Vi {
-                        "+ Thêm Bí Danh"
-                    } else {
-                        "+ Add Alias"
-                    })
-                    .variant(ButtonVariant::Submit)
-                    .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut S, tx: &mut Tx| {
-                        let alias = s.gui().widgets.form_kv_key_edit.text.trim().to_owned();
-                        let target = s.gui().widgets.form_kv_val_edit.text.trim().to_owned();
-                        if alias.is_empty() || target.is_empty() {
-                            return;
-                        }
-                        let mut global = s.gui().global_aliases.clone();
-                        let mut clusters = s.gui().cluster_aliases.clone();
-                        if per_cluster_scope && let Some(cid) = active_cid_for_add.as_ref() {
-                            clusters
-                                .entry(cid.clone())
-                                .or_default()
-                                .insert(alias, target);
-                        } else {
-                            global.insert(alias, target);
-                        }
-                        s.gui_mut().widgets.form_kv_key_edit = rune::TextEdit::new("");
-                        s.gui_mut().widgets.form_kv_val_edit = rune::TextEdit::new("");
-                        dispatch(s, tx, GuiAction::SaveAliases { global, clusters });
-                    })
-                    .build(k)
-                    .key("settings-alias-add-btn"),
+                    Button::new(tr(lang, "settings.alias_add_btn"))
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            let alias = s.gui().widgets.form_kv_key_edit.text.trim().to_owned();
+                            let target = s.gui().widgets.form_kv_val_edit.text.trim().to_owned();
+                            if alias.is_empty() || target.is_empty() {
+                                return;
+                            }
+                            let mut global = s.gui().global_aliases.clone();
+                            let mut clusters = s.gui().cluster_aliases.clone();
+                            if per_cluster_scope && let Some(cid) = active_cid_for_add.as_ref() {
+                                clusters
+                                    .entry(cid.clone())
+                                    .or_default()
+                                    .insert(alias, target);
+                            } else {
+                                global.insert(alias, target);
+                            }
+                            s.gui_mut().widgets.form_kv_key_edit = rune::TextEdit::new("");
+                            s.gui_mut().widgets.form_kv_val_edit = rune::TextEdit::new("");
+                            dispatch(s, tx, GuiAction::SaveAliases { global, clusters });
+                        })
+                        .build(k)
+                        .key("settings-alias-add-btn"),
                 ),
         );
 
     if gui.global_aliases.is_empty() && gui.cluster_aliases.is_empty() {
         aliases_card = aliases_card.child(
-            text(if lang == Language::Vi {
-                "Chưa có bí danh tùy chỉnh trong aliases.toml (ví dụ: :pp → pods, :gw → gateways)."
-            } else {
-                "No custom aliases loaded from aliases.toml yet (e.g. :pp → pods, :gw → gateways)."
-            })
-            .font(k.ty.small)
-            .color(k.c.text_muted)
-            .wrap()
-            .w_full()
-            .min_w(0.0),
+            text(tr(lang, "settings.aliases_empty"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
         );
     } else {
         for (alias, target) in &gui.global_aliases {
@@ -2955,18 +3387,21 @@ fn render_keymaps<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                             .min_w(0.0),
                     )
                     .child(
-                        Button::new("×")
-                            .variant(ButtonVariant::Ghost)
-                            .control_size(ControlSize::Small)
-                            .on_press(move |s: &mut S, tx: &mut Tx| {
-                                let mut global = s.gui().global_aliases.clone();
-                                global.remove(&rm_key);
-                                let clusters = s.gui().cluster_aliases.clone();
-                                dispatch(s, tx, GuiAction::SaveAliases { global, clusters });
-                            })
-                            .build(k)
-                            .key(format!("settings-alias-rm-global-{alias}"))
-                            .label(tr(lang, "action.delete")),
+                        IconChromeButton::new(
+                            format!("settings-alias-rm-global-{alias}"),
+                            &ICON_CLOSE,
+                            tr(lang, "action.delete"),
+                            theme,
+                        )
+                        .variant(IconChromeVariant::Ghost)
+                        .icon_size(14.0)
+                        .box_size(26.0)
+                        .build(move |s: &mut S, tx: &mut Tx| {
+                            let mut global = s.gui().global_aliases.clone();
+                            global.remove(&rm_key);
+                            let clusters = s.gui().cluster_aliases.clone();
+                            dispatch(s, tx, GuiAction::SaveAliases { global, clusters });
+                        }),
                     ),
             );
         }
@@ -2984,6 +3419,7 @@ fn render_keymaps<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .center_y()
                         .child(status_pill(
                             &format!("cluster:{cid}"),
+                            StatusGlyph::CirclePartial,
                             theme.kit.c.info,
                             theme,
                         ))
@@ -2997,23 +3433,26 @@ fn render_keymaps<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                                 .min_w(0.0),
                         )
                         .child(
-                            Button::new("×")
-                                .variant(ButtonVariant::Ghost)
-                                .control_size(ControlSize::Small)
-                                .on_press(move |s: &mut S, tx: &mut Tx| {
-                                    let global = s.gui().global_aliases.clone();
-                                    let mut clusters = s.gui().cluster_aliases.clone();
-                                    if let Some(m) = clusters.get_mut(&rm_cid) {
-                                        m.remove(&rm_key);
-                                        if m.is_empty() {
-                                            clusters.remove(&rm_cid);
-                                        }
+                            IconChromeButton::new(
+                                format!("settings-alias-rm-cluster-{cid}-{alias}"),
+                                &ICON_CLOSE,
+                                tr(lang, "action.delete"),
+                                theme,
+                            )
+                            .variant(IconChromeVariant::Ghost)
+                            .icon_size(14.0)
+                            .box_size(26.0)
+                            .build(move |s: &mut S, tx: &mut Tx| {
+                                let global = s.gui().global_aliases.clone();
+                                let mut clusters = s.gui().cluster_aliases.clone();
+                                if let Some(m) = clusters.get_mut(&rm_cid) {
+                                    m.remove(&rm_key);
+                                    if m.is_empty() {
+                                        clusters.remove(&rm_cid);
                                     }
-                                    dispatch(s, tx, GuiAction::SaveAliases { global, clusters });
-                                })
-                                .build(k)
-                                .key(format!("settings-alias-rm-cluster-{cid}-{alias}"))
-                                .label(tr(lang, "action.delete")),
+                                }
+                                dispatch(s, tx, GuiAction::SaveAliases { global, clusters });
+                            }),
                         ),
                 );
             }
@@ -3175,45 +3614,82 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             row()
                 .w_full()
                 .min_w(0.0)
-                .gap(6.0)
+                .gap(8.0)
                 .flex_wrap()
                 .shrink()
-                .center_y()
                 .child(
-                    TextInput::new(&gui.widgets.settings_cpu_price_edit)
-                        .placeholder("$/vCPU-hr")
-                        .label("CPU $/hr")
-                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.settings_cpu_price_edit)
-                        .build(k)
-                        .w(100.0),
+                    col()
+                        .gap(4.0)
+                        .min_w(110.0)
+                        .child(
+                            text(tr_key(lang, MsgKey::SettingsPricingCpuLabel))
+                                .font(theme.ty_overline)
+                                .color(k.c.text_muted),
+                        )
+                        .child(
+                            TextInput::new(&gui.widgets.settings_cpu_price_edit)
+                                .placeholder("$/vCPU-hr")
+                                .label(tr_key(lang, MsgKey::SettingsPricingCpuLabel))
+                                .on_edit(|s: &mut S| {
+                                    &mut s.gui_mut().widgets.settings_cpu_price_edit
+                                })
+                                .build(k)
+                                .w(110.0),
+                        ),
                 )
                 .child(
-                    TextInput::new(&gui.widgets.settings_mem_price_edit)
-                        .placeholder("$/GiB-hr")
-                        .label("Mem $/hr")
-                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.settings_mem_price_edit)
-                        .build(k)
-                        .w(100.0),
+                    col()
+                        .gap(4.0)
+                        .min_w(110.0)
+                        .child(
+                            text(tr_key(lang, MsgKey::SettingsPricingMemLabel))
+                                .font(theme.ty_overline)
+                                .color(k.c.text_muted),
+                        )
+                        .child(
+                            TextInput::new(&gui.widgets.settings_mem_price_edit)
+                                .placeholder("$/GiB-hr")
+                                .label(tr_key(lang, MsgKey::SettingsPricingMemLabel))
+                                .on_edit(|s: &mut S| {
+                                    &mut s.gui_mut().widgets.settings_mem_price_edit
+                                })
+                                .build(k)
+                                .w(110.0),
+                        ),
                 )
                 .child(
-                    TextInput::new(&gui.widgets.settings_gpu_price_edit)
-                        .placeholder("$/GPU-hr")
-                        .label("GPU $/hr")
-                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.settings_gpu_price_edit)
-                        .build(k)
-                        .w(100.0),
+                    col()
+                        .gap(4.0)
+                        .min_w(110.0)
+                        .child(
+                            text(tr_key(lang, MsgKey::SettingsPricingMultLabel))
+                                .font(theme.ty_overline)
+                                .color(k.c.text_muted),
+                        )
+                        .child(
+                            TextInput::new(&gui.widgets.settings_gpu_price_edit)
+                                .placeholder("$/GPU-hr")
+                                .label(tr_key(lang, MsgKey::SettingsPricingMultLabel))
+                                .on_edit(|s: &mut S| {
+                                    &mut s.gui_mut().widgets.settings_gpu_price_edit
+                                })
+                                .build(k)
+                                .w(110.0),
+                        ),
                 )
                 .child(
-                    Button::new("Update Prices")
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut S, tx: &mut Tx| {
-                            let cpu = s.gui().widgets.settings_cpu_price_edit.text.clone();
-                            let memory = s.gui().widgets.settings_mem_price_edit.text.clone();
-                            let gpu = s.gui().widgets.settings_gpu_price_edit.text.clone();
-                            dispatch(s, tx, GuiAction::SavePricingSheet { cpu, memory, gpu });
-                        })
-                        .build(k),
+                    col().gap(4.0).justify_end().child(
+                        Button::new(tr_key(lang, MsgKey::SettingsPricingUpdateBtn))
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
+                                let cpu = s.gui().widgets.settings_cpu_price_edit.text.clone();
+                                let memory = s.gui().widgets.settings_mem_price_edit.text.clone();
+                                let gpu = s.gui().widgets.settings_gpu_price_edit.text.clone();
+                                dispatch(s, tx, GuiAction::SavePricingSheet { cpu, memory, gpu });
+                            })
+                            .build(k),
+                    ),
                 ),
         );
 
@@ -3278,6 +3754,11 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         "Enabled"
                     } else {
                         "Opt-In Off"
+                    },
+                    if ai_cfg.enabled {
+                        StatusGlyph::CircleFilled
+                    } else {
+                        StatusGlyph::CircleDashed
                     },
                     if ai_cfg.enabled {
                         theme.k8s.running
@@ -3437,6 +3918,11 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .child(status_pill(
                     &mcp_status_text,
                     if mcp_running {
+                        StatusGlyph::CircleFilled
+                    } else {
+                        StatusGlyph::CircleDashed
+                    },
+                    if mcp_running {
                         theme.k8s.running
                     } else {
                         theme.k8s.neutral
@@ -3502,51 +3988,43 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .build(k),
                 )
                 .child(
-                    Button::new(if lang == Language::Vi {
-                        "Sao Chép Bearer Token"
-                    } else {
-                        "Copy Bearer Token"
-                    })
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Small)
-                    .disabled(!mcp_running)
-                    .on_press(move |s: &mut S, tx: &mut Tx| {
-                        // BUG-21: Copy live ephemeral MCP Bearer token into auto-clearing clipboard.
-                        dispatch(
-                            s,
-                            tx,
-                            GuiAction::CopyEphemeralAuthToken {
-                                service: "mcp".to_owned(),
-                                as_mcp_json: false,
-                            },
-                        );
-                    })
-                    .build(k)
-                    .key("settings-mcp-copy-token-btn"),
+                    Button::new(tr(lang, "settings.copy_bearer_token"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .disabled(!mcp_running)
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            // BUG-21: Copy live ephemeral MCP Bearer token into auto-clearing clipboard.
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::CopyEphemeralAuthToken {
+                                    service: "mcp".to_owned(),
+                                    as_mcp_json: false,
+                                },
+                            );
+                        })
+                        .build(k)
+                        .key("settings-mcp-copy-token-btn"),
                 )
                 .child(
-                    Button::new(if lang == Language::Vi {
-                        "Sao Chép MCP Client JSON"
-                    } else {
-                        "Copy MCP Client JSON"
-                    })
-                    .variant(ButtonVariant::Submit)
-                    .control_size(ControlSize::Small)
-                    .disabled(!mcp_running)
-                    .on_press(move |s: &mut S, tx: &mut Tx| {
-                        // BUG-21: Copy ready-to-paste Claude/Cursor MCP JSON with the live
-                        // ephemeral Bearer token (never hardcoded placeholder, never persisted).
-                        dispatch(
-                            s,
-                            tx,
-                            GuiAction::CopyEphemeralAuthToken {
-                                service: "mcp".to_owned(),
-                                as_mcp_json: true,
-                            },
-                        );
-                    })
-                    .build(k)
-                    .key("settings-mcp-copy-json-btn"),
+                    Button::new(tr(lang, "settings.mcp_copy_client_json"))
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .disabled(!mcp_running)
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            // BUG-21: Copy ready-to-paste Claude/Cursor MCP JSON with the live
+                            // ephemeral Bearer token (never hardcoded placeholder, never persisted).
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::CopyEphemeralAuthToken {
+                                    service: "mcp".to_owned(),
+                                    as_mcp_json: true,
+                                },
+                            );
+                        })
+                        .build(k)
+                        .key("settings-mcp-copy-json-btn"),
                 ),
         )
         .child(h_divider(k.c.border_muted))
@@ -3645,6 +4123,11 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             caps = caps.child(status_pill(
                 &format!("ABI v{}", ext.abi_version),
                 if ext.valid {
+                    StatusGlyph::CircleFilled
+                } else {
+                    StatusGlyph::Diamond
+                },
+                if ext.valid {
                     theme.k8s.running
                 } else {
                     theme.k8s.failed
@@ -3655,6 +4138,7 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 let short_sha: String = ext.sha256_hex.chars().take(12).collect();
                 caps = caps.child(status_pill(
                     &format!("{}: {short_sha}…", tr(lang, "wasm.sha256_verified")),
+                    StatusGlyph::CircleFilled,
                     theme.k8s.running,
                     theme,
                 ));
@@ -3663,7 +4147,12 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 caps = caps.child(chip_pill("ABI v1 descriptor", theme));
             }
             if ext.signature_verified {
-                caps = caps.child(status_pill("Ed25519 Signed", theme.k8s.running, theme));
+                caps = caps.child(status_pill(
+                    "Ed25519 Signed",
+                    StatusGlyph::CircleFilled,
+                    theme.k8s.running,
+                    theme,
+                ));
             }
             for cap in &ext.capabilities {
                 caps = caps.child(chip_pill(cap, theme));
@@ -3705,6 +4194,11 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         )
                         .child(status_pill(
                             if ext.valid { "valid" } else { "invalid" },
+                            if ext.valid {
+                                StatusGlyph::CircleFilled
+                            } else {
+                                StatusGlyph::Diamond
+                            },
                             if ext.valid {
                                 theme.k8s.running
                             } else {
@@ -3805,6 +4299,11 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         "Dispatch Error"
                     },
                     if res.ok {
+                        StatusGlyph::CircleFilled
+                    } else {
+                        StatusGlyph::Diamond
+                    },
+                    if res.ok {
                         theme.k8s.running
                     } else {
                         theme.k8s.failed
@@ -3834,6 +4333,9 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         );
     }
 
+    let trusted_publishers_card = render_trusted_wasm_publishers_card(ctx);
+    let wasm_catalog_card = render_wasm_catalog_card(ctx);
+
     col()
         .w_full()
         .gap(10.0)
@@ -3842,6 +4344,775 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .child(presets_card)
         .child(pricing_card)
         .child(mcp_card)
+        .child(trusted_publishers_card)
+        .child(wasm_catalog_card)
+}
+
+fn slugify_wasm_catalog_id(raw: &str, fallback_idx: usize) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() {
+            out.push(lower);
+            prev_dash = false;
+        } else if (lower == '-' || lower == '_' || lower.is_whitespace())
+            && !out.is_empty()
+            && !prev_dash
+        {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= 40 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        format!("catalog-{fallback_idx}")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn render_trusted_wasm_publishers_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let lang = ctx.lang;
+    let dispatch = ctx.dispatch;
+
+    let mut card = card_shell(theme)
+        .key("settings-wasm-trusted-publishers-card")
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    text(format!(
+                        "{} ({})",
+                        tr_key(lang, MsgKey::WasmCatalogPublishersTitle),
+                        gui.wasm_trusted_publishers.len()
+                    ))
+                    .font(theme.ty_section)
+                    .color(k.c.text_base)
+                    .truncate()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0),
+                )
+                .child(
+                    Button::new(tr(lang, "shell.refresh"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::ListTrustedWasmPublisherKeys);
+                        })
+                        .build(k)
+                        .key("settings-wasm-publishers-refresh-btn"),
+                ),
+        )
+        .child(
+            text(tr_key(lang, MsgKey::WasmCatalogSignatureRequiredNote))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        )
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    TextInput::new(&gui.widgets.wasm_publisher_label_edit)
+                        .placeholder(tr_key(lang, MsgKey::WasmCatalogPublisherLabelPlaceholder))
+                        .label(tr_key(lang, MsgKey::WasmCatalogPublisherLabelPlaceholder))
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.wasm_publisher_label_edit)
+                        .build(k)
+                        .grow(1.0)
+                        .min_w(160.0),
+                )
+                .child(
+                    TextInput::new(&gui.widgets.wasm_publisher_pubkey_edit)
+                        .placeholder(tr_key(lang, MsgKey::WasmCatalogPublisherPubkeyPlaceholder))
+                        .label(tr_key(lang, MsgKey::WasmCatalogPublisherPubkeyPlaceholder))
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.wasm_publisher_pubkey_edit)
+                        .build(k)
+                        .grow(1.5)
+                        .min_w(200.0),
+                )
+                .child(
+                    Button::new(tr_key(lang, MsgKey::WasmCatalogAddPublisherBtn))
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            let label = s
+                                .gui()
+                                .widgets
+                                .wasm_publisher_label_edit
+                                .text
+                                .trim()
+                                .to_owned();
+                            let minisign_pubkey = s
+                                .gui()
+                                .widgets
+                                .wasm_publisher_pubkey_edit
+                                .text
+                                .trim()
+                                .to_owned();
+                            if !label.is_empty() && !minisign_pubkey.is_empty() {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::AddTrustedWasmPublisherKey {
+                                        label,
+                                        minisign_pubkey,
+                                    },
+                                );
+                                s.gui_mut().widgets.wasm_publisher_label_edit.text.clear();
+                                s.gui_mut().widgets.wasm_publisher_pubkey_edit.text.clear();
+                            }
+                        })
+                        .build(k)
+                        .key("settings-wasm-add-publisher-btn"),
+                ),
+        );
+
+    if gui.wasm_trusted_publishers.is_empty() {
+        card = card.child(
+            text(tr_key(lang, MsgKey::WasmCatalogNoPublishers))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+    } else {
+        for (idx, pk) in gui.wasm_trusted_publishers.iter().enumerate() {
+            let key_id_rm = pk.key_id_hex.clone();
+            let short_id: String = pk.key_id_hex.chars().take(16).collect();
+            let short_pub: String = pk.minisign_pubkey.chars().take(24).collect();
+            card = card.child(
+                row()
+                    .key(format!("settings-wasm-publisher-row-{idx}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .padding(8.0)
+                    .gap(6.0)
+                    .flex_wrap()
+                    .shrink()
+                    .center_y()
+                    .radius(6.0)
+                    .fill(k.c.bg_base)
+                    .border(1.0, k.c.border_weak)
+                    .child(status_pill(
+                        tr_key(lang, MsgKey::WasmCatalogStatusPinned),
+                        StatusGlyph::CircleFilled,
+                        theme.k8s.running,
+                        theme,
+                    ))
+                    .child(
+                        text(pk.label.clone())
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_base)
+                            .truncate()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(100.0),
+                    )
+                    .child(chip_pill(&short_id, theme))
+                    .child(chip_pill(&format!("{short_pub}…"), theme))
+                    .child(
+                        Button::new(tr_key(lang, MsgKey::WasmCatalogRemovePublisherBtn))
+                            .variant(ButtonVariant::Danger)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::RemoveTrustedWasmPublisherKey {
+                                        key_id_hex: key_id_rm.clone(),
+                                    },
+                                );
+                            })
+                            .build(k)
+                            .key(format!("settings-wasm-remove-publisher-{idx}")),
+                    ),
+            );
+        }
+    }
+
+    card
+}
+
+fn render_wasm_catalog_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let lang = ctx.lang;
+    let dispatch = ctx.dispatch;
+    let air_gapped = gui.config.air_gapped;
+    let total_entries: usize = gui.wasm_catalogs.iter().map(|c| c.entries.len()).sum();
+
+    let mut card = card_shell(theme)
+        .key("settings-wasm-catalog-card")
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    text(format!(
+                        "{} ({total_entries})",
+                        tr_key(lang, MsgKey::WasmCatalogTitle)
+                    ))
+                    .font(theme.ty_section)
+                    .color(k.c.text_base)
+                    .truncate()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0),
+                )
+                .child(
+                    Button::new(tr_key(lang, MsgKey::WasmCatalogRefreshBtn))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .disabled(gui.wasm_catalog_loading)
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::RefreshWasmCatalog { source_id: None });
+                        })
+                        .build(k)
+                        .key("settings-wasm-catalog-refresh-btn"),
+                ),
+        )
+        .child(
+            text(tr_key(lang, MsgKey::WasmCatalogSubtitle))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+
+    if air_gapped {
+        card = card.child(
+            row()
+                .key("settings-wasm-catalog-airgap-notice")
+                .w_full()
+                .min_w(0.0)
+                .padding(8.0)
+                .gap(8.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .radius(6.0)
+                .fill(theme.k8s.pending.bg)
+                .border(1.0, theme.k8s.pending.border)
+                .child(status_pill(
+                    tr_key(lang, MsgKey::WasmCatalogHttpsBadge),
+                    StatusGlyph::Triangle,
+                    theme.k8s.pending,
+                    theme,
+                ))
+                .child(
+                    text(tr_key(lang, MsgKey::WasmCatalogAirGappedRemoteBlocked))
+                        .font(k.ty.small)
+                        .color(theme.k8s.pending.fg)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(160.0),
+                ),
+        );
+    }
+
+    if let Some(err) = gui.wasm_catalog_error.as_deref() {
+        card = card.child(
+            row()
+                .key("settings-wasm-catalog-error")
+                .w_full()
+                .min_w(0.0)
+                .padding(8.0)
+                .gap(6.0)
+                .radius(6.0)
+                .fill(theme.k8s.failed.bg)
+                .border(1.0, theme.k8s.failed.border)
+                .child(
+                    text(err)
+                        .font(k.ty.small)
+                        .color(theme.k8s.failed.fg)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                ),
+        );
+    }
+
+    // Sources CRUD section
+    card = card
+        .child(h_divider(k.c.border_muted))
+        .child(
+            text(format!(
+                "{} ({})",
+                tr_key(lang, MsgKey::WasmCatalogSourcesTitle),
+                gui.config.wasm_catalog_sources.len()
+            ))
+            .font(theme.ty_overline)
+            .color(k.c.text_muted),
+        )
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    TextInput::new(&gui.widgets.wasm_catalog_source_name_edit)
+                        .placeholder(tr(lang, "col.name"))
+                        .label(tr(lang, "col.name"))
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.wasm_catalog_source_name_edit)
+                        .build(k)
+                        .grow(1.0)
+                        .min_w(140.0),
+                )
+                .child(
+                    TextInput::new(&gui.widgets.wasm_catalog_source_loc_edit)
+                        .placeholder(if air_gapped {
+                            tr_key(lang, MsgKey::WasmCatalogSourcePathPlaceholder)
+                        } else {
+                            tr_key(lang, MsgKey::WasmCatalogSourceUrlPlaceholder)
+                        })
+                        .label(tr_key(lang, MsgKey::WasmCatalogSourcePathPlaceholder))
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.wasm_catalog_source_loc_edit)
+                        .build(k)
+                        .grow(1.8)
+                        .min_w(200.0),
+                )
+                .child(
+                    Button::new(tr_key(lang, MsgKey::WasmCatalogAddLocalSource))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            let loc = s
+                                .gui()
+                                .widgets
+                                .wasm_catalog_source_loc_edit
+                                .text
+                                .trim()
+                                .to_owned();
+                            if !loc.is_empty() {
+                                let name_raw = s
+                                    .gui()
+                                    .widgets
+                                    .wasm_catalog_source_name_edit
+                                    .text
+                                    .trim()
+                                    .to_owned();
+                                let idx = s.gui().config.wasm_catalog_sources.len() + 1;
+                                let name = if name_raw.is_empty() {
+                                    loc.clone()
+                                } else {
+                                    name_raw
+                                };
+                                let id = slugify_wasm_catalog_id(&name, idx);
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::AddWasmCatalogSource(WasmCatalogSource {
+                                        id,
+                                        name,
+                                        source: WasmCatalogSourceKind::LocalPath { path: loc },
+                                        enabled: true,
+                                    }),
+                                );
+                                s.gui_mut()
+                                    .widgets
+                                    .wasm_catalog_source_name_edit
+                                    .text
+                                    .clear();
+                                s.gui_mut()
+                                    .widgets
+                                    .wasm_catalog_source_loc_edit
+                                    .text
+                                    .clear();
+                            }
+                        })
+                        .build(k)
+                        .key("settings-wasm-add-local-source-btn"),
+                )
+                .child(
+                    Button::new(tr_key(lang, MsgKey::WasmCatalogAddHttpsSource))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .disabled(air_gapped)
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            let loc = s
+                                .gui()
+                                .widgets
+                                .wasm_catalog_source_loc_edit
+                                .text
+                                .trim()
+                                .to_owned();
+                            if !loc.is_empty() {
+                                let name_raw = s
+                                    .gui()
+                                    .widgets
+                                    .wasm_catalog_source_name_edit
+                                    .text
+                                    .trim()
+                                    .to_owned();
+                                let idx = s.gui().config.wasm_catalog_sources.len() + 1;
+                                let name = if name_raw.is_empty() {
+                                    loc.clone()
+                                } else {
+                                    name_raw
+                                };
+                                let id = slugify_wasm_catalog_id(&name, idx);
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::AddWasmCatalogSource(WasmCatalogSource {
+                                        id,
+                                        name,
+                                        source: WasmCatalogSourceKind::HttpsUrl { url: loc },
+                                        enabled: true,
+                                    }),
+                                );
+                                s.gui_mut()
+                                    .widgets
+                                    .wasm_catalog_source_name_edit
+                                    .text
+                                    .clear();
+                                s.gui_mut()
+                                    .widgets
+                                    .wasm_catalog_source_loc_edit
+                                    .text
+                                    .clear();
+                            }
+                        })
+                        .build(k)
+                        .key("settings-wasm-add-https-source-btn"),
+                ),
+        );
+
+    for (idx, src) in gui.config.wasm_catalog_sources.iter().enumerate() {
+        let (is_local, loc_display) = match &src.source {
+            WasmCatalogSourceKind::LocalPath { path } => (true, path.as_str()),
+            WasmCatalogSourceKind::HttpsUrl { url } => (false, url.as_str()),
+        };
+        let blocked = !is_local && air_gapped;
+        let src_id_refresh = src.id.clone();
+        let src_id_rm = src.id.clone();
+        card = card.child(
+            row()
+                .key(format!("settings-wasm-source-row-{idx}"))
+                .w_full()
+                .min_w(0.0)
+                .padding(8.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .radius(6.0)
+                .fill(k.c.bg_base)
+                .border(1.0, k.c.border_weak)
+                .child(if is_local {
+                    status_pill(
+                        tr_key(lang, MsgKey::WasmCatalogLocalBadge),
+                        StatusGlyph::CircleFilled,
+                        theme.k8s.running,
+                        theme,
+                    )
+                } else if blocked {
+                    status_pill(
+                        tr_key(lang, MsgKey::WasmCatalogHttpsBadge),
+                        StatusGlyph::Triangle,
+                        theme.k8s.pending,
+                        theme,
+                    )
+                } else {
+                    status_pill(
+                        tr_key(lang, MsgKey::WasmCatalogHttpsBadge),
+                        StatusGlyph::CirclePartial,
+                        k.c.info,
+                        theme,
+                    )
+                })
+                .child(
+                    text(src.name.clone())
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(
+                    text(loc_display.to_owned())
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_muted)
+                        .truncate()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(120.0),
+                )
+                .child(
+                    Button::new(tr(lang, "shell.refresh"))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .disabled(gui.wasm_catalog_loading || blocked)
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::RefreshWasmCatalog {
+                                    source_id: Some(src_id_refresh.clone()),
+                                },
+                            );
+                        })
+                        .build(k)
+                        .key(format!("settings-wasm-refresh-source-{idx}")),
+                )
+                .child(
+                    Button::new(tr_key(lang, MsgKey::WasmCatalogRemoveSourceBtn))
+                        .variant(ButtonVariant::Danger)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::RemoveWasmCatalogSource {
+                                    source_id: src_id_rm.clone(),
+                                },
+                            );
+                        })
+                        .build(k)
+                        .key(format!("settings-wasm-remove-source-{idx}")),
+                ),
+        );
+    }
+
+    // Verified Catalog Entries
+    card = card.child(h_divider(k.c.border_muted));
+    if gui.wasm_catalogs.is_empty() || total_entries == 0 {
+        card = card.child(
+            text(tr_key(lang, MsgKey::WasmCatalogEmptyCatalog))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+    } else {
+        for (snap_idx, snap) in gui.wasm_catalogs.iter().enumerate() {
+            let pub_label = if snap.verified_publisher_label.trim().is_empty() {
+                snap.verified_publisher_key_id.as_str()
+            } else {
+                snap.verified_publisher_label.as_str()
+            };
+            let snap_verified = !snap.verified_publisher_key_id.trim().is_empty();
+            card = card.child(
+                row()
+                    .key(format!("settings-wasm-snap-header-{snap_idx}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .flex_wrap()
+                    .shrink()
+                    .center_y()
+                    .child(
+                        text(snap.source_name.clone())
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_base)
+                            .truncate()
+                            .shrink()
+                            .min_w(0.0),
+                    )
+                    .child(if snap.is_local {
+                        chip_pill(tr_key(lang, MsgKey::WasmCatalogLocalBadge), theme)
+                    } else {
+                        chip_pill(tr_key(lang, MsgKey::WasmCatalogHttpsBadge), theme)
+                    })
+                    .child(if snap_verified {
+                        status_pill(
+                            &tr_key_fmt(
+                                lang,
+                                MsgKey::WasmCatalogStatusVerifiedBy,
+                                &[("publisher", pub_label)],
+                            ),
+                            StatusGlyph::CircleFilled,
+                            theme.k8s.running,
+                            theme,
+                        )
+                    } else {
+                        status_pill(
+                            tr_key(lang, MsgKey::WasmCatalogStatusUnverified),
+                            StatusGlyph::Triangle,
+                            theme.k8s.pending,
+                            theme,
+                        )
+                    }),
+            );
+
+            for (entry_idx, entry) in snap.entries.iter().enumerate() {
+                let entry_verified = !entry.verified_publisher_key_id.trim().is_empty();
+                let is_installed = entry.installed_version.is_some();
+                let is_current = entry.installed_version.as_deref() == Some(entry.version.as_str());
+                let src_id_inst = snap.source_id.clone();
+                let ext_id_inst = entry.id.clone();
+                let short_sha: String = entry.wasm_sha256.chars().take(12).collect();
+
+                let mut meta_row = row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(5.0)
+                    .flex_wrap()
+                    .shrink()
+                    .center_y()
+                    .child(if entry_verified {
+                        status_pill(
+                            tr_key(lang, MsgKey::WasmCatalogVerifiedBadge),
+                            StatusGlyph::CircleFilled,
+                            theme.k8s.running,
+                            theme,
+                        )
+                    } else {
+                        status_pill(
+                            tr_key(lang, MsgKey::WasmCatalogStatusUnverified),
+                            StatusGlyph::Triangle,
+                            theme.k8s.pending,
+                            theme,
+                        )
+                    });
+                if is_current {
+                    meta_row = meta_row.child(status_pill(
+                        tr_key(lang, MsgKey::WasmCatalogInstalledBadge),
+                        StatusGlyph::CircleFilled,
+                        k.c.info,
+                        theme,
+                    ));
+                } else if is_installed {
+                    meta_row = meta_row.child(status_pill(
+                        tr_key(lang, MsgKey::WasmCatalogUpdateAvailable),
+                        StatusGlyph::CirclePartial,
+                        theme.k8s.pending,
+                        theme,
+                    ));
+                }
+                if !short_sha.is_empty() {
+                    meta_row = meta_row.child(chip_pill(
+                        &format!(
+                            "{}: {short_sha}…",
+                            tr_key(lang, MsgKey::WasmCatalogSha256Label)
+                        ),
+                        theme,
+                    ));
+                }
+                if !entry.capabilities.is_empty() {
+                    meta_row = meta_row.child(
+                        text(tr_key(lang, MsgKey::WasmCatalogCapabilitiesLabel))
+                            .font(theme.ty_overline)
+                            .color(k.c.text_faint)
+                            .shrink_by(0.0),
+                    );
+                    for cap in &entry.capabilities {
+                        let cap_label = if cap == "topology_annotation" {
+                            tr_key(lang, MsgKey::WasmCatalogCapTopologyAnnotation)
+                        } else {
+                            cap.as_str()
+                        };
+                        meta_row = meta_row.child(chip_pill(cap_label, theme));
+                    }
+                }
+
+                let mut entry_col = col()
+                    .key(format!("settings-wasm-entry-{snap_idx}-{entry_idx}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .padding(8.0)
+                    .gap(6.0)
+                    .radius(6.0)
+                    .fill(k.c.bg_base)
+                    .border(1.0, k.c.border_weak)
+                    .child(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(6.0)
+                            .flex_wrap()
+                            .shrink()
+                            .center_y()
+                            .child(
+                                text(format!("{} v{}", entry.name, entry.version))
+                                    .font(theme.ty_mono_num)
+                                    .color(k.c.text_base)
+                                    .truncate()
+                                    .grow(1.0)
+                                    .shrink()
+                                    .min_w(120.0),
+                            )
+                            .child(chip_pill(&format!("ABI v{}", entry.abi_version), theme))
+                            .child(
+                                Button::new(if is_current {
+                                    tr_key(lang, MsgKey::WasmCatalogInstalledBadge)
+                                } else {
+                                    tr_key(lang, MsgKey::WasmCatalogInstall1Click)
+                                })
+                                .variant(if is_current {
+                                    ButtonVariant::Outline
+                                } else {
+                                    ButtonVariant::Submit
+                                })
+                                .control_size(ControlSize::Small)
+                                .disabled(!entry_verified || is_current || gui.wasm_catalog_loading)
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(
+                                        s,
+                                        tx,
+                                        GuiAction::InstallWasmFromCatalog(
+                                            WasmCatalogInstallRequest {
+                                                source_id: src_id_inst.clone(),
+                                                extension_id: ext_id_inst.clone(),
+                                                enable_after_install: true,
+                                            },
+                                        ),
+                                    );
+                                })
+                                .build(k)
+                                .key(format!("settings-wasm-install-{snap_idx}-{entry_idx}")),
+                            ),
+                    );
+                if !entry.description.trim().is_empty() {
+                    entry_col = entry_col.child(
+                        text(entry.description.clone())
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .wrap()
+                            .w_full()
+                            .min_w(0.0),
+                    );
+                }
+                entry_col = entry_col.child(meta_row);
+                card = card.child(entry_col);
+            }
+        }
+    }
+
+    card
 }
 
 fn render_updates<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
@@ -3875,12 +5146,18 @@ fn render_updates<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
 
     let (status_badge, latest_text) = match &gui.update_state {
         UpdateState::Checking => (
-            status_pill(tr(lang, "update.checking"), k.c.info, theme),
+            status_pill(
+                tr(lang, "update.checking"),
+                StatusGlyph::CirclePartial,
+                k.c.info,
+                theme,
+            ),
             "…".to_owned(),
         ),
         UpdateState::Available(info) => (
             status_pill(
                 &tr_fmt(lang, "update.available", &[("ver", &info.latest_version)]),
+                StatusGlyph::CirclePartial,
                 k.c.info,
                 theme,
             ),
@@ -3889,11 +5166,21 @@ fn render_updates<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         UpdateState::UpToDate {
             current_version, ..
         } => (
-            status_pill(tr(lang, "update.up_to_date"), theme.k8s.running, theme),
+            status_pill(
+                tr(lang, "update.up_to_date"),
+                StatusGlyph::CircleFilled,
+                theme.k8s.running,
+                theme,
+            ),
             format!("v{current_version}"),
         ),
         UpdateState::StagedReady { target_version, .. } => (
-            status_pill(tr(lang, "update.stage.completed"), theme.k8s.running, theme),
+            status_pill(
+                tr(lang, "update.stage.completed"),
+                StatusGlyph::CircleFilled,
+                theme.k8s.running,
+                theme,
+            ),
             format!("v{target_version}"),
         ),
         UpdateState::ExternallyManaged { origin, release } => (
@@ -3908,6 +5195,7 @@ fn render_updates<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                             .unwrap_or_else(|| tr(lang, "update.package_manager_fallback")),
                     )],
                 ),
+                StatusGlyph::Triangle,
                 theme.k8s.pending,
                 theme,
             ),
@@ -3917,19 +5205,39 @@ fn render_updates<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .unwrap_or_else(|| "—".to_owned()),
         ),
         UpdateState::Unavailable { .. } => (
-            status_pill(tr(lang, "update.unavailable"), theme.k8s.pending, theme),
+            status_pill(
+                tr(lang, "update.unavailable"),
+                StatusGlyph::Triangle,
+                theme.k8s.pending,
+                theme,
+            ),
             tr(lang, "update.not_checked").to_owned(),
         ),
         UpdateState::Error { .. } => (
-            status_pill(tr(lang, "update.error_title"), theme.k8s.failed, theme),
+            status_pill(
+                tr(lang, "update.error_title"),
+                StatusGlyph::Diamond,
+                theme.k8s.failed,
+                theme,
+            ),
             tr(lang, "update.not_checked").to_owned(),
         ),
         UpdateState::Idle => (
-            status_pill(tr(lang, "update.not_checked"), theme.k8s.neutral, theme),
+            status_pill(
+                tr(lang, "update.not_checked"),
+                StatusGlyph::CircleDashed,
+                theme.k8s.neutral,
+                theme,
+            ),
             "—".to_owned(),
         ),
         UpdateState::Downloading(..) | UpdateState::Verifying { .. } => (
-            status_pill(tr(lang, "update.stage.downloading"), k.c.info, theme),
+            status_pill(
+                tr(lang, "update.stage.downloading"),
+                StatusGlyph::CirclePartial,
+                k.c.info,
+                theme,
+            ),
             "…".to_owned(),
         ),
     };
@@ -3955,6 +5263,7 @@ fn render_updates<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .child(chip_pill(&format!("v{current_ver}"), theme))
                 .child(status_pill(
                     snap.install_origin.method_label(),
+                    StatusGlyph::CirclePartial,
                     k.c.info,
                     theme,
                 ))

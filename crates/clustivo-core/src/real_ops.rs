@@ -10,7 +10,7 @@ use clustivo_analysis::{
     DEFAULT_TLS_EXPIRY_WARN_DAYS, SanitizerOptions, TopologyOptions,
     analyze_attack_paths_with_scope, analyze_autoscaling_raw, analyze_cloud_iam, analyze_cnpg_raw,
     analyze_device_resources_raw, analyze_external_secrets_raw, analyze_openeverest_raw,
-    analyze_webhook_objects, assess_drain_pdb_risks, build_change_timeline,
+    analyze_webhook_objects_with_context, assess_drain_pdb_risks, build_change_timeline,
     build_correlated_incidents, build_node_topology, build_rbac_subject_tree, build_topology,
     compute_pod_startup_waterfall, compute_pvc_disk_usage, compute_reachability,
     compute_rightsizing_recommendations, compute_yaml_blame, correlate_timeline,
@@ -498,14 +498,18 @@ impl RealCoreBackend {
             patch.add_taints.len(),
             patch.remove_taint_keys.len()
         );
-        drop(SafetyGuard::record_mutation_audit_with_diff(
-            self.store(),
-            cmd,
-            &summary,
-            Some(&before_yaml),
-            Some(&after_yaml),
-            current_epoch_ms(),
-        ));
+        let imp = self.impersonation().impersonated_as_label(cluster_id);
+        drop(
+            SafetyGuard::record_mutation_audit_with_diff_and_impersonation(
+                self.store(),
+                cmd,
+                &summary,
+                Some(&before_yaml),
+                Some(&after_yaml),
+                current_epoch_ms(),
+                imp.as_deref(),
+            ),
+        );
         drop(
             events
                 .send(CoreEvent::MutationCompleted {
@@ -561,10 +565,35 @@ impl RealCoreBackend {
         path: String,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
+        let cmd = CoreCommand::ListContainerFiles {
+            key: key.clone(),
+            container: container.clone(),
+            path: path.clone(),
+        };
+        let cfg = self.config();
+        let aliases = self.accepted_cluster_aliases(&key.cluster_id);
+        let alias_refs: Vec<&str> = aliases.iter().map(String::as_str).collect();
+        if let Err(err) = SafetyGuard::check_command_full(
+            &cmd,
+            &cfg,
+            self.break_glass(),
+            self.impersonation(),
+            current_epoch_ms(),
+            &alias_refs,
+        ) {
+            drop(self.audit_mutation(&cmd, &format!("BLOCKED: {}", err.message)));
+            return Err(err);
+        }
         let entries = self
             .pool
             .list_container_files(&key, &container, &path)
             .await?;
+        let summary = format!(
+            "Listed {} container entries in {}:{path}",
+            entries.len(),
+            key.display_qualified()
+        );
+        drop(self.audit_mutation(&cmd, &summary));
         drop(
             events
                 .send(CoreEvent::ContainerFilesListed {
@@ -586,10 +615,36 @@ impl RealCoreBackend {
         max_bytes: usize,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
+        let cmd = CoreCommand::ReadContainerFile {
+            key: key.clone(),
+            container: container.clone(),
+            path: path.clone(),
+            max_bytes,
+        };
+        let cfg = self.config();
+        let aliases = self.accepted_cluster_aliases(&key.cluster_id);
+        let alias_refs: Vec<&str> = aliases.iter().map(String::as_str).collect();
+        if let Err(err) = SafetyGuard::check_command_full(
+            &cmd,
+            &cfg,
+            self.break_glass(),
+            self.impersonation(),
+            current_epoch_ms(),
+            &alias_refs,
+        ) {
+            drop(self.audit_mutation(&cmd, &format!("BLOCKED: {}", err.message)));
+            return Err(err);
+        }
         let content = self
             .pool
             .read_container_file(&key, &container, &path, max_bytes)
             .await?;
+        let summary = format!(
+            "Read {} bytes from {}:{path}",
+            content.total_bytes,
+            key.display_qualified()
+        );
+        drop(self.audit_mutation(&cmd, &summary));
         drop(
             events
                 .send(CoreEvent::ContainerFileLoaded {
@@ -1526,11 +1581,11 @@ impl RealCoreBackend {
                 let prom_cfg = session.prometheus_config();
                 if let Ok(Some(svc)) = session
                     .metrics
-                    .discover_prometheus_service(&session.client, prom_cfg.as_ref())
+                    .discover_prometheus_service(&session.effective_client(), prom_cfg.as_ref())
                     .await
                     && let Ok(cfs_oom) = session
                         .metrics
-                        .query_cfs_throttling_and_oom(&session.client, &svc, None, None)
+                        .query_cfs_throttling_and_oom(&session.effective_client(), &svc, None, None)
                         .await
                 {
                     stats.cpu_cfs_throttled_percent = compute_node_cfs_throttled_percent(
@@ -1767,15 +1822,17 @@ impl RealCoreBackend {
             "Exported ServiceAccount kubeconfig (expiration_seconds={expiration_seconds}, token={REDACTED_MARKER})"
         );
         let now_ms = current_epoch_ms();
+        let imp = self.impersonation().impersonated_as_label(&cluster_id);
         drop(
             tokio::task::spawn_blocking(move || {
-                SafetyGuard::record_action_audit(
+                SafetyGuard::record_action_audit_with_impersonation(
                     &store,
                     &cid_bg,
                     MutationAction::ExportServiceAccountKubeconfig,
                     &obj_ref,
                     &detail,
                     now_ms,
+                    imp.as_deref(),
                 )
             })
             .await,
@@ -2224,15 +2281,17 @@ impl RealCoreBackend {
             let obj_ref = format!("Plugin/{}", def.id);
             let detail = format!("Executed plugin `{}` (exit={})", def.name, result.exit_code);
             let now_ms = current_epoch_ms();
+            let imp = self.impersonation().impersonated_as_label(&cid);
             drop(
                 tokio::task::spawn_blocking(move || {
-                    SafetyGuard::record_action_audit(
+                    SafetyGuard::record_action_audit_with_impersonation(
                         &store,
                         &cid,
                         MutationAction::RunPlugin,
                         &obj_ref,
                         &detail,
                         now_ms,
+                        imp.as_deref(),
                     )
                 })
                 .await,
@@ -2324,6 +2383,7 @@ impl RealCoreBackend {
         //    authenticated K8s access (EKS/GKE/OIDC/client-cert) with zero real credentials on
         //    disk and physical GET/HEAD/OPTIONS enforcement (`G1`).
         let mut ro_proxy_guard: Option<K8sReadOnlyProxyHandle> = None;
+        let mut ro_proxy_used = false;
         let mut fallback_ephemeral_kc: Option<Arc<clustivo_terminal::EphemeralKubeconfigGuard>> =
             None;
         if let Some(ref cid) = effective_cid {
@@ -2338,12 +2398,14 @@ impl RealCoreBackend {
                         default_namespace: target_ns.clone(),
                         allowed_namespaces: cfg.ai_config.allowed_namespaces.clone(),
                         io_timeout: None,
+                        audit_sink: Some(self.ro_proxy_audit_sink()),
                     },
                     upstream,
                 )
                 .await
                 {
                     ro_proxy_guard = Some(handle);
+                    ro_proxy_used = true;
                 }
             }
             if ro_proxy_guard.is_none() {
@@ -2419,6 +2481,14 @@ impl RealCoreBackend {
         if let Some(proxy) = ro_proxy_guard {
             proxy.stop_async().await;
         }
+        if ro_proxy_used {
+            let audit_summary = self.ro_proxy_audit_sink().snapshot();
+            drop(
+                events
+                    .send(CoreEvent::AiRoProxyAuditUpdated(audit_summary))
+                    .await,
+            );
+        }
 
         match res {
             Ok(outcome) => {
@@ -2465,10 +2535,11 @@ impl RealCoreBackend {
                 .map(|cid| self.accepted_cluster_aliases(cid))
                 .unwrap_or_default();
             let alias_refs: Vec<&str> = aliases.iter().map(String::as_str).collect();
-            SafetyGuard::check_command_with_break_glass_and_aliases(
+            SafetyGuard::check_command_full(
                 &proposed_cmd,
                 &cfg,
                 self.break_glass(),
+                self.impersonation(),
                 current_epoch_ms(),
                 &alias_refs,
             )?;
@@ -2997,7 +3068,7 @@ impl RealCoreBackend {
             && let Ok(slice_records) = session
                 .watches
                 .list_namespaces_fallback(
-                    &session.client,
+                    &session.effective_client(),
                     &session.discovery,
                     &ep_slice_kind,
                     &missing_ep_namespaces,
@@ -3024,7 +3095,7 @@ impl RealCoreBackend {
                         .unwrap_or_else(|| "default".to_owned());
                     // Use `ensure_record_json` so `metadata.name`, `metadata.namespace`, and
                     // `metadata.labels["kubernetes.io/service-name"]` survive DynamicObject
-                    // projection when analyzed by `analyze_webhook_objects`.
+                    // projection when analyzed by `analyze_webhook_objects_with_context`.
                     if referenced_svcs.contains(&(ns.clone(), svc_name.clone()))
                         && let Some(val) = ensure_record_json(&rec)
                     {
@@ -3064,12 +3135,18 @@ impl RealCoreBackend {
             }
         }
 
-        let report = analyze_webhook_objects(
+        let critical_namespaces = self.config().webhook_critical_namespaces;
+        let audit_context = self
+            .pool
+            .probe_webhook_audit_context(&cluster_id, &webhook_objs, &critical_namespaces)
+            .await;
+        let report = analyze_webhook_objects_with_context(
             &cluster_id,
             &webhook_objs,
             &services,
             &endpoint_slices,
             &endpoints,
+            &audit_context,
             current_epoch_ms(),
         );
         drop(
@@ -3097,7 +3174,8 @@ impl RealCoreBackend {
             let has_group = |grp: &str| snap.discovered_kinds.iter().any(|k| k.group.contains(grp));
             if (has_group("keda.sh") || has_group("karpenter.sh"))
                 && let Ok(raw) =
-                    clustivo_k8s::fetch_autoscaling_resources(&session.client, None).await
+                    clustivo_k8s::fetch_autoscaling_resources(&session.effective_client(), None)
+                        .await
             {
                 extra_recs.extend(raw.scaled_objects);
                 extra_recs.extend(raw.scaled_jobs);
@@ -3106,7 +3184,7 @@ impl RealCoreBackend {
             }
             if has_group("external-secrets.io")
                 && let Ok(raw) = clustivo_k8s::fetch_eso_resources(
-                    &session.client,
+                    &session.effective_client(),
                     None,
                     Some(&session.discovery),
                 )
@@ -3119,14 +3197,16 @@ impl RealCoreBackend {
                 extra_recs.extend(raw.push_secrets);
             }
             if has_group("velero.io")
-                && let Ok(raw) = clustivo_k8s::fetch_velero_resources(&session.client, None).await
+                && let Ok(raw) =
+                    clustivo_k8s::fetch_velero_resources(&session.effective_client(), None).await
             {
                 extra_recs.extend(raw.backups);
                 extra_recs.extend(raw.restores);
                 extra_recs.extend(raw.schedules);
             }
             if has_group("flagger.app")
-                && let Ok(raw) = clustivo_k8s::fetch_flagger_resources(&session.client, None).await
+                && let Ok(raw) =
+                    clustivo_k8s::fetch_flagger_resources(&session.effective_client(), None).await
             {
                 extra_recs.extend(raw.canaries);
             }
@@ -3134,7 +3214,8 @@ impl RealCoreBackend {
                 || has_group("leaderworkerset")
                 || has_group("ray.io"))
                 && let Ok(raw) =
-                    clustivo_k8s::fetch_ai_workload_resources(&session.client, None).await
+                    clustivo_k8s::fetch_ai_workload_resources(&session.effective_client(), None)
+                        .await
             {
                 extra_recs.extend(raw.inference_pools);
                 extra_recs.extend(raw.leader_worker_sets);
@@ -4077,12 +4158,7 @@ impl RealCoreBackend {
             deleted_keys.len(),
             failed.len()
         );
-        drop(SafetyGuard::record_mutation_audit(
-            self.store(),
-            cmd,
-            &summary,
-            current_epoch_ms(),
-        ));
+        drop(self.audit_mutation(cmd, &summary));
 
         let result = OrphanDeleteResult {
             backup_bundle_path,
@@ -4113,7 +4189,7 @@ impl RealCoreBackend {
     ) -> Result<(), AppError> {
         let session = self.pool.session(&cluster_id)?;
         let fetched = fetch_policy_reports(
-            &session.client,
+            &session.effective_client(),
             Some(&session.discovery),
             namespace.as_deref(),
         )
@@ -4179,7 +4255,8 @@ impl RealCoreBackend {
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
         let session = self.pool.session(&key.cluster_id)?;
-        let preview = preview_pod_resize(&session.client, &key, &container_resizes).await?;
+        let preview =
+            preview_pod_resize(&session.effective_client(), &key, &container_resizes).await?;
         drop(
             events
                 .send(CoreEvent::PodResizePreviewReady(Box::new(preview)))
@@ -4197,7 +4274,8 @@ impl RealCoreBackend {
     ) -> Result<(), AppError> {
         let session = self.pool.session(&key.cluster_id)?;
         // Mandatory fresh `--dry-run=server` check + `resizePolicy` impact before live PATCH (`F-20.5`).
-        let preview = preview_pod_resize(&session.client, key, container_resizes).await?;
+        let preview =
+            preview_pod_resize(&session.effective_client(), key, container_resizes).await?;
         if !preview.supported {
             return Err(AppError::validation(
                 preview.unsupported_reason.unwrap_or_else(|| {
@@ -4206,7 +4284,7 @@ impl RealCoreBackend {
             ));
         }
 
-        let status = apply_pod_resize(&session.client, key, container_resizes).await?;
+        let status = apply_pod_resize(&session.effective_client(), key, container_resizes).await?;
         let summary = format!(
             "Resized Pod {} in-place (status={:?}, restart_containers={:?}, no_restart_containers={:?})",
             key.display_qualified(),
@@ -4214,14 +4292,18 @@ impl RealCoreBackend {
             preview.will_restart_containers,
             preview.no_restart_containers
         );
-        drop(SafetyGuard::record_mutation_audit_with_diff(
-            self.store(),
-            cmd,
-            &summary,
-            Some(&preview.before_yaml),
-            Some(&preview.after_yaml),
-            current_epoch_ms(),
-        ));
+        let imp = self.impersonation().impersonated_as_label(&key.cluster_id);
+        drop(
+            SafetyGuard::record_mutation_audit_with_diff_and_impersonation(
+                self.store(),
+                cmd,
+                &summary,
+                Some(&preview.before_yaml),
+                Some(&preview.after_yaml),
+                current_epoch_ms(),
+                imp.as_deref(),
+            ),
+        );
         drop(
             events
                 .send(CoreEvent::PodResizeApplied(Box::new(status)))
@@ -4246,18 +4328,13 @@ impl RealCoreBackend {
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
         let session = self.pool.session(&key.cluster_id)?;
-        update_pvc_volume_attributes_class(&session.client, key, class_name).await?;
+        update_pvc_volume_attributes_class(&session.effective_client(), key, class_name).await?;
         let summary = format!(
             "Updated PVC {} VolumeAttributesClass to `{}`",
             key.display_qualified(),
             class_name.trim()
         );
-        drop(SafetyGuard::record_mutation_audit(
-            self.store(),
-            cmd,
-            &summary,
-            current_epoch_ms(),
-        ));
+        drop(self.audit_mutation(cmd, &summary));
         drop(
             events
                 .send(CoreEvent::MutationCompleted {
@@ -4357,7 +4434,8 @@ impl RealCoreBackend {
                 }
             } else if let Ok(Some(prom_svc)) = self.pool.discover_prometheus(&cluster_id).await
                 && let Ok(tuples) =
-                    fetch_prometheus_volume_stats(&session.client, &prom_svc, ns_filter).await
+                    fetch_prometheus_volume_stats(&session.effective_client(), &prom_svc, ns_filter)
+                        .await
             {
                 prom_tuples = tuples;
             }
@@ -4547,6 +4625,7 @@ impl RealCoreBackend {
             prev.cancel();
         }
         let bg_store = Arc::clone(self.break_glass());
+        let imp_store = Arc::clone(self.impersonation());
         let bg_timers = Arc::clone(self.break_glass_timers());
         let sql_store = Arc::clone(self.store());
         let config_bg = self.config_arc();
@@ -4590,10 +4669,11 @@ impl RealCoreBackend {
                     .await,
                 );
                 let live_cfg = config_bg.read().map(|g| g.clone()).unwrap_or_default();
-                let effective_ro = SafetyGuard::is_effective_read_only_with_break_glass(
+                let effective_ro = SafetyGuard::is_effective_read_only_full(
                     &cid_bg,
                     &live_cfg,
                     &bg_store,
+                    &imp_store,
                     expired_now,
                 );
                 if let Ok(mut entry) = shard_bg.write() {
@@ -4870,7 +4950,7 @@ impl RealCoreBackend {
             } else if let Ok(Some(prom_svc)) =
                 self.pool.discover_prometheus(&filter.cluster_id).await
             {
-                query_hubble_l7_metrics(&session.client, &prom_svc, ns_filter)
+                query_hubble_l7_metrics(&session.effective_client(), &prom_svc, ns_filter)
                     .await
                     .ok()
             } else {
@@ -5107,6 +5187,24 @@ impl RealCoreBackend {
         spec: &LocalClusterActionSpec,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
+        let cfg = self.config();
+        let cluster_aliases = cmd
+            .target_cluster_id()
+            .map(|cid| self.accepted_cluster_aliases(cid))
+            .unwrap_or_default();
+        let alias_refs: Vec<&str> = cluster_aliases.iter().map(String::as_str).collect();
+        if let Err(err) = SafetyGuard::check_command_full(
+            cmd,
+            &cfg,
+            self.break_glass(),
+            self.impersonation(),
+            current_epoch_ms(),
+            &alias_refs,
+        ) {
+            drop(self.audit_mutation(cmd, &format!("BLOCKED: {}", err.message)));
+            return Err(err);
+        }
+
         // Bind `vcluster` invocations strictly to a scoped KUBECONFIG for `spec.host_cluster_id`
         // so ambient `~/.kube/config` is never read or mutated (`DR-02`).
         let (_ephemeral_guard, host_kc_path, host_ctx_name) =
@@ -5131,15 +5229,12 @@ impl RealCoreBackend {
             host_ctx_name.as_deref(),
         )
         .await?;
-        if matches!(spec.provider, LocalClusterProvider::VCluster)
-            && !matches!(spec.action, LocalClusterActionKind::ImportKubeconfig)
+        if matches!(
+            spec.provider,
+            LocalClusterProvider::VCluster | LocalClusterProvider::DevPod
+        ) && !matches!(spec.action, LocalClusterActionKind::ImportKubeconfig)
         {
-            drop(SafetyGuard::record_mutation_audit(
-                self.store(),
-                cmd,
-                &result.summary,
-                current_epoch_ms(),
-            ));
+            drop(self.audit_mutation(cmd, &result.summary));
         }
 
         if let Some(ref imported_path) = result.imported_kubeconfig_path {
@@ -5154,6 +5249,7 @@ impl RealCoreBackend {
                 {
                     self.replace_in_memory_config(cfg);
                     drop(self.handle_reload_kubeconfigs(events).await);
+                    drop(self.handle_check_kubeconfig_permissions(events).await);
                 }
             }
         }
@@ -5174,7 +5270,8 @@ impl RealCoreBackend {
     ) -> Result<(), AppError> {
         let mut snap = self.snapshot_or_empty(&cluster_id);
         if let Ok(session) = self.pool.session(&cluster_id)
-            && let Ok(capi_raw) = fetch_capi_resources(&session.client, namespace.as_deref()).await
+            && let Ok(capi_raw) =
+                fetch_capi_resources(&session.effective_client(), namespace.as_deref()).await
         {
             merge_raw_json_objects_into_snapshot(&mut snap, &cluster_id, capi_raw.all_objects());
         }
@@ -5267,12 +5364,7 @@ impl RealCoreBackend {
             spec.mode,
             spec.target.display_qualified()
         );
-        drop(SafetyGuard::record_mutation_audit(
-            self.store(),
-            cmd,
-            &summary,
-            current_epoch_ms(),
-        ));
+        drop(self.audit_mutation(cmd, &summary));
 
         let login_path = resolve_login_shell_path().await;
         let cfg = self.config();
@@ -5338,7 +5430,7 @@ impl RealCoreBackend {
         let mut snap = self.snapshot_or_empty(&cluster_id);
         if let Ok(session) = self.pool.session(&cluster_id)
             && let Ok(pipe_raw) =
-                fetch_pipeline_resources(&session.client, namespace.as_deref()).await
+                fetch_pipeline_resources(&session.effective_client(), namespace.as_deref()).await
         {
             merge_raw_json_objects_into_snapshot(&mut snap, &cluster_id, pipe_raw.all_objects());
         }
@@ -5378,7 +5470,8 @@ impl RealCoreBackend {
         let mut extra_sources: Vec<RuntimeSecuritySource> = Vec::new();
         if let Ok(session) = self.pool.session(&cluster_id)
             && let Ok(raw_rt) =
-                fetch_runtime_security_resources(&session.client, namespace.as_deref()).await
+                fetch_runtime_security_resources(&session.effective_client(), namespace.as_deref())
+                    .await
         {
             if raw_rt.detected_falco {
                 extra_sources.push(RuntimeSecuritySource::FalcoPodLogs);
@@ -5429,7 +5522,7 @@ impl RealCoreBackend {
         cancel: &CancellationToken,
     ) -> Result<(), AppError> {
         let session = self.pool.session(&cluster_id)?;
-        let mut targets = find_runtime_security_pods(&session.client).await?;
+        let mut targets = find_runtime_security_pods(&session.effective_client()).await?;
         let gen_id = self.next_runtime_stream_gen();
         let child_cancel = cancel.child_token();
         if let Ok(mut guard) = self.runtime_stream_cancels().write()
@@ -5702,7 +5795,7 @@ impl RealCoreBackend {
         let mut snap = self.snapshot_or_empty(&cluster_id);
         if let Ok(session) = self.pool.session(&cluster_id)
             && let Ok(fed_raw) =
-                fetch_federation_resources(&session.client, namespace.as_deref()).await
+                fetch_federation_resources(&session.effective_client(), namespace.as_deref()).await
         {
             merge_raw_json_objects_into_snapshot(&mut snap, &cluster_id, fed_raw.all_objects());
         }
@@ -6285,7 +6378,7 @@ impl RealCoreBackend {
         let pods = extract_snapshot_objects_of_kind(&snap, "Pod");
         let evs = extract_snapshot_objects_of_kind(&snap, "Event");
         let raw = if let Ok(session) = self.pool.session(&cluster_id) {
-            fetch_autoscaling_resources(&session.client, namespace.as_deref()).await?
+            fetch_autoscaling_resources(&session.effective_client(), namespace.as_deref()).await?
         } else {
             AutoScalingRawSnapshot::default()
         };
@@ -6369,7 +6462,7 @@ impl RealCoreBackend {
         let nodes = extract_snapshot_objects_of_kind(&snap, "Node");
         let pods = extract_snapshot_objects_of_kind(&snap, "Pod");
         let raw = if let Ok(session) = self.pool.session(&cluster_id) {
-            fetch_dra_resources(&session.client, namespace.as_deref()).await?
+            fetch_dra_resources(&session.effective_client(), namespace.as_deref()).await?
         } else {
             DraRawSnapshot::default()
         };
@@ -6403,7 +6496,7 @@ impl RealCoreBackend {
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
         let raw = if let Ok(session) = self.pool.session(&cluster_id) {
-            fetch_argocd_resources(&session.client, namespace.as_deref(), None).await?
+            fetch_argocd_resources(&session.effective_client(), namespace.as_deref(), None).await?
         } else {
             ArgoCdRawSnapshot::default()
         };
@@ -6539,7 +6632,7 @@ impl RealCoreBackend {
         let events_raw = extract_snapshot_objects_of_kind(&snap, "Event");
         let raw = if let Ok(session) = self.pool.session(&cluster_id) {
             fetch_flux_resources_with_discovery(
-                &session.client,
+                &session.effective_client(),
                 namespace.as_deref(),
                 Some(&session.discovery),
             )
@@ -6788,7 +6881,7 @@ impl RealCoreBackend {
     ) -> Result<(), AppError> {
         let raw = if let Ok(session) = self.pool.session(&cluster_id) {
             fetch_eso_resources(
-                &session.client,
+                &session.effective_client(),
                 namespace.as_deref(),
                 Some(&session.discovery),
             )
@@ -6827,7 +6920,7 @@ impl RealCoreBackend {
     ) -> Result<(), AppError> {
         let raw = if let Ok(session) = self.pool.session(&cluster_id) {
             fetch_cnpg_resources(
-                &session.client,
+                &session.effective_client(),
                 namespace.as_deref(),
                 Some(&session.discovery),
             )
@@ -6866,7 +6959,7 @@ impl RealCoreBackend {
     ) -> Result<(), AppError> {
         let raw = if let Ok(session) = self.pool.session(&cluster_id) {
             fetch_openeverest_resources(
-                &session.client,
+                &session.effective_client(),
                 namespace.as_deref(),
                 Some(&session.discovery),
             )

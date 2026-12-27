@@ -5,6 +5,7 @@
 
 pub mod ai_acp;
 pub mod ai_acp_stream;
+pub mod case_replay;
 pub mod cloud_wizards;
 pub mod crossplane_whatif;
 pub mod daemon;
@@ -17,6 +18,9 @@ pub mod local_clusters;
 pub mod mcp;
 pub mod mock;
 mod mock_ops;
+mod mock_p0;
+mod mock_p1;
+mod mock_p2;
 pub mod mock_seed;
 mod mock_v020;
 pub mod obs_net_handlers;
@@ -27,6 +31,9 @@ pub mod presets;
 pub mod real;
 mod real_helpers;
 mod real_ops;
+mod real_p0;
+mod real_p1;
+mod real_p2;
 mod real_v020;
 pub mod runtime_sec;
 pub mod safety;
@@ -35,6 +42,7 @@ pub mod team_sync;
 pub mod traffic_intercept;
 pub mod updater;
 pub mod wasm_abi;
+pub mod wasm_catalog;
 pub mod wasm_registry;
 pub mod wasm_runtime;
 pub mod web_assets;
@@ -64,11 +72,23 @@ pub use ai_acp_stream::{
     drive_pi_rpc_jsonl_exchange, parse_claude_stream_json_line, parse_structured_ai_proposals,
     run_acp_stdio_process, run_pi_rpc_jsonl_process, supports_native_acp_stdio,
 };
+pub use case_replay::{CaseBundleBuildInput, build_sanitized_case_bundle};
 pub use cloud_wizards::{
     CloudClusterDiffMetadata, build_import_command_args, context_matches_cluster_name,
     discover_cloud_clusters, import_cloud_cluster_non_destructive, is_gke_zonal_location,
     parse_aks_clusters_json, parse_cloud_clusters_with_metadata, parse_eks_clusters_json,
     parse_gke_clusters_json, validate_cloud_cli_token, validate_discovered_cloud_cluster,
+};
+pub use clustivo_analysis::billing_csv::{
+    MAX_BILLING_CSV_BYTES, MAX_BILLING_CSV_ROWS, MAX_BILLING_RECONCILIATION_ROWS,
+    MAX_CSV_RECORD_BYTES, detect_billing_provider, neutralize_csv_formula_cell,
+    parse_and_reconcile_billing_csv, reconcile_billing_report_with_snapshot,
+    render_billing_reconciliation_csv,
+};
+pub use clustivo_analysis::openapi_form::{
+    MAX_FORM_DEPTH, MAX_FORM_FIELDS, build_openapi_form_schema, build_openapi_form_schema_from_doc,
+    get_json_value_at_path, is_excluded_form_kind, set_json_value_at_path,
+    validate_openapi_form_values,
 };
 pub use clustivo_analysis::snapshot_diff::{
     SnapshotDiffSummary, format_snapshot_diff_markdown, summarize_snapshot_diff,
@@ -97,7 +117,9 @@ pub use hubble_bridge::{
 };
 pub use k8s_ro_proxy::{
     ClusterSessionUpstream, K8sReadOnlyProxyConfig, K8sReadOnlyProxyHandle, K8sReadOnlyUpstream,
-    MAX_RO_PROXY_AUDIT_ENTRIES, RoProxyAuditEntry, validate_ro_proxy_request,
+    MAX_RO_PROXY_AUDIT_ENTRIES, MAX_RO_PROXY_AUDIT_PATH_CHARS, RoProxyAuditEntry,
+    SharedRoProxyAuditSink, redact_ro_proxy_response_with_count, sanitize_ro_proxy_audit_path,
+    validate_ro_proxy_request,
 };
 pub use local_clusters::{
     ContainerRuntimeStatus, MAX_LOCAL_CLUSTER_WORKERS, build_local_cluster_command,
@@ -143,7 +165,8 @@ pub use runtime_sec::{
     build_runtime_security_report, detect_runtime_agent_pods,
 };
 pub use safety::{
-    BreakGlassStore, ConfirmationLevel, MutationAction, REDACTED_MARKER, SafetyGuard,
+    BreakGlassStore, ConfirmationLevel, ImpersonationStore, MountedCaseReplay, MutationAction,
+    REDACTED_MARKER, ReplayStore, SafetyGuard,
 };
 pub use security::{
     TRIVY_NOT_INSTALLED_CODE, extract_trivy_operator_reports, parse_security_severity,

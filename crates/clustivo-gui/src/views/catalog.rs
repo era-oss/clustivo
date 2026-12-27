@@ -16,17 +16,33 @@ use clustivo_types::{
     ClusterConnectionState, ClusterEnvironment, ClusterId, HealthLevel, PortForwardState,
     ResourceKindRef,
 };
-use rune::{Color, El, ScrollSpec, Tx, col, el, row, spacer, text};
+use rune::{Color, El, Icon, ScrollSpec, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, SegmentedControl, TextInput};
 
+use crate::components::skeleton::skeleton_card;
+use crate::components::status::{
+    SafetyPillKind, StatusGlyph, classify_status_glyph, safety_pill, status_pill,
+};
+use crate::components::workbench::{empty_state_with_action, workbench_header};
 use crate::host::GuiHost;
+use crate::sidebar_icons::ICON_CATALOG_GRID;
 use crate::state::{
     ActiveView, CatalogSortBy, CatalogStatusFilter, CatalogSubTab, CatalogViewMode, GuiAction,
     GuiState, strip_distro_version,
 };
-use crate::theme::ClustivoTheme;
-use crate::views::{
-    ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, status_pill, view_header,
+use crate::theme::{ClustivoTheme, radius, spacing};
+use crate::views::{ViewRenderCtx, card_shell, chip_pill, h_divider};
+
+static ICON_CHEVRON_DOWN: Icon = Icon {
+    name: "clustivo-catalog-chevron-down",
+    view: 16.0,
+    body: r#"<path d="M4.2 6.2L8 10L11.8 6.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+static ICON_CHEVRON_RIGHT: Icon = Icon {
+    name: "clustivo-catalog-chevron-right",
+    view: 16.0,
+    body: r#"<path d="M6.2 4.2L10 8L6.2 11.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
 
 fn srgb_rgb(r: u8, g: u8, b: u8) -> Color {
@@ -207,17 +223,33 @@ fn conn_badge(
     state: &ClusterConnectionState,
     lang: clustivo_types::Language,
     theme: &ClustivoTheme,
-) -> (&'static str, rune_kit::StateColors) {
+) -> (&'static str, StatusGlyph, rune_kit::StateColors) {
     match state {
-        ClusterConnectionState::Connected => (tr(lang, "cluster.connected"), theme.k8s.running),
-        ClusterConnectionState::Connecting => (tr(lang, "cluster.connecting"), theme.k8s.pending),
-        ClusterConnectionState::SignInNeeded(_) => {
-            (tr(lang, "cluster.sign_in_needed"), theme.k8s.failed)
-        }
-        ClusterConnectionState::Error(_) => (tr(lang, "catalog.kpi_attention"), theme.k8s.failed),
-        ClusterConnectionState::Disconnected => {
-            (tr(lang, "cluster.disconnected"), theme.k8s.neutral)
-        }
+        ClusterConnectionState::Connected => (
+            tr(lang, "cluster.connected"),
+            StatusGlyph::CircleFilled,
+            theme.k8s.running,
+        ),
+        ClusterConnectionState::Connecting => (
+            tr(lang, "cluster.connecting"),
+            StatusGlyph::CirclePartial,
+            theme.k8s.pending,
+        ),
+        ClusterConnectionState::SignInNeeded(_) => (
+            tr(lang, "cluster.sign_in_needed"),
+            StatusGlyph::Diamond,
+            theme.k8s.failed,
+        ),
+        ClusterConnectionState::Error(_) => (
+            tr(lang, "catalog.kpi_attention"),
+            StatusGlyph::Diamond,
+            theme.k8s.failed,
+        ),
+        ClusterConnectionState::Disconnected => (
+            tr(lang, "cluster.disconnected"),
+            StatusGlyph::CircleDashed,
+            theme.k8s.neutral,
+        ),
     }
 }
 
@@ -247,7 +279,7 @@ fn monogram_tile(
         srgb_rgb(ar, ag, ab).alpha(0.38)
     };
     let fg = if item.is_connected {
-        srgb_rgb(255, 255, 255)
+        crate::theme::contrasting_ink(bg)
     } else {
         theme.kit.c.text_base
     };
@@ -338,7 +370,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .key("catalog-refresh-btn"),
         );
 
-    let header = view_header(
+    let header = workbench_header(
         tr(lang, "nav.catalog"),
         &format!(
             "{}  •  {connected_count}/{total_count}  •  {} {}  •  {} {}",
@@ -348,6 +380,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             gui.config.cluster_workspaces.len(),
             tr(lang, "catalog.tab_workspaces")
         ),
+        Some(&ICON_CATALOG_GRID),
         Some(trailing),
         theme,
     );
@@ -418,18 +451,23 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .grow(1.0)
                 .min_w(128.0)
                 .px(10.0)
-                .py(8.0)
-                .gap(2.0)
-                .radius(8.0)
+                .py(spacing::MD)
+                .gap(spacing::XS)
+                .radius(radius::LG)
                 .fill(if active { colors.bg } else { k.c.layer_01 })
                 .border(
-                    if active { 1.5 } else { 1.0 },
+                    if active || theme.high_contrast {
+                        1.5
+                    } else {
+                        1.0
+                    },
                     if active {
                         colors.border
                     } else {
                         k.c.border_weak
                     },
                 )
+                .focus_ring(2.0, 1.0, k.c.border_focus)
                 .on_press(move |s: &mut S, tx: &mut Tx| {
                     let next = if s.gui().catalog_status_filter == filter
                         && filter != CatalogStatusFilter::All
@@ -483,6 +521,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     };
     let sub_tabs = SegmentedControl::new(&tab_labels, Some(selected_tab_idx))
         .label(tr(lang, "nav.catalog"))
+        .fit()
         .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
             let tab = match idx {
                 1 => CatalogSubTab::Projects,
@@ -492,7 +531,8 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             dispatch(s, tx, GuiAction::SetCatalogSubTab(tab));
         })
         .build(k)
-        .key("catalog-sub-tabs");
+        .key("catalog-sub-tabs")
+        .shrink_by(0.0);
 
     let tab_content = match gui.catalog_sub_tab {
         CatalogSubTab::Clusters => render_clusters_tab(ctx, &all_items),
@@ -794,10 +834,33 @@ fn render_clusters_tab<S: GuiHost>(
         .child(folder_bar);
 
     if filtered.is_empty() {
-        return content.child(empty_state(
+        let has_filters = gui.catalog_status_filter != CatalogStatusFilter::All
+            || gui.catalog_folder_filter.is_some()
+            || !gui.catalog_search.trim().is_empty();
+        return content.child(empty_state_with_action(
+            Some(&ICON_CATALOG_GRID),
             tr(lang, "catalog.empty_title"),
             tr(lang, "catalog.empty_body"),
+            Some(if has_filters {
+                tr(lang, "catalog.filter_all")
+            } else {
+                tr(lang, "shell.refresh")
+            }),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                if has_filters {
+                    s.gui_mut().widgets.catalog_search_edit = rune::TextEdit::new("");
+                    dispatch(s, tx, GuiAction::SetCatalogSearch(String::new()));
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::SetCatalogStatusFilter(CatalogStatusFilter::All),
+                    );
+                    dispatch(s, tx, GuiAction::SetCatalogFolderFilter(None));
+                } else {
+                    dispatch(s, tx, GuiAction::RefreshActiveView);
+                }
+            }),
         ));
     }
 
@@ -833,21 +896,47 @@ fn render_clusters_tab<S: GuiHost>(
                     .shrink()
                     .center_y()
                     .child(
-                        Button::new(format!(
-                            "{} {} ({g_conn}/{g_total})",
-                            if is_collapsed { "▸" } else { "▾" },
-                            group_label.to_ascii_uppercase()
-                        ))
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(
-                                s,
-                                tx,
-                                GuiAction::ToggleCatalogFolderCollapsed(toggle_key.clone()),
-                            );
-                        })
-                        .build(k),
+                        row()
+                            .role("button")
+                            .label(format!("{} ({g_conn}/{g_total})", group_label))
+                            .shrink()
+                            .min_w(0.0)
+                            .gap(6.0)
+                            .px(6.0)
+                            .py(4.0)
+                            .radius(radius::MD)
+                            .center_y()
+                            .focus_ring(2.0, 1.0, k.c.border_focus)
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::ToggleCatalogFolderCollapsed(toggle_key.clone()),
+                                );
+                            })
+                            .child(
+                                icon(
+                                    if is_collapsed {
+                                        &ICON_CHEVRON_RIGHT
+                                    } else {
+                                        &ICON_CHEVRON_DOWN
+                                    },
+                                    13.0,
+                                )
+                                .color(k.c.text_muted)
+                                .a11y_hidden(),
+                            )
+                            .child(
+                                text(format!(
+                                    "{} ({g_conn}/{g_total})",
+                                    group_label.to_ascii_uppercase()
+                                ))
+                                .font(theme.ty_overline)
+                                .color(k.c.text_muted)
+                                .truncate()
+                                .shrink()
+                                .min_w(0.0),
+                            ),
                     )
                     .child(spacer())
                     .child(if g_conn < g_total {
@@ -890,7 +979,7 @@ fn render_cluster_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, item: &ClusterTel
     let k = &theme.kit;
     let lang = ctx.lang;
     let dispatch = ctx.dispatch;
-    let (conn_label, conn_colors) = conn_badge(item.conn_state, lang, theme);
+    let (conn_label, conn_glyph, conn_colors) = conn_badge(item.conn_state, lang, theme);
     let (env_label, env_colors) = env_badge(item.env, lang, theme);
     let rail = rail_color(item, theme);
 
@@ -910,24 +999,27 @@ fn render_cluster_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, item: &ClusterTel
         .flex_wrap()
         .shrink()
         .center_y()
-        .child(status_pill(conn_label, conn_colors, theme));
+        .child(status_pill(conn_label, conn_glyph, conn_colors, theme));
 
-    if let Some(ec) = env_colors {
-        security_row = security_row.child(status_pill(env_label, ec, theme));
+    if item.env == ClusterEnvironment::Production {
+        security_row =
+            security_row.child(safety_pill(SafetyPillKind::ProdLocked, env_label, theme));
+    } else if let Some(ec) = env_colors {
+        security_row = security_row.child(status_pill(env_label, StatusGlyph::Triangle, ec, theme));
     } else {
         security_row = security_row.child(chip_pill(env_label, theme));
     }
     if item.is_ro {
-        security_row = security_row.child(status_pill(
+        security_row = security_row.child(safety_pill(
+            SafetyPillKind::ClusterReadOnly,
             tr(lang, "shell.read_only_badge"),
-            theme.k8s.read_only,
             theme,
         ));
     }
     if let Some(bg_secs) = item.break_glass_secs {
-        security_row = security_row.child(status_pill(
+        security_row = security_row.child(safety_pill(
+            SafetyPillKind::BreakGlassUnlocked,
             &format!("BG {:02}:{:02}", bg_secs / 60, bg_secs % 60),
-            theme.k8s.failed,
             theme,
         ));
     }
@@ -936,7 +1028,12 @@ fn render_cluster_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, item: &ClusterTel
     {
         let t = auth.trim();
         if t.to_ascii_lowercase().contains("exec") {
-            security_row = security_row.child(status_pill(t, theme.k8s.pending, theme));
+            security_row = security_row.child(status_pill(
+                t,
+                StatusGlyph::Triangle,
+                theme.k8s.pending,
+                theme,
+            ));
         } else {
             security_row = security_row.child(chip_pill(t, theme));
         }
@@ -944,6 +1041,7 @@ fn render_cluster_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, item: &ClusterTel
     if item.insecure_skip_tls_verify {
         security_row = security_row.child(status_pill(
             tr(lang, "catalog.tls_insecure_badge"),
+            StatusGlyph::Triangle,
             theme.k8s.pending,
             theme,
         ));
@@ -951,6 +1049,7 @@ fn render_cluster_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, item: &ClusterTel
     if let Some(badge) = &item.local_badge {
         security_row = security_row.child(status_pill(
             &format!("{} · {badge}", tr(lang, "catalog.local_dev_badge")),
+            StatusGlyph::CircleFilled,
             theme.k8s.running,
             theme,
         ));
@@ -972,7 +1071,9 @@ fn render_cluster_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, item: &ClusterTel
     }
     if item.incidents_count > 0 {
         telemetry_parts.push(format!("{} inc", item.incidents_count));
-    } else if item.alerts_count > 0 {
+    } else if item.alerts_count == 1 {
+        telemetry_parts.push("1 alert".to_owned());
+    } else if item.alerts_count > 1 {
         telemetry_parts.push(format!("{} alerts", item.alerts_count));
     }
     if item.active_pfs > 0 {
@@ -1099,6 +1200,26 @@ fn render_cluster_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, item: &ClusterTel
                 .build(k),
         );
 
+    let is_connecting_empty = matches!(item.conn_state, ClusterConnectionState::Connecting)
+        && item.nodes_total == 0
+        && item.pods_total == 0
+        && item.incidents_count == 0
+        && item.alerts_count == 0;
+    let telemetry_el = if is_connecting_empty {
+        skeleton_card(ctx.reduced_motion, theme, tr(lang, "cluster.connecting"))
+    } else {
+        text(telemetry_line)
+            .font(k.ty.small)
+            .color(if item.is_connected {
+                k.c.text_base
+            } else {
+                k.c.text_muted
+            })
+            .truncate()
+            .w_full()
+            .min_w(0.0)
+    };
+
     let mut inner = col()
         .grow(1.0)
         .min_w(0.0)
@@ -1140,18 +1261,7 @@ fn render_cluster_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, item: &ClusterTel
                 ),
         )
         .child(security_row)
-        .child(
-            text(telemetry_line)
-                .font(k.ty.small)
-                .color(if item.is_connected {
-                    k.c.text_base
-                } else {
-                    k.c.text_muted
-                })
-                .truncate()
-                .w_full()
-                .min_w(0.0),
-        )
+        .child(telemetry_el)
         .child(actions);
 
     if gui.catalog_editing_cluster.as_ref() == Some(item.cid) {
@@ -1234,7 +1344,7 @@ fn render_cluster_table<S: GuiHost>(
     );
 
     for item in items {
-        let (conn_label, conn_colors) = conn_badge(item.conn_state, lang, theme);
+        let (conn_label, conn_glyph, conn_colors) = conn_badge(item.conn_state, lang, theme);
         let (env_label, env_colors) = env_badge(item.env, lang, theme);
         let cid_open = item.cid.clone();
         let cid_dbl = item.cid.clone();
@@ -1297,12 +1407,14 @@ fn render_cluster_table<S: GuiHost>(
                             ),
                     ),
             )
-            .child(if let Some(ec) = env_colors {
-                status_pill(env_label, ec, theme)
+            .child(if item.env == ClusterEnvironment::Production {
+                safety_pill(SafetyPillKind::ProdLocked, env_label, theme)
+            } else if let Some(ec) = env_colors {
+                status_pill(env_label, StatusGlyph::Triangle, ec, theme)
             } else {
                 chip_pill(env_label, theme)
             })
-            .child(status_pill(conn_label, conn_colors, theme))
+            .child(status_pill(conn_label, conn_glyph, conn_colors, theme))
             .child(chip_pill(
                 &item
                     .server_version
@@ -1795,7 +1907,12 @@ fn render_workspaces_tab<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     if !seen_providers.is_empty() {
         let mut pills = row().w_full().min_w(0.0).gap(6.0).flex_wrap().shrink();
         for p in seen_providers {
-            pills = pills.child(status_pill(&p, theme.k8s.running, theme));
+            pills = pills.child(status_pill(
+                &p,
+                classify_status_glyph(&p, HealthLevel::Healthy),
+                theme.k8s.running,
+                theme,
+            ));
         }
         local_card = local_card.child(pills);
     }

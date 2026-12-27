@@ -3,10 +3,13 @@
 //! and process helpers for Clustivo.
 
 pub mod backup;
+pub mod case_bundle;
 pub mod daemon_transport;
 pub mod diagnostics;
 pub mod keychain;
+pub mod kubeconfig_perms;
 pub mod notifications;
+pub mod oci_archive;
 pub mod os_utils;
 pub mod paths;
 pub mod process;
@@ -18,6 +21,11 @@ pub mod sync_transport;
 pub mod updater;
 
 pub use backup::{MAX_ORPHAN_BACKUP_BUNDLES, write_orphan_backup_bundle};
+pub use case_bundle::{
+    CASE_FILE_EXTENSION, MAX_AGE_SCRYPT_WORK_FACTOR, MAX_BILLING_CSV_BYTES, MAX_CASE_FILE_BYTES,
+    MAX_CASE_UNCOMPRESSED_BYTES, MIN_CASE_PASSPHRASE_LEN, open_case_bundle_bytes,
+    read_bounded_local_file, read_case_bundle_file, seal_case_bundle_bytes, write_case_bundle_file,
+};
 pub use daemon_transport::{
     CLUSTIVO_DAEMON_CHILD_ENV, CLUSTIVO_DAEMON_SOCKET_ENV, CLUSTIVO_NO_DAEMON_ENV, DaemonEndpoint,
     DaemonListener, DaemonLock, DaemonStream, MAX_UNIX_SOCKET_PATH_BYTES, PidFileGuard,
@@ -40,7 +48,19 @@ pub use diagnostics::{
 pub use keychain::{
     CLUSTIVO_KEYCHAIN_SERVICE, KeychainBackend, MockKeychainBackend, OsKeychainBackend,
 };
+#[cfg(unix)]
+pub use kubeconfig_perms::classify_unix_mode;
+pub use kubeconfig_perms::{
+    discover_kubeconfig_permission_paths, format_display_path, inspect_kubeconfig_permissions,
+    inspect_kubeconfig_permissions_with_home,
+};
 pub use notifications::{is_within_quiet_hours, send_desktop_notification};
+pub use oci_archive::{
+    MAX_OCI_ARCHIVE_BYTES, MAX_OCI_ENTRIES_PER_LAYER, MAX_OCI_LAYER_COMPRESSED_BYTES,
+    MAX_OCI_LAYER_UNCOMPRESSED_BYTES, MAX_OCI_TOTAL_ENTRIES, MAX_OCI_TOTAL_UNCOMPRESSED_BYTES,
+    OciPullCredentials, discover_local_oci_credentials, discover_local_oci_credentials_from_paths,
+    fetch_oci_image_from_registry, parse_local_oci_tar_archive,
+};
 pub use os_utils::{
     ClipboardBackend, InMemoryClipboard, OsClipboardBackend, bump_clipboard_generation,
     copy_to_clipboard, copy_to_clipboard_with_auto_clear, copy_with_auto_clear_using,

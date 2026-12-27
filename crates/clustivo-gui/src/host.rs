@@ -16,17 +16,19 @@ use clustivo_core::{
     format_bundle_markdown, format_single_error_markdown, redact_diagnostic_text,
 };
 #[cfg(feature = "rune-ui")]
-use clustivo_i18n::{tr, tr_fmt};
+use clustivo_i18n::{MsgKey, tr, tr_fmt, tr_key, tr_key_fmt};
 #[cfg(feature = "rune-ui")]
 use clustivo_platform::{global_breadcrumbs, record_breadcrumb, validate_external_url};
 #[cfg(feature = "rune-ui")]
 use clustivo_types::{
     AiSessionId, AppProject, AppProjectSelector, ClusterConnectionState, ClusterId, CoreCommand,
-    DiagnosticBreadcrumbKind, EphemeralContainerSpec, GlobalSearchQuery, HttpBenchmarkSpec,
-    HubbleStreamFilter, KeymapBinding, LogStreamId, LogStreamSpec, LogTarget, NodeTaintLabelPatch,
-    NodeTaintSpec, PodContainerResizeSpec, PortForwardId, PortForwardSpec, PortForwardTarget,
-    PromQlQuerySpec, ResourceKindRef, SecretPatchEntry, SweepAllFilter, TerminalSessionId,
-    TerminalSize, TerminalTarget, TrafficInterceptSpec,
+    DiagnosticBreadcrumbKind, EphemeralContainerSpec, ExportIncidentCaseRequest, GlobalSearchQuery,
+    HttpBenchmarkSpec, HubbleStreamFilter, KeymapBinding, KubectlCommandKind,
+    LocalClusterActionKind, LocalClusterActionSpec, LocalClusterProvider, LogStreamId,
+    LogStreamSpec, LogTarget, NodeTaintLabelPatch, NodeTaintSpec, PodContainerResizeSpec,
+    PortForwardId, PortForwardSpec, PortForwardTarget, PromQlQuerySpec, RedactedSecret,
+    ResourceKindRef, SecretPatchEntry, SweepAllFilter, TerminalSessionId, TerminalSize,
+    TerminalTarget, TrafficInterceptSpec,
 };
 #[cfg(feature = "rune-ui")]
 use rune::{
@@ -704,6 +706,7 @@ impl RuneAppState {
             SpawnPolicy::ReplacePrevious,
             vec![
                 CoreCommand::ReloadKubeconfigs,
+                CoreCommand::CheckKubeconfigPermissions,
                 CoreCommand::ListLocalDevClusters,
                 CoreCommand::ListAppProjects,
             ],
@@ -1139,6 +1142,39 @@ fn slot_and_policy_for_k9s_command(cmd: &CoreCommand) -> (TaskSlot, SpawnPolicy)
         CoreCommand::InspectAuthHealth { .. } => {
             (TaskSlot::AuthHealth, SpawnPolicy::ReplacePrevious)
         }
+        CoreCommand::SetSessionImpersonation { .. }
+        | CoreCommand::ClearSessionImpersonation { .. } => {
+            (TaskSlot::ImpersonationControl, SpawnPolicy::AlwaysRun)
+        }
+        CoreCommand::InspectImageLayers { .. } => {
+            (TaskSlot::ImageLayersInspect, SpawnPolicy::ReplacePrevious)
+        }
+        CoreCommand::CompareEnvironments(_) => {
+            (TaskSlot::EnvironmentCompare, SpawnPolicy::ReplacePrevious)
+        }
+        CoreCommand::ExportCompareMatrix { .. } => {
+            (TaskSlot::EnvironmentCompare, SpawnPolicy::AlwaysRun)
+        }
+        CoreCommand::RunRcaPlaybook(_) => (TaskSlot::RcaPlaybook, SpawnPolicy::ReplacePrevious),
+        CoreCommand::ExportRcaDossier { .. } => (TaskSlot::RcaPlaybook, SpawnPolicy::AlwaysRun),
+        CoreCommand::InspectPodCertificateRequests { .. } => (
+            TaskSlot::PodCertRequestsInspect,
+            SpawnPolicy::ReplacePrevious,
+        ),
+        CoreCommand::InspectKueueAndJobSet { .. } => {
+            (TaskSlot::KueueInspect, SpawnPolicy::ReplacePrevious)
+        }
+        CoreCommand::CheckHelmLiveDrift { .. } => {
+            (TaskSlot::HelmLiveDrift, SpawnPolicy::ReplacePrevious)
+        }
+        CoreCommand::GetAiRoProxyAudit => (TaskSlot::AiRoProxyAudit, SpawnPolicy::ReplacePrevious),
+        CoreCommand::RunHttpDiagnosticBench(_) => {
+            (TaskSlot::HttpDiagnosticBench, SpawnPolicy::ReplacePrevious)
+        }
+        CoreCommand::CheckKubeconfigPermissions => (
+            TaskSlot::KubeconfigPermissions,
+            SpawnPolicy::ReplacePrevious,
+        ),
         CoreCommand::InspectFederation { .. } => {
             (TaskSlot::FederationInspect, SpawnPolicy::ReplacePrevious)
         }
@@ -1221,6 +1257,28 @@ fn slot_and_policy_for_k9s_command(cmd: &CoreCommand) -> (TaskSlot, SpawnPolicy)
         }
         CoreCommand::DispatchWasmExtensionReadOnly(_) => {
             (TaskSlot::WasmDispatch, SpawnPolicy::ReplacePrevious)
+        }
+        // P2-1: Signed WASM Catalog & Trusted Publishers
+        CoreCommand::RefreshWasmCatalog { .. }
+        | CoreCommand::InstallWasmFromCatalog(_)
+        | CoreCommand::AddTrustedWasmPublisherKey { .. }
+        | CoreCommand::RemoveTrustedWasmPublisherKey { .. }
+        | CoreCommand::ListTrustedWasmPublisherKeys => {
+            (TaskSlot::WasmCatalog, SpawnPolicy::ReplacePrevious)
+        }
+        // P2-2: Local Cloud Billing CSV Importer
+        CoreCommand::ImportCloudBillingCsv(_)
+        | CoreCommand::ListBillingImports
+        | CoreCommand::ReconcileBillingImport { .. }
+        | CoreCommand::DeleteBillingImport { .. }
+        | CoreCommand::ExportBillingReconciliationCsv { .. } => {
+            (TaskSlot::BillingCsv, SpawnPolicy::ReplacePrevious)
+        }
+        // P2-3: Encrypted Offline `.clustivo-case` Replay
+        CoreCommand::ExportIncidentCase(_)
+        | CoreCommand::OpenIncidentCase { .. }
+        | CoreCommand::CloseIncidentCase { .. } => {
+            (TaskSlot::IncidentCase, SpawnPolicy::ReplacePrevious)
         }
         _ => (TaskSlot::Mutation, SpawnPolicy::AlwaysRun),
     }
@@ -3113,11 +3171,26 @@ fn apply_action_local_inner(
         GuiAction::ToggleNamespacePicker => {
             gui.ns_picker_open = !gui.ns_picker_open;
             if gui.ns_picker_open {
+                gui.quick_prefs_open = false;
                 gui.ns_picker_filter.clear();
                 gui.widgets.ns_picker_edit = rune::TextEdit::new("");
                 tx.focus("ns-picker-search-input", true);
             }
             gui.bump_revision();
+        }
+        GuiAction::ToggleQuickPrefs => {
+            gui.quick_prefs_open = !gui.quick_prefs_open;
+            if gui.quick_prefs_open {
+                gui.ns_picker_open = false;
+                gui.hotbar_menu_cluster = None;
+            }
+            gui.bump_revision();
+        }
+        GuiAction::CloseQuickPrefs => {
+            if gui.quick_prefs_open {
+                gui.quick_prefs_open = false;
+                gui.bump_revision();
+            }
         }
         GuiAction::SetNamespacePickerFilter(q) => {
             gui.ns_picker_filter = q;
@@ -4203,6 +4276,9 @@ fn apply_action_local_inner(
                     concurrency,
                     timeout_ms: 5000,
                     headers: std::collections::BTreeMap::new(),
+                    use_tls: false,
+                    tls_server_name: None,
+                    insecure_skip_tls_verify: false,
                 }),
             ));
         }
@@ -5146,6 +5222,18 @@ fn apply_action_local_inner(
                             },
                         ));
                     }
+                    crate::state::SecuritySubTab::PodCerts => {
+                        gui.pcr_loading = true;
+                        gui.pcr_error = None;
+                        cmds.push((
+                            TaskSlot::PodCertRequestsInspect,
+                            SpawnPolicy::ReplacePrevious,
+                            CoreCommand::InspectPodCertificateRequests {
+                                cluster_id: cid,
+                                namespace: gui.selected_single_namespace(),
+                            },
+                        ));
+                    }
                     crate::state::SecuritySubTab::Reports => {}
                 }
             }
@@ -5213,8 +5301,23 @@ fn apply_action_local_inner(
                             },
                         ));
                     }
+                    crate::state::CapacitySubTab::Billing => {
+                        gui.billing_loading = true;
+                        cmds.push((
+                            TaskSlot::BillingCsv,
+                            SpawnPolicy::IgnoreIfRunning,
+                            CoreCommand::ListBillingImports,
+                        ));
+                    }
                     crate::state::CapacitySubTab::Matrix => {}
                 }
+            } else if tab == crate::state::CapacitySubTab::Billing {
+                gui.billing_loading = true;
+                cmds.push((
+                    TaskSlot::BillingCsv,
+                    SpawnPolicy::IgnoreIfRunning,
+                    CoreCommand::ListBillingImports,
+                ));
             }
             gui.bump_revision();
         }
@@ -5348,6 +5451,19 @@ fn apply_action_local_inner(
                         SpawnPolicy::IgnoreIfRunning,
                         CoreCommand::ListWasmExtensions,
                     ));
+                    cmds.push((
+                        TaskSlot::WasmCatalog,
+                        SpawnPolicy::ReplacePrevious,
+                        CoreCommand::ListTrustedWasmPublisherKeys,
+                    ));
+                    if !gui.config.wasm_catalog_sources.is_empty() {
+                        gui.wasm_catalog_loading = true;
+                        cmds.push((
+                            TaskSlot::WasmCatalog,
+                            SpawnPolicy::ReplacePrevious,
+                            CoreCommand::RefreshWasmCatalog { source_id: None },
+                        ));
+                    }
                 }
                 _ => {}
             }
@@ -5604,15 +5720,21 @@ fn apply_action_local_inner(
             }
         }
         GuiAction::SavePricingSheet { cpu, memory, gpu } => {
+            let lang = gui.config.language;
             let parse_price = |raw: &str| -> Result<f64, String> {
-                let v = raw
-                    .trim()
-                    .parse::<f64>()
-                    .map_err(|_| format!("invalid price `{}`", raw.trim()))?;
+                let trimmed = raw.trim();
+                let v = trimmed.parse::<f64>().map_err(|_| {
+                    tr_key_fmt(
+                        lang,
+                        MsgKey::SettingsPricingInvalidErr,
+                        &[("value", trimmed)],
+                    )
+                })?;
                 if !v.is_finite() || v < 0.0 {
-                    return Err(format!(
-                        "price `{}` must be a finite non-negative number",
-                        raw.trim()
+                    return Err(tr_key_fmt(
+                        lang,
+                        MsgKey::SettingsPricingNonNegativeErr,
+                        &[("value", trimmed)],
                     ));
                 }
                 Ok(v)
@@ -5626,7 +5748,7 @@ fn apply_action_local_inner(
                     gui.push_toast(
                         GuiToastLevel::Success,
                         "FinOps Pricing",
-                        "Updated local pricing sheet assumptions.",
+                        tr_key(lang, MsgKey::SettingsPricingUpdatedToast),
                     );
                 }
                 (Err(err), _, _) | (_, Err(err), _) | (_, _, Err(err)) => {
@@ -6494,6 +6616,10 @@ fn apply_action_local_inner(
             }
             gui.bump_revision();
         }
+        GuiAction::ToggleWebhooksVerbose => {
+            gui.webhooks_verbose = !gui.webhooks_verbose;
+            gui.bump_revision();
+        }
         GuiAction::ToggleOperatorsPanel => {
             gui.operators_panel_expanded = !gui.operators_panel_expanded;
             if gui.operators_panel_expanded {
@@ -6547,7 +6673,7 @@ fn apply_action_local_inner(
                 gui.selected_webhook_entries = report
                     .entries
                     .iter()
-                    .filter(|e| e.risk != clustivo_types::WebhookRiskLevel::Healthy)
+                    .filter(|e| e.risk.is_actionable_issue())
                     .map(crate::state::webhook_entry_key)
                     .collect();
             }
@@ -6595,7 +6721,7 @@ fn apply_action_local_inner(
                     report
                         .entries
                         .iter()
-                        .filter(|e| e.risk != clustivo_types::WebhookRiskLevel::Healthy)
+                        .filter(|e| e.risk.is_actionable_issue())
                         .collect()
                 };
                 if !picked.is_empty() {
@@ -6634,7 +6760,7 @@ fn apply_action_local_inner(
                     report
                         .entries
                         .iter()
-                        .filter(|e| e.risk != clustivo_types::WebhookRiskLevel::Healthy)
+                        .filter(|e| e.risk.is_actionable_issue())
                         .collect()
                 };
                 if !picked.is_empty() {
@@ -7655,7 +7781,13 @@ fn apply_action_local_inner(
             gui.bump_revision();
         }
         GuiAction::OpenBreakGlassModal(cid) => {
-            if gui.config.global_read_only {
+            if GuiState::is_replay_cluster_id(&cid) {
+                gui.push_toast(
+                    GuiToastLevel::Warn,
+                    tr(gui.config.language, "case_replay.banner_badge"),
+                    tr(gui.config.language, "case_replay.banner_ro_enforced"),
+                );
+            } else if gui.config.global_read_only {
                 gui.push_toast(
                     GuiToastLevel::Warn,
                     tr(gui.config.language, "break_glass.unlock_btn"),
@@ -7687,7 +7819,15 @@ fn apply_action_local_inner(
             gui.bump_revision();
         }
         GuiAction::SubmitBreakGlassUnlock => {
-            if gui.config.global_read_only {
+            if gui
+                .break_glass_modal
+                .cluster_id
+                .as_ref()
+                .is_some_and(GuiState::is_replay_cluster_id)
+            {
+                gui.break_glass_modal.error =
+                    Some(tr(gui.config.language, "case_replay.banner_ro_enforced").to_owned());
+            } else if gui.config.global_read_only {
                 gui.break_glass_modal.error =
                     Some(tr(gui.config.language, "break_glass.global_ro_blocked").to_owned());
             } else if let Some(cid) = gui.break_glass_modal.cluster_id.clone() {
@@ -9174,6 +9314,368 @@ fn apply_action_local_inner(
                 gui.bump_revision();
             }
         }
+        GuiAction::OpenImpersonationModal {
+            prefill_user,
+            prefill_groups,
+        } => {
+            if gui.is_active_cluster_replay() {
+                gui.push_toast(
+                    GuiToastLevel::Warn,
+                    tr(gui.config.language, "case_replay.banner_badge"),
+                    tr(gui.config.language, "case_replay.banner_ro_enforced"),
+                );
+                return cmds;
+            }
+            let user = prefill_user.unwrap_or_default();
+            let groups = prefill_groups.unwrap_or_default();
+            gui.impersonation_modal_open = true;
+            gui.impersonation_error = None;
+            gui.impersonation_draft_user = user.clone();
+            gui.impersonation_draft_groups = groups.clone();
+            gui.impersonation_draft_uid.clear();
+            gui.impersonation_draft_extra.clear();
+            gui.impersonation_draft_allow_mutations = false;
+            #[cfg(feature = "rune-ui")]
+            {
+                gui.impersonation_user_edit = rune::TextEdit::new(user);
+                gui.impersonation_groups_edit = rune::TextEdit::new(groups);
+                gui.impersonation_uid_edit = rune::TextEdit::new("");
+                gui.impersonation_extra_edit = rune::TextEdit::new("");
+            }
+            gui.bump_revision();
+        }
+        GuiAction::CloseImpersonationModal => {
+            gui.impersonation_modal_open = false;
+            gui.impersonation_error = None;
+            gui.maybe_flush_pending_update_modal();
+            gui.bump_revision();
+        }
+        GuiAction::ToggleImpersonationAllowMutations => {
+            gui.impersonation_draft_allow_mutations = !gui.impersonation_draft_allow_mutations;
+            gui.bump_revision();
+        }
+        GuiAction::SubmitImpersonation { spec } => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                if GuiState::is_replay_cluster_id(&cid) {
+                    gui.impersonation_error =
+                        Some(tr(gui.config.language, "case_replay.banner_ro_enforced").to_owned());
+                    gui.bump_revision();
+                    return cmds;
+                }
+                gui.impersonation_error = None;
+                cmds.push((
+                    TaskSlot::ImpersonationControl,
+                    SpawnPolicy::AlwaysRun,
+                    CoreCommand::SetSessionImpersonation {
+                        cluster_id: cid,
+                        spec,
+                    },
+                ));
+            } else {
+                gui.impersonation_error =
+                    Some(tr_key(gui.config.language, MsgKey::CommonNoActiveCluster).to_owned());
+            }
+            gui.bump_revision();
+        }
+        GuiAction::ExitImpersonation => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                cmds.push((
+                    TaskSlot::ImpersonationControl,
+                    SpawnPolicy::AlwaysRun,
+                    CoreCommand::ClearSessionImpersonation { cluster_id: cid },
+                ));
+            }
+            gui.bump_revision();
+        }
+        GuiAction::ToggleAirGappedMode(enabled) => {
+            let lang = gui.config.language;
+            gui.config.air_gapped = enabled;
+            gui.settings_dirty = false;
+            gui.push_toast(
+                if enabled {
+                    GuiToastLevel::Warn
+                } else {
+                    GuiToastLevel::Info
+                },
+                tr(lang, "air_gapped.banner_title"),
+                if enabled {
+                    tr(lang, "air_gapped.banner_detail")
+                } else {
+                    tr_key(lang, MsgKey::AirGappedReenabledDetail)
+                },
+            );
+            cmds.push((
+                TaskSlot::Mutation,
+                SpawnPolicy::AlwaysRun,
+                CoreCommand::SaveConfig(Box::new(gui.config.clone())),
+            ));
+            gui.bump_revision();
+        }
+        GuiAction::InspectImageLayers { source } => {
+            let lang = gui.config.language;
+            if gui.config.air_gapped
+                && matches!(source, clustivo_types::ImageInspectSource::Registry { .. })
+            {
+                gui.image_layer_loading = false;
+                gui.image_layer_error = Some(tr(lang, "air_gapped.blocked_notice").to_owned());
+                gui.push_toast(
+                    GuiToastLevel::Warn,
+                    tr(lang, "air_gapped.banner_title"),
+                    tr(lang, "layers.airgap_blocked"),
+                );
+            } else {
+                gui.image_layer_loading = true;
+                gui.image_layer_error = None;
+                cmds.push((
+                    TaskSlot::ImageLayersInspect,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::InspectImageLayers { source },
+                ));
+            }
+            gui.bump_revision();
+        }
+        GuiAction::SelectImageLayerIndex(idx) => {
+            gui.image_layer_selected_idx = idx;
+            gui.bump_revision();
+        }
+        GuiAction::SetImageLayerLocalTarPath(path) => {
+            gui.image_layer_local_tar_path = path.clone();
+            #[cfg(feature = "rune-ui")]
+            {
+                gui.image_layer_local_path_edit = rune::TextEdit::new(path);
+            }
+            gui.bump_revision();
+        }
+        GuiAction::SetImageLayerSelectedImage(image_ref) => {
+            gui.image_layer_selected_image = image_ref;
+            gui.bump_revision();
+        }
+        GuiAction::OpenImageLayersForRef { image_ref, key } => {
+            let lang = gui.config.language;
+            gui.image_layer_selected_image = Some(image_ref.clone());
+            if let Some(target_key) = key {
+                gui.inspector.open = true;
+                gui.inspector.key = Some(target_key.clone());
+                gui.inspector.tab = InspectorTab::Layers;
+                gui.widgets
+                    .inspector_pane
+                    .set_open(gui.inspector.presentation == InspectorPresentationMode::SideDrawer);
+                cmds.push((
+                    TaskSlot::ResourceInspect,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::FetchResourceFull {
+                        key: target_key,
+                        strip_managed_fields: gui.inspector.strip_managed_fields,
+                    },
+                ));
+            } else if gui.inspector.key.is_some() {
+                gui.inspector.open = true;
+                gui.inspector.tab = InspectorTab::Layers;
+                gui.widgets
+                    .inspector_pane
+                    .set_open(gui.inspector.presentation == InspectorPresentationMode::SideDrawer);
+            }
+            if gui.config.air_gapped {
+                gui.image_layer_loading = false;
+                gui.image_layer_error = Some(tr(lang, "air_gapped.blocked_notice").to_owned());
+            } else {
+                gui.image_layer_loading = true;
+                gui.image_layer_error = None;
+                cmds.push((
+                    TaskSlot::ImageLayersInspect,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::InspectImageLayers {
+                        source: clustivo_types::ImageInspectSource::Registry {
+                            image_ref,
+                            cluster_id: gui.active_cluster.clone(),
+                            preferred_arch: None,
+                        },
+                    },
+                ));
+            }
+            gui.bump_revision();
+        }
+        GuiAction::RunEnvironmentCompare(spec) => {
+            gui.compare_spec = spec.clone();
+            gui.compare_loading = true;
+            gui.compare_error = None;
+            cmds.push((
+                TaskSlot::EnvironmentCompare,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::CompareEnvironments(spec),
+            ));
+            gui.bump_revision();
+        }
+        GuiAction::ToggleCompareOnlyDrifted => {
+            gui.compare_spec.only_drifted = !gui.compare_spec.only_drifted;
+            if gui.compare_spec.targets.len() >= 2 {
+                gui.compare_loading = true;
+                gui.compare_error = None;
+                cmds.push((
+                    TaskSlot::EnvironmentCompare,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::CompareEnvironments(gui.compare_spec.clone()),
+                ));
+            }
+            gui.bump_revision();
+        }
+        GuiAction::SetCompareNameFilter(filter) => {
+            gui.compare_spec.name_filter = filter;
+            gui.bump_revision();
+        }
+        GuiAction::CompareOpenYamlDiff { left, right } => {
+            gui.inspector.open = true;
+            gui.inspector.key = Some(left.clone());
+            gui.inspector.tab = InspectorTab::Diff;
+            gui.inspector.diff_compare_target = Some(right.clone());
+            gui.widgets
+                .inspector_pane
+                .set_open(gui.inspector.presentation == InspectorPresentationMode::SideDrawer);
+            cmds.push((
+                TaskSlot::ResourceInspect,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::DiffResources {
+                    left: Box::new(left),
+                    right: Box::new(right),
+                    strip_volatile: true,
+                },
+            ));
+            gui.bump_revision();
+        }
+        GuiAction::ExportCompareMatrix { format, as_csv } => {
+            if let Some(matrix) = gui.compare_matrix.clone() {
+                let output_path = as_csv.then(|| {
+                    let ts = crate::state::now_epoch_ms();
+                    clustivo_platform::StandardPaths::resolve()
+                        .map(|p| {
+                            p.data_dir
+                                .join("exports")
+                                .join(format!("env-compare-{ts}.csv"))
+                        })
+                        .unwrap_or_else(|_| {
+                            std::env::temp_dir().join(format!("env-compare-{ts}.csv"))
+                        })
+                        .to_string_lossy()
+                        .into_owned()
+                });
+                cmds.push((
+                    TaskSlot::EnvironmentCompare,
+                    SpawnPolicy::AlwaysRun,
+                    CoreCommand::ExportCompareMatrix {
+                        matrix: Box::new(matrix),
+                        format,
+                        output_path,
+                    },
+                ));
+            }
+            gui.bump_revision();
+        }
+        GuiAction::SetRcaPlaybook(pb) => {
+            gui.rca_selected_playbook = pb;
+            gui.bump_revision();
+        }
+        GuiAction::SetRcaTarget { target, alert_name } => {
+            gui.rca_target = target;
+            gui.rca_alert_name = alert_name;
+            gui.bump_revision();
+        }
+        GuiAction::RunRcaPlaybook(req) => {
+            gui.rca_selected_playbook = req.playbook;
+            gui.rca_target = req.target.clone();
+            gui.rca_alert_name = req.alert_name.clone();
+            gui.active_view = ActiveView::Rca;
+            gui.rca_loading = true;
+            gui.rca_error = None;
+            cmds.push((
+                TaskSlot::RcaPlaybook,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::RunRcaPlaybook(req),
+            ));
+            gui.sync_active_tab();
+            gui.bump_revision();
+        }
+        GuiAction::ExportRcaDossier { format } => {
+            if let Some(dossier) = gui.rca_dossier.clone() {
+                cmds.push((
+                    TaskSlot::RcaPlaybook,
+                    SpawnPolicy::AlwaysRun,
+                    CoreCommand::ExportRcaDossier {
+                        dossier: Box::new(dossier),
+                        format,
+                        output_path: None,
+                    },
+                ));
+            }
+            gui.bump_revision();
+        }
+        GuiAction::HandoffRcaToAi => {
+            if !gui.config.ai_config.enabled {
+                gui.push_toast(
+                    GuiToastLevel::Info,
+                    "AI Agent",
+                    "Enable AI Agent Panel in Settings -> Ecosystem to hand off RCA dossiers.",
+                );
+            } else if let Some(dossier) = gui.rca_dossier.clone() {
+                let prompt = format!(
+                    "Summarize and propose safe remediation steps for this redacted RCA dossier:\n\n{}",
+                    dossier.markdown_summary
+                );
+                gui.active_view = ActiveView::AiPanel;
+                gui.push_ai_message("user", prompt.clone());
+                let agent_id = gui
+                    .ai_selected_agent_id
+                    .clone()
+                    .or_else(|| gui.ai_agents.first().map(|a| a.id.clone()))
+                    .unwrap_or_else(|| "default".to_owned());
+                cmds.push((
+                    TaskSlot::AiSession,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::SendAiPrompt {
+                        session_id: AiSessionId::new("default"),
+                        agent_id,
+                        cluster_id: Some(dossier.cluster_id),
+                        context_key: dossier.target,
+                        prompt,
+                    },
+                ));
+                gui.sync_active_tab();
+            }
+            gui.bump_revision();
+        }
+        GuiAction::InspectPodCertificateRequests => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                gui.pcr_loading = true;
+                gui.pcr_error = None;
+                cmds.push((
+                    TaskSlot::PodCertRequestsInspect,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::InspectPodCertificateRequests {
+                        cluster_id: cid,
+                        namespace: gui.selected_single_namespace(),
+                    },
+                ));
+            }
+            gui.bump_revision();
+        }
+        GuiAction::InspectKueueAndJobSet => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                gui.kueue_loading = true;
+                gui.kueue_error = None;
+                cmds.push((
+                    TaskSlot::KueueInspect,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::InspectKueueAndJobSet {
+                        cluster_id: cid,
+                        namespace: gui.selected_single_namespace(),
+                    },
+                ));
+            }
+            gui.bump_revision();
+        }
+        GuiAction::SetKueueSubTab(tab) => {
+            gui.kueue_sub_tab = tab;
+            gui.bump_revision();
+        }
         GuiAction::OpenTargetSecret {
             cluster_id,
             namespace,
@@ -9569,6 +10071,11 @@ fn apply_action_local_inner(
                 TaskSlot::CatalogWatch,
                 SpawnPolicy::ReplacePrevious,
                 CoreCommand::ReloadKubeconfigs,
+            ));
+            cmds.push((
+                TaskSlot::KubeconfigPermissions,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::CheckKubeconfigPermissions,
             ));
             gui.bump_revision();
         }
@@ -9976,6 +10483,605 @@ fn apply_action_local_inner(
                 gui.bump_revision();
             }
         }
+
+        // UPG-1..3, P1-1..P1-4, SEC-KC Actions
+        GuiAction::CheckHelmLiveDrift {
+            namespace,
+            release_name,
+            revision,
+        } => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                gui.helm_live_drift_loading = true;
+                gui.helm_live_drift_error = None;
+                gui.helm_live_drift_target =
+                    Some((cid.clone(), namespace.clone(), release_name.clone()));
+                gui.helm_detail_tab = crate::state::HelmDetailTab::LiveDrift;
+                cmds.push((
+                    TaskSlot::HelmLiveDrift,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::CheckHelmLiveDrift {
+                        cluster_id: cid,
+                        namespace,
+                        release_name,
+                        revision,
+                    },
+                ));
+            }
+            gui.bump_revision();
+        }
+        GuiAction::GetAiRoProxyAudit => {
+            cmds.push((
+                TaskSlot::AiRoProxyAudit,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::GetAiRoProxyAudit,
+            ));
+        }
+        GuiAction::ToggleRoProxyAuditExpanded => {
+            gui.ro_proxy_audit_expanded = !gui.ro_proxy_audit_expanded;
+            if gui.ro_proxy_audit_expanded && gui.ro_proxy_audit.is_none() {
+                cmds.push((
+                    TaskSlot::AiRoProxyAudit,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::GetAiRoProxyAudit,
+                ));
+            }
+            gui.bump_revision();
+        }
+        GuiAction::RunHttpDiagnosticBench {
+            port_forward_id,
+            path,
+            method,
+            total_requests,
+            concurrency,
+        } => {
+            let sni_raw = if !gui.http_diag_sni_edit.text.trim().is_empty() {
+                gui.http_diag_sni_edit.text.trim().to_owned()
+            } else {
+                gui.http_diag_sni.trim().to_owned()
+            };
+            gui.http_diag_sni = sni_raw.clone();
+            gui.http_diag_loading = true;
+            gui.http_diag_error = None;
+            cmds.push((
+                TaskSlot::HttpDiagnosticBench,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::RunHttpDiagnosticBench(HttpBenchmarkSpec {
+                    port_forward_id,
+                    path,
+                    method,
+                    total_requests: total_requests.clamp(1, 5_000),
+                    concurrency: u32::from(concurrency.clamp(1, 64)),
+                    timeout_ms: 15_000,
+                    headers: std::collections::BTreeMap::new(),
+                    use_tls: gui.http_diag_use_tls,
+                    tls_server_name: (!sni_raw.is_empty()).then_some(sni_raw),
+                    insecure_skip_tls_verify: gui.http_diag_insecure_skip_verify,
+                }),
+            ));
+            gui.bump_revision();
+        }
+        GuiAction::ToggleHttpDiagTls => {
+            gui.http_diag_use_tls = !gui.http_diag_use_tls;
+            gui.bump_revision();
+        }
+        GuiAction::ToggleHttpDiagInsecure => {
+            gui.http_diag_insecure_skip_verify = !gui.http_diag_insecure_skip_verify;
+            gui.bump_revision();
+        }
+        GuiAction::SetHttpDiagSni(sni) => {
+            gui.http_diag_sni = sni.clone();
+            gui.http_diag_sni_edit = rune::TextEdit::new(sni);
+            gui.bump_revision();
+        }
+        GuiAction::CheckKubeconfigPermissions => {
+            cmds.push((
+                TaskSlot::KubeconfigPermissions,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::CheckKubeconfigPermissions,
+            ));
+        }
+        GuiAction::DismissKubeconfigPermsBanner => {
+            gui.kubeconfig_perms_banner_dismissed = true;
+            gui.bump_revision();
+        }
+        GuiAction::CopyAsKubectl(mut spec) => {
+            if spec.impersonation.is_none() {
+                spec.impersonation = gui.active_impersonation().and_then(|st| st.spec.clone());
+            }
+            if spec.context_name.is_none() {
+                spec.context_name = gui
+                    .active_cluster
+                    .as_ref()
+                    .and_then(|cid| gui.clusters.get(cid))
+                    .map(|cs| cs.entry.context_name.clone());
+            }
+            let is_secret = spec.resource_kind.as_deref().is_some_and(|k| {
+                k.eq_ignore_ascii_case("secret") || k.eq_ignore_ascii_case("secrets")
+            });
+            if is_secret && spec.kind == KubectlCommandKind::Diff {
+                spec.diff_file = Some("<REDACTED_SECRET>".to_owned());
+            }
+            let cmd_str = clustivo_types::format_kubectl_command(&spec);
+            let lang = gui.config.language;
+            perform_clipboard_copy(gui, "kubectl", &cmd_str, false, os_io);
+            gui.push_toast(
+                GuiToastLevel::Success,
+                tr(lang, "kubectl.copy_as_kubectl"),
+                tr(lang, "kubectl.copied_toast"),
+            );
+            gui.bump_revision();
+        }
+        GuiAction::JumpToTraceId(trace_id) => {
+            let trimmed = trace_id.trim().to_owned();
+            if trimmed.is_empty() {
+                gui.selected_trace_id_filter = None;
+                gui.traces_ui.selected_trace_id = None;
+            } else {
+                gui.selected_trace_id_filter = Some(trimmed.clone());
+                gui.traces_ui.selected_trace_id = Some(trimmed.clone());
+                gui.traces_ui.errors_only = false;
+                gui.traces_ui.service_filter = None;
+                gui.traces_ui.min_duration_ms = None;
+                #[cfg(feature = "rune-ui")]
+                {
+                    gui.widgets.traces_search_edit = rune::TextEdit::new(trimmed);
+                }
+            }
+            gui.traces_ui.selected_span_id = None;
+            gui.active_view = ActiveView::Traces;
+            gui.last_global_view = ActiveView::Traces;
+            gui.bump_revision();
+        }
+        GuiAction::OpenDevPodSshPty { name } => {
+            let trimmed = name.trim().to_owned();
+            let valid = !trimmed.is_empty()
+                && trimmed.len() <= 63
+                && !trimmed.starts_with('-')
+                && !trimmed.ends_with('-')
+                && trimmed
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+            if !valid {
+                gui.push_toast(
+                    GuiToastLevel::Error,
+                    "DevPod SSH",
+                    tr_key(gui.config.language, MsgKey::DevpodInvalidWorkspaceName),
+                );
+            } else {
+                cmds.push((
+                    TaskSlot::LocalClusters,
+                    SpawnPolicy::AlwaysRun,
+                    CoreCommand::RunLocalClusterAction(LocalClusterActionSpec {
+                        provider: LocalClusterProvider::DevPod,
+                        action: LocalClusterActionKind::DevPodSsh,
+                        cluster_name: trimmed,
+                        workers: 0,
+                        k8s_image_or_version: None,
+                        host_cluster_id: None,
+                        host_namespace: None,
+                        confirmation_name: None,
+                    }),
+                ));
+            }
+            gui.bump_revision();
+        }
+
+        // P2-1: Signed WASM Catalog & Trusted Publishers
+        GuiAction::RefreshWasmCatalog { source_id } => {
+            gui.wasm_catalog_loading = true;
+            gui.wasm_catalog_error = None;
+            cmds.push((
+                TaskSlot::WasmCatalog,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::RefreshWasmCatalog { source_id },
+            ));
+            gui.bump_revision();
+        }
+        GuiAction::InstallWasmFromCatalog(req) => {
+            gui.wasm_catalog_loading = true;
+            gui.wasm_catalog_error = None;
+            cmds.push((
+                TaskSlot::WasmCatalog,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::InstallWasmFromCatalog(req),
+            ));
+            gui.bump_revision();
+        }
+        GuiAction::ListTrustedWasmPublisherKeys => {
+            gui.wasm_catalog_loading = true;
+            gui.wasm_catalog_error = None;
+            cmds.push((
+                TaskSlot::WasmCatalog,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::ListTrustedWasmPublisherKeys,
+            ));
+            gui.bump_revision();
+        }
+        GuiAction::AddTrustedWasmPublisherKey {
+            label,
+            minisign_pubkey,
+        } => {
+            let trimmed_label = label.trim().to_owned();
+            let trimmed_key = minisign_pubkey.trim().to_owned();
+            if trimmed_label.is_empty() || trimmed_key.is_empty() {
+                gui.wasm_catalog_error = Some(
+                    tr_key(gui.config.language, MsgKey::WasmCatalogPublisherRequiredErr).to_owned(),
+                );
+            } else {
+                gui.wasm_catalog_loading = true;
+                gui.wasm_catalog_error = None;
+                gui.widgets.wasm_publisher_label_edit = rune::TextEdit::new("");
+                gui.widgets.wasm_publisher_pubkey_edit = rune::TextEdit::new("");
+                cmds.push((
+                    TaskSlot::WasmCatalog,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::AddTrustedWasmPublisherKey {
+                        label: trimmed_label,
+                        minisign_pubkey: trimmed_key,
+                    },
+                ));
+            }
+            gui.bump_revision();
+        }
+        GuiAction::RemoveTrustedWasmPublisherKey { key_id_hex } => {
+            gui.wasm_catalog_loading = true;
+            gui.wasm_catalog_error = None;
+            cmds.push((
+                TaskSlot::WasmCatalog,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::RemoveTrustedWasmPublisherKey { key_id_hex },
+            ));
+            gui.bump_revision();
+        }
+        GuiAction::AddWasmCatalogSource(source) => {
+            let source_id = source.id.trim().to_owned();
+            if source_id.is_empty() {
+                gui.wasm_catalog_error = Some(
+                    tr_key(gui.config.language, MsgKey::WasmCatalogSourceIdRequiredErr).to_owned(),
+                );
+            } else {
+                gui.config
+                    .wasm_catalog_sources
+                    .retain(|s| s.id != source_id);
+                gui.config.wasm_catalog_sources.push(source);
+                gui.settings_dirty = true;
+                gui.wasm_catalog_error = None;
+                gui.widgets.wasm_catalog_source_name_edit = rune::TextEdit::new("");
+                gui.widgets.wasm_catalog_source_loc_edit = rune::TextEdit::new("");
+                cmds.push((
+                    TaskSlot::Mutation,
+                    SpawnPolicy::AlwaysRun,
+                    CoreCommand::SaveConfig(Box::new(gui.config.clone())),
+                ));
+                gui.wasm_catalog_loading = true;
+                cmds.push((
+                    TaskSlot::WasmCatalog,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::RefreshWasmCatalog {
+                        source_id: Some(source_id),
+                    },
+                ));
+            }
+            gui.bump_revision();
+        }
+        GuiAction::RemoveWasmCatalogSource { source_id } => {
+            gui.config
+                .wasm_catalog_sources
+                .retain(|s| s.id != source_id);
+            gui.wasm_catalogs.retain(|c| c.source_id != source_id);
+            gui.settings_dirty = true;
+            cmds.push((
+                TaskSlot::Mutation,
+                SpawnPolicy::AlwaysRun,
+                CoreCommand::SaveConfig(Box::new(gui.config.clone())),
+            ));
+            gui.bump_revision();
+        }
+
+        // P2-2: Local Cloud Billing CSV Importer
+        GuiAction::SetBillingProviderHint(hint) => {
+            gui.billing_provider_hint = hint;
+            gui.bump_revision();
+        }
+        GuiAction::SetBillingCsvPath(path) => {
+            gui.billing_csv_path = path.clone();
+            gui.widgets.billing_csv_path_edit = rune::TextEdit::new(path);
+            gui.bump_revision();
+        }
+        GuiAction::ImportCloudBillingCsv(req) => {
+            gui.billing_csv_path = req.file_path.clone();
+            gui.billing_loading = true;
+            gui.billing_error = None;
+            cmds.push((
+                TaskSlot::BillingCsv,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::ImportCloudBillingCsv(req),
+            ));
+            gui.bump_revision();
+        }
+        GuiAction::ListBillingImports => {
+            gui.billing_loading = true;
+            gui.billing_error = None;
+            cmds.push((
+                TaskSlot::BillingCsv,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::ListBillingImports,
+            ));
+            gui.bump_revision();
+        }
+        GuiAction::ReconcileBillingImport {
+            import_id,
+            cluster_id,
+        } => {
+            gui.billing_loading = true;
+            gui.billing_error = None;
+            cmds.push((
+                TaskSlot::BillingCsv,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::ReconcileBillingImport {
+                    import_id,
+                    cluster_id,
+                },
+            ));
+            gui.bump_revision();
+        }
+        GuiAction::DeleteBillingImport { import_id } => {
+            gui.billing_loading = true;
+            gui.billing_error = None;
+            if gui
+                .billing_report
+                .as_ref()
+                .is_some_and(|r| r.summary.import_id == import_id)
+            {
+                gui.billing_report = None;
+            }
+            cmds.push((
+                TaskSlot::BillingCsv,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::DeleteBillingImport { import_id },
+            ));
+            gui.bump_revision();
+        }
+        GuiAction::ExportBillingReconciliationCsv { output_path } => {
+            if let Some(report) = gui.billing_report.clone() {
+                gui.billing_loading = true;
+                gui.billing_error = None;
+                cmds.push((
+                    TaskSlot::BillingCsv,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::ExportBillingReconciliationCsv {
+                        report: Box::new(report),
+                        output_path,
+                    },
+                ));
+            } else {
+                gui.billing_error =
+                    Some(tr_key(gui.config.language, MsgKey::BillingNoReportLoadedErr).to_owned());
+            }
+            gui.bump_revision();
+        }
+        GuiAction::ApplyCalibratedBillingPricing => {
+            if let Some(calibrated) = gui
+                .billing_report
+                .as_ref()
+                .and_then(|r| r.calibrated_pricing)
+            {
+                gui.config.pricing = calibrated;
+                gui.settings_dirty = true;
+                gui.push_toast(
+                    GuiToastLevel::Success,
+                    tr(gui.config.language, "billing.tab_title"),
+                    tr(gui.config.language, "billing.apply_calibrated_btn"),
+                );
+                cmds.push((
+                    TaskSlot::Mutation,
+                    SpawnPolicy::AlwaysRun,
+                    CoreCommand::SaveConfig(Box::new(gui.config.clone())),
+                ));
+            }
+            gui.bump_revision();
+        }
+
+        // P2-3: Encrypted Offline `.clustivo-case` Replay
+        GuiAction::OpenCaseExportModal => {
+            if gui.is_active_cluster_replay() {
+                gui.push_toast(
+                    GuiToastLevel::Warn,
+                    tr(gui.config.language, "case_replay.banner_badge"),
+                    tr(gui.config.language, "case_replay.banner_ro_enforced"),
+                );
+            } else {
+                gui.zeroize_case_passphrases();
+                let default_title = gui
+                    .active_cluster
+                    .as_ref()
+                    .map(|cid| format!("{} incident", gui.cluster_display_name(cid)))
+                    .unwrap_or_else(|| "incident-case".to_owned());
+                gui.case_export_title = default_title.clone();
+                gui.case_export_notes.clear();
+                if gui.case_export_path.trim().is_empty() {
+                    gui.case_export_path = "incident.clustivo-case".to_owned();
+                }
+                gui.case_modal_error = None;
+                gui.case_loading = false;
+                gui.case_export_modal_open = true;
+                gui.widgets.case_export_title_edit = rune::TextEdit::new(default_title);
+                gui.widgets.case_export_notes_edit = rune::TextEdit::new("");
+                gui.widgets.case_export_path_edit =
+                    rune::TextEdit::new(gui.case_export_path.clone());
+                tx.focus("case-export-passphrase-input", true);
+            }
+            gui.bump_revision();
+        }
+        GuiAction::CloseCaseExportModal => {
+            gui.case_export_modal_open = false;
+            gui.case_modal_error = None;
+            gui.case_loading = false;
+            gui.zeroize_case_passphrases();
+            gui.maybe_flush_pending_update_modal();
+            gui.bump_revision();
+        }
+        GuiAction::OpenCaseOpenModal => {
+            gui.zeroize_case_passphrases();
+            gui.case_modal_error = None;
+            gui.case_loading = false;
+            gui.case_open_modal_open = true;
+            gui.widgets.case_open_path_edit = rune::TextEdit::new(gui.case_open_path.clone());
+            tx.focus("case-open-path-input", true);
+            gui.bump_revision();
+        }
+        GuiAction::CloseCaseOpenModal => {
+            gui.case_open_modal_open = false;
+            gui.case_modal_error = None;
+            gui.case_loading = false;
+            gui.zeroize_case_passphrases();
+            gui.maybe_flush_pending_update_modal();
+            gui.bump_revision();
+        }
+        GuiAction::ToggleCaseExportIncludeRca => {
+            gui.case_export_include_rca = !gui.case_export_include_rca;
+            gui.bump_revision();
+        }
+        GuiAction::ToggleCaseExportIncludeWebhooks => {
+            gui.case_export_include_webhooks = !gui.case_export_include_webhooks;
+            gui.bump_revision();
+        }
+        GuiAction::ToggleCaseExportIncludeHelmDrift => {
+            gui.case_export_include_helm_drift = !gui.case_export_include_helm_drift;
+            gui.bump_revision();
+        }
+        GuiAction::ToggleCaseExportIncludeLogs => {
+            gui.case_export_include_logs = !gui.case_export_include_logs;
+            gui.bump_revision();
+        }
+        GuiAction::SubmitExportIncidentCase {
+            title,
+            notes,
+            output_path,
+            mut passphrase,
+            mut passphrase_confirm,
+        } => {
+            use zeroize::Zeroize;
+            let lang = gui.config.language;
+            gui.zeroize_case_passphrases();
+            let Some(cid) = gui.active_cluster.clone() else {
+                passphrase.zeroize();
+                passphrase_confirm.zeroize();
+                gui.case_modal_error = Some(tr_key(lang, MsgKey::CommonNoActiveCluster).to_owned());
+                gui.bump_revision();
+                return cmds;
+            };
+            if GuiState::is_replay_cluster_id(&cid) {
+                passphrase.zeroize();
+                passphrase_confirm.zeroize();
+                gui.case_modal_error = Some(tr(lang, "case_replay.banner_ro_enforced").to_owned());
+                gui.bump_revision();
+                return cmds;
+            }
+            if passphrase.len() < 8 {
+                passphrase.zeroize();
+                passphrase_confirm.zeroize();
+                gui.case_modal_error =
+                    Some(tr(lang, "case_replay.passphrase_too_short").to_owned());
+                gui.bump_revision();
+                return cmds;
+            }
+            if passphrase != passphrase_confirm {
+                passphrase.zeroize();
+                passphrase_confirm.zeroize();
+                gui.case_modal_error = Some(tr(lang, "case_replay.passphrase_mismatch").to_owned());
+                gui.bump_revision();
+                return cmds;
+            }
+            let trimmed_path = output_path.trim().to_owned();
+            if trimmed_path.is_empty() {
+                passphrase.zeroize();
+                passphrase_confirm.zeroize();
+                gui.case_modal_error =
+                    Some(tr_key(lang, MsgKey::CaseReplayOutputPathRequiredErr).to_owned());
+                gui.bump_revision();
+                return cmds;
+            }
+            let trimmed_title = {
+                let t = title.trim();
+                if t.is_empty() {
+                    "incident-case".to_owned()
+                } else {
+                    t.to_owned()
+                }
+            };
+            gui.case_export_title = trimmed_title.clone();
+            gui.case_export_notes = notes.trim().to_owned();
+            gui.case_export_path = trimmed_path.clone();
+            let secret = RedactedSecret::new(std::mem::take(&mut passphrase));
+            passphrase.zeroize();
+            passphrase_confirm.zeroize();
+            gui.case_loading = true;
+            gui.case_modal_error = None;
+            cmds.push((
+                TaskSlot::IncidentCase,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::ExportIncidentCase(Box::new(ExportIncidentCaseRequest {
+                    cluster_id: cid,
+                    title: trimmed_title,
+                    notes: notes.trim().to_owned(),
+                    namespace: gui.selected_single_namespace(),
+                    output_path: trimmed_path,
+                    passphrase: secret,
+                    include_rca: gui.case_export_include_rca,
+                    include_webhooks: gui.case_export_include_webhooks,
+                    include_helm_drift: gui.case_export_include_helm_drift,
+                    include_logs: gui.case_export_include_logs,
+                })),
+            ));
+            gui.bump_revision();
+        }
+        GuiAction::SubmitOpenIncidentCase {
+            file_path,
+            mut passphrase,
+        } => {
+            use zeroize::Zeroize;
+            let lang = gui.config.language;
+            gui.zeroize_case_passphrases();
+            let trimmed_path = file_path.trim().to_owned();
+            if trimmed_path.is_empty() {
+                passphrase.zeroize();
+                gui.case_modal_error =
+                    Some(tr_key(lang, MsgKey::CaseReplayFilePathRequiredErr).to_owned());
+                gui.bump_revision();
+                return cmds;
+            }
+            if passphrase.is_empty() {
+                passphrase.zeroize();
+                gui.case_modal_error =
+                    Some(tr(lang, "case_replay.passphrase_too_short").to_owned());
+                gui.bump_revision();
+                return cmds;
+            }
+            gui.case_open_path = trimmed_path.clone();
+            let secret = RedactedSecret::new(std::mem::take(&mut passphrase));
+            passphrase.zeroize();
+            gui.case_loading = true;
+            gui.case_modal_error = None;
+            cmds.push((
+                TaskSlot::IncidentCase,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::OpenIncidentCase {
+                    file_path: trimmed_path,
+                    passphrase: secret,
+                },
+            ));
+            gui.bump_revision();
+        }
+        GuiAction::CloseIncidentCase { replay_cluster_id } => {
+            gui.case_loading = true;
+            cmds.push((
+                TaskSlot::IncidentCase,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::CloseIncidentCase { replay_cluster_id },
+            ));
+            gui.bump_revision();
+        }
     }
     if !had_confirm_modal && gui.confirm_modal.is_some() {
         tx.focus("confirm-typed-name-input", true);
@@ -10032,6 +11138,11 @@ fn reset_inspector_transient_fields(gui: &mut GuiState) {
     gui.inspector.sa_kubeconfig_yaml = None;
     gui.inspector.secret_edit_mode = false;
     gui.inspector.secret_rows.clear();
+    gui.image_layer_report = None;
+    gui.image_layer_loading = false;
+    gui.image_layer_error = None;
+    gui.image_layer_selected_idx = None;
+    gui.image_layer_selected_image = None;
     gui.pending_apply_yaml_key = None;
     gui.pending_ego_map_key = None;
 }
@@ -10573,6 +11684,23 @@ fn enqueue_view_refresh(gui: &GuiState, cmds: &mut Vec<(TaskSlot, SpawnPolicy, C
             }
             return;
         }
+        ActiveView::Compare => {
+            let targets = if gui.compare_spec.targets.len() >= 2 {
+                gui.compare_spec.targets.clone()
+            } else {
+                gui.default_compare_targets()
+            };
+            if targets.len() >= 2 {
+                let mut spec = gui.compare_spec.clone();
+                spec.targets = targets;
+                cmds.push((
+                    TaskSlot::EnvironmentCompare,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::CompareEnvironments(spec),
+                ));
+            }
+            return;
+        }
         ActiveView::LocalClusters => {
             cmds.push((
                 TaskSlot::LocalClusters,
@@ -10917,6 +12045,35 @@ fn enqueue_view_refresh(gui: &GuiState, cmds: &mut Vec<(TaskSlot, SpawnPolicy, C
                 SpawnPolicy::ReplacePrevious,
                 CoreCommand::InspectAuthHealth {
                     kubeconfig_paths: gui.config.kubeconfig_paths.clone(),
+                },
+            ));
+        }
+        ActiveView::Compare => {}
+        ActiveView::Rca => {
+            let needs_run = gui.rca_dossier.as_ref().is_none_or(|d| d.cluster_id != cid);
+            if needs_run {
+                cmds.push((
+                    TaskSlot::RcaPlaybook,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::RunRcaPlaybook(clustivo_types::RcaPlaybookRequest {
+                        cluster_id: cid,
+                        playbook: gui.rca_selected_playbook,
+                        target: gui.rca_target.clone(),
+                        namespace: ns,
+                        alert_name: gui.rca_alert_name.clone(),
+                        incident_id: None,
+                        max_log_lines: 50,
+                    }),
+                ));
+            }
+        }
+        ActiveView::Kueue => {
+            cmds.push((
+                TaskSlot::KueueInspect,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::InspectKueueAndJobSet {
+                    cluster_id: cid,
+                    namespace: ns,
                 },
             ));
         }
@@ -11583,6 +12740,18 @@ pub fn handle_key_capture<S: GuiHost>(host: &mut S, ev: &KeyEvent, tx: &mut Tx) 
             host.dispatch_action(tx, GuiAction::CloseGlobalSearch);
             return true;
         }
+        if host.gui().impersonation_modal_open {
+            host.dispatch_action(tx, GuiAction::CloseImpersonationModal);
+            return true;
+        }
+        if host.gui().case_export_modal_open {
+            host.dispatch_action(tx, GuiAction::CloseCaseExportModal);
+            return true;
+        }
+        if host.gui().case_open_modal_open {
+            host.dispatch_action(tx, GuiAction::CloseCaseOpenModal);
+            return true;
+        }
         if host.gui().break_glass_modal.open {
             host.dispatch_action(tx, GuiAction::CloseBreakGlassModal);
             return true;
@@ -11637,6 +12806,10 @@ pub fn handle_key_capture<S: GuiHost>(host: &mut S, ev: &KeyEvent, tx: &mut Tx) 
         }
         if host.gui().ns_picker_open {
             host.dispatch_action(tx, GuiAction::ToggleNamespacePicker);
+            return true;
+        }
+        if host.gui().quick_prefs_open {
+            host.dispatch_action(tx, GuiAction::CloseQuickPrefs);
             return true;
         }
         if host.gui().hotbar_menu_cluster.is_some() {
@@ -11802,8 +12975,9 @@ pub fn handle_key_capture<S: GuiHost>(host: &mut S, ev: &KeyEvent, tx: &mut Tx) 
         return false;
     }
 
-    // Guard Ctrl+B (Port-Forward benchmark & Sidebar toggle) and Error Zoom behind `!tx.text_focused()` (`GUI-04`).
-    if Chord::parse("ctrl+b").is_ok_and(|c| c.matches_tx(ev, tx))
+    // Guard Port-Forward benchmark (Ctrl+Shift+B, never colliding with Ctrl+B/Mod+B sidebar toggle)
+    // and Error Zoom behind `!tx.text_focused()` (`GUI-04`, `BUG-UI-04`).
+    if Chord::parse(PORT_FORWARD_BENCHMARK_CHORD).is_ok_and(|c| c.matches_tx(ev, tx))
         && !host.gui().has_any_modal_open()
         && host.gui().bottom_dock_open
         && host.gui().bottom_dock_tab == BottomDockTab::PortForwards
@@ -12214,23 +13388,40 @@ pub(crate) fn poll_app_state(state: &mut RuneAppState, _elapsed_secs: f64, tx: &
     if !state.gui.toasts.is_empty() {
         tx.wake_after_key(WAKE_TOAST_PRUNE, Duration::from_millis(500));
     }
-    // Periodic 20s Pod/Node CPU & Memory metrics poll for the active connected cluster.
+    // Periodic 20s Pod/Node CPU & Memory metrics poll for active & selected connected non-replay clusters.
+    let mut poll_targets: Vec<(ClusterId, Option<String>)> = Vec::new();
+    let mut seen_clusters: HashSet<ClusterId> = HashSet::new();
     if let Some(cid) = state.gui.active_cluster.clone()
         && state.gui.is_cluster_connected(&cid)
+        && !GuiState::is_replay_cluster_id(&cid)
     {
+        seen_clusters.insert(cid.clone());
+        poll_targets.push((cid, state.gui.selected_single_namespace()));
+    }
+    for cid in &state.gui.selected_clusters {
+        if seen_clusters.insert(cid.clone())
+            && state.gui.is_cluster_connected(cid)
+            && !GuiState::is_replay_cluster_id(cid)
+        {
+            poll_targets.push((cid.clone(), None));
+        }
+    }
+    if !poll_targets.is_empty() {
         let due = state.last_metrics_poll_instant.is_none_or(|last| {
             now_instant.saturating_duration_since(last) >= METRICS_POLL_INTERVAL
         });
         if due {
             state.last_metrics_poll_instant = Some(now_instant);
-            state.tasks.spawn_commands(
-                TaskSlot::MetricsPoll,
-                SpawnPolicy::IgnoreIfRunning,
-                vec![CoreCommand::PollMetrics {
-                    cluster_id: cid,
-                    namespace: state.gui.selected_single_namespace(),
-                }],
-            );
+            let cmds = poll_targets
+                .into_iter()
+                .map(|(cluster_id, namespace)| CoreCommand::PollMetrics {
+                    cluster_id,
+                    namespace,
+                })
+                .collect();
+            state
+                .tasks
+                .spawn_commands(TaskSlot::MetricsPoll, SpawnPolicy::IgnoreIfRunning, cmds);
             state.gui.active_task_count = state.tasks.active_count();
             changed = true;
             tx.wake_after_key(WAKE_METRICS_POLL, METRICS_POLL_INTERVAL);
@@ -12483,6 +13674,25 @@ pub fn run_gui_headless_preview() {
         .titlebar(Titlebar::new(38.0))
         .tab_visits_controls(true)
         .run();
+}
+
+/// Dedicated shortcut chord for `RunPortForwardBenchmark` (kept distinct from `mod+b` sidebar
+/// toggle on Linux/Windows where `mod == ctrl`).
+#[cfg(feature = "rune-ui")]
+const PORT_FORWARD_BENCHMARK_CHORD: &str = "ctrl+shift+b";
+
+#[cfg(all(test, feature = "rune-ui"))]
+mod shortcut_collision_tests {
+    #[test]
+    fn port_forward_benchmark_chord_does_not_collide_with_sidebar_toggle() {
+        let bench =
+            rune::Chord::parse(super::PORT_FORWARD_BENCHMARK_CHORD).expect("valid benchmark chord");
+        let sidebar_mod = rune::Chord::parse("mod+b").expect("valid mod+b chord");
+        let ctrl_b = rune::Chord::parse("ctrl+b").expect("valid ctrl+b chord");
+        assert_ne!(bench, sidebar_mod);
+        assert_ne!(bench, ctrl_b);
+        assert_eq!(super::PORT_FORWARD_BENCHMARK_CHORD, "ctrl+shift+b");
+    }
 }
 
 #[cfg(all(test, feature = "rune-ui"))]

@@ -5,15 +5,39 @@
 //! - `AttachPod` & `AttachEphemeralContainer` (`kubectl debug`) triggers
 //! - Session tabs (Local `kubectl` Shell / Remote Pod `exec` / Node Debug Shell)
 
-use clustivo_i18n::tr;
+use clustivo_i18n::{tr, tr_fmt};
 use clustivo_types::{VtCell, VtColor, VtGridSnapshot};
-use rune::{Color, El, ScrollSpec, TextStyle, Tx, col, el, row, spacer, text};
+use rune::{Color, El, Icon, ScrollSpec, TextStyle, Tx, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, TextInput};
 
+use crate::components::icon_btn::{IconChromeButton, IconChromeVariant};
+use crate::components::status::{StatusGlyph, status_pill as ds_status_pill};
+use crate::components::workbench::empty_state_with_action;
 use crate::host::GuiHost;
 use crate::state::{GuiAction, RbacPerm, extract_pod_containers};
-use crate::theme::ClustivoTheme;
-use crate::views::{ViewRenderCtx, chip_pill, empty_state, h_divider, status_pill};
+use crate::theme::{ClustivoTheme, radius, spacing};
+use crate::views::{ViewRenderCtx, chip_pill, h_divider};
+
+static ICON_TERM_CLOSE: Icon = Icon {
+    name: "clustivo-term-close",
+    view: 16.0,
+    body: r#"<path d="M4.2 4.2L11.8 11.8M11.8 4.2L4.2 11.8" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" fill="none"/>"#,
+};
+static ICON_TERM_RESIZE: Icon = Icon {
+    name: "clustivo-term-resize",
+    view: 16.0,
+    body: r#"<rect x="2.4" y="2.4" width="11.2" height="11.2" rx="1.6" stroke="currentColor" stroke-width="1.35" fill="none"/><path d="M8 2.4V13.6M2.4 8H13.6" stroke="currentColor" stroke-width="1.2" fill="none"/>"#,
+};
+static ICON_TERM_CLEAR: Icon = Icon {
+    name: "clustivo-term-clear",
+    view: 16.0,
+    body: r#"<path d="M3 4.5H13M6 4.5V3H10V4.5M5 4.5L5.6 12.6C5.6 13.1 6 13.5 6.5 13.5H9.5C10 13.5 10.4 13.1 10.4 12.6L11 4.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+static ICON_TERM_PROMPT: Icon = Icon {
+    name: "clustivo-term-prompt",
+    view: 16.0,
+    body: r#"<rect x="2" y="2.6" width="12" height="10.8" rx="1.8" stroke="currentColor" stroke-width="1.35" fill="none"/><path d="M4.8 6.2L7.2 8.2L4.8 10.2M8.4 10.2H11.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
 
 fn rgb(r: u8, g: u8, b: u8) -> Color {
     Color {
@@ -145,16 +169,16 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let mut tab_strip = row()
         .w_full()
         .min_w(0.0)
-        .px(10.0)
-        .py(5.0)
-        .gap(5.0)
+        .px(spacing::MD)
+        .py(spacing::SM)
+        .gap(spacing::SM)
         .flex_wrap()
         .shrink()
         .center_y()
         .fill(k.c.layer_01);
 
     if term.sessions.is_empty() {
-        tab_strip = tab_strip.child(chip_pill("No open sessions", theme));
+        tab_strip = tab_strip.child(chip_pill(tr(lang, "terminal.no_open_sessions"), theme));
     } else {
         for sess in &term.sessions {
             let active = term.active_session_id.as_ref() == Some(&sess.session_id);
@@ -164,14 +188,19 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             tab_strip = tab_strip.child(
                 row()
                     .key(format!("terminal-tab-{}", sess.session_id.0))
-                    .gap(2.0)
+                    .gap(spacing::XS)
+                    .pr(2.0)
                     .center_y()
-                    .radius(6.0)
+                    .radius(radius::MD)
                     .fill(if active { k.c.layer_02 } else { k.c.bg_deep })
                     .border(
-                        1.0,
+                        if theme.high_contrast && active {
+                            1.5
+                        } else {
+                            1.0
+                        },
                         if active {
-                            k.c.text_accent
+                            k.c.border_focus
                         } else {
                             k.c.border_weak
                         },
@@ -190,15 +219,18 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                             .build(k),
                     )
                     .child(
-                        Button::new("×")
-                            .variant(ButtonVariant::Ghost)
-                            .control_size(ControlSize::Small)
-                            .on_press(move |s: &mut S, tx: &mut Tx| {
-                                dispatch(s, tx, GuiAction::CloseTerminalTab(close_sid.clone()));
-                            })
-                            .build(k)
-                            .key(close_key)
-                            .label(tr(lang, "a11y.close_tab")),
+                        IconChromeButton::new(
+                            close_key,
+                            &ICON_TERM_CLOSE,
+                            tr(lang, "a11y.close_tab"),
+                            theme,
+                        )
+                        .box_size(24.0)
+                        .icon_size(14.0)
+                        .variant(IconChromeVariant::Ghost)
+                        .build(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::CloseTerminalTab(close_sid.clone()));
+                        }),
                     ),
             );
         }
@@ -222,8 +254,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let node_debug_disabled = target_node_name.is_none() || node_debug_gate.is_some();
     let node_debug_help = node_debug_gate
         .map(str::to_owned)
-        .or_else(|| target_node_name.as_ref().map(|n| format!("Node: {n}")))
-        .unwrap_or_else(|| "No nodes available in active cluster".to_owned());
+        .or_else(|| {
+            target_node_name
+                .as_ref()
+                .map(|n| tr_fmt(lang, "terminal.node_tooltip", &[("node", n)]))
+        })
+        .unwrap_or_else(|| tr(lang, "terminal.no_nodes_available").to_owned());
     let node_debug_target_click = target_node_name.clone();
 
     tab_strip = tab_strip
@@ -247,7 +283,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .key("terminal-ask-ai-btn"),
         )
         .child(
-            Button::new("+ Local Shell")
+            Button::new(tr(lang, "terminal.local_shell_btn"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -256,7 +292,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .build(k),
         )
         .child(
-            Button::new("+ Node Debug")
+            Button::new(tr(lang, "terminal.node_debug_btn"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .disabled(node_debug_disabled)
@@ -283,38 +319,55 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .map(|s| format!("{}x{}", s.size.cols, s.size.rows))
         .unwrap_or_else(|| format!("{}x{}", term.cols, term.rows));
 
+    let (state_label, state_glyph, state_colors) = if active_closed_reason.is_some() {
+        (
+            tr(lang, "terminal.state_closed"),
+            StatusGlyph::Square,
+            theme.k8s.neutral,
+        )
+    } else if term.snapshot.is_some() {
+        (
+            tr(lang, "terminal.state_live"),
+            StatusGlyph::CircleFilled,
+            theme.k8s.running,
+        )
+    } else {
+        (
+            tr(lang, "terminal.state_idle"),
+            StatusGlyph::CircleDashed,
+            theme.k8s.neutral,
+        )
+    };
+
     let mut status_bar = row()
         .w_full()
         .min_w(0.0)
-        .px(10.0)
-        .py(4.0)
+        .px(spacing::MD)
+        .py(spacing::SM)
         .gap(5.0)
         .flex_wrap()
         .shrink()
         .center_y()
         .fill(k.c.bg_deep)
-        .child(status_pill(
-            if active_closed_reason.is_some() {
-                "closed"
-            } else if term.snapshot.is_some() {
-                "live"
-            } else {
-                "idle"
-            },
-            if term.snapshot.is_some() && active_closed_reason.is_none() {
-                theme.k8s.running
-            } else {
-                theme.k8s.neutral
-            },
+        .child(ds_status_pill(
+            state_label,
+            state_glyph,
+            state_colors,
             theme,
         ))
-        .child(chip_pill(&format!("ctx: {ctx_name}"), theme))
-        .child(chip_pill(&format!("ns: {ns_name}"), theme))
+        .child(chip_pill(
+            &tr_fmt(lang, "terminal.ctx_chip", &[("ctx", &ctx_name)]),
+            theme,
+        ))
+        .child(chip_pill(
+            &tr_fmt(lang, "terminal.ns_chip", &[("ns", &ns_name)]),
+            theme,
+        ))
         .child(
             Button::new(if term.raw_tty_mode {
-                "Raw TTY ●"
+                tr(lang, "terminal.raw_tty_on")
             } else {
-                "Raw TTY"
+                tr(lang, "terminal.raw_tty")
             })
             .variant(if term.raw_tty_mode {
                 ButtonVariant::Submit
@@ -332,7 +385,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     // Real Pod Container Picker (from Pod spec — zero hardcoded `"app"`)
     if !containers.is_empty() {
         status_bar = status_bar.child(
-            text("Container:")
+            text(tr(lang, "terminal.container_label"))
                 .font(theme.ty_overline)
                 .color(k.c.text_muted),
         );
@@ -444,22 +497,35 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     };
     status_bar = status_bar
         .child(spacer())
+        .child(chip_pill(&size_badge, theme))
         .child(
-            Button::new(format!("⊞ {size_badge}"))
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(
-                        s,
-                        tx,
-                        GuiAction::ResizeTerminal {
-                            cols: next_size.0,
-                            rows: next_size.1,
-                        },
-                    );
-                })
-                .build(k)
-                .key("terminal-resize-btn"),
+            IconChromeButton::new(
+                "terminal-resize-btn",
+                &ICON_TERM_RESIZE,
+                tr_fmt(lang, "terminal.resize_a11y", &[("size", &size_badge)]),
+                theme,
+            )
+            .box_size(24.0)
+            .icon_size(14.0)
+            .variant(IconChromeVariant::Outline)
+            .tooltip(tr_fmt(
+                lang,
+                "terminal.resize_tooltip",
+                &[
+                    ("cols", &next_size.0.to_string()),
+                    ("rows", &next_size.1.to_string()),
+                ],
+            ))
+            .build(move |s: &mut S, tx: &mut Tx| {
+                dispatch(
+                    s,
+                    tx,
+                    GuiAction::ResizeTerminal {
+                        cols: next_size.0,
+                        rows: next_size.1,
+                    },
+                );
+            }),
         )
         .child(
             Button::new("Ctrl+C")
@@ -480,32 +546,42 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .build(k),
         )
         .child(
-            Button::new("Clear")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::ClearTerminalView);
-                })
-                .build(k),
+            IconChromeButton::new(
+                "terminal-clear-btn",
+                &ICON_TERM_CLEAR,
+                tr(lang, "logs.clear"),
+                theme,
+            )
+            .box_size(24.0)
+            .icon_size(14.0)
+            .variant(IconChromeVariant::Ghost)
+            .build(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ClearTerminalView);
+            }),
         );
 
     let screen = if let Some(snap) = &term.snapshot {
         render_cell_grid(snap, theme)
     } else {
-        empty_state(
-            "No Active Terminal Session",
-            "Click `+ Local Shell`, `+ Node Debug`, or select a Pod and press `s`. When Raw TTY is ON, arrows, Tab, Ctrl+C/D, and paste forward directly.",
+        empty_state_with_action(
+            Some(&ICON_TERM_PROMPT),
+            tr(lang, "terminal.empty_title"),
+            tr(lang, "terminal.empty_detail"),
+            Some(tr(lang, "terminal.local_shell_btn")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::OpenLocalShell);
+            }),
         )
     };
 
     let cmd_input = TextInput::new(&gui.widgets.terminal_input_edit)
         .placeholder(if term.raw_tty_mode {
-            "Raw TTY active (type directly on grid or send line here)…"
+            tr(lang, "terminal.input_placeholder_raw")
         } else {
-            "Type shell command and press Enter…"
+            tr(lang, "terminal.input_placeholder_line")
         })
-        .label("Terminal Command")
+        .label(tr(lang, "terminal.command_label"))
         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.terminal_input_edit)
         .on_submit(move |s: &mut S, tx: &mut Tx| {
             let val = s.gui().widgets.terminal_input_edit.text.clone();

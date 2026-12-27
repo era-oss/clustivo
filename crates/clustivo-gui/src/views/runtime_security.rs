@@ -4,21 +4,24 @@
 //! `Sigkill` enforcement badges, and loopback-only Falcosidekick webhook receiver Start/Stop
 //! controls with Bearer token status.
 
-use clustivo_i18n::tr;
+use clustivo_i18n::{tr, tr_fmt};
 use clustivo_types::{
-    Language, RedactedSecret, RuntimeSecurityAlert, RuntimeSecuritySource, SecuritySeverity,
-    TetragonPolicySummary,
+    ClusterConnectionState, RedactedSecret, RuntimeSecurityAlert, RuntimeSecuritySource,
+    SecuritySeverity, TetragonPolicySummary,
 };
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, StateColors, TextInput};
 
+use crate::components::skeleton::skeleton_card;
+use crate::components::status::{StatusGlyph, status_pill as ds_status_pill};
+use crate::components::workbench::{KpiItem, empty_state_with_action, kpi_strip, workbench_header};
 use crate::correlation::resolve_pod_key;
 use crate::host::GuiHost;
+use crate::sidebar_icons::ICON_SECURITY;
 use crate::state::{ActiveView, GuiAction, InspectorTab};
-use crate::theme::ClustivoTheme;
+use crate::theme::{ClustivoTheme, chrome};
 use crate::views::{
-    ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, resource_ego_map_button,
-    resource_jump_chip, status_pill, view_header,
+    ViewRenderCtx, card_shell, chip_pill, h_divider, resource_ego_map_button, resource_jump_chip,
 };
 
 fn source_label(lang: clustivo_types::Language, src: RuntimeSecuritySource) -> &'static str {
@@ -39,13 +42,22 @@ fn severity_colors(sev: SecuritySeverity, theme: &ClustivoTheme) -> StateColors 
     }
 }
 
-fn severity_label(sev: SecuritySeverity) -> &'static str {
+fn severity_glyph(sev: SecuritySeverity) -> StatusGlyph {
     match sev {
-        SecuritySeverity::Critical => "Critical",
-        SecuritySeverity::High => "High",
-        SecuritySeverity::Medium => "Medium",
-        SecuritySeverity::Low => "Low",
-        SecuritySeverity::Unknown => "Unknown",
+        SecuritySeverity::Critical | SecuritySeverity::High => StatusGlyph::Diamond,
+        SecuritySeverity::Medium => StatusGlyph::Triangle,
+        SecuritySeverity::Low => StatusGlyph::CirclePartial,
+        SecuritySeverity::Unknown => StatusGlyph::CircleDashed,
+    }
+}
+
+fn severity_label(lang: clustivo_types::Language, sev: SecuritySeverity) -> &'static str {
+    match sev {
+        SecuritySeverity::Critical => tr(lang, "rca.step_critical"),
+        SecuritySeverity::High => tr(lang, "security.kpi_high"),
+        SecuritySeverity::Medium => tr(lang, "security.sev_medium"),
+        SecuritySeverity::Low => tr(lang, "security.sev_low"),
+        SecuritySeverity::Unknown => tr(lang, "inspector.conditions.state_unknown"),
     }
 }
 
@@ -73,9 +85,10 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .min_h(0.0)
         .padding(16.0)
         .gap(12.0)
-        .child(view_header(
+        .child(workbench_header(
             tr(lang, "runtime_sec.title"),
             tr(lang, "runtime_sec.nav"),
+            Some(&ICON_SECURITY),
             Some(refresh_btn),
             theme,
         ));
@@ -122,17 +135,16 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .flex_wrap()
         .shrink()
         .center_y()
-        .child(status_pill(
+        .child(ds_status_pill(
             if wh.running {
-                if lang == Language::Vi {
-                    "Webhook Đang Chạy"
-                } else {
-                    "Webhook Running"
-                }
-            } else if lang == Language::Vi {
-                "Webhook Đã Dừng"
+                tr(lang, "runtime_sec.webhook_running")
             } else {
-                "Webhook Stopped"
+                tr(lang, "runtime_sec.webhook_stopped")
+            },
+            if wh.running {
+                StatusGlyph::CircleFilled
+            } else {
+                StatusGlyph::Square
             },
             if wh.running {
                 theme.k8s.running
@@ -141,19 +153,36 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             },
             theme,
         ))
-        .child(chip_pill(&format!("Loopback {bind_display}"), theme))
+        .child(chip_pill(
+            &tr_fmt(
+                lang,
+                "runtime_sec.loopback_addr",
+                &[("addr", &bind_display)],
+            ),
+            theme,
+        ))
         .child(chip_pill(
             if wh.running {
-                "Bearer Token: Active"
+                tr(lang, "runtime_sec.bearer_active")
             } else {
-                "Bearer Token: Required (input or auto-gen)"
+                tr(lang, "runtime_sec.bearer_required")
             },
             theme,
         ))
-        .child(chip_pill(&format!("Events: {}", wh.received_events), theme));
+        .child(chip_pill(
+            &tr_fmt(
+                lang,
+                "runtime_sec.events_count",
+                &[("count", &wh.received_events.to_string())],
+            ),
+            theme,
+        ));
 
     if let Some(cluster_lbl) = &active_cluster_label {
-        controls_bar = controls_bar.child(chip_pill(&format!("Cluster: {cluster_lbl}"), theme));
+        controls_bar = controls_bar.child(chip_pill(
+            &tr_fmt(lang, "runtime_sec.cluster_label", &[("name", cluster_lbl)]),
+            theme,
+        ));
     }
 
     controls_bar = controls_bar.child(spacer()).child(
@@ -185,25 +214,21 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
 
     if wh.running {
         controls_bar = controls_bar.child(
-            Button::new(if lang == Language::Vi {
-                "Sao Chép Token Webhook"
-            } else {
-                "Copy Webhook Token"
-            })
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Small)
-            .on_press(move |s: &mut S, tx: &mut Tx| {
-                dispatch(
-                    s,
-                    tx,
-                    GuiAction::CopyEphemeralAuthToken {
-                        service: "falco".to_owned(),
-                        as_mcp_json: false,
-                    },
-                );
-            })
-            .build(k)
-            .key("runtime-sec-copy-webhook-token-btn"),
+            Button::new(tr(lang, "runtime_sec.copy_webhook_token"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::CopyEphemeralAuthToken {
+                            service: "falco".to_owned(),
+                            as_mcp_json: false,
+                        },
+                    );
+                })
+                .build(k)
+                .key("runtime-sec-copy-webhook-token-btn"),
         );
     }
 
@@ -253,11 +278,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .child(
                     TextInput::new(&gui.widgets.falco_webhook_port_edit)
                         .placeholder("8765")
-                        .label(if lang == Language::Vi {
-                            "Cổng Webhook (1024-65535)"
-                        } else {
-                            "Webhook Port (1024-65535)"
-                        })
+                        .label(tr(lang, "runtime_sec.webhook_port_label"))
                         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.falco_webhook_port_edit)
                         .build(k)
                         .key("runtime-sec-webhook-port-input")
@@ -265,7 +286,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 )
                 .child(
                     TextInput::new(&gui.widgets.falco_webhook_token_edit)
-                        .placeholder("•••••••••••• (min 16 chars, optional)")
+                        .placeholder(tr(lang, "runtime_sec.token_placeholder"))
                         .label(tr(lang, "runtime_sec.webhook_token"))
                         .secure()
                         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.falco_webhook_token_edit)
@@ -278,31 +299,23 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
 
     if port_input_invalid {
         controls_card = controls_card.child(
-            text(if lang == Language::Vi {
-                "Cổng webhook phải là số nguyên không đặc quyền trong khoảng 1024..=65535."
-            } else {
-                "Webhook port must be a valid non-privileged port in 1024..=65535."
-            })
-            .font(k.ty.small)
-            .color(theme.k8s.failed.fg)
-            .wrap()
-            .w_full()
-            .min_w(0.0),
+            text(tr(lang, "runtime_sec.webhook_port_invalid"))
+                .font(k.ty.small)
+                .color(theme.k8s.failed.fg)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
         );
     }
 
     if wh.running {
         controls_card = controls_card.child(
-            text(if lang == Language::Vi {
-                "Cấu hình Falco http_output.custom_headers: Authorization: Bearer <token> (bấm Sao Chép Token Webhook để sao chép vào khay nhớ tạm tự xóa)."
-            } else {
-                "Configure Falco http_output.custom_headers: Authorization: Bearer <token> (click Copy Webhook Token to copy into auto-clearing clipboard)."
-            })
-            .font(k.ty.small)
-            .color(k.c.text_muted)
-            .wrap()
-            .w_full()
-            .min_w(0.0),
+            text(tr(lang, "runtime_sec.falco_header_hint"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
         );
     }
 
@@ -318,18 +331,101 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     }
     root = root.child(controls_card);
 
+    let is_connecting = gui.active_cluster_state().is_some_and(|cs| {
+        matches!(
+            cs.entry.connection_state,
+            ClusterConnectionState::Connecting
+        )
+    });
     let Some(report) = gui
         .active_cluster_state()
         .and_then(|cs| cs.runtime_security.as_ref())
     else {
-        return root.child(empty_state(
+        if is_connecting {
+            return root.child(skeleton_card(
+                ctx.reduced_motion,
+                theme,
+                tr(lang, "runtime_sec.loading"),
+            ));
+        }
+        return root.child(empty_state_with_action(
+            Some(&ICON_SECURITY),
             tr(lang, "runtime_sec.title"),
-            "No Falco or Tetragon alerts captured yet. Click Refresh or start the loopback webhook.",
+            tr(lang, "runtime_sec.empty_detail"),
+            Some(tr(lang, "shell.refresh")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::InspectRuntimeSecurity);
+            }),
         ));
     };
 
     let mut body = col().w_full().min_w(0.0).gap(12.0);
+
+    // KPI summary strip
+    let alerts_s = report.alerts.len().to_string();
+    let crit_high = report
+        .alerts
+        .iter()
+        .filter(|a| {
+            matches!(
+                a.severity,
+                SecuritySeverity::Critical | SecuritySeverity::High
+            )
+        })
+        .count();
+    let crit_high_s = crit_high.to_string();
+    let policies_s = report.tracing_policies.len().to_string();
+    let sigkill_n = report
+        .tracing_policies
+        .iter()
+        .filter(|p| p.enforces_sigkill)
+        .count();
+    let sigkill_s = sigkill_n.to_string();
+    body = body.child(
+        kpi_strip(
+            &[
+                KpiItem {
+                    key: "runtime-sec-kpi-alerts",
+                    label: tr(lang, "runtime_sec.kpi_alerts"),
+                    value: &alerts_s,
+                    value_color: Some(k.c.text_base),
+                    active: false,
+                },
+                KpiItem {
+                    key: "runtime-sec-kpi-critical",
+                    label: tr(lang, "security.kpi_critical_high"),
+                    value: &crit_high_s,
+                    value_color: Some(if crit_high > 0 {
+                        theme.k8s.failed.fg
+                    } else {
+                        theme.k8s.running.fg
+                    }),
+                    active: false,
+                },
+                KpiItem {
+                    key: "runtime-sec-kpi-policies",
+                    label: tr(lang, "runtime_sec.tracing_policies"),
+                    value: &policies_s,
+                    value_color: Some(k.c.info.fg),
+                    active: false,
+                },
+                KpiItem {
+                    key: "runtime-sec-kpi-sigkill",
+                    label: tr(lang, "runtime_sec.kpi_sigkill"),
+                    value: &sigkill_s,
+                    value_color: Some(if sigkill_n > 0 {
+                        theme.k8s.failed.fg
+                    } else {
+                        k.c.text_muted
+                    }),
+                    active: false,
+                },
+            ],
+            theme,
+        )
+        .key("runtime-sec-kpi-strip"),
+    );
 
     // Detected sources strip
     let mut sources_row = row()
@@ -339,20 +435,9 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .flex_wrap()
         .shrink()
         .center_y()
-        .child(chip_pill(
-            &format!("Alerts: {}", report.alerts.len()),
-            theme,
-        ))
-        .child(chip_pill(
-            &format!(
-                "{}: {}",
-                tr(lang, "runtime_sec.tracing_policies"),
-                report.tracing_policies.len()
-            ),
-            theme,
-        ))
-        .child(status_pill(
+        .child(ds_status_pill(
             tr(lang, "runtime_sec.attack_path_boost"),
+            StatusGlyph::Triangle,
             theme.k8s.pending,
             theme,
         ));
@@ -368,10 +453,15 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .min_w(0.0)
         .gap(6.0);
     if report.alerts.is_empty() {
-        alerts_col = alerts_col.child(empty_state(
-            "No Runtime Alerts",
-            "Falco and Tetragon alert stream is quiet.",
+        alerts_col = alerts_col.child(empty_state_with_action(
+            Some(&ICON_SECURITY),
+            tr(lang, "runtime_sec.no_alerts_title"),
+            tr(lang, "runtime_sec.no_alerts_detail"),
+            Some(tr(lang, "shell.refresh")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::InspectRuntimeSecurity);
+            }),
         ));
     } else {
         for (idx, alert) in report.alerts.iter().enumerate() {
@@ -395,7 +485,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
 
     if report.tracing_policies.is_empty() {
         policies_card = policies_card.child(
-            text("No Tetragon TracingPolicy or TracingPolicyNamespaced CRDs discovered.")
+            text(tr(lang, "runtime_sec.no_policies"))
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .wrap()
@@ -439,8 +529,9 @@ fn render_alert_row<S: GuiHost>(
         .flex_wrap()
         .shrink()
         .center_y()
-        .child(status_pill(
-            severity_label(alert.severity),
+        .child(ds_status_pill(
+            severity_label(lang, alert.severity),
+            severity_glyph(alert.severity),
             severity_colors(alert.severity, theme),
             theme,
         ))
@@ -448,8 +539,13 @@ fn render_alert_row<S: GuiHost>(
 
     if let Some(action) = &alert.action_taken {
         let is_sigkill = action.eq_ignore_ascii_case("sigkill");
-        badges = badges.child(status_pill(
+        badges = badges.child(ds_status_pill(
             action,
+            if is_sigkill {
+                StatusGlyph::Diamond
+            } else {
+                StatusGlyph::Triangle
+            },
             if is_sigkill {
                 theme.k8s.failed
             } else {
@@ -475,14 +571,14 @@ fn render_alert_row<S: GuiHost>(
         badges = badges
             .child(spacer())
             .child(resource_jump_chip(
-                "Inspect Pod",
+                tr(lang, "runtime_sec.inspect_pod"),
                 pod_key.clone(),
                 InspectorTab::Overview,
                 format!("runtime-sec-alert-pod-{idx}"),
                 ctx,
             ))
             .child(
-                Button::new("Logs")
+                Button::new(tr(lang, "nav.logs"))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -504,7 +600,7 @@ fn render_alert_row<S: GuiHost>(
                 ctx,
             ))
             .child(
-                Button::new("Attack Paths")
+                Button::new(tr(lang, "nav.attack_paths"))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -545,10 +641,17 @@ fn render_policy_row<S: GuiHost>(
 ) -> El {
     let theme = ctx.theme;
     let k = &theme.kit;
+    let lang = ctx.lang;
+    let row_h = if theme.dense {
+        chrome::TABLE_ROW_H_DENSE
+    } else {
+        chrome::TABLE_ROW_H
+    };
     let mut row_el = row()
         .key(format!("runtime-sec-policy-{idx}"))
         .w_full()
         .min_w(0.0)
+        .min_h(row_h)
         .padding(8.0)
         .gap(6.0)
         .flex_wrap()
@@ -567,27 +670,46 @@ fn render_policy_row<S: GuiHost>(
         )
         .child(chip_pill(
             if pol.namespaced {
-                pol.key.namespace.as_deref().unwrap_or("Namespaced")
+                pol.key
+                    .namespace
+                    .as_deref()
+                    .unwrap_or_else(|| tr(lang, "runtime_sec.namespaced"))
             } else {
-                "Cluster-scoped"
+                tr(lang, "security.cluster_scoped")
             },
             theme,
         ))
-        .child(chip_pill(&format!("kprobes: {}", pol.kprobe_count), theme))
         .child(chip_pill(
-            &format!("tracepoints: {}", pol.tracepoint_count),
+            &tr_fmt(
+                lang,
+                "runtime_sec.kprobes_count",
+                &[("count", &pol.kprobe_count.to_string())],
+            ),
+            theme,
+        ))
+        .child(chip_pill(
+            &tr_fmt(
+                lang,
+                "runtime_sec.tracepoints_count",
+                &[("count", &pol.tracepoint_count.to_string())],
+            ),
             theme,
         ));
 
     if pol.enforces_sigkill {
-        row_el = row_el.child(status_pill("Sigkill", theme.k8s.failed, theme));
+        row_el = row_el.child(ds_status_pill(
+            tr(lang, "runtime_sec.sigkill"),
+            StatusGlyph::Diamond,
+            theme.k8s.failed,
+            theme,
+        ));
     } else {
-        row_el = row_el.child(chip_pill("Audit / Monitor", theme));
+        row_el = row_el.child(chip_pill(tr(lang, "runtime_sec.audit_monitor"), theme));
     }
     row_el
         .child(spacer())
         .child(resource_jump_chip(
-            "Inspect",
+            tr(lang, "table.inspect"),
             pol.key.clone(),
             InspectorTab::Overview,
             format!("runtime-sec-policy-inspect-{idx}"),

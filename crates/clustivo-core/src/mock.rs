@@ -32,6 +32,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::CoreBackend;
 use crate::ai_acp::AiApprovalStore;
+use crate::case_replay::replay_catalog_entries;
 use crate::diagnostics::{
     ClustivoDiagnosticEnv, describe_filter_summary, format_bundle_json, format_bundle_markdown,
     redact_diagnostic_text, save_diagnostic_report_to_dir, save_diagnostic_report_to_path,
@@ -44,7 +45,7 @@ use crate::mock_seed::{
 };
 use crate::real_helpers::redact_helm_release_detail;
 use crate::runtime_sec::{FALCO_WEBHOOK_BIND_ADDR, RuntimeAlertRing};
-use crate::safety::{BreakGlassStore, SafetyGuard};
+use crate::safety::{BreakGlassStore, ImpersonationStore, ReplayStore, SafetyGuard};
 
 #[derive(Clone, Debug)]
 struct MockTerminalState {
@@ -304,6 +305,8 @@ pub struct MockCoreBackend {
     update_origin: RwLock<InstallOrigin>,
     update_signing_warning: RwLock<Option<String>>,
     pub(crate) break_glass: Arc<BreakGlassStore>,
+    pub(crate) impersonation: Arc<ImpersonationStore>,
+    pub(crate) replay_store: Arc<ReplayStore>,
     pub(crate) web_server_state: RwLock<WebServerState>,
     pub(crate) falco_webhook_state: RwLock<FalcoWebhookReceiverState>,
     pub(crate) runtime_alerts: Arc<RuntimeAlertRing>,
@@ -318,6 +321,8 @@ impl Drop for MockCoreBackend {
     fn drop(&mut self) {
         let _ = self.mcp_server.stop();
         self.break_glass.clear();
+        self.impersonation.clear_all();
+        self.replay_store.clear();
     }
 }
 
@@ -403,6 +408,8 @@ impl MockCoreBackend {
             }),
             update_signing_warning: RwLock::new(None),
             break_glass: Arc::new(BreakGlassStore::new()),
+            impersonation: Arc::new(ImpersonationStore::new()),
+            replay_store: Arc::new(ReplayStore::new()),
             web_server_state: RwLock::new(WebServerState {
                 running: false,
                 bind_address: "127.0.0.1:8787".to_owned(),
@@ -437,6 +444,18 @@ impl MockCoreBackend {
     #[must_use]
     pub fn break_glass(&self) -> &Arc<BreakGlassStore> {
         &self.break_glass
+    }
+
+    /// Exposes the ephemeral RAM-only [`ImpersonationStore`] (`P0-1`).
+    #[must_use]
+    pub fn impersonation(&self) -> &Arc<ImpersonationStore> {
+        &self.impersonation
+    }
+
+    /// Exposes the ephemeral RAM-only Offline Case Replay store (`P2-3`).
+    #[must_use]
+    pub fn replay_store(&self) -> &Arc<ReplayStore> {
+        &self.replay_store
     }
 
     pub(crate) fn open_mock_intercept_terminal(
@@ -666,23 +685,27 @@ impl MockCoreBackend {
     pub fn catalog_entries(&self) -> Vec<clustivo_types::ClusterCatalogEntry> {
         let cfg = self.config();
         let now_ms = current_epoch_ms();
-        let Ok(world) = self.world.read() else {
-            return Vec::new();
+        let mut entries = if let Ok(world) = self.world.read() {
+            world
+                .clusters
+                .values()
+                .map(|c| {
+                    let mut entry = c.catalog.clone();
+                    entry.read_only = SafetyGuard::is_effective_read_only_full(
+                        &entry.cluster_id,
+                        &cfg,
+                        &self.break_glass,
+                        &self.impersonation,
+                        now_ms,
+                    );
+                    entry
+                })
+                .collect()
+        } else {
+            Vec::new()
         };
-        world
-            .clusters
-            .values()
-            .map(|c| {
-                let mut entry = c.catalog.clone();
-                entry.read_only = SafetyGuard::is_effective_read_only_with_break_glass(
-                    &entry.cluster_id,
-                    &cfg,
-                    &self.break_glass,
-                    now_ms,
-                );
-                entry
-            })
-            .collect()
+        entries.extend(replay_catalog_entries(&self.replay_store));
+        entries
     }
 
     /// Updates a cluster's connection state (e.g. for testing `SignInNeeded` UI states).
@@ -700,15 +723,22 @@ impl MockCoreBackend {
             .read()
             .map(|w| w.now_epoch_ms)
             .unwrap_or_else(|_| current_epoch_ms());
-        drop(SafetyGuard::record_mutation_audit(
+        let impersonated_as = cmd
+            .target_cluster_id()
+            .and_then(|cid| self.impersonation.impersonated_as_label(cid));
+        drop(SafetyGuard::record_mutation_audit_with_impersonation(
             &self.store,
             cmd,
             summary,
             now_ms,
+            impersonated_as.as_deref(),
         ));
     }
 
     pub(crate) fn find_resource(&self, key: &ObjectKey) -> Option<ResourceRecord> {
+        if SafetyGuard::is_replay_cluster_id(&key.cluster_id) {
+            return self.find_replay_resource(key);
+        }
         let world = self.world.read().ok()?;
         let cluster = world.clusters.get(&key.cluster_id)?;
         let list = cluster.resources.get(&key.kind.canonical_key())?;
@@ -719,21 +749,42 @@ impl MockCoreBackend {
             .cloned()
     }
 
+    pub(crate) fn find_mock_port_forward(&self, id: &PortForwardId) -> Option<PortForwardStatus> {
+        self.port_forwards
+            .read()
+            .ok()
+            .and_then(|g| g.get(id).cloned())
+    }
+
     fn used_by_refs(&self, key: &ObjectKey) -> Vec<ObjectKey> {
-        let Ok(world) = self.world.read() else {
-            return Vec::new();
-        };
-        let Some(cluster) = world.clusters.get(&key.cluster_id) else {
-            return Vec::new();
-        };
-        let Some(pods) = cluster
-            .resources
-            .get(&ResourceKindRef::pod().canonical_key())
-        else {
-            return Vec::new();
+        let pods = if SafetyGuard::is_replay_cluster_id(&key.cluster_id) {
+            let Some(snap) = self.replay_store.snapshot(&key.cluster_id) else {
+                return Vec::new();
+            };
+            let Some(list) = snap
+                .resources_by_kind
+                .get(&ResourceKindRef::pod().canonical_key())
+            else {
+                return Vec::new();
+            };
+            list.iter().cloned().collect::<Vec<_>>()
+        } else {
+            let Ok(world) = self.world.read() else {
+                return Vec::new();
+            };
+            let Some(cluster) = world.clusters.get(&key.cluster_id) else {
+                return Vec::new();
+            };
+            let Some(list) = cluster
+                .resources
+                .get(&ResourceKindRef::pod().canonical_key())
+            else {
+                return Vec::new();
+            };
+            list.clone()
         };
         let mut refs = Vec::new();
-        for pod in pods {
+        for pod in &pods {
             if pod.key.namespace != key.namespace {
                 continue;
             }
@@ -904,7 +955,7 @@ impl MockCoreBackend {
 
         let templates: &[(&str, LogSeverity, bool)] = &[
             (
-                r#"{"level":"info","msg":"request completed","method":"POST","path":"/v1/checkout","status":200,"latency_ms":18}"#,
+                r#"{"level":"info","msg":"request completed","method":"POST","path":"/v1/checkout","status":200,"latency_ms":18,"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7"}"#,
                 LogSeverity::Info,
                 true,
             ),
@@ -914,7 +965,7 @@ impl MockCoreBackend {
                 false,
             ),
             (
-                r#"{"level":"error","msg":"stripe signature verification failed","err":"invalid_sig","code":401}"#,
+                r#"{"level":"error","msg":"stripe signature verification failed","err":"invalid_sig","code":401,"trace_id":"91a82e4410cd77b2f83412ab990c11e0","span_id":"b7ad6b7169203331"}"#,
                 LogSeverity::Error,
                 true,
             ),
@@ -930,6 +981,11 @@ impl MockCoreBackend {
             } else {
                 Vec::new()
             };
+            let (trace_id, span_id, json_level) = if is_json {
+                clustivo_types::extract_json_log_fields(&plain)
+            } else {
+                (None, None, None)
+            };
             lines.push(LogLine {
                 seq: seq_start + i as u64,
                 timestamp_rfc3339: spec
@@ -944,6 +1000,9 @@ impl MockCoreBackend {
                 is_json,
                 pod_terminated: spec.previous,
                 spans,
+                trace_id,
+                span_id,
+                json_level,
             });
         }
 
@@ -1458,10 +1517,116 @@ impl CoreBackend for MockCoreBackend {
             );
         }
         let current_cfg = self.config();
-        SafetyGuard::check_command_with_break_glass(&cmd, &current_cfg, &self.break_glass, now_ms)?;
+        SafetyGuard::check_command_full(
+            &cmd,
+            &current_cfg,
+            &self.break_glass,
+            &self.impersonation,
+            now_ms,
+            &[],
+        )?;
 
         // Keep `execute` stack frame compact on debug threads by boxing each sub-dispatcher.
         match cmd {
+            other @ (CoreCommand::RefreshWasmCatalog { .. }
+            | CoreCommand::InstallWasmFromCatalog(_)
+            | CoreCommand::AddTrustedWasmPublisherKey { .. }
+            | CoreCommand::RemoveTrustedWasmPublisherKey { .. }
+            | CoreCommand::ListTrustedWasmPublisherKeys
+            | CoreCommand::ImportCloudBillingCsv(_)
+            | CoreCommand::ListBillingImports
+            | CoreCommand::ReconcileBillingImport { .. }
+            | CoreCommand::DeleteBillingImport { .. }
+            | CoreCommand::ExportBillingReconciliationCsv { .. }
+            | CoreCommand::ExportIncidentCase(_)
+            | CoreCommand::OpenIncidentCase { .. }
+            | CoreCommand::CloseIncidentCase { .. }) => {
+                self.execute_p2_command(other, events, cancel).await
+            }
+            CoreCommand::CompareEnvironments(spec)
+                if spec
+                    .targets
+                    .iter()
+                    .any(|t| SafetyGuard::is_replay_cluster_id(&t.cluster_id)) =>
+            {
+                if !(2..=4).contains(&spec.targets.len()) {
+                    return Err(AppError::validation(
+                        "multi-cluster compare requires between 2 and 4 environment targets",
+                    ));
+                }
+                let mut snapshots = Vec::with_capacity(spec.targets.len());
+                for target in &spec.targets {
+                    snapshots.push((
+                        target.clone(),
+                        self.replay_or_mock_snapshot(&target.cluster_id)?,
+                    ));
+                }
+                let pairs: Vec<_> = snapshots.iter().map(|(t, s)| (t.clone(), s)).collect();
+                let matrix = clustivo_analysis::build_environment_compare_matrix(
+                    &spec,
+                    &pairs,
+                    self.mock_now_ms(),
+                );
+                drop(
+                    events
+                        .send(CoreEvent::EnvironmentCompareReady(Box::new(matrix)))
+                        .await,
+                );
+                Ok(())
+            }
+            CoreCommand::RunRcaPlaybook(request)
+                if SafetyGuard::is_replay_cluster_id(&request.cluster_id) =>
+            {
+                let mounted = self.replay_store.get(&request.cluster_id).ok_or_else(|| {
+                    AppError::not_found(format!(
+                        "offline case replay `{}` is not mounted",
+                        request.cluster_id
+                    ))
+                })?;
+                let dossier = if let Some(existing) = mounted.bundle.rca_dossier.clone() {
+                    existing
+                } else {
+                    let logs: Vec<String> = mounted
+                        .bundle
+                        .redacted_logs
+                        .iter()
+                        .flat_map(|e| e.lines.iter().cloned())
+                        .take(request.max_log_lines.max(1))
+                        .collect();
+                    clustivo_analysis::run_rca_playbook(&clustivo_analysis::rca::RcaAnalysisInput {
+                        request,
+                        snapshot: Some(&mounted.bundle.snapshot),
+                        alerts: &[],
+                        events: &[],
+                        redacted_logs: &logs,
+                        logs_rbac_denied: false,
+                        now_epoch_ms: mounted.bundle.exported_at_epoch_ms,
+                    })
+                };
+                drop(
+                    events
+                        .send(CoreEvent::RcaDossierReady(Box::new(dossier)))
+                        .await,
+                );
+                Ok(())
+            }
+            other @ (CoreCommand::CheckHelmLiveDrift { .. }
+            | CoreCommand::GetAiRoProxyAudit
+            | CoreCommand::RunHttpDiagnosticBench(_)
+            | CoreCommand::CheckKubeconfigPermissions) => {
+                self.execute_p1_command(other, events).await
+            }
+            other @ (CoreCommand::SetSessionImpersonation { .. }
+            | CoreCommand::ClearSessionImpersonation { .. }
+            | CoreCommand::InspectImageLayers { .. }
+            | CoreCommand::CompareEnvironments(_)
+            | CoreCommand::ExportCompareMatrix { .. }
+            | CoreCommand::RunRcaPlaybook(_)
+            | CoreCommand::ExportRcaDossier { .. }
+            | CoreCommand::InspectPodCertificateRequests { .. }
+            | CoreCommand::InspectKueueAndJobSet { .. }) => {
+                self.execute_p0_command(other, events).await
+            }
             other @ (CoreCommand::InspectAutoScaling { .. }
             | CoreCommand::PauseKedaScaledObject { .. }
             | CoreCommand::InspectDeviceResources { .. }
@@ -1566,6 +1731,58 @@ impl MockCoreBackend {
                 Ok(())
             }
             CoreCommand::ConnectCluster { cluster_id } => {
+                if SafetyGuard::is_replay_cluster_id(&cluster_id) {
+                    let mounted = self.replay_store.get(&cluster_id).ok_or_else(|| {
+                        AppError::not_found(format!(
+                            "offline case replay `{cluster_id}` is not mounted"
+                        ))
+                    })?;
+                    let modules = clustivo_analysis::detect_cluster_ecosystem_modules(
+                        &mounted.bundle.snapshot,
+                    );
+                    drop(
+                        events
+                            .send(CoreEvent::ClusterStateChanged {
+                                cluster_id: cluster_id.clone(),
+                                state: ClusterConnectionState::Connected,
+                                version: None,
+                            })
+                            .await,
+                    );
+                    drop(
+                        events
+                            .send(CoreEvent::NamespacesUpdated {
+                                cluster_id: cluster_id.clone(),
+                                namespaces: mounted.bundle.snapshot.namespaces.clone(),
+                            })
+                            .await,
+                    );
+                    drop(
+                        events
+                            .send(CoreEvent::DiscoveredKindsUpdated {
+                                cluster_id: cluster_id.clone(),
+                                kinds: mounted.bundle.snapshot.discovered_kinds.clone(),
+                            })
+                            .await,
+                    );
+                    drop(
+                        events
+                            .send(CoreEvent::EcosystemModulesDetected {
+                                cluster_id: cluster_id.clone(),
+                                modules,
+                            })
+                            .await,
+                    );
+                    drop(
+                        events
+                            .send(CoreEvent::ControlPlaneUpdated {
+                                cluster_id,
+                                health: clustivo_types::ControlPlaneHealth::default(),
+                            })
+                            .await,
+                    );
+                    return Ok(());
+                }
                 let snapshot = {
                     let mut world = self
                         .world
@@ -1630,12 +1847,52 @@ impl MockCoreBackend {
                 Ok(())
             }
             CoreCommand::DisconnectCluster { cluster_id } => {
+                if SafetyGuard::is_replay_cluster_id(&cluster_id) {
+                    let _ = self.replay_store.close(&cluster_id);
+                    drop(
+                        events
+                            .send(CoreEvent::IncidentCaseClosed {
+                                replay_cluster_id: cluster_id.clone(),
+                            })
+                            .await,
+                    );
+                    drop(
+                        events
+                            .send(CoreEvent::CatalogUpdated(self.catalog_entries()))
+                            .await,
+                    );
+                    drop(
+                        events
+                            .send(CoreEvent::ClusterStateChanged {
+                                cluster_id,
+                                state: ClusterConnectionState::Disconnected,
+                                version: None,
+                            })
+                            .await,
+                    );
+                    return Ok(());
+                }
                 self.set_cluster_state(&cluster_id, ClusterConnectionState::Disconnected);
                 if self.break_glass.revoke(&cluster_id).is_some() {
                     drop(
                         events
                             .send(CoreEvent::BreakGlassStateUpdated(
                                 self.break_glass.active_states(now_ms),
+                            ))
+                            .await,
+                    );
+                }
+                if self.clear_mock_impersonation(&cluster_id).is_some() {
+                    drop(
+                        events
+                            .send(CoreEvent::SessionImpersonationUpdated(
+                                clustivo_types::SessionImpersonationState {
+                                    cluster_id: cluster_id.clone(),
+                                    spec: None,
+                                    forced_read_only: false,
+                                    base_identity: None,
+                                    activated_at_epoch_ms: 0,
+                                },
                             ))
                             .await,
                     );
@@ -1736,13 +1993,48 @@ impl MockCoreBackend {
                 namespace,
                 namespaces,
             } => {
-                let batches = {
+                let mut batches = Vec::new();
+                for cid in &cluster_ids {
+                    if SafetyGuard::is_replay_cluster_id(cid)
+                        && let Some(snap) = self.replay_store.snapshot(cid)
+                    {
+                        let rows = snap
+                            .resources_by_kind
+                            .get(&kind.canonical_key())
+                            .map(|list| {
+                                list.iter()
+                                    .filter(|r| {
+                                        if !kind.namespaced {
+                                            return true;
+                                        }
+                                        if !namespaces.is_empty() {
+                                            return r.key.namespace.as_deref().is_some_and(|n| {
+                                                namespaces.iter().any(|x| x == n)
+                                            });
+                                        }
+                                        match &namespace {
+                                            Some(ns) => {
+                                                r.key.namespace.as_deref() == Some(ns.as_str())
+                                            }
+                                            None => true,
+                                        }
+                                    })
+                                    .cloned()
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default();
+                        batches.push((cid.clone(), rows));
+                    }
+                }
+                {
                     let world = self
                         .world
                         .read()
                         .map_err(|_| AppError::internal("mock world lock poisoned"))?;
-                    let mut out = Vec::new();
                     for cid in cluster_ids {
+                        if SafetyGuard::is_replay_cluster_id(&cid) {
+                            continue;
+                        }
                         if let Some(cluster) = world.clusters.get(&cid) {
                             let rows = cluster
                                 .resources
@@ -1767,11 +2059,10 @@ impl MockCoreBackend {
                                     }
                                 })
                                 .collect();
-                            out.push((cid, rows));
+                            batches.push((cid, rows));
                         }
                     }
-                    out
-                };
+                }
                 for (cluster_id, upserts) in batches {
                     drop(
                         events
@@ -1795,7 +2086,7 @@ impl MockCoreBackend {
                 let (yaml, triage, used_by, raw_json) =
                     self.build_resource_full_payload(&key, strip_managed_fields)?;
                 let provenance = self
-                    .mock_cluster_snapshot(&key.cluster_id)
+                    .replay_or_mock_snapshot(&key.cluster_id)
                     .ok()
                     .map(|s| clustivo_analysis::trace_gitops_provenance(&s, &key, Some(&raw_json)));
                 let prov_key = key.clone();
@@ -2174,6 +2465,12 @@ impl MockCoreBackend {
                 Ok(())
             }
             CoreCommand::RevealSecret { key } => {
+                if SafetyGuard::is_replay_cluster_id(&key.cluster_id) {
+                    return Err(AppError::new(
+                        ErrorKind::Forbidden,
+                        "Secrets are permanently excluded from Offline Case Replay bundles",
+                    ));
+                }
                 let decoded_keys = {
                     let world = self
                         .world
@@ -2237,6 +2534,29 @@ impl MockCoreBackend {
             }
             CoreCommand::StartLogStream(spec) => {
                 let spec = *spec;
+                if SafetyGuard::is_replay_cluster_id(&spec.cluster_id) {
+                    let ns_filter =
+                        (!spec.namespace.trim().is_empty()).then_some(spec.namespace.as_str());
+                    let excerpts = match &spec.target {
+                        LogTarget::Pod { name, .. } => self.replay_store.logs_for_pod(
+                            &spec.cluster_id,
+                            ns_filter,
+                            Some(name.as_str()),
+                        ),
+                        _ => self
+                            .replay_store
+                            .logs_for_pod(&spec.cluster_id, ns_filter, None),
+                    };
+                    drop(
+                        events
+                            .send(CoreEvent::IncidentCaseLogsLoaded {
+                                replay_cluster_id: spec.cluster_id,
+                                excerpts,
+                            })
+                            .await,
+                    );
+                    return Ok(());
+                }
                 let pods =
                     self.resolve_target_pods(&spec.cluster_id, &spec.namespace, &spec.target);
                 let total = pods.len();
@@ -2594,7 +2914,19 @@ impl MockCoreBackend {
                 Ok(())
             }
             CoreCommand::RunSanitizer { cluster_id } => {
-                let report = {
+                let report = if SafetyGuard::is_replay_cluster_id(&cluster_id) {
+                    let mounted = self.replay_store.get(&cluster_id).ok_or_else(|| {
+                        AppError::not_found(format!(
+                            "offline case replay `{cluster_id}` is not mounted"
+                        ))
+                    })?;
+                    mounted.bundle.sanitizer_report.clone().unwrap_or_else(|| {
+                        clustivo_analysis::run_sanitizer(
+                            &mounted.bundle.snapshot,
+                            mounted.bundle.exported_at_epoch_ms,
+                        )
+                    })
+                } else {
                     let world = self
                         .world
                         .read()
@@ -2618,7 +2950,23 @@ impl MockCoreBackend {
                 ego_center,
                 ego_hops,
             } => {
-                let graph = {
+                let graph = if SafetyGuard::is_replay_cluster_id(&cluster_id) {
+                    let snap = self.replay_store.snapshot(&cluster_id).ok_or_else(|| {
+                        AppError::not_found(format!(
+                            "offline case replay `{cluster_id}` is not mounted"
+                        ))
+                    })?;
+                    clustivo_analysis::topology::build_topology(
+                        &snap,
+                        &clustivo_analysis::topology::TopologyOptions {
+                            namespace,
+                            layout,
+                            hidden_kinds,
+                            ego_center,
+                            ego_hops,
+                        },
+                    )
+                } else {
                     let world = self
                         .world
                         .read()
@@ -2643,7 +2991,14 @@ impl MockCoreBackend {
                 namespace,
                 root,
             } => {
-                let roots = {
+                let roots = if SafetyGuard::is_replay_cluster_id(&cluster_id) {
+                    let snap = self.replay_store.snapshot(&cluster_id).ok_or_else(|| {
+                        AppError::not_found(format!(
+                            "offline case replay `{cluster_id}` is not mounted"
+                        ))
+                    })?;
+                    clustivo_analysis::build_xray_tree(&snap, namespace.as_deref(), root.as_ref())
+                } else {
                     let world = self
                         .world
                         .read()
@@ -2661,25 +3016,34 @@ impl MockCoreBackend {
                 Ok(())
             }
             CoreCommand::ComputeCapacityMatrix { cluster_ids } => {
-                let rows = {
+                let mut rows = Vec::new();
+                for cid in &cluster_ids {
+                    if SafetyGuard::is_replay_cluster_id(cid)
+                        && let Some(snap) = self.replay_store.snapshot(cid)
+                    {
+                        rows.extend(clustivo_analysis::compute_capacity_matrix(&[&snap]));
+                    }
+                }
+                {
                     let world = self
                         .world
                         .read()
                         .map_err(|_| AppError::internal("mock world lock poisoned"))?;
-                    let mut out = Vec::new();
                     if cluster_ids.is_empty() {
                         for c in world.clusters.values() {
-                            out.extend(c.capacity.iter().cloned());
+                            rows.extend(c.capacity.iter().cloned());
                         }
                     } else {
                         for cid in cluster_ids {
+                            if SafetyGuard::is_replay_cluster_id(&cid) {
+                                continue;
+                            }
                             if let Some(c) = world.clusters.get(&cid) {
-                                out.extend(c.capacity.iter().cloned());
+                                rows.extend(c.capacity.iter().cloned());
                             }
                         }
                     }
-                    out
-                };
+                }
                 drop(events.send(CoreEvent::CapacityMatrixReady { rows }).await);
                 Ok(())
             }
@@ -3027,6 +3391,41 @@ impl MockCoreBackend {
                 namespace,
                 since_epoch_ms,
             } => {
+                if SafetyGuard::is_replay_cluster_id(&cluster_id) {
+                    let mounted = self.replay_store.get(&cluster_id).ok_or_else(|| {
+                        AppError::not_found(format!(
+                            "offline case replay `{cluster_id}` is not mounted"
+                        ))
+                    })?;
+                    let entries = mounted
+                        .bundle
+                        .recent_events
+                        .iter()
+                        .filter(|ev| {
+                            if let Some(ns) = namespace.as_deref()
+                                && ev.namespace.as_deref() != Some(ns)
+                            {
+                                return false;
+                            }
+                            if let Some(since) = since_epoch_ms
+                                && ev.timestamp_epoch_ms < since
+                            {
+                                return false;
+                            }
+                            true
+                        })
+                        .cloned()
+                        .collect();
+                    drop(
+                        events
+                            .send(CoreEvent::TimelineReady {
+                                cluster_id,
+                                entries,
+                            })
+                            .await,
+                    );
+                    return Ok(());
+                }
                 self.mock_build_change_timeline(cluster_id, namespace, since_epoch_ms, &events)
                     .await
             }
@@ -3634,6 +4033,25 @@ impl MockCoreBackend {
                     .await
             }
             CoreCommand::InspectWebhooks { cluster_id } => {
+                if SafetyGuard::is_replay_cluster_id(&cluster_id) {
+                    let mounted = self.replay_store.get(&cluster_id).ok_or_else(|| {
+                        AppError::not_found(format!(
+                            "offline case replay `{cluster_id}` is not mounted"
+                        ))
+                    })?;
+                    let report = mounted.bundle.webhook_audit.clone().unwrap_or_else(|| {
+                        clustivo_analysis::analyze_webhooks(
+                            &mounted.bundle.snapshot,
+                            mounted.bundle.exported_at_epoch_ms,
+                        )
+                    });
+                    drop(
+                        events
+                            .send(CoreEvent::WebhooksReady { cluster_id, report })
+                            .await,
+                    );
+                    return Ok(());
+                }
                 self.mock_inspect_webhooks(cluster_id, &events).await
             }
             CoreCommand::InspectOperators { cluster_id } => {
@@ -3985,10 +4403,10 @@ impl MockCoreBackend {
             }
             CoreCommand::CreateGitOpsPr(req) => self.mock_create_gitops_pr(*req, &events).await,
             CoreCommand::ProbeLocalClusterProviders => {
-                self.mock_probe_local_cluster_providers(&events).await
+                self.mock_probe_local_cluster_providers_p1(&events).await
             }
             ref cmd_ref @ CoreCommand::RunLocalClusterAction(ref spec) => {
-                self.mock_run_local_cluster_action(cmd_ref, spec, &events)
+                self.mock_run_local_cluster_action_p1(cmd_ref, spec, &events)
                     .await
             }
             CoreCommand::InspectClusterApi {

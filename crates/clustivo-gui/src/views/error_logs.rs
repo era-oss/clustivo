@@ -15,17 +15,34 @@ use clustivo_types::{
     AppErrorLogEntry, AppErrorLogOrigin, AppErrorSessionFilter, AppErrorSeverity, AppErrorSource,
     DiagnosticExportFormat, Language,
 };
-use rune::{El, ScrollSpec, Tx, col, el, row, spacer, text};
+use rune::{El, Icon, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{
-    Button, ButtonVariant, Collapsible, ControlSize, Dialog, ScrollBar, StateColors, TextInput,
+    Button, ButtonVariant, Collapsible, ControlSize, ScrollBar, StateColors, TextInput,
 };
 
+use crate::components::icon_btn::{IconChromeButton, IconChromeVariant};
+use crate::components::modal::ModalFrame;
+use crate::components::status::{StatusGlyph, status_pill};
+use crate::components::workbench::{empty_state_with_action, workbench_header};
 use crate::host::GuiHost;
+use crate::sidebar_icons::ICON_ERRORS;
 use crate::state::{ERROR_LOGS_PAGE_SIZE, GuiAction};
 use crate::theme::ClustivoTheme;
-use crate::views::{
-    ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, kv_row, status_pill, view_header,
+use crate::views::{ViewRenderCtx, card_shell, chip_pill, h_divider, kv_row};
+
+static ICON_CLOSE: Icon = Icon {
+    name: "clustivo-error-logs-close",
+    view: 16.0,
+    body: r#"<path d="M4.2 4.2L11.8 11.8M11.8 4.2L4.2 11.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" fill="none"/>"#,
 };
+
+fn severity_glyph(severity: AppErrorSeverity) -> StatusGlyph {
+    match severity {
+        AppErrorSeverity::Error | AppErrorSeverity::Panic => StatusGlyph::Diamond,
+        AppErrorSeverity::Warn => StatusGlyph::Triangle,
+        AppErrorSeverity::Info => StatusGlyph::CirclePartial,
+    }
+}
 
 /// Localized display label for an [`AppErrorSource`] subsystem (zero raw `Debug` output).
 #[must_use]
@@ -142,7 +159,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
         ));
     if filters_active > 0 {
         header_trailing = header_trailing.child(status_pill(
-            &format!("{filters_active} filter"),
+            &tr_fmt(
+                lang,
+                "error_logs.filters_active",
+                &[("count", &filters_active.to_string())],
+            ),
+            StatusGlyph::CirclePartial,
             k.c.info,
             theme,
         ));
@@ -280,15 +302,18 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
 
     if !gui.app_error_search.is_empty() {
         actions_row = actions_row.child(
-            Button::new("×")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut S, tx: &mut Tx| {
-                    apply_search_text(s, tx, String::new(), dispatch);
-                })
-                .build(k)
-                .key("error-logs-search-clear-btn")
-                .label(tr(lang, "table.clear")),
+            IconChromeButton::new(
+                "error-logs-search-clear-btn",
+                &ICON_CLOSE,
+                tr(lang, "table.clear"),
+                theme,
+            )
+            .variant(IconChromeVariant::Ghost)
+            .icon_size(14.0)
+            .box_size(26.0)
+            .build(move |s: &mut S, tx: &mut Tx| {
+                apply_search_text(s, tx, String::new(), dispatch);
+            }),
         );
     }
 
@@ -469,7 +494,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
 
     if filters_active > 0 {
         sev_session_row = sev_session_row.child(
-            Button::new("Reset")
+            Button::new(tr(lang, "local_clusters.reset"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -577,33 +602,26 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
 
     let list_body = if filtered.is_empty() {
         if total_loaded > 0 && filters_active > 0 {
-            col()
-                .w_full()
-                .grow(1.0)
-                .min_w(0.0)
-                .min_h(0.0)
-                .center()
-                .gap(8.0)
-                .child(empty_state(
-                    "No Matching Log Entries",
-                    "Adjust your severity, session, source, or search filters to inspect recorded entries.",
-                    theme,
-                ))
-                .child(
-                    Button::new("Clear Filters")
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut S, tx: &mut Tx| {
-                            reset_all_filters(s, tx, dispatch);
-                        })
-                        .build(k)
-                        .key("error-logs-empty-reset-btn"),
-                )
+            empty_state_with_action(
+                Some(&ICON_ERRORS),
+                tr(lang, "error_logs.no_match_title"),
+                tr(lang, "error_logs.no_match_detail"),
+                Some(tr(lang, "error_logs.clear_filters")),
+                theme,
+                Some(move |s: &mut S, tx: &mut Tx| {
+                    reset_all_filters(s, tx, dispatch);
+                }),
+            )
         } else {
-            empty_state(
+            empty_state_with_action(
+                Some(&ICON_ERRORS),
                 tr(lang, "error_logs.empty_title"),
                 tr(lang, "error_logs.empty_body"),
+                Some(tr(lang, "error_logs.btn_reload")),
                 theme,
+                Some(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ReloadAppErrorLogs);
+                }),
             )
         }
     } else {
@@ -625,10 +643,14 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
             .shrink()
             .center_y()
             .child(
-                text(format!(
-                    "Showing {}–{} of {filtered_count}",
-                    start_idx + 1,
-                    end_idx
+                text(tr_fmt(
+                    lang,
+                    "error_logs.pagination_summary",
+                    &[
+                        ("start", &(start_idx + 1).to_string()),
+                        ("end", &end_idx.to_string()),
+                        ("total", &filtered_count.to_string()),
+                    ],
                 ))
                 .font(theme.ty_overline)
                 .color(k.c.text_faint)
@@ -700,29 +722,51 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                 .fill(k.c.layer_01)
                 .border(1.0, k.c.border_weak)
                 .child(
-                    text("Last 24h")
+                    text(tr(lang, "error_logs.last_24h"))
                         .font(theme.ty_overline)
                         .color(k.c.text_muted)
                         .shrink_by(0.0),
                 )
-                .child(chip_pill(&format!("{} total", sum.total), theme));
+                .child(chip_pill(
+                    &tr_fmt(
+                        lang,
+                        "error_logs.total_count",
+                        &[("count", &sum.total.to_string())],
+                    ),
+                    theme,
+                ));
             if sum.panic_count > 0 {
                 s_row = s_row.child(status_pill(
-                    &format!("{} panic", sum.panic_count),
+                    &tr_fmt(
+                        lang,
+                        "error_logs.panic_count",
+                        &[("count", &sum.panic_count.to_string())],
+                    ),
+                    StatusGlyph::Diamond,
                     theme.k8s.failed,
                     theme,
                 ));
             }
             if sum.error_count > 0 {
                 s_row = s_row.child(status_pill(
-                    &format!("{} error", sum.error_count),
+                    &tr_fmt(
+                        lang,
+                        "error_logs.error_count",
+                        &[("count", &sum.error_count.to_string())],
+                    ),
+                    StatusGlyph::Diamond,
                     theme.k8s.failed,
                     theme,
                 ));
             }
             if sum.warn_count > 0 {
                 s_row = s_row.child(status_pill(
-                    &format!("{} warn", sum.warn_count),
+                    &tr_fmt(
+                        lang,
+                        "error_logs.warn_count",
+                        &[("count", &sum.warn_count.to_string())],
+                    ),
+                    StatusGlyph::Triangle,
                     theme.k8s.pending,
                     theme,
                 ));
@@ -759,9 +803,10 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
         .min_h(0.0)
         .padding(12.0)
         .gap(8.0)
-        .child(view_header(
+        .child(workbench_header(
             tr(lang, "error_logs.title"),
             tr(lang, "error_logs.subtitle"),
+            Some(&ICON_ERRORS),
             Some(header_trailing),
             theme,
         ))
@@ -892,7 +937,12 @@ fn render_error_log_row<S: GuiHost>(
         .flex_wrap()
         .shrink()
         .center_y()
-        .child(status_pill(entry.severity.as_str(), sev_colors, theme))
+        .child(status_pill(
+            entry.severity.as_str(),
+            severity_glyph(entry.severity),
+            sev_colors,
+            theme,
+        ))
         .child(chip_pill(origin_label(lang, entry.origin), theme))
         .child(chip_pill(source_label(lang, entry.source), theme));
 
@@ -915,6 +965,7 @@ fn render_error_log_row<S: GuiHost>(
     if entry.occurrence_count > 1 {
         badges_row = badges_row.child(status_pill(
             &format!("×{}", entry.occurrence_count),
+            StatusGlyph::Triangle,
             theme.k8s.pending,
             theme,
         ));
@@ -949,7 +1000,7 @@ fn render_error_log_row<S: GuiHost>(
                 .min_w(0.0),
         )
         .child(
-            Button::new("Copy")
+            Button::new(tr(lang, "action.copy"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -968,7 +1019,8 @@ fn render_error_log_row<S: GuiHost>(
                         s,
                         tx,
                         GuiAction::CopyText {
-                            label: "Error Entry".to_owned(),
+                            label: tr(s.gui().config.language, "error_logs.copy_entry_label")
+                                .to_owned(),
                             text: md,
                             sensitive: false,
                         },
@@ -978,7 +1030,7 @@ fn render_error_log_row<S: GuiHost>(
                 .key(format!("error-log-row-copy-{idx}")),
         )
         .child(
-            Button::new("Ask AI")
+            Button::new(tr(lang, "inspector.ask_ai"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -1068,7 +1120,12 @@ fn mount_error_log_detail_modal<S: GuiHost>(
         .flex_wrap()
         .shrink()
         .center_y()
-        .child(status_pill(entry.severity.as_str(), sev_colors, theme))
+        .child(status_pill(
+            entry.severity.as_str(),
+            severity_glyph(entry.severity),
+            sev_colors,
+            theme,
+        ))
         .child(chip_pill(origin_label(lang, entry.origin), theme))
         .child(chip_pill(source_label(lang, entry.source), theme));
     if let Some(ref cid) = entry.cluster_id {
@@ -1077,6 +1134,7 @@ fn mount_error_log_detail_modal<S: GuiHost>(
     if entry.occurrence_count > 1 {
         summary_strip = summary_strip.child(status_pill(
             &format!("×{}", entry.occurrence_count),
+            StatusGlyph::Triangle,
             theme.k8s.pending,
             theme,
         ));
@@ -1098,7 +1156,7 @@ fn mount_error_log_detail_modal<S: GuiHost>(
                 .min_w(0.0),
         )
         .child(
-            Button::new("Copy Message")
+            Button::new(tr(lang, "error_logs.copy_message_btn"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -1111,7 +1169,8 @@ fn mount_error_log_detail_modal<S: GuiHost>(
                         s,
                         tx,
                         GuiAction::CopyText {
-                            label: "Error Message".to_owned(),
+                            label: tr(s.gui().config.language, "error_logs.copy_message_label")
+                                .to_owned(),
                             text: redacted_msg,
                             sensitive: false,
                         },
@@ -1221,7 +1280,7 @@ fn mount_error_log_detail_modal<S: GuiHost>(
                     theme,
                 )))
                 .child(
-                    Button::new("Copy")
+                    Button::new(tr(lang, "action.copy"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -1238,7 +1297,11 @@ fn mount_error_log_detail_modal<S: GuiHost>(
                                 s,
                                 tx,
                                 GuiAction::CopyText {
-                                    label: "Callsite".to_owned(),
+                                    label: tr(
+                                        s.gui().config.language,
+                                        "error_logs.copy_callsite_label",
+                                    )
+                                    .to_owned(),
                                     text: cs.to_owned(),
                                     sensitive: false,
                                 },
@@ -1265,7 +1328,11 @@ fn mount_error_log_detail_modal<S: GuiHost>(
             parts.push(format!("v{ver}"));
         }
         if let Some(sv) = entry.schema_version {
-            parts.push(format!("schema v{sv}"));
+            parts.push(tr_fmt(
+                lang,
+                "error_logs.schema_version",
+                &[("ver", &sv.to_string())],
+            ));
         }
         meta_card = meta_card.child(h_divider(k.c.border_muted)).child(kv_row(
             tr(lang, "error_logs.field_session_ver"),
@@ -1462,23 +1529,36 @@ fn mount_error_log_detail_modal<S: GuiHost>(
                 .key("error-log-close-modal-btn"),
         );
 
-    Dialog::new(
+    let root_size = if ctx.topology_pane_size[0] > 0.0 && ctx.topology_pane_size[1] > 0.0 {
+        [
+            (ctx.topology_pane_size[0] + ctx.inspector_width + 240.0).clamp(640.0, 1440.0),
+            (ctx.topology_pane_size[1] + 96.0).clamp(480.0, 960.0),
+        ]
+    } else {
+        [960.0, 620.0]
+    };
+
+    ModalFrame::new(
         "error-log-detail-modal",
         tr(lang, "error_logs.detail_title"),
+        tr(lang, "a11y.close_dialog"),
+        760.0,
+        560.0,
+        root_size,
+        theme,
+        body_col.padding(16.0),
     )
-    .open(true)
-    .width(760.0)
-    .fit()
-    .body_scrollable(true)
-    .click_outside(true)
-    .close_label(tr(lang, "a11y.close_dialog"))
-    .on_close(|s: &mut S| {
-        let gui = s.gui_mut();
-        gui.app_error_detail_modal_open = false;
-        gui.maybe_flush_pending_update_modal();
-        gui.bump_revision();
-    })
-    .child(body_col)
     .footer(footer)
-    .build(k, layer);
+    .mount(
+        layer,
+        |s: &mut S| {
+            let gui = s.gui_mut();
+            gui.app_error_detail_modal_open = false;
+            gui.maybe_flush_pending_update_modal();
+            gui.bump_revision();
+        },
+        move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::CloseErrorLogDetailModal);
+        },
+    );
 }

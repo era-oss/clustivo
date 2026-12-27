@@ -241,7 +241,6 @@ pub const fn is_idempotent_retryable_command(cmd: &CoreCommand) -> bool {
         | CoreCommand::PreviewTeamSyncDiff { .. }
         | CoreCommand::GetWebServerStatus
         | CoreCommand::FetchHubbleL7Flows(_)
-        | CoreCommand::StartHubbleFlowStream(_)
         | CoreCommand::BuildOptimizationPlan { .. }
         | CoreCommand::ProbeLocalClusterProviders
         | CoreCommand::InspectClusterApi { .. }
@@ -249,7 +248,6 @@ pub const fn is_idempotent_retryable_command(cmd: &CoreCommand) -> bool {
         | CoreCommand::PreviewTrafficIntercept(_)
         | CoreCommand::InspectPipelines { .. }
         | CoreCommand::InspectRuntimeSecurity { .. }
-        | CoreCommand::StartRuntimeSecurityStream { .. }
         | CoreCommand::InspectFederation { .. }
         | CoreCommand::RenderTemplatePreview(_)
         | CoreCommand::DispatchWasmExtensionReadOnly(_)
@@ -277,7 +275,17 @@ pub const fn is_idempotent_retryable_command(cmd: &CoreCommand) -> bool {
         | CoreCommand::RunWhatIfSimulation(_)
         | CoreCommand::GetOtlpTracesReport
         | CoreCommand::RunDnsProbeStatic { .. }
-        | CoreCommand::InspectAuthHealth { .. } => true,
+        | CoreCommand::InspectAuthHealth { .. }
+        // P0 read-only queries (`P0-2..P0-5`)
+        | CoreCommand::InspectImageLayers { .. }
+        | CoreCommand::CompareEnvironments(_)
+        | CoreCommand::RunRcaPlaybook(_)
+        | CoreCommand::InspectPodCertificateRequests { .. }
+        | CoreCommand::InspectKueueAndJobSet { .. }
+        // P2 read-only queries (`P2-1..P2-2`)
+        | CoreCommand::ListTrustedWasmPublisherKeys
+        | CoreCommand::ListBillingImports
+        | CoreCommand::ReconcileBillingImport { .. } => true,
 
         // --- Cluster mutations, stateful sessions, local disk/SQLite/keychain/config writes ---
         CoreCommand::DisconnectCluster { .. }
@@ -303,6 +311,8 @@ pub const fn is_idempotent_retryable_command(cmd: &CoreCommand) -> bool {
         | CoreCommand::PatchNodeTaintsLabels { .. }
         | CoreCommand::StartLogStream(_)
         | CoreCommand::StopLogStream { .. }
+        | CoreCommand::StartHubbleFlowStream(_)
+        | CoreCommand::StartRuntimeSecurityStream { .. }
         | CoreCommand::OpenTerminal { .. }
         | CoreCommand::AttachPod { .. }
         | CoreCommand::AttachEphemeralContainer { .. }
@@ -400,7 +410,28 @@ pub const fn is_idempotent_retryable_command(cmd: &CoreCommand) -> bool {
         | CoreCommand::StopOtlpReceiver
         | CoreCommand::ClearOtlpTraces
         | CoreCommand::ExportOtlpTracesJson { .. }
-        | CoreCommand::RunDnsProbeActive(_) => false,
+        | CoreCommand::RunDnsProbeActive(_)
+        // P0 stateful / local-write commands (`P0-1`, `P0-3`, `P0-4`)
+        | CoreCommand::SetSessionImpersonation { .. }
+        | CoreCommand::ClearSessionImpersonation { .. }
+        | CoreCommand::ExportCompareMatrix { .. }
+        | CoreCommand::ExportRcaDossier { .. }
+        // P1 / UPG / SEC-KC commands (non-retryable by default; matches RunHttpBenchmark)
+        | CoreCommand::CheckHelmLiveDrift { .. }
+        | CoreCommand::GetAiRoProxyAudit
+        | CoreCommand::RunHttpDiagnosticBench(_)
+        | CoreCommand::CheckKubeconfigPermissions
+        // P2 stateful, network-refresh, or local-write commands (`P2-1..P2-3`)
+        | CoreCommand::RefreshWasmCatalog { .. }
+        | CoreCommand::InstallWasmFromCatalog(_)
+        | CoreCommand::AddTrustedWasmPublisherKey { .. }
+        | CoreCommand::RemoveTrustedWasmPublisherKey { .. }
+        | CoreCommand::ImportCloudBillingCsv(_)
+        | CoreCommand::DeleteBillingImport { .. }
+        | CoreCommand::ExportBillingReconciliationCsv { .. }
+        | CoreCommand::ExportIncidentCase(_)
+        | CoreCommand::OpenIncidentCase { .. }
+        | CoreCommand::CloseIncidentCase { .. } => false,
     }
 }
 
@@ -3085,6 +3116,9 @@ mod tests {
                     spans: Vec::new(),
                     is_json: false,
                     pod_terminated: false,
+                    trace_id: None,
+                    span_id: None,
+                    json_level: None,
                 }],
                 active_pod_count: 1,
                 total_matching_pods: 1,

@@ -13,14 +13,22 @@ use clustivo_platform::{LATEST_SCHEMA_VERSION, current_build_target};
 use clustivo_types::{
     DEFAULT_UPDATE_REPO, InstallOrigin, UpdateChannel, UpdateReleaseInfo, UpdateStage, UpdateState,
 };
-use rune::{El, ScrollSpec, Tx, col, el, icon, row, spacer, text};
+use rune::{El, Icon, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Markdown, ScrollBar, StateColors, Switch};
 
+use crate::components::status::{StatusGlyph, status_pill};
+use crate::components::workbench::{persistent_error_banner, workbench_header};
 use crate::host::GuiHost;
-use crate::sidebar_icons::{ICON_CLUSTIVO_BRAND_DARK, ICON_CLUSTIVO_BRAND_LIGHT};
+use crate::sidebar_icons::{ICON_CLUSTIVO_BRAND_DARK, ICON_CLUSTIVO_BRAND_LIGHT, ICON_UPDATES};
 use crate::state::GuiAction;
 use crate::theme::ClustivoTheme;
-use crate::views::{ViewRenderCtx, card_shell, chip_pill, h_divider, status_pill};
+use crate::views::{ViewRenderCtx, card_shell, chip_pill, h_divider};
+
+static ICON_ARROW_RIGHT: Icon = Icon {
+    name: "clustivo-updates-arrow-right",
+    view: 16.0,
+    body: r#"<path d="M3 8H13M9.2 4.2L13 8L9.2 11.8" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
 
 const RELEASES_URL: &str = "https://github.com/era-oss/clustivo/releases";
 const REPO_URL: &str = "https://github.com/era-oss/clustivo";
@@ -40,30 +48,20 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let checking_now = matches!(gui.update_state, UpdateState::Checking);
     let active_release = extract_release_info(&gui.update_state);
 
-    let header = row()
-        .key("updates-page-header")
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .flex_wrap()
+    let header_trailing = row()
         .shrink()
+        .min_w(0.0)
+        .gap(6.0)
+        .flex_wrap()
         .center_y()
-        .child(
-            text(tr(lang, "updates.title"))
-                .font(theme.ty_page_title)
-                .color(k.c.text_base)
-                .truncate()
-                .shrink()
-                .min_w(0.0),
-        )
         .child(chip_pill(&format!("v{current_ver}"), theme))
         .child(chip_pill(us.channel.label(), theme))
         .child(status_pill(
             snap.install_origin.method_label(),
+            StatusGlyph::CirclePartial,
             k.c.info,
             theme,
         ))
-        .child(spacer())
         .child(
             Button::new(if checking_now {
                 tr(lang, "update.checking")
@@ -79,6 +77,18 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             .build(k)
             .key("updates-header-check-btn"),
         );
+
+    let header = col()
+        .key("updates-page-header")
+        .w_full()
+        .min_w(0.0)
+        .child(workbench_header(
+            tr(lang, "updates.title"),
+            &format!("v{current_ver} · {}", us.channel.label()),
+            Some(&ICON_UPDATES),
+            Some(header_trailing),
+            theme,
+        ));
 
     let mut content = col()
         .w_full()
@@ -118,7 +128,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .shrink()
                         .center_y()
                         .child(
-                            text("Trampoline Log (last 12 lines)")
+                            text(tr(lang, "updates.trampoline_title"))
                                 .font(theme.ty_section)
                                 .color(k.c.text_base)
                                 .truncate()
@@ -126,7 +136,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                                 .min_w(0.0),
                         )
                         .child(
-                            Button::new("Copy Log")
+                            Button::new(tr(lang, "updates.copy_log"))
                                 .variant(ButtonVariant::Ghost)
                                 .control_size(ControlSize::Small)
                                 .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -134,7 +144,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                                         s,
                                         tx,
                                         GuiAction::CopyText {
-                                            label: "Trampoline Log".to_owned(),
+                                            label: tr(lang, "updates.trampoline_label").to_owned(),
                                             text: tail_copy.clone(),
                                             sensitive: false,
                                         },
@@ -209,22 +219,25 @@ fn status_accent_and_badge(
     state: &UpdateState,
     lang: clustivo_types::Language,
     theme: &ClustivoTheme,
-) -> (StateColors, String, String, Option<String>) {
+) -> (StateColors, StatusGlyph, String, String, Option<String>) {
     let k = &theme.kit;
     let current_ver = env!("CARGO_PKG_VERSION");
     match state {
         UpdateState::Checking => (
             k.c.info,
+            StatusGlyph::CirclePartial,
             tr(lang, "update.checking").to_owned(),
-            "Querying GitHub Releases with conditional ETag caching…".to_owned(),
+            tr(lang, "updates.checking_detail").to_owned(),
             None,
         ),
         UpdateState::Available(info) => (
             k.c.info,
+            StatusGlyph::CirclePartial,
             tr_fmt(lang, "update.available", &[("ver", &info.latest_version)]),
-            format!(
-                "A verified release (v{}) is ready to download and stage.",
-                info.latest_version
+            tr_fmt(
+                lang,
+                "updates.available_detail",
+                &[("ver", &info.latest_version)],
             ),
             Some(info.latest_version.clone()),
         ),
@@ -232,28 +245,34 @@ fn status_accent_and_badge(
             current_version, ..
         } => (
             theme.k8s.running,
+            StatusGlyph::CircleFilled,
             tr(lang, "update.up_to_date").to_owned(),
-            format!("You are running the latest release (v{current_version})."),
+            tr_fmt(
+                lang,
+                "updates.up_to_date_detail",
+                &[("ver", current_version)],
+            ),
             None,
         ),
         UpdateState::Downloading(p) => (
             k.c.info,
+            StatusGlyph::CirclePartial,
             stage_label(p.stage, lang).to_owned(),
             p.detail.clone(),
             None,
         ),
         UpdateState::Verifying { detail } => (
             k.c.info,
+            StatusGlyph::CirclePartial,
             tr(lang, "update.stage.verifying").to_owned(),
             detail.clone(),
             None,
         ),
         UpdateState::StagedReady { target_version, .. } => (
             theme.k8s.running,
+            StatusGlyph::CircleFilled,
             tr(lang, "update.smoke_probe_passed").to_owned(),
-            format!(
-                "v{target_version} passed checksum, signature, and smoke checks. Restart to switch over."
-            ),
+            tr_fmt(lang, "updates.staged_detail", &[("ver", target_version)]),
             Some(target_version.clone()),
         ),
         UpdateState::ExternallyManaged { origin, release } => {
@@ -262,15 +281,20 @@ fn status_accent_and_badge(
                 .unwrap_or_else(|| tr(lang, "update.package_manager_fallback"));
             let target = release.as_ref().map(|r| r.latest_version.clone());
             let subtitle = match &target {
-                Some(ver) => format!(
-                    "v{ver} is available. This installation is managed externally by {manager}."
+                Some(ver) => tr_fmt(
+                    lang,
+                    "updates.external_available_detail",
+                    &[("ver", ver), ("manager", manager)],
                 ),
-                None => {
-                    format!("Updates for this installation are managed externally by {manager}.")
-                }
+                None => tr_fmt(
+                    lang,
+                    "updates.external_managed_detail",
+                    &[("manager", manager)],
+                ),
             };
             (
                 theme.k8s.pending,
+                StatusGlyph::Triangle,
                 tr_fmt(lang, "update.external_title", &[("manager", manager)]),
                 subtitle,
                 target,
@@ -278,22 +302,23 @@ fn status_accent_and_badge(
         }
         UpdateState::Unavailable { reason } => (
             theme.k8s.pending,
+            StatusGlyph::Triangle,
             tr(lang, "update.unavailable").to_owned(),
             reason.clone(),
             None,
         ),
         UpdateState::Error { message } => (
             theme.k8s.failed,
+            StatusGlyph::Diamond,
             tr(lang, "update.error_title").to_owned(),
             message.clone(),
             None,
         ),
         UpdateState::Idle => (
             theme.k8s.neutral,
+            StatusGlyph::CircleDashed,
             tr(lang, "update.not_checked").to_owned(),
-            format!(
-                "Running Clustivo v{current_ver}. Check manually or let the periodic scheduler notify you."
-            ),
+            tr_fmt(lang, "updates.idle_detail", &[("ver", current_ver)]),
             None,
         ),
     }
@@ -340,7 +365,7 @@ fn render_hero_status_card<S: GuiHost>(
     let snap = &gui.update_status;
     let current_ver = env!("CARGO_PKG_VERSION");
 
-    let (accent, badge_text, subtitle, target_ver) =
+    let (accent, glyph, badge_text, subtitle, target_ver) =
         status_accent_and_badge(&gui.update_state, lang, theme);
 
     let mut version_line = row()
@@ -350,7 +375,7 @@ fn render_hero_status_card<S: GuiHost>(
         .flex_wrap()
         .shrink()
         .center_y()
-        .child(status_pill(&badge_text, accent, theme))
+        .child(status_pill(&badge_text, glyph, accent, theme))
         .child(
             text(format!("v{current_ver}"))
                 .font(theme.ty_page_title)
@@ -359,7 +384,11 @@ fn render_hero_status_card<S: GuiHost>(
 
     if let Some(target) = &target_ver {
         version_line = version_line
-            .child(text("→").font(theme.ty_section).color(k.c.text_muted))
+            .child(
+                icon(&ICON_ARROW_RIGHT, 14.0)
+                    .color(k.c.text_muted)
+                    .a11y_hidden(),
+            )
             .child(
                 text(format!("v{target}"))
                     .font(theme.ty_page_title)
@@ -646,7 +675,7 @@ fn render_progress_and_diagnostics_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) 
         UpdateState::Checking => (
             0usize,
             0.05_f32,
-            "Checking GitHub Releases…".to_owned(),
+            tr(lang, "updates.checking_releases").to_owned(),
             None,
         ),
         UpdateState::Downloading(p) => {
@@ -669,7 +698,11 @@ fn render_progress_and_diagnostics_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) 
         UpdateState::StagedReady { target_version, .. } => (
             3,
             1.0,
-            format!("v{target_version} staged and ready to launch."),
+            tr_fmt(
+                lang,
+                "updates.staged_ready_line",
+                &[("ver", target_version)],
+            ),
             None,
         ),
         UpdateState::Error { message } => (0, 0.0, message.clone(), None),
@@ -680,7 +713,7 @@ fn render_progress_and_diagnostics_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) 
         tr(lang, "update.stage.checking"),
         tr(lang, "update.stage.downloading"),
         tr(lang, "update.stage.verifying"),
-        "Ready",
+        tr(lang, "col.ready"),
     ];
     let is_error = matches!(gui.update_state, UpdateState::Error { .. });
 
@@ -703,16 +736,22 @@ fn render_progress_and_diagnostics_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) 
         } else {
             theme.k8s.neutral
         };
-        let prefix = if done {
-            "✓"
+        let glyph = if is_error && idx == 0 {
+            StatusGlyph::Diamond
+        } else if done {
+            StatusGlyph::CircleFilled
         } else if current {
-            "●"
+            StatusGlyph::CirclePartial
         } else {
-            "○"
+            StatusGlyph::CircleDashed
         };
-        stepper = stepper.child(status_pill(&format!("{prefix} {label}"), color, theme));
+        stepper = stepper.child(status_pill(label, glyph, color, theme));
         if idx + 1 < steps.len() {
-            stepper = stepper.child(text("→").font(k.ty.small).color(k.c.text_faint));
+            stepper = stepper.child(
+                icon(&ICON_ARROW_RIGHT, 12.0)
+                    .color(k.c.text_faint)
+                    .a11y_hidden(),
+            );
         }
     }
 
@@ -755,7 +794,7 @@ fn render_progress_and_diagnostics_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) 
                 .shrink()
                 .center_y()
                 .child(
-                    text("Pipeline & Diagnostics")
+                    text(tr(lang, "updates.pipeline_title"))
                         .font(theme.ty_section)
                         .color(k.c.text_base)
                         .truncate()
@@ -795,36 +834,21 @@ fn render_progress_and_diagnostics_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) 
     card = card.child(detail_row);
 
     if is_error {
-        card = card.child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .gap(8.0)
-                .flex_wrap()
-                .shrink()
-                .center_y()
-                .padding(8.0)
-                .radius(6.0)
-                .fill(theme.k8s.failed.bg)
-                .border(1.0, theme.k8s.failed.border)
-                .child(
-                    text("Check update-trampoline.log inside your Clustivo state directory for swap diagnostics.")
-                        .font(k.ty.small)
-                        .color(theme.k8s.failed.fg)
-                        .wrap()
-                        .grow(1.0)
-                        .min_w(160.0),
-                )
-                .child(
-                    Button::new(tr(lang, "update.retry_btn"))
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::CheckForUpdates { force: true });
-                        })
-                        .build(k),
-                ),
-        );
+        card = card.child(persistent_error_banner(
+            "updates-error-banner",
+            tr(lang, "update.error_title"),
+            tr(lang, "updates.trampoline_hint"),
+            Some(tr(lang, "update.retry_btn")),
+            tr(lang, "action.close"),
+            theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::CheckForUpdates { force: true });
+            }),
+            move |s: &mut S, _tx: &mut Tx| {
+                s.gui_mut().update_state = UpdateState::Idle;
+                s.gui_mut().bump_revision();
+            },
+        ));
     }
 
     if let Some(warn) = &snap.signing_warning {
@@ -875,20 +899,34 @@ fn render_release_notes_card<S: GuiHost>(
         .shrink()
         .center_y()
         .child(
-            text(format!("Release Notes — v{}", info.latest_version))
-                .font(theme.ty_section)
-                .color(k.c.text_base)
-                .truncate()
-                .grow(1.0)
-                .min_w(140.0),
+            text(tr_fmt(
+                lang,
+                "updates.notes_title",
+                &[("ver", &info.latest_version)],
+            ))
+            .font(theme.ty_section)
+            .color(k.c.text_base)
+            .truncate()
+            .grow(1.0)
+            .min_w(140.0),
         )
         .child(chip_pill(info.channel.label(), theme));
 
     if info.sha256_url.is_some() {
-        hdr = hdr.child(status_pill("SHA-256", theme.k8s.running, theme));
+        hdr = hdr.child(status_pill(
+            "SHA-256",
+            StatusGlyph::CircleFilled,
+            theme.k8s.running,
+            theme,
+        ));
     }
     if info.minisig_url.is_some() {
-        hdr = hdr.child(status_pill("Minisign", theme.k8s.running, theme));
+        hdr = hdr.child(status_pill(
+            "Minisign",
+            StatusGlyph::CircleFilled,
+            theme.k8s.running,
+            theme,
+        ));
     }
     hdr = hdr.child(
         Button::new(tr(lang, "update.open_release_btn"))
@@ -937,7 +975,7 @@ fn render_release_notes_card<S: GuiHost>(
         card = card.child(Markdown::new(notes).build(k));
     } else {
         card = card.child(
-            text("No release notes excerpt was returned by GitHub Releases. Open the release page for full details.")
+            text(tr(lang, "updates.no_notes_detail"))
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .wrap()
@@ -963,7 +1001,7 @@ fn render_preferences_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .key("updates-prefs-card")
         .gap(10.0)
         .child(
-            text("Update Preferences")
+            text(tr(lang, "updates.prefs_title"))
                 .font(theme.ty_section)
                 .color(k.c.text_base),
         )
@@ -1039,7 +1077,7 @@ fn render_preferences_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .shrink()
                 .center_y()
                 .child(
-                    text("Check interval:")
+                    text(tr(lang, "updates.check_interval"))
                         .font(k.ty.small_medium)
                         .color(k.c.text_base),
                 )
@@ -1074,11 +1112,15 @@ fn render_preferences_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     theme,
                 ))
                 .child(chip_pill(
-                    &format!(
-                        "Skipped: {}",
-                        us.skipped_version
-                            .as_deref()
-                            .unwrap_or(tr(lang, "settings.empty_list"))
+                    &tr_fmt(
+                        lang,
+                        "updates.skipped_chip",
+                        &[(
+                            "ver",
+                            us.skipped_version
+                                .as_deref()
+                                .unwrap_or(tr(lang, "settings.empty_list")),
+                        )],
                     ),
                     theme,
                 ))
@@ -1094,10 +1136,13 @@ fn render_preferences_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 ),
         )
         .child(
-            text(format!(
-                "Install origin: {} ({})",
-                snap.install_origin.method_label(),
-                origin_mode_label(&snap.install_origin)
+            text(tr_fmt(
+                lang,
+                "updates.origin_line",
+                &[
+                    ("origin", snap.install_origin.method_label()),
+                    ("mode", origin_mode_label(&snap.install_origin, lang)),
+                ],
             ))
             .font(k.ty.small)
             .color(k.c.text_muted)
@@ -1129,11 +1174,11 @@ fn interval_preset_btn<S: GuiHost>(
         .key(format!("updates-interval-{hours}h-btn"))
 }
 
-fn origin_mode_label(origin: &InstallOrigin) -> &'static str {
+fn origin_mode_label(origin: &InstallOrigin, lang: clustivo_types::Language) -> &'static str {
     if origin.is_self_updatable() {
-        "in-app self-update enabled"
+        tr(lang, "updates.self_update_enabled")
     } else {
-        "managed externally"
+        tr(lang, "updates.managed_externally")
     }
 }
 
@@ -1156,42 +1201,53 @@ fn render_about_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .flex_wrap()
         .shrink()
         .child(meta_tile(
-            "Version",
+            tr(lang, "updates.meta_version"),
             &format!("v{}", env!("CARGO_PKG_VERSION")),
             theme,
         ))
-        .child(meta_tile("OS / Arch", &current_build_target(), theme))
         .child(meta_tile(
-            "Install Origin",
+            tr(lang, "updates.meta_os_arch"),
+            &current_build_target(),
+            theme,
+        ))
+        .child(meta_tile(
+            tr(lang, "update.install_origin_label"),
             gui.update_status.install_origin.method_label(),
             theme,
         ))
         .child(meta_tile(
-            "SQLite Schema",
+            tr(lang, "updates.meta_sqlite"),
             &format!("v{LATEST_SCHEMA_VERSION}"),
             theme,
         ))
         .child(meta_tile(
-            "Local DB / WAL",
+            tr(lang, "updates.meta_db_wal"),
             &gui.db_storage_stats
                 .as_ref()
                 .map(|st| {
-                    format!(
-                        "{} / {} ({} errors)",
-                        format_bytes(lang, st.db_bytes),
-                        format_bytes(lang, st.wal_bytes),
-                        st.app_error_log_rows
+                    tr_fmt(
+                        lang,
+                        "updates.meta_db_wal_fmt",
+                        &[
+                            ("db", &format_bytes(lang, st.db_bytes)),
+                            ("wal", &format_bytes(lang, st.wal_bytes)),
+                            ("errors", &st.app_error_log_rows.to_string()),
+                        ],
                     )
                 })
                 .unwrap_or_else(|| "—".to_owned()),
             theme,
         ))
         .child(meta_tile(
-            "Theme / Locale",
+            tr(lang, "updates.meta_theme_locale"),
             &format!("{:?} · {:?}", gui.config.theme, lang),
             theme,
         ))
-        .child(meta_tile("License", "GPL-3.0-only", theme));
+        .child(meta_tile(
+            tr(lang, "updates.meta_license"),
+            "GPL-3.0-only",
+            theme,
+        ));
 
     card_shell(theme)
         .key("updates-about-card")
@@ -1225,13 +1281,14 @@ fn render_about_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                                 )
                                 .child(chip_pill(&format!("v{}", env!("CARGO_PKG_VERSION")), theme))
                                 .child(status_pill(
-                                    "Zero-Telemetry · Local-First",
+                                    tr(lang, "updates.zero_telemetry"),
+                                    StatusGlyph::CircleFilled,
                                     theme.k8s.running,
                                     theme,
                                 )),
                         )
                         .child(
-                            text("Native GPU Kubernetes desktop cockpit — zero login, zero analytics, zero silent kubeconfig mutations.")
+                            text(tr(lang, "updates.about_tagline"))
                                 .font(k.ty.small)
                                 .color(k.c.text_muted)
                                 .wrap()
@@ -1260,7 +1317,7 @@ fn render_about_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                                 s,
                                 tx,
                                 GuiAction::CopyText {
-                                    label: "System Info".to_owned(),
+                                    label: tr(lang, "updates.sys_info_label").to_owned(),
                                     text: sys_info_md,
                                     sensitive: false,
                                 },
@@ -1279,7 +1336,7 @@ fn render_about_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .build(k),
                 )
                 .child(
-                    Button::new("Releases")
+                    Button::new(tr(lang, "updates.releases_btn"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -1288,7 +1345,7 @@ fn render_about_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .build(k),
                 )
                 .child(
-                    Button::new("Report Issue")
+                    Button::new(tr(lang, "updates.report_issue_btn"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut S, tx: &mut Tx| {

@@ -499,6 +499,32 @@ pub enum LocalClusterProvider {
     Kind,
     Minikube,
     VCluster,
+    DevPod,
+}
+
+/// DevPod workspace summary reported by `devpod list --output json` (`P1-4`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevPodWorkspaceSummary {
+    pub id: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub ide: String,
+}
+
+/// vCluster sleep/pause status summary reported by `vcluster list --output json` (`P1-4`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VClusterSleepSummary {
+    pub name: String,
+    pub namespace: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub sleeping: bool,
 }
 
 /// Probe result for an installed local Kubernetes cluster CLI provider (`F-23.5`).
@@ -512,6 +538,10 @@ pub struct LocalClusterProviderStatus {
     pub version: Option<String>,
     #[serde(default)]
     pub existing_clusters: Vec<String>,
+    #[serde(default)]
+    pub sleep_statuses: Vec<VClusterSleepSummary>,
+    #[serde(default)]
+    pub devpod_workspaces: Vec<DevPodWorkspaceSummary>,
 }
 
 /// Lifecycle action executed on a local or virtual Kubernetes cluster (`F-23.5`).
@@ -525,6 +555,9 @@ pub enum LocalClusterActionKind {
     Reset,
     Delete,
     ImportKubeconfig,
+    Sleep,
+    WakeUp,
+    DevPodSsh,
 }
 
 /// Specification for running a local/virtual Kubernetes cluster lifecycle action (`F-23.5`).

@@ -11,11 +11,12 @@ use clustivo_analysis::{
     build_image_inventory, evaluate_compliance_scorecard, generate_autofix_patch,
     slice_manifests_to_paths,
 };
-use clustivo_k8s::codec::{base64_encode, json_to_yaml};
+use clustivo_k8s::codec::{base64_encode, json_to_yaml, parse_yaml_documents};
+use clustivo_k8s::mutations::download_container_tar_archive_multi;
 use clustivo_k8s::{
-    create_velero_backup, download_container_tar_archive, fetch_ai_workload_resources,
-    load_docker_registry_auth_readonly, parse_image_ref, parse_oci_tags_json, patch_flagger_canary,
-    pick_latest_semver_tag, tail_container_file_lines, upload_container_file,
+    create_velero_backup, fetch_ai_workload_resources, load_docker_registry_auth_readonly,
+    parse_image_ref, parse_oci_tags_json, patch_flagger_canary, pick_latest_semver_tag,
+    tail_container_file_lines, upload_container_file,
 };
 use clustivo_platform::{
     ViewsFile, is_within_quiet_hours, load_custom_themes, load_views_or_default,
@@ -122,6 +123,45 @@ pub(crate) fn maybe_send_desktop_notification(cfg: &AppConfig, title: &str, body
     tokio::task::spawn_blocking(move || {
         drop(send_desktop_notification(&title, &body));
     });
+}
+
+/// Parses live Kubernetes YAML returned for a thin-projected resource into a structured JSON
+/// object suitable for `generate_autofix_patch`, falling back to `_rawYaml` only when parsing fails.
+#[must_use]
+pub fn autofix_raw_json_from_yaml(target: &ObjectKey, yaml: &str) -> Value {
+    if let Ok(mut docs) = parse_yaml_documents(yaml)
+        && let Some(mut first) = docs.drain(..).next()
+        && let Some(map) = first.as_object_mut()
+    {
+        map.entry("apiVersion".to_owned())
+            .or_insert_with(|| Value::String(target.kind.api_version()));
+        map.entry("kind".to_owned())
+            .or_insert_with(|| Value::String(target.kind.kind.clone()));
+        let meta = map
+            .entry("metadata".to_owned())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if let Some(meta_map) = meta.as_object_mut() {
+            meta_map
+                .entry("name".to_owned())
+                .or_insert_with(|| Value::String(target.name.clone()));
+            if let Some(ns) = &target.namespace {
+                meta_map
+                    .entry("namespace".to_owned())
+                    .or_insert_with(|| Value::String(ns.clone()));
+            }
+        }
+        return first;
+    }
+
+    serde_json::json!({
+        "apiVersion": target.kind.api_version(),
+        "kind": target.kind.kind,
+        "metadata": {
+            "name": target.name,
+            "namespace": target.namespace,
+        },
+        "_rawYaml": yaml,
+    })
 }
 
 fn push_raw_json_into_snapshot(
@@ -359,6 +399,9 @@ impl RealCoreBackend {
         check_online: bool,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
+        if check_online {
+            SafetyGuard::check_network_egress("Online OCI image freshness check", &self.config())?;
+        }
         let snapshot = self.snapshot_or_empty(&cluster_id);
         let helm_map = load_helm_releases_for_cluster(&self.pool, &cluster_id, None)
             .await
@@ -504,22 +547,20 @@ impl RealCoreBackend {
         let cfg = self.config();
         let aliases = self.accepted_cluster_aliases(cluster_id);
         let alias_refs: Vec<&str> = aliases.iter().map(String::as_str).collect();
-        SafetyGuard::check_command_with_break_glass_and_aliases(
+        if let Err(err) = SafetyGuard::check_command_full(
             cmd,
             &cfg,
             self.break_glass(),
+            self.impersonation(),
             current_epoch_ms(),
             &alias_refs,
-        )?;
+        ) {
+            drop(self.audit_mutation(cmd, &format!("BLOCKED: {}", err.message)));
+            return Err(err);
+        }
         let session = self.pool.session(cluster_id)?;
-        create_velero_backup(
-            &session.client,
-            namespace,
-            backup_name,
-            included_namespaces,
-            None,
-        )
-        .await?;
+        let client = session.effective_client();
+        create_velero_backup(&client, namespace, backup_name, included_namespaces, None).await?;
         let summary = format!("Triggered Velero backup {namespace}/{backup_name}");
         drop(self.audit_mutation(cmd, &summary));
         drop(
@@ -543,15 +584,20 @@ impl RealCoreBackend {
         let cfg = self.config();
         let aliases = self.accepted_cluster_aliases(&key.cluster_id);
         let alias_refs: Vec<&str> = aliases.iter().map(String::as_str).collect();
-        SafetyGuard::check_command_with_break_glass_and_aliases(
+        if let Err(err) = SafetyGuard::check_command_full(
             cmd,
             &cfg,
             self.break_glass(),
+            self.impersonation(),
             current_epoch_ms(),
             &alias_refs,
-        )?;
+        ) {
+            drop(self.audit_mutation(cmd, &format!("BLOCKED: {}", err.message)));
+            return Err(err);
+        }
         let session = self.pool.session(&key.cluster_id)?;
-        patch_flagger_canary(&session.client, key, action).await?;
+        let client = session.effective_client();
+        patch_flagger_canary(&client, key, action).await?;
         let summary = format!("Flagger canary {:?} on {}", action, key.display_qualified());
         drop(self.audit_mutation(cmd, &summary));
         drop(
@@ -605,6 +651,27 @@ impl RealCoreBackend {
         events: &mpsc::Sender<CoreEvent>,
         cancel: CancellationToken,
     ) -> Result<(), AppError> {
+        let cmd = CoreCommand::TailContainerFile {
+            key: key.clone(),
+            container: container.clone(),
+            path: path.clone(),
+        };
+        let cfg = self.config();
+        let aliases = self.accepted_cluster_aliases(&key.cluster_id);
+        let alias_refs: Vec<&str> = aliases.iter().map(String::as_str).collect();
+        if let Err(err) = SafetyGuard::check_command_full(
+            &cmd,
+            &cfg,
+            self.break_glass(),
+            self.impersonation(),
+            current_epoch_ms(),
+            &alias_refs,
+        ) {
+            drop(self.audit_mutation(&cmd, &format!("BLOCKED: {}", err.message)));
+            return Err(err);
+        }
+        let summary = format!("Started tail on {}:{path}", key.display_qualified());
+        drop(self.audit_mutation(&cmd, &summary));
         let session = self.pool.session(&key.cluster_id)?;
         let (chunk_tx, mut chunk_rx) = mpsc::channel::<ContainerTailChunk>(32);
         let events_fwd = events.clone();
@@ -624,8 +691,9 @@ impl RealCoreBackend {
                 }
             }
         });
+        let client = session.effective_client();
         let res = tail_container_file_lines(
-            &session.client,
+            &client,
             &key,
             &container,
             &path,
@@ -651,13 +719,36 @@ impl RealCoreBackend {
         output_path: String,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
-        let target_path = paths
-            .first()
-            .map(String::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| {
-                AppError::validation("download_container_tar_archive requires at least one path")
-            })?;
+        let cmd = CoreCommand::DownloadContainerTarArchive {
+            key: key.clone(),
+            container: container.clone(),
+            paths: paths.clone(),
+            output_path: output_path.clone(),
+        };
+        let cfg = self.config();
+        let aliases = self.accepted_cluster_aliases(&key.cluster_id);
+        let alias_refs: Vec<&str> = aliases.iter().map(String::as_str).collect();
+        if let Err(err) = SafetyGuard::check_command_full(
+            &cmd,
+            &cfg,
+            self.break_glass(),
+            self.impersonation(),
+            current_epoch_ms(),
+            &alias_refs,
+        ) {
+            drop(self.audit_mutation(&cmd, &format!("BLOCKED: {}", err.message)));
+            return Err(err);
+        }
+        let valid_paths: Vec<String> = paths
+            .into_iter()
+            .map(|p| p.trim().to_owned())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if valid_paths.is_empty() {
+            return Err(AppError::validation(
+                "download_container_tar_archive requires at least one path",
+            ));
+        }
         let out_path = PathBuf::from(output_path.trim());
         if out_path.as_os_str().is_empty() {
             return Err(AppError::validation("output_path must not be empty"));
@@ -671,13 +762,20 @@ impl RealCoreBackend {
             )));
         }
         let session = self.pool.session(&key.cluster_id)?;
+        let client = session.effective_client();
         let bytes =
-            download_container_tar_archive(&session.client, &key, &container, target_path).await?;
+            download_container_tar_archive_multi(&client, &key, &container, &valid_paths).await?;
         let bytes_written = bytes.len() as u64;
         let out_clone = out_path.clone();
         tokio::task::spawn_blocking(move || write_export_file_atomic(&out_clone, &bytes))
             .await
             .map_err(|e| AppError::internal(format!("tar export write task failed: {e}")))??;
+        let summary = format!(
+            "Downloaded tar archive ({bytes_written} bytes, {} path(s)) from {} to {output_path}",
+            valid_paths.len(),
+            key.display_qualified()
+        );
+        drop(self.audit_mutation(&cmd, &summary));
         drop(
             events
                 .send(CoreEvent::ContainerTarExported {
@@ -702,17 +800,21 @@ impl RealCoreBackend {
         let cfg = self.config();
         let aliases = self.accepted_cluster_aliases(&key.cluster_id);
         let alias_refs: Vec<&str> = aliases.iter().map(String::as_str).collect();
-        SafetyGuard::check_command_with_break_glass_and_aliases(
+        if let Err(err) = SafetyGuard::check_command_full(
             cmd,
             &cfg,
             self.break_glass(),
+            self.impersonation(),
             current_epoch_ms(),
             &alias_refs,
-        )?;
+        ) {
+            drop(self.audit_mutation(cmd, &format!("BLOCKED: {}", err.message)));
+            return Err(err);
+        }
         let session = self.pool.session(&key.cluster_id)?;
+        let client = session.effective_client();
         let bytes =
-            upload_container_file(&session.client, key, container, remote_path, content_base64)
-                .await?;
+            upload_container_file(&client, key, container, remote_path, content_base64).await?;
         let summary = format!(
             "Uploaded {bytes} bytes to {}:{remote_path}",
             key.display_qualified()
@@ -831,7 +933,7 @@ impl RealCoreBackend {
         let mut snapshot = self.snapshot_or_empty(&cluster_id);
         if let Ok(session) = self.pool.session(&cluster_id)
             && let Ok(raw) =
-                fetch_ai_workload_resources(&session.client, namespace.as_deref()).await
+                fetch_ai_workload_resources(&session.effective_client(), namespace.as_deref()).await
         {
             push_raw_json_into_snapshot(
                 &mut snapshot,
@@ -907,23 +1009,19 @@ impl RealCoreBackend {
         let mut raw_json = rec.summary_json.as_deref().cloned().unwrap_or(Value::Null);
         if raw_json.is_null()
             && let Ok(session) = self.pool.session(&target.cluster_id)
-            && let Ok(yaml) = clustivo_k8s::fetch_resource_yaml(
-                &session.client,
+            && let Ok((yaml, live_val)) = clustivo_k8s::fetch_resource_yaml(
+                &session.effective_client(),
                 &session.discovery,
                 &target,
                 false,
             )
             .await
         {
-            raw_json = serde_json::json!({
-                "apiVersion": target.kind.api_version(),
-                "kind": target.kind.kind,
-                "metadata": {
-                    "name": target.name,
-                    "namespace": target.namespace,
-                },
-                "_rawYaml": yaml,
-            });
+            raw_json = if live_val.is_object() {
+                live_val
+            } else {
+                autofix_raw_json_from_yaml(&target, &yaml)
+            };
         }
         if target.kind.kind.eq_ignore_ascii_case("Secret")
             || target.kind.group.contains("external-secrets.io")
@@ -1029,5 +1127,64 @@ impl RealCoreBackend {
             });
         }
         while join_set.join_next().await.is_some() {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clustivo_analysis::generate_autofix_patch;
+    use clustivo_types::{
+        ClusterId, ObjectKey, ResourceCategory, ResourceKindRef, ResourceRecord, ResourceUid,
+    };
+
+    use super::autofix_raw_json_from_yaml;
+
+    #[test]
+    fn autofix_raw_json_from_yaml_parses_valid_yaml_and_falls_back_on_invalid() {
+        let key = ObjectKey {
+            cluster_id: ClusterId::from("dev-kind"),
+            kind: ResourceKindRef {
+                group: "apps".to_owned(),
+                version: "v1".to_owned(),
+                kind: "Deployment".to_owned(),
+                plural: "deployments".to_owned(),
+                namespaced: true,
+                category: ResourceCategory::Workloads,
+                short_names: vec!["deploy".to_owned()],
+            },
+            namespace: Some("default".to_owned()),
+            name: "web".to_owned(),
+            uid: ResourceUid::new("uid-web"),
+        };
+        let yaml = r#"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: default
+spec:
+  replicas: 1
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: web
+          image: nginx:1.25
+"#;
+        let parsed = autofix_raw_json_from_yaml(&key, yaml);
+        assert!(parsed.get("_rawYaml").is_none());
+        assert_eq!(parsed["spec"]["replicas"], 1);
+        let rec = ResourceRecord {
+            key: key.clone(),
+            summary_json: None,
+            ..ResourceRecord::default()
+        };
+        assert!(generate_autofix_patch(&rec, &parsed, "run-as-non-root").is_some());
+
+        let fallback = autofix_raw_json_from_yaml(&key, "spec: [unclosed");
+        assert_eq!(fallback["_rawYaml"], "spec: [unclosed");
+        assert!(generate_autofix_patch(&rec, &fallback, "run-as-non-root").is_none());
     }
 }

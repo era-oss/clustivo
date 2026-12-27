@@ -103,7 +103,7 @@ impl SsrfPolicy {
     }
 }
 
-fn is_always_blocked_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_always_blocked_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let octets = v4.octets();
@@ -148,7 +148,7 @@ fn is_always_blocked_ip(ip: IpAddr) -> bool {
     }
 }
 
-fn is_link_local_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_link_local_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_link_local(),
         IpAddr::V6(v6) => v6.is_unicast_link_local(),

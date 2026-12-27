@@ -4,29 +4,33 @@
 //! gauge, `ActiveRuntimeAlert` (`F-23.8`) boost badge, remediation tips, and 1-click DevSec
 //! Topology Overlay jump.
 
-use clustivo_i18n::tr;
-use clustivo_types::{AttackPathChain, AttackPathRiskTag, SecuritySeverity, TopologyOverlayMode};
+use clustivo_i18n::{tr, tr_fmt};
+use clustivo_types::{
+    AttackPathChain, AttackPathRiskTag, ClusterConnectionState, SecuritySeverity,
+    TopologyOverlayMode,
+};
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, StateColors};
 
+use crate::components::skeleton::skeleton_card;
+use crate::components::status::{StatusGlyph, status_pill as ds_status_pill};
+use crate::components::workbench::{KpiItem, empty_state_with_action, kpi_strip, workbench_header};
 use crate::host::GuiHost;
+use crate::sidebar_icons::ICON_SECURITY;
 use crate::state::{ActiveView, GuiAction, InspectorTab};
 use crate::theme::ClustivoTheme;
-use crate::views::{
-    ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, score_ring, status_pill,
-    view_header,
-};
+use crate::views::{ViewRenderCtx, card_shell, chip_pill, h_divider, score_ring};
 
 fn risk_tag_label(lang: clustivo_types::Language, tag: AttackPathRiskTag) -> &'static str {
     match tag {
         AttackPathRiskTag::PublicEntrypoint => tr(lang, "attack_paths.public_entrypoint"),
-        AttackPathRiskTag::HostEscape => "Host Escape",
-        AttackPathRiskTag::PrivilegedSa => "Privileged SA",
-        AttackPathRiskTag::ClusterEscalation => "Cluster Escalation",
-        AttackPathRiskTag::SecretReadAccess => "Secret Read Access",
-        AttackPathRiskTag::CloudIamRole => "Cloud IAM Role",
-        AttackPathRiskTag::NoEgressNetPol => "No Egress NetPol",
-        AttackPathRiskTag::CriticalCve => "Critical CVE",
+        AttackPathRiskTag::HostEscape => tr(lang, "attack_paths.tag_host_escape"),
+        AttackPathRiskTag::PrivilegedSa => tr(lang, "attack_paths.tag_privileged_sa"),
+        AttackPathRiskTag::ClusterEscalation => tr(lang, "attack_paths.tag_cluster_escalation"),
+        AttackPathRiskTag::SecretReadAccess => tr(lang, "attack_paths.tag_secret_read"),
+        AttackPathRiskTag::CloudIamRole => tr(lang, "attack_paths.tag_cloud_iam"),
+        AttackPathRiskTag::NoEgressNetPol => tr(lang, "attack_paths.tag_no_egress_netpol"),
+        AttackPathRiskTag::CriticalCve => tr(lang, "attack_paths.tag_critical_cve"),
         AttackPathRiskTag::ActiveRuntimeAlert => tr(lang, "runtime_sec.active_alert_badge"),
     }
 }
@@ -40,13 +44,22 @@ fn severity_colors(sev: SecuritySeverity, theme: &ClustivoTheme) -> StateColors 
     }
 }
 
-fn severity_label(sev: SecuritySeverity) -> &'static str {
+fn severity_glyph(sev: SecuritySeverity) -> StatusGlyph {
     match sev {
-        SecuritySeverity::Critical => "Critical",
-        SecuritySeverity::High => "High",
-        SecuritySeverity::Medium => "Medium",
-        SecuritySeverity::Low => "Low",
-        SecuritySeverity::Unknown => "Unknown",
+        SecuritySeverity::Critical | SecuritySeverity::High => StatusGlyph::Diamond,
+        SecuritySeverity::Medium => StatusGlyph::Triangle,
+        SecuritySeverity::Low => StatusGlyph::CirclePartial,
+        SecuritySeverity::Unknown => StatusGlyph::CircleDashed,
+    }
+}
+
+fn severity_label(lang: clustivo_types::Language, sev: SecuritySeverity) -> &'static str {
+    match sev {
+        SecuritySeverity::Critical => tr(lang, "rca.step_critical"),
+        SecuritySeverity::High => tr(lang, "security.kpi_high"),
+        SecuritySeverity::Medium => tr(lang, "security.sev_medium"),
+        SecuritySeverity::Low => tr(lang, "security.sev_low"),
+        SecuritySeverity::Unknown => tr(lang, "inspector.conditions.state_unknown"),
     }
 }
 
@@ -74,21 +87,40 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .min_h(0.0)
         .padding(16.0)
         .gap(12.0)
-        .child(view_header(
+        .child(workbench_header(
             tr(lang, "attack_paths.title"),
             tr(lang, "attack_paths.nav"),
+            Some(&ICON_SECURITY),
             Some(refresh_btn),
             theme,
         ));
 
+    let is_connecting = gui.active_cluster_state().is_some_and(|cs| {
+        matches!(
+            cs.entry.connection_state,
+            ClusterConnectionState::Connecting
+        )
+    });
     let Some(report) = gui
         .active_cluster_state()
         .and_then(|cs| cs.attack_paths.as_ref())
     else {
-        return root.child(empty_state(
+        if is_connecting {
+            return root.child(skeleton_card(
+                ctx.reduced_motion,
+                theme,
+                tr(lang, "attack_paths.loading"),
+            ));
+        }
+        return root.child(empty_state_with_action(
+            Some(&ICON_SECURITY),
             tr(lang, "attack_paths.title"),
             tr(lang, "attack_paths.empty"),
+            Some(tr(lang, "shell.refresh")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::AnalyzeAttackPaths);
+            }),
         ));
     };
 
@@ -122,49 +154,107 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .build(k)
         .key("attack-paths-topology-jump-btn");
 
-    let summary_bar = card_shell(theme).key("attack-paths-summary-card").child(
-        row()
-            .w_full()
-            .min_w(0.0)
-            .gap(8.0)
-            .flex_wrap()
-            .shrink()
-            .center_y()
-            .child(chip_pill(
-                &format!("Chains: {}", report.chains.len()),
+    let chains_s = report.chains.len().to_string();
+    let crit_high_s = critical_or_high.to_string();
+    let runtime_s = runtime_boosted.to_string();
+    let summary_bar = card_shell(theme)
+        .key("attack-paths-summary-card")
+        .gap(8.0)
+        .child(
+            kpi_strip(
+                &[
+                    KpiItem {
+                        key: "attack-paths-kpi-chains",
+                        label: tr(lang, "attack_paths.kpi_chains"),
+                        value: &chains_s,
+                        value_color: Some(k.c.text_base),
+                        active: false,
+                    },
+                    KpiItem {
+                        key: "attack-paths-kpi-critical",
+                        label: tr(lang, "security.kpi_critical_high"),
+                        value: &crit_high_s,
+                        value_color: Some(if critical_or_high > 0 {
+                            theme.k8s.failed.fg
+                        } else {
+                            theme.k8s.running.fg
+                        }),
+                        active: false,
+                    },
+                    KpiItem {
+                        key: "attack-paths-kpi-runtime",
+                        label: tr(lang, "runtime_sec.active_alert_badge"),
+                        value: &runtime_s,
+                        value_color: Some(if runtime_boosted > 0 {
+                            theme.k8s.failed.fg
+                        } else {
+                            theme.k8s.neutral.fg
+                        }),
+                        active: false,
+                    },
+                ],
                 theme,
-            ))
-            .child(status_pill(
-                &format!("Critical/High: {critical_or_high}"),
-                if critical_or_high > 0 {
-                    theme.k8s.failed
-                } else {
-                    theme.k8s.running
-                },
-                theme,
-            ))
-            .child(status_pill(
-                &format!(
-                    "{}: {runtime_boosted}",
-                    tr(lang, "runtime_sec.active_alert_badge")
-                ),
-                if runtime_boosted > 0 {
-                    theme.k8s.failed
-                } else {
-                    theme.k8s.neutral
-                },
-                theme,
-            ))
-            .child(spacer())
-            .child(topo_jump_btn),
-    );
+            )
+            .key("attack-paths-kpi-strip"),
+        )
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(ds_status_pill(
+                    &tr_fmt(
+                        lang,
+                        "attack_paths.critical_high_count",
+                        &[("count", &crit_high_s)],
+                    ),
+                    if critical_or_high > 0 {
+                        StatusGlyph::Diamond
+                    } else {
+                        StatusGlyph::CircleFilled
+                    },
+                    if critical_or_high > 0 {
+                        theme.k8s.failed
+                    } else {
+                        theme.k8s.running
+                    },
+                    theme,
+                ))
+                .child(ds_status_pill(
+                    &format!(
+                        "{}: {runtime_boosted}",
+                        tr(lang, "runtime_sec.active_alert_badge")
+                    ),
+                    if runtime_boosted > 0 {
+                        StatusGlyph::Diamond
+                    } else {
+                        StatusGlyph::CircleDashed
+                    },
+                    if runtime_boosted > 0 {
+                        theme.k8s.failed
+                    } else {
+                        theme.k8s.neutral
+                    },
+                    theme,
+                ))
+                .child(spacer())
+                .child(topo_jump_btn),
+        );
     root = root.child(summary_bar);
 
     if report.chains.is_empty() {
-        return root.child(empty_state(
+        return root.child(empty_state_with_action(
+            Some(&ICON_SECURITY),
             tr(lang, "attack_paths.title"),
             tr(lang, "attack_paths.empty"),
+            Some(tr(lang, "shell.refresh")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::AnalyzeAttackPaths);
+            }),
         ));
     }
 
@@ -231,19 +321,21 @@ fn render_chain_card<S: GuiHost>(
             .shrink()
             .min_w(0.0),
         )
-        .child(status_pill(
-            severity_label(chain.severity),
+        .child(ds_status_pill(
+            severity_label(lang, chain.severity),
+            severity_glyph(chain.severity),
             sev_colors,
             theme,
         ));
 
     if has_runtime_boost {
-        header_row = header_row.child(status_pill(
+        header_row = header_row.child(ds_status_pill(
             &format!(
                 "{} • {}",
                 tr(lang, "runtime_sec.active_alert_badge"),
                 tr(lang, "runtime_sec.attack_path_boost")
             ),
+            StatusGlyph::Diamond,
             theme.k8s.failed,
             theme,
         ));
@@ -261,13 +353,13 @@ fn render_chain_card<S: GuiHost>(
     let hop_count = chain.hops.len();
     for (hop_idx, hop) in chain.hops.iter().enumerate() {
         let role_tag = if hop_idx == 0 {
-            "Entrypoint"
+            tr(lang, "attack_paths.role_entrypoint")
         } else if hop_idx + 1 == hop_count {
-            "Crown Jewel"
+            tr(lang, "attack_paths.role_crown_jewel")
         } else if hop_idx == 1 {
-            "Workload"
+            tr(lang, "attack_paths.role_workload")
         } else {
-            "Pivot"
+            tr(lang, "attack_paths.role_pivot")
         };
         let hop_key = hop.clone();
         hops_row = hops_row.child(

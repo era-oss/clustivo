@@ -1,16 +1,23 @@
 //! Interactive PromQL Metrics Explorer, Active Alerts & Kubelet Node Stats (`F-10.4`, `F-10.5`, `F-10.7`, `F-10.8`).
 
-use clustivo_i18n::{format_bytes, tr};
-use clustivo_types::{HealthLevel, Language, MetricsSeries, PrometheusAlertState};
+use clustivo_i18n::{format_bytes, tr, tr_fmt};
+use clustivo_types::{
+    ClusterConnectionState, HealthLevel, Language, MetricsSeries, PrometheusAlertState,
+};
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, LineChart, Progress, ScrollBar, TextInput};
 
-use crate::host::GuiHost;
-use crate::state::{GuiAction, PromQlSubTab, PromQlWindowMode, format_utc_hms};
-use crate::view_state::PromQlViewState;
-use crate::views::{
-    ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, status_pill, view_header,
+use crate::components::skeleton::skeleton_card;
+use crate::components::status::{
+    StatusGlyph, classify_status_glyph, status_pill as ds_status_pill,
 };
+use crate::components::workbench::{KpiItem, empty_state_with_action, kpi_strip, workbench_header};
+use crate::host::GuiHost;
+use crate::sidebar_icons::ICON_PULSE;
+use crate::state::{GuiAction, PromQlSubTab, PromQlWindowMode, format_utc_hms};
+use crate::theme::chrome;
+use crate::view_state::PromQlViewState;
+use crate::views::{ViewRenderCtx, card_shell, chip_pill, h_divider};
 
 fn alert_state_label(state: PrometheusAlertState, lang: Language) -> &'static str {
     match state {
@@ -33,7 +40,11 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .flex_wrap()
         .shrink()
         .min_w(0.0)
-        .child(sub_tab_btn("Explorer", PromQlSubTab::Explorer, ctx))
+        .child(sub_tab_btn(
+            tr(lang, "promql.tab_explorer"),
+            PromQlSubTab::Explorer,
+            ctx,
+        ))
         .child(sub_tab_btn(
             &format!(
                 "{} ({})",
@@ -44,14 +55,15 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             ctx,
         ))
         .child(sub_tab_btn(
-            "Kubelet / PSI / CFS",
+            tr(lang, "promql.tab_kubelet"),
             PromQlSubTab::KubeletStats,
             ctx,
         ));
 
-    let header = view_header(
+    let header = workbench_header(
         tr(lang, "promql.title"),
-        "Ad-hoc PromQL over API Proxy or external Prometheus/Mimir, Alerts, PSI/CFS & OOMKill stats",
+        tr(lang, "promql.subtitle"),
+        Some(&ICON_PULSE),
         Some(tabs),
         theme,
     );
@@ -68,18 +80,18 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .fill(k.c.layer_01)
         .border(1.0, k.c.border_weak)
         .child(
-            text("Time-Cursor Sync (Metrics ↔ Timeline ↔ Logs):")
+            text(tr(lang, "promql.cursor_sync_label"))
                 .font(theme.ty_overline)
                 .color(k.c.text_muted),
         )
         .child(chip_pill(
             &match gui.synced_time_cursor_ms {
-                Some(ts) => format!("Pinned {}", format_utc_hms(ts)),
-                None => "Live (now)".to_owned(),
+                Some(ts) => tr_fmt(lang, "promql.cursor_pinned", &[("ts", &format_utc_hms(ts))]),
+                None => tr(lang, "promql.cursor_live").to_owned(),
             },
             theme,
         ))
-        .child(cursor_btn("now", None, ctx))
+        .child(cursor_btn(tr(lang, "promql.cursor_now"), None, ctx))
         .child(cursor_btn("-5m", Some(ctx.now_ms - 300_000), ctx))
         .child(cursor_btn("-15m", Some(ctx.now_ms - 900_000), ctx))
         .child(cursor_btn("-1h", Some(ctx.now_ms - 3_600_000), ctx));
@@ -97,7 +109,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         PromQlSubTab::Explorer => {
             let query_input = TextInput::new(&gui.widgets.promql_query_edit)
                 .placeholder("up or sum(rate(container_cpu_usage_seconds_total[5m]))")
-                .label("PromQL Expression")
+                .label(tr(lang, "promql.expr_label"))
                 .on_edit(|s: &mut S| &mut s.gui_mut().widgets.promql_query_edit)
                 .on_submit(move |s: &mut S, tx: &mut Tx| {
                     let q = s.gui().widgets.promql_query_edit.text.clone();
@@ -126,18 +138,47 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         .build(k),
                 )
                 .child(
-                    Button::new(if gui.promql_chart_table_view {
-                        tr(lang, "promql.chart_view")
-                    } else {
-                        tr(lang, "promql.accessible_table")
-                    })
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::TogglePromQlChartTableView);
-                    })
-                    .build(k)
-                    .key("promql-table-toggle-btn"),
+                    row()
+                        .key("promql-view-mode-toggle")
+                        .shrink_by(0.0)
+                        .gap(2.0)
+                        .padding(2.0)
+                        .radius(6.0)
+                        .fill(k.c.bg_deep)
+                        .border(1.0, k.c.border_muted)
+                        .center_y()
+                        .child(
+                            Button::new(tr(lang, "promql.chart_view"))
+                                .variant(if !gui.promql_chart_table_view {
+                                    ButtonVariant::Submit
+                                } else {
+                                    ButtonVariant::Ghost
+                                })
+                                .control_size(ControlSize::Small)
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
+                                    if s.gui().promql_chart_table_view {
+                                        dispatch(s, tx, GuiAction::TogglePromQlChartTableView);
+                                    }
+                                })
+                                .build(k)
+                                .key("promql-chart-toggle-btn"),
+                        )
+                        .child(
+                            Button::new(tr(lang, "promql.accessible_table"))
+                                .variant(if gui.promql_chart_table_view {
+                                    ButtonVariant::Submit
+                                } else {
+                                    ButtonVariant::Ghost
+                                })
+                                .control_size(ControlSize::Small)
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
+                                    if !s.gui().promql_chart_table_view {
+                                        dispatch(s, tx, GuiAction::TogglePromQlChartTableView);
+                                    }
+                                })
+                                .build(k)
+                                .key("promql-table-toggle-btn"),
+                        ),
                 );
 
             // Instant | Range mode toggle, Window (15m/1h/6h/24h) & Step selectors (`T4-32`)
@@ -186,7 +227,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         .key("promql-mode-range"),
                 )
                 .child(
-                    text("Window:")
+                    text(tr(lang, "promql.window_label"))
                         .font(theme.ty_overline)
                         .color(k.c.text_muted),
                 );
@@ -213,7 +254,11 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         .key(format!("promql-range-{lbl}")),
                 );
             }
-            mode_bar = mode_bar.child(text("Step:").font(theme.ty_overline).color(k.c.text_muted));
+            mode_bar = mode_bar.child(
+                text(tr(lang, "promql.step_label"))
+                    .font(theme.ty_overline)
+                    .color(k.c.text_muted),
+            );
             for &(secs, lbl) in &[(15_u64, "15s"), (60_u64, "60s"), (300_u64, "5m")] {
                 let active = is_range && gui.promql_step_secs == secs;
                 mode_bar = mode_bar.child(
@@ -247,12 +292,8 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .center_y()
                 .child(
                     TextInput::new(&gui.widgets.promql_snippet_name_edit)
-                        .placeholder(if lang == Language::Vi {
-                            "Tên mẫu truy vấn…"
-                        } else {
-                            "Snippet name…"
-                        })
-                        .label("PromQL Snippet Name")
+                        .placeholder(tr(lang, "promql.snippet_name_placeholder"))
+                        .label(tr(lang, "promql.snippet_name_label"))
                         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.promql_snippet_name_edit)
                         .on_submit(move |s: &mut S, tx: &mut Tx| {
                             let name = s.gui().widgets.promql_snippet_name_edit.text.clone();
@@ -271,37 +312,29 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         .w(170.0),
                 )
                 .child(
-                    Button::new(if lang == Language::Vi {
-                        "Lưu Mẫu (promql.toml)"
-                    } else {
-                        "Save Snippet (promql.toml)"
-                    })
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Small)
-                    .disabled(!can_save_snippet)
-                    .on_press(move |s: &mut S, tx: &mut Tx| {
-                        let name = s.gui().widgets.promql_snippet_name_edit.text.clone();
-                        let query = s.gui().widgets.promql_query_edit.text.clone();
-                        if !name.trim().is_empty() && !query.trim().is_empty() {
-                            let id = PromQlViewState::snippet_id_for_name(&name);
-                            s.gui_mut()
-                                .view_states
-                                .promql
-                                .record_snippet_mode(&id, current_mode);
-                            dispatch(s, tx, GuiAction::SavePromQlSnippet { name, query });
-                        }
-                    })
-                    .build(k)
-                    .key("promql-save-snippet-btn"),
+                    Button::new(tr(lang, "promql.save_snippet_btn"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .disabled(!can_save_snippet)
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            let name = s.gui().widgets.promql_snippet_name_edit.text.clone();
+                            let query = s.gui().widgets.promql_query_edit.text.clone();
+                            if !name.trim().is_empty() && !query.trim().is_empty() {
+                                let id = PromQlViewState::snippet_id_for_name(&name);
+                                s.gui_mut()
+                                    .view_states
+                                    .promql
+                                    .record_snippet_mode(&id, current_mode);
+                                dispatch(s, tx, GuiAction::SavePromQlSnippet { name, query });
+                            }
+                        })
+                        .build(k)
+                        .key("promql-save-snippet-btn"),
                 )
                 .child(chip_pill(
                     &format!(
                         "{}: {}",
-                        if lang == Language::Vi {
-                            "Chế độ"
-                        } else {
-                            "Mode"
-                        },
+                        tr(lang, "promql.mode_label"),
                         if is_range {
                             tr(lang, "promql.range")
                         } else {
@@ -326,7 +359,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             for snip in &gui.promql_snippets {
                 let q = snip.query.clone();
                 let del_id = snip.id.clone();
-                let del_label = format!("Delete snippet {}", snip.name);
+                let del_label = tr_fmt(lang, "promql.delete_snippet_a11y", &[("name", &snip.name)]);
                 let preserved_mode = gui
                     .view_states
                     .promql
@@ -390,9 +423,13 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         .shrink()
                         .center_y()
                         .child(
-                            text(format!("Result ({} series)", res.series.len()))
-                                .font(theme.ty_section)
-                                .color(k.c.text_base),
+                            text(tr_fmt(
+                                lang,
+                                "promql.result_title",
+                                &[("count", &res.series.len().to_string())],
+                            ))
+                            .font(theme.ty_section)
+                            .color(k.c.text_base),
                         )
                         .child(chip_pill(
                             if res.series.iter().any(|s| s.points.len() > 1) {
@@ -404,9 +441,9 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         ))
                         .child(chip_pill(
                             if res.empty_samples {
-                                "0 samples"
+                                tr(lang, "promql.zero_samples")
                             } else {
-                                "live"
+                                tr(lang, "promql.live_samples")
                             },
                             theme,
                         )),
@@ -430,6 +467,11 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     );
                 } else if gui.promql_chart_table_view {
                     // Accessible Chart Table View
+                    let row_h = if theme.dense {
+                        chrome::TABLE_ROW_H_DENSE
+                    } else {
+                        chrome::TABLE_ROW_H
+                    };
                     for s in res.series.iter().take(24) {
                         let last = s
                             .points
@@ -450,6 +492,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             row()
                                 .w_full()
                                 .min_w(0.0)
+                                .min_h(row_h)
                                 .gap(8.0)
                                 .flex_wrap()
                                 .shrink()
@@ -464,8 +507,9 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                                 )
                                 .child(chip_pill(&format!("min {min:.2}"), theme))
                                 .child(chip_pill(&format!("max {max:.2}"), theme))
-                                .child(status_pill(
+                                .child(ds_status_pill(
                                     &format!("last {last}"),
+                                    StatusGlyph::CircleFilled,
                                     theme.k8s.running,
                                     theme,
                                 )),
@@ -480,7 +524,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         theme.k8s.terminating.fg,
                     ];
                     let mut chart = LineChart::new("promql-line-chart")
-                        .label("PromQL query time series")
+                        .label(tr(lang, "promql.chart_label"))
                         .labels(labels.clone())
                         .height(190.0)
                         .max_x_labels(6)
@@ -516,7 +560,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     let max_peak = maxes.iter().copied().fold(0.0_f64, f64::max);
                     if maxes.len() > 1 && min_peak > 0.0 && max_peak / min_peak > 20.0 {
                         let mut norm_chart = LineChart::new("promql-line-chart")
-                            .label("PromQL query time series (normalized %)")
+                            .label(tr(lang, "promql.chart_norm_label"))
                             .labels(labels)
                             .height(190.0)
                             .max_x_labels(6)
@@ -529,7 +573,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                                 .map(|p| ((p.value / peak) * 100.0).clamp(0.0, 100.0) as f32)
                                 .collect();
                             norm_chart = norm_chart.series_colored(
-                                format!("{} (peak-norm)", s.label),
+                                tr_fmt(lang, "promql.peak_norm", &[("label", &s.label)]),
                                 vals,
                                 palette[idx % palette.len()],
                             );
@@ -541,11 +585,28 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 }
                 content = content.child(res_card);
             } else {
-                content = content.child(empty_state(
-                    "Run a PromQL Query",
-                    "Pick a saved snippet from promql.toml or enter an expression above.",
-                    theme,
-                ));
+                let is_connecting = cs.is_some_and(|c| {
+                    matches!(c.entry.connection_state, ClusterConnectionState::Connecting)
+                });
+                if is_connecting {
+                    content = content.child(skeleton_card(
+                        ctx.reduced_motion,
+                        theme,
+                        tr(lang, "promql.loading"),
+                    ));
+                } else {
+                    content = content.child(empty_state_with_action(
+                        Some(&ICON_PULSE),
+                        tr(lang, "promql.empty_title"),
+                        tr(lang, "promql.empty_detail"),
+                        Some(tr(lang, "promql.run")),
+                        theme,
+                        Some(move |s: &mut S, tx: &mut Tx| {
+                            let q = s.gui().widgets.promql_query_edit.text.clone();
+                            dispatch(s, tx, GuiAction::RunPromQlQuery(q));
+                        }),
+                    ));
+                }
             }
         }
         PromQlSubTab::Alerts => {
@@ -558,44 +619,82 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .iter()
                 .filter(|a| a.state == PrometheusAlertState::Pending)
                 .count();
-            content = content.child(
-                row()
-                    .w_full()
-                    .min_w(0.0)
-                    .gap(6.0)
-                    .flex_wrap()
-                    .shrink()
-                    .center_y()
-                    .child(
-                        text(tr(lang, "alerts.title"))
-                            .font(theme.ty_section)
-                            .color(k.c.text_base)
-                            .grow(1.0)
-                            .min_w(0.0),
+            let firing_s = firing_count.to_string();
+            let pending_s = pending_count.to_string();
+            let alerts_s = alerts.len().to_string();
+            content = content
+                .child(
+                    kpi_strip(
+                        &[
+                            KpiItem {
+                                key: "promql-alerts-kpi-total",
+                                label: tr(lang, "alerts.title"),
+                                value: &alerts_s,
+                                value_color: Some(k.c.text_base),
+                                active: false,
+                            },
+                            KpiItem {
+                                key: "promql-alerts-kpi-firing",
+                                label: tr(lang, "alerts.firing"),
+                                value: &firing_s,
+                                value_color: Some(if firing_count > 0 {
+                                    theme.k8s.failed.fg
+                                } else {
+                                    theme.k8s.running.fg
+                                }),
+                                active: false,
+                            },
+                            KpiItem {
+                                key: "promql-alerts-kpi-pending",
+                                label: tr(lang, "alerts.pending"),
+                                value: &pending_s,
+                                value_color: Some(if pending_count > 0 {
+                                    theme.k8s.pending.fg
+                                } else {
+                                    theme.k8s.running.fg
+                                }),
+                                active: false,
+                            },
+                        ],
+                        theme,
                     )
-                    .child(chip_pill(
-                        &format!("{}: {firing_count}", tr(lang, "alerts.firing")),
-                        theme,
-                    ))
-                    .child(chip_pill(
-                        &format!("{}: {pending_count}", tr(lang, "alerts.pending")),
-                        theme,
-                    ))
-                    .child(
-                        Button::new(tr(lang, "promql.refresh_alerts"))
-                            .variant(ButtonVariant::Outline)
-                            .control_size(ControlSize::Small)
-                            .on_press(move |s: &mut S, tx: &mut Tx| {
-                                dispatch(s, tx, GuiAction::RefreshPrometheusAlerts);
-                            })
-                            .build(k),
-                    ),
-            );
+                    .key("promql-alerts-kpi-strip"),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .flex_wrap()
+                        .shrink()
+                        .center_y()
+                        .child(
+                            text(tr(lang, "alerts.title"))
+                                .font(theme.ty_section)
+                                .color(k.c.text_base)
+                                .grow(1.0)
+                                .min_w(0.0),
+                        )
+                        .child(
+                            Button::new(tr(lang, "promql.refresh_alerts"))
+                                .variant(ButtonVariant::Outline)
+                                .control_size(ControlSize::Small)
+                                .on_press(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::RefreshPrometheusAlerts);
+                                })
+                                .build(k),
+                        ),
+                );
             if alerts.is_empty() {
-                content = content.child(empty_state(
-                    "No Active Alerts",
-                    "Prometheus reported zero firing or pending alerts for this cluster.",
+                content = content.child(empty_state_with_action(
+                    Some(&ICON_PULSE),
+                    tr(lang, "promql.no_alerts_title"),
+                    tr(lang, "promql.no_alerts_detail"),
+                    Some(tr(lang, "promql.refresh_alerts")),
                     theme,
+                    Some(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::RefreshPrometheusAlerts);
+                    }),
                 ));
             } else {
                 for a in alerts {
@@ -615,8 +714,9 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                                     .flex_wrap()
                                     .shrink()
                                     .center_y()
-                                    .child(status_pill(
+                                    .child(ds_status_pill(
                                         &a.name,
+                                        classify_status_glyph(&a.severity, health),
                                         theme.status_colors(&a.severity, health),
                                         theme,
                                     ))
@@ -644,7 +744,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 for n in nodes.iter().take(6) {
                     let node_name = n.key.name.clone();
                     node_bar = node_bar.child(
-                        Button::new(format!("Fetch {}", n.key.name))
+                        Button::new(tr_fmt(lang, "promql.fetch_node", &[("node", &n.key.name)]))
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Small)
                             .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -661,10 +761,13 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             }
 
             if stats.is_empty() {
-                content = content.child(empty_state(
-                    "No Kubelet Stats Loaded",
-                    "Select a node above to poll root filesystem, PVC bytes/inodes, CPU CFS throttling & PSI contention.",
+                content = content.child(empty_state_with_action(
+                    Some(&ICON_PULSE),
+                    tr(lang, "promql.no_kubelet_title"),
+                    tr(lang, "promql.no_kubelet_detail"),
+                    None,
                     theme,
+                    None::<fn(&mut S, &mut Tx)>,
                 ));
             } else {
                 for st in stats {
@@ -689,67 +792,86 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         )
                         .child(spacer())
                         .child(chip_pill(
-                            &format_optional_cfs(st.cpu_cfs_throttled_percent),
+                            &format_optional_cfs(lang, st.cpu_cfs_throttled_percent),
                             theme,
                         ))
                         .child(chip_pill(
-                            &format_optional_psi("cpu", st.psi_cpu_some_avg10),
+                            &format_optional_psi(lang, "cpu", st.psi_cpu_some_avg10),
                             theme,
                         ))
                         .child(chip_pill(
-                            &format_optional_psi("mem", st.psi_memory_some_avg10),
+                            &format_optional_psi(lang, "mem", st.psi_memory_some_avg10),
                             theme,
                         ))
                         .child(chip_pill(
-                            &format_optional_psi("io", st.psi_io_some_avg10),
+                            &format_optional_psi(lang, "io", st.psi_io_some_avg10),
                             theme,
                         ));
                     if let Some(inode_pct) = st.inode_usage_percent() {
-                        let inode_colors = if inode_pct >= 90.0 {
-                            theme.k8s.failed
+                        let (inode_glyph, inode_colors) = if inode_pct >= 90.0 {
+                            (StatusGlyph::Diamond, theme.k8s.failed)
                         } else if inode_pct >= 75.0 {
-                            theme.k8s.pending
+                            (StatusGlyph::Triangle, theme.k8s.pending)
                         } else {
-                            theme.k8s.running
+                            (StatusGlyph::CircleFilled, theme.k8s.running)
                         };
-                        header_row = header_row.child(status_pill(
-                            &format!("Inodes {inode_pct:.0}%"),
+                        header_row = header_row.child(ds_status_pill(
+                            &tr_fmt(
+                                lang,
+                                "promql.inodes_chip",
+                                &[("pct", &format!("{inode_pct:.0}"))],
+                            ),
+                            inode_glyph,
                             inode_colors,
                             theme,
                         ));
                     }
                     if let Some(rlimit_pct) = st.rlimit_usage_percent() {
-                        let rlimit_colors = if rlimit_pct >= 90.0 {
-                            theme.k8s.failed
+                        let (rlimit_glyph, rlimit_colors) = if rlimit_pct >= 90.0 {
+                            (StatusGlyph::Diamond, theme.k8s.failed)
                         } else if rlimit_pct >= 75.0 {
-                            theme.k8s.pending
+                            (StatusGlyph::Triangle, theme.k8s.pending)
                         } else {
-                            theme.k8s.neutral
+                            (StatusGlyph::CircleDashed, theme.k8s.neutral)
                         };
-                        header_row = header_row.child(status_pill(
-                            &format!(
-                                "PIDs {}/{} ({rlimit_pct:.0}%)",
-                                st.rlimit_curproc.unwrap_or(0),
-                                st.rlimit_maxproc.unwrap_or(0)
+                        header_row = header_row.child(ds_status_pill(
+                            &tr_fmt(
+                                lang,
+                                "promql.pids_chip",
+                                &[
+                                    ("cur", &st.rlimit_curproc.unwrap_or(0).to_string()),
+                                    ("max", &st.rlimit_maxproc.unwrap_or(0).to_string()),
+                                    ("pct", &format!("{rlimit_pct:.0}")),
+                                ],
                             ),
+                            rlimit_glyph,
                             rlimit_colors,
                             theme,
                         ));
                     }
                     if let Some(gpu_util) = dcgm.as_ref().and_then(|d| d.gpu_util_percent) {
-                        header_row =
-                            header_row.child(chip_pill(&format!("GPU Util {gpu_util:.0}%"), theme));
+                        header_row = header_row.child(chip_pill(
+                            &tr_fmt(
+                                lang,
+                                "promql.gpu_util_chip",
+                                &[("pct", &format!("{gpu_util:.0}"))],
+                            ),
+                            theme,
+                        ));
                     }
                     let mut card = card_shell(theme).gap(8.0).child(header_row).child(
                         col()
                             .w_full()
                             .gap(3.0)
                             .child(
-                                text(format!(
-                                    "Root FS: {} / {} ({:.0}%)",
-                                    format_bytes(lang, st.fs_used_bytes),
-                                    format_bytes(lang, st.fs_capacity_bytes),
-                                    fs_pct * 100.0
+                                text(tr_fmt(
+                                    lang,
+                                    "promql.root_fs_line",
+                                    &[
+                                        ("used", &format_bytes(lang, st.fs_used_bytes)),
+                                        ("cap", &format_bytes(lang, st.fs_capacity_bytes)),
+                                        ("pct", &format!("{:.0}", fs_pct * 100.0)),
+                                    ],
                                 ))
                                 .font(k.ty.small)
                                 .color(k.c.text_muted),
@@ -769,29 +891,39 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             .shrink()
                             .center_y();
                         if let Some(v) = st.cpu_psi_full_avg10 {
-                            let c = if v >= 20.0 {
-                                theme.k8s.failed
+                            let (g, c) = if v >= 20.0 {
+                                (StatusGlyph::Diamond, theme.k8s.failed)
                             } else if v >= 5.0 {
-                                theme.k8s.pending
+                                (StatusGlyph::Triangle, theme.k8s.pending)
                             } else {
-                                theme.k8s.neutral
+                                (StatusGlyph::CircleDashed, theme.k8s.neutral)
                             };
-                            diag_row = diag_row.child(status_pill(
-                                &format!("CPU PSI full {v:.2}%"),
+                            diag_row = diag_row.child(ds_status_pill(
+                                &tr_fmt(
+                                    lang,
+                                    "promql.cpu_psi_full",
+                                    &[("val", &format!("{v:.2}"))],
+                                ),
+                                g,
                                 c,
                                 theme,
                             ));
                         }
                         if let Some(v) = st.mem_psi_full_avg10 {
-                            let c = if v >= 20.0 {
-                                theme.k8s.failed
+                            let (g, c) = if v >= 20.0 {
+                                (StatusGlyph::Diamond, theme.k8s.failed)
                             } else if v >= 5.0 {
-                                theme.k8s.pending
+                                (StatusGlyph::Triangle, theme.k8s.pending)
                             } else {
-                                theme.k8s.neutral
+                                (StatusGlyph::CircleDashed, theme.k8s.neutral)
                             };
-                            diag_row = diag_row.child(status_pill(
-                                &format!("MEM PSI full {v:.2}%"),
+                            diag_row = diag_row.child(ds_status_pill(
+                                &tr_fmt(
+                                    lang,
+                                    "promql.mem_psi_full",
+                                    &[("val", &format!("{v:.2}"))],
+                                ),
+                                g,
                                 c,
                                 theme,
                             ));
@@ -802,13 +934,23 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             let rx_err = st.net_rx_errors.unwrap_or(0);
                             let tx_err = st.net_tx_errors.unwrap_or(0);
                             let net_label = if rx_err > 0 || tx_err > 0 {
-                                format!("Net Rx {rx} / Tx {tx_b} (err {rx_err}/{tx_err})")
+                                tr_fmt(
+                                    lang,
+                                    "promql.net_err_line",
+                                    &[
+                                        ("rx", &rx),
+                                        ("tx", &tx_b),
+                                        ("rx_err", &rx_err.to_string()),
+                                        ("tx_err", &tx_err.to_string()),
+                                    ],
+                                )
                             } else {
-                                format!("Net Rx {rx} / Tx {tx_b}")
+                                tr_fmt(lang, "promql.net_line", &[("rx", &rx), ("tx", &tx_b)])
                             };
                             if rx_err > 0 || tx_err > 0 {
-                                diag_row = diag_row.child(status_pill(
+                                diag_row = diag_row.child(ds_status_pill(
                                     &net_label,
+                                    StatusGlyph::Triangle,
                                     theme.k8s.pending,
                                     theme,
                                 ));
@@ -830,14 +972,21 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             0.0
                         };
                         let label = if total > 0 {
-                            format!(
-                                "GPU VRAM: {} / {} ({:.0}%)",
-                                format_bytes(lang, used),
-                                format_bytes(lang, total),
-                                vram_pct * 100.0
+                            tr_fmt(
+                                lang,
+                                "promql.gpu_vram_total",
+                                &[
+                                    ("used", &format_bytes(lang, used)),
+                                    ("total", &format_bytes(lang, total)),
+                                    ("pct", &format!("{:.0}", vram_pct * 100.0)),
+                                ],
                             )
                         } else {
-                            format!("GPU VRAM used: {}", format_bytes(lang, used))
+                            tr_fmt(
+                                lang,
+                                "promql.gpu_vram_used",
+                                &[("used", &format_bytes(lang, used))],
+                            )
                         };
                         card = card.child(
                             col()
@@ -912,17 +1061,23 @@ fn sub_tab_btn<S: GuiHost>(label: &str, tab: PromQlSubTab, ctx: &ViewRenderCtx<'
         .build(&ctx.theme.kit)
 }
 
-fn format_optional_cfs(val: Option<f32>) -> String {
+fn format_optional_cfs(lang: Language, val: Option<f32>) -> String {
     match val {
-        Some(v) if v.is_finite() => format!("CFS throttle {v:.1}%"),
-        _ => "CFS throttle N/A".to_owned(),
+        Some(v) if v.is_finite() => {
+            tr_fmt(lang, "promql.cfs_throttle", &[("val", &format!("{v:.1}"))])
+        }
+        _ => tr(lang, "promql.cfs_throttle_na").to_owned(),
     }
 }
 
-fn format_optional_psi(kind: &str, val: Option<f32>) -> String {
+fn format_optional_psi(lang: Language, kind: &str, val: Option<f32>) -> String {
     match val {
-        Some(v) if v.is_finite() => format!("PSI {kind} {v:.2}"),
-        _ => format!("PSI {kind} N/A"),
+        Some(v) if v.is_finite() => tr_fmt(
+            lang,
+            "promql.psi_val",
+            &[("kind", kind), ("val", &format!("{v:.2}"))],
+        ),
+        _ => tr_fmt(lang, "promql.psi_na", &[("kind", kind)]),
     }
 }
 
@@ -1113,10 +1268,19 @@ mod tests {
 
     #[test]
     fn none_cfs_and_psi_render_as_na_and_x_labels_format_utc_hhmm() {
-        assert_eq!(format_optional_cfs(None), "CFS throttle N/A");
-        assert_eq!(format_optional_cfs(Some(12.5)), "CFS throttle 12.5%");
-        assert_eq!(format_optional_psi("cpu", None), "PSI cpu N/A");
-        assert_eq!(format_optional_psi("mem", Some(0.42)), "PSI mem 0.42");
+        assert_eq!(format_optional_cfs(Language::En, None), "CFS throttle N/A");
+        assert_eq!(
+            format_optional_cfs(Language::En, Some(12.5)),
+            "CFS throttle 12.5%"
+        );
+        assert_eq!(
+            format_optional_psi(Language::En, "cpu", None),
+            "PSI cpu N/A"
+        );
+        assert_eq!(
+            format_optional_psi(Language::En, "mem", Some(0.42)),
+            "PSI mem 0.42"
+        );
         assert_eq!(format_utc_hhmm(3_660_000), "01:01");
     }
 }

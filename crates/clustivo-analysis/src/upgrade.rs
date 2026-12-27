@@ -395,6 +395,30 @@ pub const API_DEPRECATION_MATRIX: &[ApiDeprecationRule] = &[
         replacement_api: "coordination.k8s.io/v1beta1",
         notes: "Migrate LeaseCandidate from v1alpha2 to coordination.k8s.io/v1beta1.",
     },
+    ApiDeprecationRule {
+        api_version: "certificates.k8s.io/v1alpha1",
+        kind: "PodCertificateRequest",
+        deprecated_in: (1, 35),
+        removed_in: Some((1, 37)),
+        replacement_api: "certificates.k8s.io/v1beta1",
+        notes: "Migrate PodCertificateRequest manifests from certificates.k8s.io/v1alpha1 to certificates.k8s.io/v1beta1.",
+    },
+    ApiDeprecationRule {
+        api_version: "admissionregistration.k8s.io/v1alpha1",
+        kind: "MutatingAdmissionPolicy",
+        deprecated_in: (1, 35),
+        removed_in: Some((1, 37)),
+        replacement_api: "admissionregistration.k8s.io/v1beta1",
+        notes: "Migrate MutatingAdmissionPolicy manifests from v1alpha1 to admissionregistration.k8s.io/v1beta1.",
+    },
+    ApiDeprecationRule {
+        api_version: "admissionregistration.k8s.io/v1alpha1",
+        kind: "MutatingAdmissionPolicyBinding",
+        deprecated_in: (1, 35),
+        removed_in: Some((1, 37)),
+        replacement_api: "admissionregistration.k8s.io/v1beta1",
+        notes: "Migrate MutatingAdmissionPolicyBinding manifests from v1alpha1 to admissionregistration.k8s.io/v1beta1.",
+    },
 ];
 
 /// Returns the static offline API deprecation/removal matrix.

@@ -15,13 +15,19 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use clustivo_k8s::{
+    build_devpod_delete_argv, build_devpod_ssh_argv, build_devpod_stop_argv, build_devpod_up_argv,
+    build_vcluster_sleep_argv, build_vcluster_wakeup_argv, parse_devpod_workspaces,
+    parse_vcluster_sleep_statuses,
+};
 use clustivo_platform::process::{command_no_window, resolve_login_shell_path};
 use clustivo_platform::{
     StandardPaths, enforce_private_file_permissions, ensure_private_dir, write_export_file_atomic,
 };
 use clustivo_types::{
-    AppError, ErrorKind, LocalClusterActionKind, LocalClusterActionResult, LocalClusterActionSpec,
-    LocalClusterProvider, LocalClusterProviderStatus,
+    AppError, DevPodWorkspaceSummary, ErrorKind, LocalClusterActionKind, LocalClusterActionResult,
+    LocalClusterActionSpec, LocalClusterProvider, LocalClusterProviderStatus, VClusterSleepSummary,
+    shell_quote_if_needed,
 };
 use serde_json::Value;
 use tokio::io::AsyncReadExt;
@@ -161,6 +167,14 @@ pub fn build_local_cluster_command(
                 LocalClusterActionKind::ImportKubeconfig => {
                     vec!["kubeconfig".to_owned(), "get".to_owned(), name]
                 }
+                LocalClusterActionKind::Sleep
+                | LocalClusterActionKind::WakeUp
+                | LocalClusterActionKind::DevPodSsh => {
+                    return Err(AppError::unsupported(format!(
+                        "k3d does not support action {:?}",
+                        spec.action
+                    )));
+                }
             };
             Ok(("k3d", args))
         }
@@ -180,11 +194,14 @@ pub fn build_local_cluster_command(
                 }
                 Ok(("kind", args))
             }
-            LocalClusterActionKind::Start | LocalClusterActionKind::Stop => {
-                Err(AppError::unsupported(
-                    "kind does not support in-place start/stop; use Create, Reset, or Delete",
-                ))
-            }
+            LocalClusterActionKind::Start
+            | LocalClusterActionKind::Stop
+            | LocalClusterActionKind::Sleep
+            | LocalClusterActionKind::WakeUp
+            | LocalClusterActionKind::DevPodSsh => Err(AppError::unsupported(format!(
+                "kind does not support action {:?}; use Create, Reset, Delete, or ImportKubeconfig",
+                spec.action
+            ))),
             LocalClusterActionKind::Reset | LocalClusterActionKind::Delete => Ok((
                 "kind",
                 vec![
@@ -237,10 +254,19 @@ pub fn build_local_cluster_command(
                     "--raw".to_owned(),
                     "--minify".to_owned(),
                 ],
+                LocalClusterActionKind::Sleep
+                | LocalClusterActionKind::WakeUp
+                | LocalClusterActionKind::DevPodSsh => {
+                    return Err(AppError::unsupported(format!(
+                        "minikube does not support action {:?}",
+                        spec.action
+                    )));
+                }
             };
             Ok(("minikube", args))
         }
         LocalClusterProvider::VCluster => {
+            let mut namespace_already_emitted = false;
             let mut args = match spec.action {
                 LocalClusterActionKind::Create => {
                     let mut a = vec!["create".to_owned(), name, "--connect=false".to_owned()];
@@ -252,19 +278,56 @@ pub fn build_local_cluster_command(
                 }
                 LocalClusterActionKind::Start => vec!["resume".to_owned(), name],
                 LocalClusterActionKind::Stop => vec!["pause".to_owned(), name],
+                LocalClusterActionKind::Sleep => {
+                    if let Some(ref ns) = spec.host_namespace {
+                        namespace_already_emitted = true;
+                        build_vcluster_sleep_argv(&name, ns)?.1
+                    } else {
+                        vec!["sleep".to_owned(), name]
+                    }
+                }
+                LocalClusterActionKind::WakeUp => {
+                    if let Some(ref ns) = spec.host_namespace {
+                        namespace_already_emitted = true;
+                        build_vcluster_wakeup_argv(&name, ns)?.1
+                    } else {
+                        vec!["wakeup".to_owned(), name]
+                    }
+                }
                 LocalClusterActionKind::Reset | LocalClusterActionKind::Delete => {
                     vec!["delete".to_owned(), name]
                 }
                 LocalClusterActionKind::ImportKubeconfig => {
                     vec!["connect".to_owned(), name, "--print".to_owned()]
                 }
+                LocalClusterActionKind::DevPodSsh => {
+                    return Err(AppError::unsupported(
+                        "vcluster does not support DevPodSsh; use the devpod provider",
+                    ));
+                }
             };
-            if let Some(ref ns) = spec.host_namespace {
+            if !namespace_already_emitted && let Some(ref ns) = spec.host_namespace {
                 args.push("--namespace".to_owned());
                 args.push(ns.clone());
             }
             Ok(("vcluster", args))
         }
+        LocalClusterProvider::DevPod => match spec.action {
+            LocalClusterActionKind::Create | LocalClusterActionKind::Start => {
+                build_devpod_up_argv(&name)
+            }
+            LocalClusterActionKind::Stop => build_devpod_stop_argv(&name),
+            LocalClusterActionKind::Reset | LocalClusterActionKind::Delete => {
+                build_devpod_delete_argv(&name)
+            }
+            LocalClusterActionKind::DevPodSsh => build_devpod_ssh_argv(&name, None),
+            LocalClusterActionKind::Sleep
+            | LocalClusterActionKind::WakeUp
+            | LocalClusterActionKind::ImportKubeconfig => Err(AppError::unsupported(format!(
+                "devpod does not support action {:?}",
+                spec.action
+            ))),
+        },
     }
 }
 
@@ -337,18 +400,19 @@ async fn probe_single_runtime(
 }
 
 /// Probes local availability, version, and existing clusters for `k3d`, `kind`, `minikube`,
-/// and `vcluster` on `PATH` (hydrating macOS login-shell `PATH` when applicable).
+/// `vcluster`, and `devpod` on `PATH` (hydrating macOS login-shell `PATH` when applicable).
 ///
 /// Individual CLI failures or timeouts degrade gracefully and never fail the overall probe.
 pub async fn probe_local_cluster_providers() -> Vec<LocalClusterProviderStatus> {
     let search_path = resolve_effective_search_path().await;
-    let (k3d, kind, minikube, vcluster) = tokio::join!(
+    let (k3d, kind, minikube, vcluster, devpod) = tokio::join!(
         probe_single_provider(LocalClusterProvider::K3d, &search_path),
         probe_single_provider(LocalClusterProvider::Kind, &search_path),
         probe_single_provider(LocalClusterProvider::Minikube, &search_path),
         probe_single_provider(LocalClusterProvider::VCluster, &search_path),
+        probe_single_provider(LocalClusterProvider::DevPod, &search_path),
     );
-    vec![k3d, kind, minikube, vcluster]
+    vec![k3d, kind, minikube, vcluster, devpod]
 }
 
 /// Executes a validated local cluster lifecycle action via [`command_no_window`] with bounded
@@ -374,6 +438,28 @@ pub async fn run_local_cluster_action_with_host_kubeconfig(
     host_context: Option<&str>,
 ) -> Result<LocalClusterActionResult, AppError> {
     validate_local_cluster_action(spec)?;
+
+    // Never execute interactive `devpod ssh` through `run_cli_bounded` (`Stdio::null()` would
+    // hang until the 180s timeout). Return the validated safe argv for embedded PTY execution.
+    if matches!(spec.provider, LocalClusterProvider::DevPod)
+        && matches!(spec.action, LocalClusterActionKind::DevPodSsh)
+    {
+        let (bin, args) = build_devpod_ssh_argv(&spec.cluster_name, None)?;
+        let mut command_parts = Vec::with_capacity(args.len() + 1);
+        command_parts.push(bin.to_owned());
+        command_parts.extend(args.into_iter().map(|a| shell_quote_if_needed(&a)));
+        let safe_cmd = command_parts.join(" ");
+        return Ok(LocalClusterActionResult {
+            provider: spec.provider,
+            action: spec.action,
+            cluster_name: spec.cluster_name.clone(),
+            exit_code: 0,
+            summary: format!("Open DevPod SSH in embedded terminal: {safe_cmd}"),
+            imported_kubeconfig_path: None,
+            stdout: safe_cmd,
+            stderr: String::new(),
+        });
+    }
 
     let kubeconfig_path = managed_local_kubeconfig_path(paths, spec.provider, &spec.cluster_name)?;
     let kubeconfig_dir = kubeconfig_path
@@ -406,6 +492,7 @@ pub async fn run_local_cluster_action_with_host_kubeconfig(
         LocalClusterProvider::K3d | LocalClusterProvider::Kind | LocalClusterProvider::Minikube => {
             Some(kubeconfig_path.as_path())
         }
+        LocalClusterProvider::DevPod => None,
         LocalClusterProvider::VCluster => {
             let Some(host_kc) = host_kubeconfig else {
                 return Err(AppError::validation(
@@ -483,6 +570,9 @@ pub async fn run_local_cluster_action_with_host_kubeconfig(
             }
             LocalClusterActionKind::Start
             | LocalClusterActionKind::Stop
+            | LocalClusterActionKind::Sleep
+            | LocalClusterActionKind::WakeUp
+            | LocalClusterActionKind::DevPodSsh
             | LocalClusterActionKind::Delete => {}
         }
     }
@@ -549,6 +639,7 @@ fn provider_slug(provider: LocalClusterProvider) -> &'static str {
         LocalClusterProvider::Kind => "kind",
         LocalClusterProvider::Minikube => "minikube",
         LocalClusterProvider::VCluster => "vcluster",
+        LocalClusterProvider::DevPod => "devpod",
     }
 }
 
@@ -682,11 +773,15 @@ async fn probe_single_provider(
             binary_path: None,
             version: None,
             existing_clusters: Vec::new(),
+            sleep_statuses: Vec::new(),
+            devpod_workspaces: Vec::new(),
         };
     };
 
     let version_args: &[&str] = match provider {
-        LocalClusterProvider::K3d | LocalClusterProvider::Kind => &["version"],
+        LocalClusterProvider::K3d | LocalClusterProvider::Kind | LocalClusterProvider::DevPod => {
+            &["version"]
+        }
         LocalClusterProvider::Minikube => &["version", "--short"],
         LocalClusterProvider::VCluster => &["--version"],
     };
@@ -694,7 +789,9 @@ async fn probe_single_provider(
         LocalClusterProvider::K3d => &["cluster", "list", "-o", "json"],
         LocalClusterProvider::Kind => &["get", "clusters"],
         LocalClusterProvider::Minikube => &["profile", "list", "-o", "json"],
-        LocalClusterProvider::VCluster => &["list", "--output", "json"],
+        LocalClusterProvider::VCluster | LocalClusterProvider::DevPod => {
+            &["list", "--output", "json"]
+        }
     };
 
     let version_args_owned: Vec<String> = version_args.iter().map(|s| (*s).to_owned()).collect();
@@ -715,11 +812,25 @@ async fn probe_single_provider(
                 .map(str::to_owned)
         });
 
-    let existing_clusters = list_res
+    let list_stdout = list_res
         .ok()
         .filter(|(code, _, _)| *code == 0)
-        .map(|(_, out, _)| parse_existing_clusters_output(provider, &out))
+        .map(|(_, out, _)| out)
         .unwrap_or_default();
+
+    let existing_clusters = parse_existing_clusters_output(provider, &list_stdout);
+    let sleep_statuses: Vec<VClusterSleepSummary> =
+        if matches!(provider, LocalClusterProvider::VCluster) {
+            parse_vcluster_sleep_statuses(&list_stdout).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+    let devpod_workspaces: Vec<DevPodWorkspaceSummary> =
+        if matches!(provider, LocalClusterProvider::DevPod) {
+            parse_devpod_workspaces(&list_stdout).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
     LocalClusterProviderStatus {
         provider,
@@ -727,6 +838,8 @@ async fn probe_single_provider(
         binary_path: Some(bin_path.display().to_string()),
         version,
         existing_clusters,
+        sleep_statuses,
+        devpod_workspaces,
     }
 }
 
@@ -773,6 +886,11 @@ fn parse_existing_clusters_output(provider: LocalClusterProvider, stdout: &str) 
                         names.push(name.to_owned());
                     }
                 }
+            }
+        }
+        LocalClusterProvider::DevPod => {
+            if let Ok(workspaces) = parse_devpod_workspaces(trimmed) {
+                names.extend(workspaces.into_iter().map(|w| w.id));
             }
         }
     }
@@ -1226,5 +1344,114 @@ mod tests {
         assert!(!st.available);
         assert!(!st.daemon_alive);
         assert!(st.version.is_none());
+    }
+
+    #[test]
+    fn build_local_cluster_command_supports_vcluster_sleep_wakeup_and_devpod() {
+        let out_path = PathBuf::from("/tmp/clustivo-test-kc.yaml");
+
+        let (bin, args) = build_local_cluster_command(
+            &LocalClusterActionSpec {
+                provider: LocalClusterProvider::VCluster,
+                action: LocalClusterActionKind::Sleep,
+                cluster_name: "tenant-a".to_owned(),
+                host_cluster_id: Some(clustivo_types::ClusterId::new("host-dev")),
+                host_namespace: Some("vc-ns".to_owned()),
+                ..LocalClusterActionSpec::default()
+            },
+            &out_path,
+        )
+        .unwrap();
+        assert_eq!(bin, "vcluster");
+        assert_eq!(args, vec!["sleep", "tenant-a", "--namespace", "vc-ns"]);
+
+        let (bin, args) = build_local_cluster_command(
+            &LocalClusterActionSpec {
+                provider: LocalClusterProvider::VCluster,
+                action: LocalClusterActionKind::WakeUp,
+                cluster_name: "tenant-a".to_owned(),
+                host_cluster_id: Some(clustivo_types::ClusterId::new("host-dev")),
+                host_namespace: Some("vc-ns".to_owned()),
+                ..LocalClusterActionSpec::default()
+            },
+            &out_path,
+        )
+        .unwrap();
+        assert_eq!(bin, "vcluster");
+        assert_eq!(args, vec!["wakeup", "tenant-a", "--namespace", "vc-ns"]);
+
+        let (bin, args) = build_local_cluster_command(
+            &LocalClusterActionSpec {
+                provider: LocalClusterProvider::DevPod,
+                action: LocalClusterActionKind::Start,
+                cluster_name: "my-devpod".to_owned(),
+                host_cluster_id: None,
+                ..LocalClusterActionSpec::default()
+            },
+            &out_path,
+        )
+        .unwrap();
+        assert_eq!(bin, "devpod");
+        assert_eq!(args, vec!["up", "my-devpod"]);
+
+        let (bin, args) = build_local_cluster_command(
+            &LocalClusterActionSpec {
+                provider: LocalClusterProvider::DevPod,
+                action: LocalClusterActionKind::Stop,
+                cluster_name: "my-devpod".to_owned(),
+                ..LocalClusterActionSpec::default()
+            },
+            &out_path,
+        )
+        .unwrap();
+        assert_eq!(bin, "devpod");
+        assert_eq!(args, vec!["stop", "my-devpod"]);
+
+        let (bin, args) = build_local_cluster_command(
+            &LocalClusterActionSpec {
+                provider: LocalClusterProvider::DevPod,
+                action: LocalClusterActionKind::Delete,
+                cluster_name: "my-devpod".to_owned(),
+                confirmation_name: Some("my-devpod".to_owned()),
+                ..LocalClusterActionSpec::default()
+            },
+            &out_path,
+        )
+        .unwrap();
+        assert_eq!(bin, "devpod");
+        assert_eq!(args, vec!["delete", "my-devpod"]);
+
+        let unsupported = build_local_cluster_command(
+            &LocalClusterActionSpec {
+                provider: LocalClusterProvider::K3d,
+                action: LocalClusterActionKind::Sleep,
+                cluster_name: "dev-k3d".to_owned(),
+                ..LocalClusterActionSpec::default()
+            },
+            &out_path,
+        );
+        assert_eq!(unsupported.unwrap_err().kind, ErrorKind::Unsupported);
+    }
+
+    #[tokio::test]
+    async fn devpod_ssh_returns_safe_pty_argv_without_spawning_blocking_cli() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let missing_bin = tmp.path().join("definitely-missing-devpod-binary");
+
+        let spec = LocalClusterActionSpec {
+            provider: LocalClusterProvider::DevPod,
+            action: LocalClusterActionKind::DevPodSsh,
+            cluster_name: "ws-alpha".to_owned(),
+            host_cluster_id: None,
+            ..LocalClusterActionSpec::default()
+        };
+        let res = run_local_cluster_action(&spec, &paths, Some(&missing_bin))
+            .await
+            .unwrap();
+        assert_eq!(res.exit_code, 0);
+        assert_eq!(res.stdout, "devpod ssh ws-alpha");
+        assert!(res.summary.contains("devpod ssh ws-alpha"));
+        assert!(res.imported_kubeconfig_path.is_none());
     }
 }

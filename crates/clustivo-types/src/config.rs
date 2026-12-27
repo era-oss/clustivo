@@ -10,6 +10,7 @@ use crate::identity::{ClusterId, ObjectKey, ResourceCategory, ResourceKindRef, R
 use crate::ops::AppProject;
 use crate::update::UpdateSettings;
 use crate::v020::DesktopNotificationSettings;
+use crate::wasm_catalog::{TrustedWasmPublisherKey, WasmCatalogSource};
 
 /// Persisted object-level Favorite / Watchlist pin (`FL-05`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -656,6 +657,20 @@ pub struct AppConfig {
     /// Opt-in background OS desktop notification settings (`F-22.4`).
     #[serde(default)]
     pub desktop_notifications: DesktopNotificationSettings,
+    /// Additional critical namespaces checked by admission webhook audits beyond
+    /// the defaults (`kube-system`, `kube-node-lease`).
+    #[serde(default)]
+    pub webhook_critical_namespaces: Vec<String>,
+    /// Master Air-Gapped switch: strictly disables all non-cluster outbound network calls
+    /// (remote OCI registry pulls, update checks, cloud discovery, Helm repo fetches, external cloud AI).
+    #[serde(default)]
+    pub air_gapped: bool,
+    /// Configured signed WASM extension catalog sources (`P2-1`, empty by default — zero network calls).
+    #[serde(default)]
+    pub wasm_catalog_sources: Vec<WasmCatalogSource>,
+    /// User-pinned trusted WASM publisher Minisign public keys (`P2-1`, public keys only).
+    #[serde(default)]
+    pub trusted_wasm_publishers: Vec<TrustedWasmPublisherKey>,
 }
 
 impl Default for AppConfig {
@@ -711,6 +726,10 @@ impl Default for AppConfig {
             active_custom_theme_id: None,
             sidebar_vibrancy: false,
             desktop_notifications: DesktopNotificationSettings::default(),
+            webhook_critical_namespaces: Vec::new(),
+            air_gapped: false,
+            wasm_catalog_sources: Vec::new(),
+            trusted_wasm_publishers: Vec::new(),
         }
     }
 }

@@ -51,6 +51,35 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.4.0" date="2026-12-28">
+      <description>
+        <p>
+          Clustivo 0.4.0 delivers a full UI redesign (Obsidian Slate Dark,
+          Precision Paper Light, and HighContrast AAA themes, reusable
+          components, 7 extension slots, Quick Prefs popover, auto-hide Tab
+          Strip, and a 440px slide-over Inspector below 1080px), P0-P2
+          feature expansions (RBAC impersonation, Dive-style OCI layer
+          inspector with pure-Rust ruzstd, multi-cluster :compare with
+          key-only Secret diffs, offline alert-driven :rca, Kubernetes
+          1.35-1.36 PodCertificateRequest/DRA/Kueue/JobSet support, air-gapped
+          mode, Helm live drift detection, Logs-to-Traces correlation with an
+          error density minimap, AI RO Proxy audit strip and MCP
+          Resources/Prompts, Copy as kubectl, client-side CRD OpenAPI form
+          builder, loopback HTTP/TLS diagnostic bench, vCluster/DevPod bridge,
+          signed WASM catalog, local cloud billing CSV importer, and encrypted
+          offline .clustivo-case replay), kubeconfig 0600 warnings, upgraded
+          Admission Webhook scoping, and 100% EN/VI localization (3,007 keys).
+        </p>
+        <p>
+          It also resolves the Pod/Node CPU and Memory missing/flip-flop root
+          cause (16,384 series cap, tier-aware node protection, pair-atomic
+          metric updates, and stale pruning), Phase 0 bugs, and findings from
+          three independent review passes plus P0-P2 screenshot QA covering
+          security, redaction, SSRF protection, device resources, and UI
+          polish.
+        </p>
+      </description>
+    </release>
     <release version="0.3.7" date="2026-12-26">
       <description>
         <p>

@@ -114,6 +114,10 @@ fn apply_ecosystem_group_kind(flags: &mut DetectedEcosystemModules, group: &str,
         || g == "everest.percona.com"
     {
         flags.open_everest = true;
+    } else if g == "kueue.x-k8s.io" {
+        flags.kueue = true;
+    } else if g == "jobset.x-k8s.io" {
+        flags.jobset = true;
     }
 }
 

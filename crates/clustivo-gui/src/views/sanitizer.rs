@@ -49,16 +49,18 @@ fn cached_sanitizer_facets(
     })
 }
 
-use clustivo_i18n::tr;
-use clustivo_types::SanitizerSeverity;
+use clustivo_i18n::{tr, tr_fmt};
+use clustivo_types::{ClusterConnectionState, SanitizerSeverity};
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, CodeView, ControlSize, Progress, ScrollBar};
 
+use crate::components::skeleton::skeleton_card;
+use crate::components::status::{StatusGlyph, status_pill as ds_status_pill};
+use crate::components::workbench::{KpiItem, empty_state_with_action, kpi_strip, workbench_header};
 use crate::host::GuiHost;
+use crate::sidebar_icons::ICON_SECURITY;
 use crate::state::{GuiAction, InspectorTab};
-use crate::views::{
-    ViewRenderCtx, card_shell, chip_pill, empty_state, score_ring, status_pill, view_header,
-};
+use crate::views::{ViewRenderCtx, card_shell, chip_pill, score_ring};
 
 /// Maps a Sanitizer finding rule ID or message to one of the 6 deterministic `F-22.2`
 /// auto-fix rule IDs defined in `clustivo_analysis::autofix::SUPPORTED_AUTOFIX_RULES`.
@@ -143,21 +145,43 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .min_w(0.0)
         .padding(16.0)
         .gap(12.0)
-        .child(view_header(
+        .child(workbench_header(
             tr(lang, "nav.sanitizer"),
-            "Pure-Rust agentless cluster linter (CLV-101..CLV-599) — zero in-cluster agents",
+            tr(lang, "sanitizer.subtitle"),
+            Some(&ICON_SECURITY),
             Some(trailing),
             theme,
         ));
 
+    let is_connecting = gui
+        .active_cluster_state()
+        .is_some_and(|c| matches!(c.entry.connection_state, ClusterConnectionState::Connecting));
     let Some(report) = gui
         .active_cluster_state()
         .and_then(|c| c.sanitizer_report.as_ref())
     else {
-        return content.child(empty_state(
-            "Sanitizer Report Not Run",
-            "Click `Run Sanitizer` or run `:san` to audit your active cluster.",
+        if is_connecting {
+            return content
+                .child(skeleton_card(
+                    ctx.reduced_motion,
+                    theme,
+                    tr(lang, "sanitizer.loading"),
+                ))
+                .child(skeleton_card(
+                    ctx.reduced_motion,
+                    theme,
+                    tr(lang, "sanitizer.loading"),
+                ));
+        }
+        return content.child(empty_state_with_action(
+            Some(&ICON_SECURITY),
+            tr(lang, "sanitizer.empty_title"),
+            tr(lang, "sanitizer.empty_detail"),
+            Some(tr(lang, "sanitizer.run")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::RunSanitizer);
+            }),
         ));
     };
 
@@ -214,7 +238,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         64.0,
                         score_colors.fg,
                         k.c.icon_muted,
-                        "Cluster Sanitizer Score",
+                        tr(lang, "overview.sanitizer_score_a11y"),
                     ))
                     .child(
                         col()
@@ -227,27 +251,95 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             .child(
                                 row()
                                     .gap(6.0)
+                                    .flex_wrap()
+                                    .shrink()
                                     .center_y()
-                                    .child(status_pill(
-                                        &format!("Grade {}", report.grade),
+                                    .child(ds_status_pill(
+                                        &tr_fmt(
+                                            lang,
+                                            "overview.sanitizer_grade",
+                                            &[("grade", &report.grade.to_string())],
+                                        ),
+                                        if report.score >= 85 {
+                                            StatusGlyph::CircleFilled
+                                        } else if report.score >= 65 {
+                                            StatusGlyph::Triangle
+                                        } else {
+                                            StatusGlyph::Diamond
+                                        },
                                         score_colors,
                                         theme,
                                     ))
                                     .child(chip_pill(
-                                        &format!("{} findings", report.findings.len()),
+                                        &tr_fmt(
+                                            lang,
+                                            "sanitizer.findings_count",
+                                            &[("count", &report.findings.len().to_string())],
+                                        ),
                                         theme,
                                     )),
                             )
                             .child(
-                                text(format!("{} suppressed rules", report.suppressed_count))
-                                    .font(k.ty.small)
-                                    .color(k.c.text_faint),
+                                text(tr_fmt(
+                                    lang,
+                                    "sanitizer.suppressed_count",
+                                    &[("count", &report.suppressed_count.to_string())],
+                                ))
+                                .font(k.ty.small)
+                                .color(k.c.text_faint),
                             ),
                     ),
             )
             .child(cat_bars),
     );
-    content = content.child(gauge_card);
+    let score_s = format!("{}/100", report.score);
+    let err_s = err_count.to_string();
+    let warn_s = warn_count.to_string();
+    let info_s = info_count.to_string();
+    content = content.child(gauge_card).child(
+        kpi_strip(
+            &[
+                KpiItem {
+                    key: "sanitizer-kpi-score",
+                    label: tr(lang, "sanitizer.kpi_health_score"),
+                    value: &score_s,
+                    value_color: Some(score_colors.fg),
+                    active: false,
+                },
+                KpiItem {
+                    key: "sanitizer-kpi-errors",
+                    label: tr(lang, "sanitizer.kpi_errors"),
+                    value: &err_s,
+                    value_color: Some(if err_count > 0 {
+                        theme.k8s.failed.fg
+                    } else {
+                        theme.k8s.running.fg
+                    }),
+                    active: gui.sanitizer_severity_filter == Some(SanitizerSeverity::Error),
+                },
+                KpiItem {
+                    key: "sanitizer-kpi-warnings",
+                    label: tr(lang, "sanitizer.kpi_warnings"),
+                    value: &warn_s,
+                    value_color: Some(if warn_count > 0 {
+                        theme.k8s.pending.fg
+                    } else {
+                        theme.k8s.running.fg
+                    }),
+                    active: gui.sanitizer_severity_filter == Some(SanitizerSeverity::Warn),
+                },
+                KpiItem {
+                    key: "sanitizer-kpi-info",
+                    label: tr(lang, "sanitizer.kpi_info"),
+                    value: &info_s,
+                    value_color: Some(k.c.info.fg),
+                    active: gui.sanitizer_severity_filter == Some(SanitizerSeverity::Info),
+                },
+            ],
+            theme,
+        )
+        .key("sanitizer-kpi-strip"),
+    );
 
     // Inline auto-fix unified diff preview card (`F-22.2`)
     if let Some(proposal) = gui
@@ -268,7 +360,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         .flex_wrap()
                         .shrink()
                         .center_y()
-                        .child(status_pill(&proposal.rule_id, k.c.info, theme))
+                        .child(ds_status_pill(
+                            &proposal.rule_id,
+                            StatusGlyph::CirclePartial,
+                            k.c.info,
+                            theme,
+                        ))
                         .child(
                             text(proposal.title.clone())
                                 .font(k.ty.small_medium)
@@ -279,12 +376,17 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         )
                         .child(chip_pill(&proposal.target.display_qualified(), theme))
                         .child(if proposal.requires_restart {
-                            status_pill("Rollout Restart", theme.k8s.pending, theme)
+                            ds_status_pill(
+                                tr(lang, "action.restart"),
+                                StatusGlyph::Triangle,
+                                theme.k8s.pending,
+                                theme,
+                            )
                         } else {
-                            chip_pill("No Restart", theme)
+                            chip_pill(tr(lang, "security.no_restart"), theme)
                         })
                         .child(
-                            Button::new("Copy Patch YAML")
+                            Button::new(tr(lang, "security.copy_patch_yaml"))
                                 .variant(ButtonVariant::Outline)
                                 .control_size(ControlSize::Small)
                                 .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -292,7 +394,8 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                                         s,
                                         tx,
                                         GuiAction::CopyText {
-                                            label: "Auto-Fix Patch YAML".to_owned(),
+                                            label: tr(lang, "security.autofix_patch_label")
+                                                .to_owned(),
                                             text: patch_copy.clone(),
                                             sensitive: false,
                                         },
@@ -320,18 +423,25 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
 
     // Severity Filter Pills
     let filters = [
-        (None, format!("All ({})", report.findings.len())),
+        (
+            None,
+            tr_fmt(
+                lang,
+                "security.filter_all_count",
+                &[("count", &report.findings.len().to_string())],
+            ),
+        ),
         (
             Some(SanitizerSeverity::Error),
-            format!("Error ({err_count})"),
+            tr_fmt(lang, "sanitizer.filter_error_count", &[("count", &err_s)]),
         ),
         (
             Some(SanitizerSeverity::Warn),
-            format!("Warning ({warn_count})"),
+            tr_fmt(lang, "sanitizer.filter_warn_count", &[("count", &warn_s)]),
         ),
         (
             Some(SanitizerSeverity::Info),
-            format!("Info ({info_count})"),
+            tr_fmt(lang, "sanitizer.filter_info_count", &[("count", &info_s)]),
         ),
     ];
     let mut filter_bar = row()
@@ -373,7 +483,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
 
     if active_cat.is_some() || active_ns.is_some() || gui.sanitizer_severity_filter.is_some() {
         filter_bar = filter_bar.child(
-            Button::new("Reset Filters")
+            Button::new(tr(lang, "security.reset_filters"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -396,12 +506,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             .shrink()
             .center_y()
             .child(
-                text("Category:")
+                text(tr(lang, "sanitizer.category_label"))
                     .font(theme.ty_overline)
                     .color(k.c.text_muted),
             )
             .child(
-                Button::new("All")
+                Button::new(tr(lang, "catalog.filter_all"))
                     .variant(if active_cat.is_none() {
                         ButtonVariant::Submit
                     } else {
@@ -446,12 +556,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             .shrink()
             .center_y()
             .child(
-                text("Namespace:")
+                text(tr(lang, "sanitizer.namespace_label"))
                     .font(theme.ty_overline)
                     .color(k.c.text_muted),
             )
             .child(
-                Button::new("All")
+                Button::new(tr(lang, "catalog.filter_all"))
                     .variant(if active_ns.is_none() {
                         ButtonVariant::Submit
                     } else {
@@ -502,10 +612,16 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .collect();
 
     if filtered.is_empty() {
-        content = content.child(empty_state(
-            "No Matching Findings",
-            "Relax the severity filter above to inspect all sanitizer results.",
+        content = content.child(empty_state_with_action(
+            Some(&ICON_SECURITY),
+            tr(lang, "security.no_matching_findings"),
+            tr(lang, "sanitizer.empty_filter_detail"),
+            Some(tr(lang, "security.reset_filters")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                s.gui_mut().view_states.sanitizer.reset();
+                dispatch(s, tx, GuiAction::SetSanitizerSeverityFilter(None));
+            }),
         ));
     } else {
         let mut table_card = card_shell(theme).gap(6.0);
@@ -517,13 +633,17 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .pb(2.0)
                 .center_y()
                 .child(
-                    text(format!("FINDINGS ({})", filtered.len()))
-                        .font(theme.ty_overline)
-                        .color(k.c.text_faint),
+                    text(tr_fmt(
+                        lang,
+                        "sanitizer.findings_heading",
+                        &[("count", &filtered.len().to_string())],
+                    ))
+                    .font(theme.ty_overline)
+                    .color(k.c.text_faint),
                 )
                 .child(spacer())
                 .child(
-                    text("Click Inspect to open resource drawer")
+                    text(tr(lang, "sanitizer.inspect_hint"))
                         .font(k.ty.small)
                         .color(k.c.text_faint)
                         .truncate()
@@ -534,10 +654,22 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
 
         let total_filtered = filtered.len();
         for finding in filtered.into_iter().take(MAX_SANITIZER_FINDINGS_DISPLAY) {
-            let (sev_label, colors) = match finding.severity {
-                SanitizerSeverity::Error => ("ERROR", theme.k8s.failed),
-                SanitizerSeverity::Warn => ("WARN", theme.k8s.pending),
-                SanitizerSeverity::Info => ("INFO", k.c.info),
+            let (sev_label, sev_glyph, colors) = match finding.severity {
+                SanitizerSeverity::Error => (
+                    tr(lang, "sanitizer.sev_error_upper"),
+                    StatusGlyph::Diamond,
+                    theme.k8s.failed,
+                ),
+                SanitizerSeverity::Warn => (
+                    tr(lang, "sanitizer.sev_warn_upper"),
+                    StatusGlyph::Triangle,
+                    theme.k8s.pending,
+                ),
+                SanitizerSeverity::Info => (
+                    tr(lang, "sanitizer.kpi_info"),
+                    StatusGlyph::CirclePartial,
+                    k.c.info,
+                ),
             };
             let nav_key = finding.target.clone();
             let autofix_rule = match_autofix_rule_id(&finding.rule_id, &finding.message);
@@ -548,8 +680,9 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .flex_wrap()
                 .shrink()
                 .center_y()
-                .child(status_pill(
+                .child(ds_status_pill(
                     &format!("{} · {sev_label}", finding.rule_id),
+                    sev_glyph,
                     colors,
                     theme,
                 ))
@@ -582,7 +715,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 );
             }
             finding_header = finding_header.child(
-                Button::new("Inspect")
+                Button::new(tr(lang, "table.inspect"))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -616,12 +749,16 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             .min_w(0.0),
                     )
                     .child(
-                        text(format!("Remediation: {}", finding.remediation))
-                            .font(k.ty.small)
-                            .color(k.c.text_muted)
-                            .wrap()
-                            .w_full()
-                            .min_w(0.0),
+                        text(tr_fmt(
+                            lang,
+                            "security.remediation_detail",
+                            &[("detail", &finding.remediation)],
+                        ))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
                     ),
             );
         }
@@ -635,8 +772,13 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     .radius(6.0)
                     .fill(k.c.layer_02)
                     .child(
-                        text(format!(
-                            "Showing {MAX_SANITIZER_FINDINGS_DISPLAY} of {total_filtered} findings. Use severity, category, or namespace filters above to narrow results."
+                        text(tr_fmt(
+                            lang,
+                            "sanitizer.display_cap_notice",
+                            &[
+                                ("shown", &MAX_SANITIZER_FINDINGS_DISPLAY.to_string()),
+                                ("total", &total_filtered.to_string()),
+                            ],
                         ))
                         .font(k.ty.small)
                         .color(k.c.text_muted)

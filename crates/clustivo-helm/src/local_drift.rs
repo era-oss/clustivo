@@ -510,7 +510,7 @@ struct DriftKey {
     name: String,
 }
 
-fn api_group_from_version(api_version: &str) -> String {
+pub(crate) fn api_group_from_version(api_version: &str) -> String {
     match api_version.split_once('/') {
         Some((group, _)) => group.to_owned(),
         None => String::new(),
@@ -576,7 +576,7 @@ fn manifest_drift_key(value: &Value, default_namespace: Option<&str>) -> (DriftK
     )
 }
 
-fn is_cluster_scoped_kind(kind: &str) -> bool {
+pub(crate) fn is_cluster_scoped_kind(kind: &str) -> bool {
     CLUSTER_SCOPED_KINDS.contains(&kind)
 }
 

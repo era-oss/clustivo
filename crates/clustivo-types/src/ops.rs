@@ -309,6 +309,57 @@ pub struct HttpBenchmarkSpec {
     pub timeout_ms: u64,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+    /// Enable TLS handshake & certificate inspection on the loopback target (`P1-3`).
+    #[serde(default)]
+    pub use_tls: bool,
+    /// Optional SNI server name override for loopback port-forward TLS testing (`P1-3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_server_name: Option<String>,
+    /// Explicit opt-in for self-signed loopback development certificates only (`P1-3`).
+    #[serde(default)]
+    pub insecure_skip_tls_verify: bool,
+}
+
+/// Negotiated TLS parameters and leaf certificate metadata from a diagnostic bench (`P1-3`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TlsDiagnosticSummary {
+    pub protocol_version: String,
+    pub cipher_suite: String,
+    #[serde(default)]
+    pub cert_subject: String,
+    #[serde(default)]
+    pub cert_issuer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_not_after: Option<String>,
+    #[serde(default)]
+    pub san_dns_names: Vec<String>,
+    #[serde(default)]
+    pub chain_length: usize,
+    #[serde(default)]
+    pub verified: bool,
+}
+
+/// Extended phase timings, TLS summary, and redacted header preview for loopback bench (`P1-3`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct HttpDiagnosticBenchResult {
+    pub base: HttpBenchmarkResult,
+    #[serde(default)]
+    pub dns_ms: f64,
+    #[serde(default)]
+    pub tcp_connect_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_handshake_ms: Option<f64>,
+    #[serde(default)]
+    pub ttfb_p50_ms: f64,
+    #[serde(default)]
+    pub ttfb_p95_ms: f64,
+    #[serde(default)]
+    pub ttfb_p99_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<TlsDiagnosticSummary>,
+    /// Redacted response header preview (sensitive headers masked to `[REDACTED]`).
+    #[serde(default)]
+    pub response_headers_preview: Vec<(String, String)>,
 }
 
 /// Latency, RPS, and status-code distribution returned by an HTTP burst benchmark (`F-09.3`).

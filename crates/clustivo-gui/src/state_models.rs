@@ -1066,22 +1066,43 @@ pub enum PromQlSubTab {
     KubeletStats,
 }
 
-/// Sub-tab inside the Security Center (`F-13.5`, `F-13.6`, `F-13.7`).
+/// Sub-tab inside the Security Center (`F-13.5`, `F-13.6`, `F-13.7`, `P0-5`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum SecuritySubTab {
     #[default]
     Reports,
     CloudIam,
     PolicySarif,
+    PodCerts,
 }
 
-/// Sub-tab inside the Capacity & FinOps Workbench (`F-10.3`, `F-14.1`, `F-14.2`).
+/// Sub-tab inside the Kueue & JobSet GPU Queue micro-view (`P0-5`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum KueueSubTab {
+    #[default]
+    Workloads,
+    ClusterQueues,
+    LocalQueues,
+    JobSets,
+}
+
+impl KueueSubTab {
+    pub const ALL: [Self; 4] = [
+        Self::Workloads,
+        Self::ClusterQueues,
+        Self::LocalQueues,
+        Self::JobSets,
+    ];
+}
+
+/// Sub-tab inside the Capacity & FinOps Workbench (`F-10.3`, `F-14.1`, `F-14.2`, `P2-2`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CapacitySubTab {
     #[default]
     Matrix,
     Rightsizing,
     OpenCost,
+    Billing,
 }
 
 /// Sub-tab inside the Change Timeline & Config Snapshot Time-Machine (`F-11.8`, `F-11.9`).
@@ -3525,6 +3546,9 @@ pub fn active_view_to_slug(view: ActiveView) -> &'static str {
         ActiveView::Traces => "traces",
         ActiveView::DnsProbe => "dns_probe",
         ActiveView::AuthHealth => "auth_health",
+        ActiveView::Compare => "compare",
+        ActiveView::Rca => "rca",
+        ActiveView::Kueue => "kueue",
     }
 }
 
@@ -3579,6 +3603,9 @@ pub fn active_view_from_slug(slug: &str) -> Option<ActiveView> {
         "auth_health" | "auth-health" | "authhealth" | "kubeconfig-health" => {
             ActiveView::AuthHealth
         }
+        "compare" | "env-compare" | "env-diff" | "env_compare" => ActiveView::Compare,
+        "rca" | "playbook" | "playbooks" | "diagnose" => ActiveView::Rca,
+        "kueue" | "jobset" | "jobsets" => ActiveView::Kueue,
         _ => return None,
     })
 }

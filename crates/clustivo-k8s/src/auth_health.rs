@@ -256,6 +256,7 @@ pub fn inspect_kubeconfig_files(
         insecure_tls_count,
         duplicate_contexts_count,
         scanned_at_epoch_ms: now_epoch_ms,
+        permission_findings: clustivo_platform::inspect_kubeconfig_permissions(files),
     }
 }
 

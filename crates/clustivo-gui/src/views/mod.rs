@@ -12,6 +12,7 @@ pub mod autoscaling;
 pub mod capacity;
 pub mod catalog;
 pub mod cnpg;
+pub mod compare;
 pub mod compliance;
 pub mod crossplane;
 pub mod device_resources;
@@ -27,6 +28,7 @@ pub mod heatmap;
 pub mod helm;
 pub mod images;
 pub mod inspector;
+pub mod kueue;
 pub mod local_clusters;
 pub mod logs;
 pub mod openeverest;
@@ -39,6 +41,7 @@ pub mod promql;
 pub mod pulse;
 pub mod pvc_disk;
 pub mod rbac;
+pub mod rca;
 pub mod reachability;
 pub mod runtime_security;
 pub mod sanitizer;
@@ -56,7 +59,7 @@ pub mod upgrade;
 pub mod what_if;
 pub mod xray;
 
-use clustivo_i18n::format_age;
+use clustivo_i18n::{format_age, tr};
 use clustivo_types::{HealthLevel, Language, ObjectKey};
 use rune::{Color, El, Icon, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, StateColors};
@@ -156,6 +159,9 @@ pub fn render_view_by_kind<S: GuiHost>(
         ActiveView::Traces => traces::render(ctx, layer),
         ActiveView::DnsProbe => dns_probe::render(ctx, layer),
         ActiveView::AuthHealth => auth_health::render(ctx, layer),
+        ActiveView::Compare => compare::render(ctx, layer),
+        ActiveView::Rca => rca::render(ctx, layer),
+        ActiveView::Kueue => kueue::render(ctx, layer),
     }
 }
 
@@ -231,7 +237,7 @@ pub fn resource_ego_map_button<S: GuiHost>(
     ctx: &ViewRenderCtx<'_, S>,
 ) -> El {
     let dispatch = ctx.dispatch;
-    Button::new("Ego Map")
+    Button::new(tr(ctx.lang, "inspector.ego_map"))
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Small)
         .on_press(move |s: &mut S, tx: &mut Tx| {

@@ -3,14 +3,22 @@
 
 use std::collections::HashMap;
 
-use clustivo_i18n::tr;
-use clustivo_types::{HealthLevel, XRayTreeNode};
+use clustivo_i18n::{tr, tr_fmt};
+use clustivo_types::{ClusterConnectionState, HealthLevel, XRayTreeNode};
 use rune::{El, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar};
 
+use crate::components::icon_btn::IconChromeButton;
+use crate::components::skeleton::skeleton_table_rows;
+use crate::components::status::{
+    StatusGlyph, classify_status_glyph, status_pill as ds_status_pill,
+};
+use crate::components::workbench::{KpiItem, empty_state_with_action, kpi_strip, workbench_header};
 use crate::host::GuiHost;
+use crate::sidebar_icons::{ICON_COLLAPSE, ICON_EXPAND, ICON_POD};
 use crate::state::{GuiAction, InspectorTab};
-use crate::views::{ViewRenderCtx, chip_pill, empty_state, status_pill, view_header};
+use crate::theme::chrome;
+use crate::views::{ViewRenderCtx, chip_pill};
 
 const MAX_VISIBLE_XRAY_NODES: usize = 300;
 
@@ -25,7 +33,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .gap(6.0)
         .shrink_by(0.0)
         .child(
-            Button::new("Expand All")
+            Button::new(tr(lang, "common.expand_all"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -34,7 +42,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .build(k),
         )
         .child(
-            Button::new("Collapse All")
+            Button::new(tr(lang, "common.collapse_all"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -61,49 +69,88 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .min_w(0.0)
         .padding(16.0)
         .gap(10.0)
-        .child(view_header(
+        .child(workbench_header(
             tr(lang, "nav.xray"),
-            "Expandable ownerReferences & selector tree with health rollups and restart counts",
+            tr(lang, "xray.subtitle"),
+            Some(&ICON_POD),
             Some(trailing),
             theme,
         ));
 
     if roots.is_empty() {
-        return content.child(empty_state(
-            "XRay Tree Empty",
-            "Click Refresh or press `:xray` to build the resource ownership tree.",
+        let is_connecting = gui.active_cluster_state().is_some_and(|c| {
+            matches!(c.entry.connection_state, ClusterConnectionState::Connecting)
+        });
+        if is_connecting {
+            return content.child(skeleton_table_rows(
+                6,
+                ctx.reduced_motion,
+                theme,
+                tr(lang, "xray.building"),
+            ));
+        }
+        return content.child(empty_state_with_action(
+            Some(&ICON_POD),
+            tr(lang, "xray.empty_title"),
+            tr(lang, "xray.empty_detail"),
+            Some(tr(lang, "shell.refresh")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::RefreshXRay);
+            }),
         ));
     }
 
     let mut rollups: HashMap<&str, (usize, usize, usize)> = HashMap::new();
     let (total_nodes, total_err, total_warn) = summarize_forest(roots, &mut rollups);
+    let healthy_nodes = total_nodes.saturating_sub(total_err + total_warn);
+    let nodes_s = total_nodes.to_string();
+    let healthy_s = healthy_nodes.to_string();
+    let warn_s = total_warn.to_string();
+    let err_s = total_err.to_string();
     content = content.child(
-        row()
-            .w_full()
-            .min_w(0.0)
-            .gap(8.0)
-            .flex_wrap()
-            .shrink()
-            .child(chip_pill(&format!("{total_nodes} nodes"), theme))
-            .child(status_pill(
-                &format!(
-                    "{} healthy",
-                    total_nodes.saturating_sub(total_err + total_warn)
-                ),
-                theme.k8s.running,
-                theme,
-            ))
-            .child(status_pill(
-                &format!("{total_warn} warn/pending"),
-                theme.k8s.pending,
-                theme,
-            ))
-            .child(status_pill(
-                &format!("{total_err} error"),
-                theme.k8s.failed,
-                theme,
-            )),
+        kpi_strip(
+            &[
+                KpiItem {
+                    key: "xray-kpi-nodes",
+                    label: tr(lang, "common.kpi_nodes"),
+                    value: &nodes_s,
+                    value_color: Some(k.c.text_base),
+                    active: false,
+                },
+                KpiItem {
+                    key: "xray-kpi-healthy",
+                    label: tr(lang, "common.kpi_healthy"),
+                    value: &healthy_s,
+                    value_color: Some(theme.k8s.running.fg),
+                    active: false,
+                },
+                KpiItem {
+                    key: "xray-kpi-warn",
+                    label: tr(lang, "xray.kpi_warn_pending"),
+                    value: &warn_s,
+                    value_color: Some(if total_warn > 0 {
+                        theme.k8s.pending.fg
+                    } else {
+                        k.c.text_muted
+                    }),
+                    active: false,
+                },
+                KpiItem {
+                    key: "xray-kpi-error",
+                    label: tr(lang, "common.kpi_error"),
+                    value: &err_s,
+                    value_color: Some(if total_err > 0 {
+                        theme.k8s.failed.fg
+                    } else {
+                        k.c.text_muted
+                    }),
+                    active: false,
+                },
+            ],
+            theme,
+        )
+        .key("xray-kpi-strip"),
     );
 
     let mut rendered_count = 0usize;
@@ -116,8 +163,13 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     }
     if total_nodes > rendered_count && rendered_count >= MAX_VISIBLE_XRAY_NODES {
         tree_col = tree_col.child(
-            text(format!(
-                "… Showing first {rendered_count} visible nodes of {total_nodes} total (collapse branches to inspect others)"
+            text(tr_fmt(
+                lang,
+                "xray.truncated_note",
+                &[
+                    ("shown", &rendered_count.to_string()),
+                    ("total", &total_nodes.to_string()),
+                ],
             ))
             .font(theme.ty_overline)
             .color(k.c.text_faint)
@@ -210,13 +262,19 @@ fn render_node<S: GuiHost>(
         .and_then(|r| r.restarts)
         .unwrap_or(0);
 
+    let row_h = if theme.dense {
+        chrome::TABLE_ROW_H_DENSE
+    } else {
+        chrome::TABLE_ROW_H
+    };
     let mut line = row()
         .key(format!("xray-node-{}", node.id))
         .w_full()
         .min_w(0.0)
+        .min_h(row_h)
         .pl(indent + 8.0)
         .pr(10.0)
-        .py(6.0)
+        .py(5.0)
         .gap(8.0)
         .center_y()
         .radius(6.0)
@@ -244,19 +302,23 @@ fn render_node<S: GuiHost>(
     }
 
     if has_children {
+        let toggle_icon = if collapsed {
+            &ICON_COLLAPSE
+        } else {
+            &ICON_EXPAND
+        };
         line = line.child(
-            Button::new(if collapsed { "▸" } else { "▾" })
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::ToggleXRayNode(toggle_id.clone()));
-                })
-                .build(k)
-                .label(format!(
-                    "{}: {}",
-                    tr(ctx.lang, "a11y.xray_node"),
-                    node.label
-                )),
+            IconChromeButton::new(
+                format!("xray-toggle-{}", node.id),
+                toggle_icon,
+                format!("{}: {}", tr(ctx.lang, "a11y.xray_node"), node.label),
+                theme,
+            )
+            .box_size(24.0)
+            .icon_size(14.0)
+            .build(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ToggleXRayNode(toggle_id.clone()));
+            }),
         );
     } else {
         line = line.child(
@@ -294,8 +356,17 @@ fn render_node<S: GuiHost>(
     );
 
     if restarts > 0 {
-        line = line.child(status_pill(
-            &format!("{restarts} restarts"),
+        line = line.child(ds_status_pill(
+            &tr_fmt(
+                ctx.lang,
+                "common.restarts_count",
+                &[("count", &restarts.to_string())],
+            ),
+            if restarts >= 3 {
+                StatusGlyph::Diamond
+            } else {
+                StatusGlyph::Triangle
+            },
             if restarts >= 3 {
                 theme.k8s.failed
             } else {
@@ -306,25 +377,37 @@ fn render_node<S: GuiHost>(
     }
 
     if has_children && desc_total > 1 {
-        let rollup_colors = if desc_err > 0 {
-            theme.k8s.failed
+        let (rollup_glyph, rollup_colors) = if desc_err > 0 {
+            (StatusGlyph::Diamond, theme.k8s.failed)
         } else if desc_warn > 0 {
-            theme.k8s.pending
+            (StatusGlyph::Triangle, theme.k8s.pending)
         } else {
-            theme.k8s.running
+            (StatusGlyph::CircleFilled, theme.k8s.running)
         };
-        line = line.child(status_pill(
-            &format!(
-                "{}/{} ok",
-                desc_total.saturating_sub(desc_err + desc_warn),
-                desc_total
+        line = line.child(ds_status_pill(
+            &tr_fmt(
+                ctx.lang,
+                "xray.ok_ratio",
+                &[
+                    (
+                        "ok",
+                        &desc_total.saturating_sub(desc_err + desc_warn).to_string(),
+                    ),
+                    ("total", &desc_total.to_string()),
+                ],
             ),
+            rollup_glyph,
             rollup_colors,
             theme,
         ));
     }
 
-    line = line.child(status_pill(&node.status, colors, theme));
+    line = line.child(ds_status_pill(
+        &node.status,
+        classify_status_glyph(&node.status, node.health),
+        colors,
+        theme,
+    ));
 
     let mut branch = col().w_full().min_w(0.0).gap(3.0).child(line);
     if !collapsed {

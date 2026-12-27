@@ -587,6 +587,9 @@ pub fn hydrate_gui_from_mock(backend: &MockCoreBackend) -> GuiState {
         severity: LogSeverity::Info,
         is_json: false,
         pod_terminated: false,
+        trace_id: None,
+        span_id: None,
+        json_level: None,
         spans: vec![
             LogSpan::new(0, 4, Some([56, 189, 248]), None, true, false),
             LogSpan::new(4, 37, None, None, false, false),
@@ -603,6 +606,9 @@ pub fn hydrate_gui_from_mock(backend: &MockCoreBackend) -> GuiState {
         severity: LogSeverity::Warn,
         is_json: false,
         pod_terminated: false,
+        trace_id: None,
+        span_id: None,
+        json_level: None,
         spans: Vec::new(),
     });
     state.logs.lines.push_back(LogLine {
@@ -616,6 +622,9 @@ pub fn hydrate_gui_from_mock(backend: &MockCoreBackend) -> GuiState {
         severity: LogSeverity::Error,
         is_json: false,
         pod_terminated: false,
+        trace_id: None,
+        span_id: None,
+        json_level: None,
         spans: Vec::new(),
     });
 

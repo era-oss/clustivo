@@ -19,9 +19,9 @@ use clustivo_platform::{LocalStore, upsert_keymap_binding};
 use clustivo_terminal::{EphemeralKubeconfigAuth, EphemeralKubeconfigExec, LogEngine};
 use clustivo_types::{
     AppConfig, AppError, ClusterId, ClusterSnapshot, ExportFormat, GitOpsAppSummary, GitOpsTool,
-    HelmReleaseDetail, KeymapBinding, KubeBinaryOverride, MetricsSeries, NetworkProfile,
-    NetworkTransport, ObjectKey, ResourceCategory, ResourceKindRef, ResourceRecord, ResourceUid,
-    SecretPatchEntry,
+    HelmReleaseDetail, KeymapBinding, KubeBinaryOverride, MetricsSeries, MetricsSourceKind,
+    NetworkProfile, NetworkTransport, ObjectKey, ResourceCategory, ResourceKindRef, ResourceRecord,
+    ResourceUid, SecretPatchEntry,
 };
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -281,14 +281,10 @@ pub async fn load_helm_releases_for_cluster(
     let mut revs_by_release: BTreeMap<(String, String), Vec<u32>> = BTreeMap::new();
 
     for kind in [secret_kind_ref(), configmap_kind_ref()] {
+        let client = session.effective_client();
         let records = match session
             .watches
-            .list_namespaces_fallback(
-                &session.client,
-                &session.discovery,
-                &kind,
-                &target_namespaces,
-            )
+            .list_namespaces_fallback(&client, &session.discovery, &kind, &target_namespaces)
             .await
         {
             Ok(rows) => rows,
@@ -742,6 +738,14 @@ pub(crate) fn refresh_service_ready_ratios(snapshot: &mut ClusterSnapshot, batch
 
 /// Hydrates latest CPU (millicores) and memory (bytes) metrics from `series` onto cached `Node`
 /// and `Pod` records inside `snapshot` (`T3-17`, `F-10.4`).
+///
+/// Expects the full merged cluster metrics cache (not an unmerged single-namespace slice): for
+/// each metric class (`node:cpu`, `node:memory`, `pod:cpu`, `pod:memory`), if `series` contains at
+/// least one valid point from an authoritative usage source (`MetricsServer`, `PrometheusProxy`,
+/// or `PrometheusExternal`), absent nodes/pods have that field cleared to `None` so terminated or
+/// scaled-to-zero workloads do not keep stale values (matching GUI
+/// `apply_metrics_to_cluster_resources`). Partial polls lacking authoritative series for a class
+/// preserve existing cached values for that class.
 pub(crate) fn hydrate_metrics_onto_snapshot(
     snapshot: &mut ClusterSnapshot,
     series: &[MetricsSeries],
@@ -753,6 +757,10 @@ pub(crate) fn hydrate_metrics_onto_snapshot(
     let mut node_mem: HashMap<String, u64> = HashMap::new();
     let mut pod_cpu: HashMap<(String, String), u64> = HashMap::new();
     let mut pod_mem: HashMap<(String, String), u64> = HashMap::new();
+    let mut has_auth_node_cpu = false;
+    let mut has_auth_node_mem = false;
+    let mut has_auth_pod_cpu = false;
+    let mut has_auth_pod_mem = false;
 
     for s in series {
         let Some(latest) = s
@@ -764,21 +772,34 @@ pub(crate) fn hydrate_metrics_onto_snapshot(
             continue;
         };
         let rounded = latest.round() as u64;
+        let is_auth = is_authoritative_usage_source(s.source);
         if let Some(rest) = s.id.strip_prefix("node:") {
             if let Some(name) = rest.strip_suffix(":cpu") {
                 node_cpu.insert(name.to_owned(), rounded);
+                if is_auth {
+                    has_auth_node_cpu = true;
+                }
             } else if let Some(name) = rest.strip_suffix(":memory") {
                 node_mem.insert(name.to_owned(), rounded);
+                if is_auth {
+                    has_auth_node_mem = true;
+                }
             }
         } else if let Some(rest) = s.id.strip_prefix("pod:") {
             if let Some(ns_pod) = rest.strip_suffix(":cpu")
                 && let Some((ns, pod)) = ns_pod.split_once('/')
             {
                 pod_cpu.insert((ns.to_owned(), pod.to_owned()), rounded);
+                if is_auth {
+                    has_auth_pod_cpu = true;
+                }
             } else if let Some(ns_pod) = rest.strip_suffix(":memory")
                 && let Some((ns, pod)) = ns_pod.split_once('/')
             {
                 pod_mem.insert((ns.to_owned(), pod.to_owned()), rounded);
+                if is_auth {
+                    has_auth_pod_mem = true;
+                }
             }
         }
     }
@@ -790,10 +811,14 @@ pub(crate) fn hydrate_metrics_onto_snapshot(
     for (kind_key, records) in &mut snapshot.resources_by_kind {
         if kind_key.ends_with("/Node") {
             for node in Arc::make_mut(records).iter_mut() {
-                if let Some(&cpu) = node_cpu.get(&node.key.name) {
+                if has_auth_node_cpu {
+                    node.cpu_usage_m = node_cpu.get(&node.key.name).copied();
+                } else if let Some(&cpu) = node_cpu.get(&node.key.name) {
                     node.cpu_usage_m = Some(cpu);
                 }
-                if let Some(&mem) = node_mem.get(&node.key.name) {
+                if has_auth_node_mem {
+                    node.mem_usage_bytes = node_mem.get(&node.key.name).copied();
+                } else if let Some(&mem) = node_mem.get(&node.key.name) {
                     node.mem_usage_bytes = Some(mem);
                 }
             }
@@ -801,10 +826,14 @@ pub(crate) fn hydrate_metrics_onto_snapshot(
             for pod in Arc::make_mut(records).iter_mut() {
                 let ns = pod.key.namespace.as_deref().unwrap_or("default");
                 let key = (ns.to_owned(), pod.key.name.clone());
-                if let Some(&cpu) = pod_cpu.get(&key) {
+                if has_auth_pod_cpu {
+                    pod.cpu_usage_m = pod_cpu.get(&key).copied();
+                } else if let Some(&cpu) = pod_cpu.get(&key) {
                     pod.cpu_usage_m = Some(cpu);
                 }
-                if let Some(&mem) = pod_mem.get(&key) {
+                if has_auth_pod_mem {
+                    pod.mem_usage_bytes = pod_mem.get(&key).copied();
+                } else if let Some(&mem) = pod_mem.get(&key) {
                     pod.mem_usage_bytes = Some(mem);
                 }
             }
@@ -1900,23 +1929,90 @@ pub(crate) fn label_prom_series(
     series
 }
 
-/// Merges `incoming` [`MetricsSeries`] into `existing`, replacing series with identical
-/// `id` while preserving unrelated series (e.g. CPU/memory + GPU/OOM).
 /// Maximum distinct metrics series cached per cluster to bound memory on high-churn clusters.
-pub(crate) const MAX_METRICS_SERIES_PER_CLUSTER: usize = 512;
+/// Sized at 16,384 to support ~8,000 pods (CPU + memory pairs) plus nodes and auxiliary series
+/// (~2.9 MiB serialized NDJSON, well under the 16 MiB daemon frame limit).
+pub(crate) const MAX_METRICS_SERIES_PER_CLUSTER: usize = 16_384;
 /// Maximum recent log lines returned by [`RealMcpDataSource::get_recent_logs`].
 const MAX_MCP_RECENT_LOG_LINES: usize = 500;
 
-pub(crate) fn merge_metrics_series_in_place(
+fn latest_metric_ts(series: &MetricsSeries) -> i64 {
+    series
+        .points
+        .iter()
+        .map(|p| p.timestamp_epoch_ms)
+        .max()
+        .unwrap_or(i64::MIN)
+}
+
+/// Classifies a series into eviction tier and atomic group key:
+/// - Tier 2: `node:<name>:{cpu,memory}` (highest priority — protected ahead of pods & aux)
+/// - Tier 1: `pod:<ns>/<name>:{cpu,memory}` (evicted/kept atomically as a CPU+Memory pair)
+/// - Tier 0: auxiliary series (`pvc:*`, `cfs:*`, `oom:*`, `dcgm_*`, sparklines, etc.)
+fn metrics_eviction_group_key(id: &str) -> (u8, &str) {
+    if let Some(base) = id
+        .strip_prefix("node:")
+        .and_then(|r| r.strip_suffix(":cpu").or_else(|| r.strip_suffix(":memory")))
+    {
+        (2, base)
+    } else if let Some(base) = id
+        .strip_prefix("pod:")
+        .and_then(|r| r.strip_suffix(":cpu").or_else(|| r.strip_suffix(":memory")))
+    {
+        (1, base)
+    } else {
+        (0, id)
+    }
+}
+
+fn is_authoritative_usage_source(source: MetricsSourceKind) -> bool {
+    matches!(
+        source,
+        MetricsSourceKind::MetricsServer
+            | MetricsSourceKind::PrometheusProxy
+            | MetricsSourceKind::PrometheusExternal
+    )
+}
+
+/// Merges `incoming` [`MetricsSeries`] into `out`, replacing series with identical `id` while
+/// preserving unrelated series (e.g. CPU/memory + GPU/OOM).
+///
+/// When `is_cluster_wide_poll` is `true` and `incoming` contains fresh authoritative `node:*`
+/// and/or `pod:*` usage series (from Metrics Server or Prometheus), older-timestamp entries of
+/// the same class absent from `incoming` are pruned so terminated pods/removed nodes do not
+/// accumulate in cache.
+///
+/// When `out.len()` exceeds [`MAX_METRICS_SERIES_PER_CLUSTER`], eviction is tier-aware (auxiliary
+/// first, `pod:*` second, `node:*` last), pair-atomic (`pod:<ns>/<name>:{cpu,memory}` and
+/// `node:<name>:{cpu,memory}` move together), and deterministic (timestamp ties break by canonical
+/// group ID, never insertion index).
+pub(crate) fn merge_metrics_series_with_scope_in_place(
     out: &mut Vec<MetricsSeries>,
     incoming: Vec<MetricsSeries>,
+    is_cluster_wide_poll: bool,
 ) {
+    let mut fresh_node_min_ts: Option<i64> = None;
+    let mut fresh_pod_min_ts: Option<i64> = None;
+    let mut fresh_node_ids: HashSet<String> = HashSet::new();
+    let mut fresh_pod_ids: HashSet<String> = HashSet::new();
+
     let mut index: HashMap<String, usize> = out
         .iter()
         .enumerate()
         .map(|(i, s)| (s.id.clone(), i))
         .collect();
     for s in incoming {
+        if is_cluster_wide_poll && is_authoritative_usage_source(s.source) && !s.points.is_empty() {
+            let (tier, _) = metrics_eviction_group_key(&s.id);
+            let ts = latest_metric_ts(&s);
+            if tier == 2 {
+                fresh_node_min_ts = Some(fresh_node_min_ts.map_or(ts, |prev| prev.min(ts)));
+                fresh_node_ids.insert(s.id.clone());
+            } else if tier == 1 {
+                fresh_pod_min_ts = Some(fresh_pod_min_ts.map_or(ts, |prev| prev.min(ts)));
+                fresh_pod_ids.insert(s.id.clone());
+            }
+        }
         if let Some(&pos) = index.get(&s.id) {
             out[pos] = s;
         } else {
@@ -1925,30 +2021,66 @@ pub(crate) fn merge_metrics_series_in_place(
             out.push(s);
         }
     }
+
+    if is_cluster_wide_poll && (fresh_node_min_ts.is_some() || fresh_pod_min_ts.is_some()) {
+        out.retain(|s| {
+            let (tier, _) = metrics_eviction_group_key(&s.id);
+            match tier {
+                2 => match fresh_node_min_ts {
+                    Some(cutoff) => fresh_node_ids.contains(&s.id) || latest_metric_ts(s) >= cutoff,
+                    None => true,
+                },
+                1 => match fresh_pod_min_ts {
+                    Some(cutoff) => fresh_pod_ids.contains(&s.id) || latest_metric_ts(s) >= cutoff,
+                    None => true,
+                },
+                _ => true,
+            }
+        });
+    }
+
     if out.len() > MAX_METRICS_SERIES_PER_CLUSTER {
         let excess = out.len() - MAX_METRICS_SERIES_PER_CLUSTER;
-        let latest_ts = |s: &MetricsSeries| -> i64 {
-            s.points
-                .iter()
-                .map(|p| p.timestamp_epoch_ms)
-                .max()
-                .unwrap_or(i64::MIN)
-        };
-        let mut ranked: Vec<(i64, usize)> = out
-            .iter()
-            .enumerate()
-            .map(|(idx, s)| (latest_ts(s), idx))
-            .collect();
-        ranked.sort_by_key(|&(ts, idx)| (ts, idx));
-        let mut drop_indices: Vec<usize> = ranked
-            .into_iter()
-            .take(excess)
-            .map(|(_, idx)| idx)
-            .collect();
-        drop_indices.sort_unstable_by(|a, b| b.cmp(a));
-        for idx in drop_indices {
-            out.remove(idx);
+        // Group by `(tier, canonical_group_id)` so CPU/memory pairs move atomically and ties never
+        // depend on insertion order.
+        let mut groups: HashMap<(u8, &str), (i64, Vec<usize>)> = HashMap::new();
+        for (idx, s) in out.iter().enumerate() {
+            let key = metrics_eviction_group_key(&s.id);
+            let ts = latest_metric_ts(s);
+            let entry = groups.entry(key).or_insert((i64::MIN, Vec::new()));
+            if ts > entry.0 {
+                entry.0 = ts;
+            }
+            entry.1.push(idx);
         }
+        let mut ranked: Vec<(u8, i64, &str, Vec<usize>)> = groups
+            .into_iter()
+            .map(|((tier, group_id), (ts, indices))| (tier, ts, group_id, indices))
+            .collect();
+        ranked.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(b.2))
+        });
+
+        let mut drop_mask = vec![false; out.len()];
+        let mut dropped = 0usize;
+        for (_, _, _, indices) in ranked {
+            if dropped >= excess {
+                break;
+            }
+            for idx in indices {
+                drop_mask[idx] = true;
+                dropped += 1;
+            }
+        }
+
+        let mut idx = 0usize;
+        out.retain(|_| {
+            let keep = !drop_mask[idx];
+            idx += 1;
+            keep
+        });
     }
 }
 
@@ -2130,7 +2262,11 @@ users:
             .map(|i| mk(&format!("s-{i}"), i as i64))
             .collect();
         // Refresh index 0 (`s-0`) to the newest timestamp while adding a new series `s-new`.
-        merge_metrics_series_in_place(&mut out, vec![mk("s-0", 999_999), mk("s-new", 999_998)]);
+        merge_metrics_series_with_scope_in_place(
+            &mut out,
+            vec![mk("s-0", 999_999), mk("s-new", 999_998)],
+            false,
+        );
         assert_eq!(out.len(), MAX_METRICS_SERIES_PER_CLUSTER);
         assert!(
             out.iter().any(|s| s.id == "s-0"),
@@ -2141,6 +2277,312 @@ users:
             "stalest series `s-1` must be evicted first"
         );
         assert!(out.iter().any(|s| s.id == "s-new"));
+    }
+
+    #[test]
+    fn merge_metrics_series_retains_over_512_nodes_and_pods_without_flip_flop() {
+        let mk = |id: &str, unit: MetricUnit, ts: i64, val: f64| MetricsSeries {
+            id: id.to_owned(),
+            label: id.to_owned(),
+            unit,
+            source: MetricsSourceKind::MetricsServer,
+            points: vec![MetricPoint {
+                timestamp_epoch_ms: ts,
+                value: val,
+            }],
+        };
+        let build_poll = |ts: i64| -> Vec<MetricsSeries> {
+            let mut batch = Vec::with_capacity(5 * 2 + 600 * 2);
+            for n in 0..5 {
+                batch.push(mk(
+                    &format!("node:n-{n}:cpu"),
+                    MetricUnit::Millicores,
+                    ts,
+                    100.0,
+                ));
+                batch.push(mk(
+                    &format!("node:n-{n}:memory"),
+                    MetricUnit::Bytes,
+                    ts,
+                    1024.0,
+                ));
+            }
+            for p in 0..600 {
+                let ns = format!("ns-{:02}", p % 30);
+                batch.push(mk(
+                    &format!("pod:{ns}/p-{p:04}:cpu"),
+                    MetricUnit::Millicores,
+                    ts,
+                    10.0,
+                ));
+                batch.push(mk(
+                    &format!("pod:{ns}/p-{p:04}:memory"),
+                    MetricUnit::Bytes,
+                    ts,
+                    2048.0,
+                ));
+            }
+            batch
+        };
+
+        let mut cache = Vec::new();
+        for poll_idx in 1..=3 {
+            let ts = poll_idx * 20_000;
+            merge_metrics_series_with_scope_in_place(&mut cache, build_poll(ts), true);
+            assert_eq!(
+                cache.len(),
+                1_210,
+                "poll {poll_idx} must retain all 5 nodes + 600 pods (1,210 series)"
+            );
+            for n in 0..5 {
+                assert!(cache.iter().any(|s| s.id == format!("node:n-{n}:cpu")));
+                assert!(cache.iter().any(|s| s.id == format!("node:n-{n}:memory")));
+            }
+            for p in 0..600 {
+                let ns = format!("ns-{:02}", p % 30);
+                assert!(
+                    cache
+                        .iter()
+                        .any(|s| s.id == format!("pod:{ns}/p-{p:04}:cpu"))
+                );
+                assert!(
+                    cache
+                        .iter()
+                        .any(|s| s.id == format!("pod:{ns}/p-{p:04}:memory"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn merge_metrics_series_cap_overflow_protects_nodes_breaks_ties_deterministically_and_keeps_pairs()
+     {
+        let mk = |id: &str, unit: MetricUnit, source: MetricsSourceKind, ts: i64| MetricsSeries {
+            id: id.to_owned(),
+            label: id.to_owned(),
+            unit,
+            source,
+            points: vec![MetricPoint {
+                timestamp_epoch_ms: ts,
+                value: 1.0,
+            }],
+        };
+
+        let node_pairs = 5usize;
+        let pod_pairs = MAX_METRICS_SERIES_PER_CLUSTER / 2; // Exceeds cap by node_pairs * 2 + aux.
+        let build_poll = |ts: i64| -> Vec<MetricsSeries> {
+            let mut batch = Vec::with_capacity(node_pairs * 2 + pod_pairs * 2 + 1);
+            for n in 0..node_pairs {
+                batch.push(mk(
+                    &format!("node:node-{n}:cpu"),
+                    MetricUnit::Millicores,
+                    MetricsSourceKind::MetricsServer,
+                    ts,
+                ));
+                batch.push(mk(
+                    &format!("node:node-{n}:memory"),
+                    MetricUnit::Bytes,
+                    MetricsSourceKind::MetricsServer,
+                    ts,
+                ));
+            }
+            for p in 0..pod_pairs {
+                batch.push(mk(
+                    &format!("pod:default/p-{p:05}:cpu"),
+                    MetricUnit::Millicores,
+                    MetricsSourceKind::MetricsServer,
+                    ts,
+                ));
+                batch.push(mk(
+                    &format!("pod:default/p-{p:05}:memory"),
+                    MetricUnit::Bytes,
+                    MetricsSourceKind::MetricsServer,
+                    ts,
+                ));
+            }
+            // Newer auxiliary series (odd count) must NEVER evict nodes or split a pod pair.
+            batch.push(mk(
+                "pvc:default/data:used_bytes",
+                MetricUnit::Bytes,
+                MetricsSourceKind::KubeletStats,
+                ts + 5_000,
+            ));
+            batch
+        };
+
+        let mut cache = Vec::new();
+        merge_metrics_series_with_scope_in_place(&mut cache, build_poll(10_000), true);
+        let ids_poll_1: HashSet<String> = cache.iter().map(|s| s.id.clone()).collect();
+
+        // Cap respected.
+        assert!(cache.len() <= MAX_METRICS_SERIES_PER_CLUSTER);
+        // All nodes retained even though auxiliary series had a newer timestamp.
+        for n in 0..node_pairs {
+            assert!(ids_poll_1.contains(&format!("node:node-{n}:cpu")));
+            assert!(ids_poll_1.contains(&format!("node:node-{n}:memory")));
+        }
+        // Auxiliary series evicted before pods/nodes.
+        assert!(!ids_poll_1.contains("pvc:default/data:used_bytes"));
+        // No pod loses only one of :cpu or :memory.
+        for p in 0..pod_pairs {
+            let has_cpu = ids_poll_1.contains(&format!("pod:default/p-{p:05}:cpu"));
+            let has_mem = ids_poll_1.contains(&format!("pod:default/p-{p:05}:memory"));
+            assert_eq!(has_cpu, has_mem, "pod p-{p:05} pair must not be split");
+        }
+        // Deterministic canonical tie-breaking: first `node_pairs` pods dropped, rest kept.
+        for p in 0..node_pairs {
+            assert!(!ids_poll_1.contains(&format!("pod:default/p-{p:05}:cpu")));
+        }
+        for p in node_pairs..pod_pairs {
+            assert!(ids_poll_1.contains(&format!("pod:default/p-{p:05}:cpu")));
+        }
+
+        // Subsequent polls with identical per-poll timestamps must produce the exact same ID set
+        // (zero ping-pong flip-flop).
+        merge_metrics_series_with_scope_in_place(&mut cache, build_poll(30_000), true);
+        let ids_poll_2: HashSet<String> = cache.iter().map(|s| s.id.clone()).collect();
+        assert_eq!(
+            ids_poll_1, ids_poll_2,
+            "poll 2 must not flip-flop evicted pods"
+        );
+    }
+
+    #[test]
+    fn merge_metrics_series_cluster_wide_poll_prunes_terminated_pods_and_nodes() {
+        let mk = |id: &str, unit: MetricUnit, source: MetricsSourceKind, ts: i64| MetricsSeries {
+            id: id.to_owned(),
+            label: id.to_owned(),
+            unit,
+            source,
+            points: vec![MetricPoint {
+                timestamp_epoch_ms: ts,
+                value: 1.0,
+            }],
+        };
+
+        let mut cache = vec![
+            mk(
+                "node:alive:cpu",
+                MetricUnit::Millicores,
+                MetricsSourceKind::MetricsServer,
+                1_000,
+            ),
+            mk(
+                "node:alive:memory",
+                MetricUnit::Bytes,
+                MetricsSourceKind::MetricsServer,
+                1_000,
+            ),
+            mk(
+                "node:gone:cpu",
+                MetricUnit::Millicores,
+                MetricsSourceKind::MetricsServer,
+                1_000,
+            ),
+            mk(
+                "node:gone:memory",
+                MetricUnit::Bytes,
+                MetricsSourceKind::MetricsServer,
+                1_000,
+            ),
+            mk(
+                "pod:app/alive:cpu",
+                MetricUnit::Millicores,
+                MetricsSourceKind::MetricsServer,
+                1_000,
+            ),
+            mk(
+                "pod:app/alive:memory",
+                MetricUnit::Bytes,
+                MetricsSourceKind::MetricsServer,
+                1_000,
+            ),
+            mk(
+                "pod:app/term:cpu",
+                MetricUnit::Millicores,
+                MetricsSourceKind::MetricsServer,
+                1_000,
+            ),
+            mk(
+                "pod:app/term:memory",
+                MetricUnit::Bytes,
+                MetricsSourceKind::MetricsServer,
+                1_000,
+            ),
+            mk(
+                "pvc:app/vol:used_bytes",
+                MetricUnit::Bytes,
+                MetricsSourceKind::KubeletStats,
+                1_000,
+            ),
+        ];
+
+        // Namespaced poll must NOT prune pods/nodes from other namespaces.
+        merge_metrics_series_with_scope_in_place(
+            &mut cache,
+            vec![
+                mk(
+                    "pod:other/new:cpu",
+                    MetricUnit::Millicores,
+                    MetricsSourceKind::MetricsServer,
+                    1_500,
+                ),
+                mk(
+                    "pod:other/new:memory",
+                    MetricUnit::Bytes,
+                    MetricsSourceKind::MetricsServer,
+                    1_500,
+                ),
+            ],
+            false,
+        );
+        assert!(cache.iter().any(|s| s.id == "pod:app/term:cpu"));
+        assert!(cache.iter().any(|s| s.id == "node:gone:cpu"));
+
+        // Cluster-wide poll with fresh node + pod series prunes older absent nodes/pods,
+        // while keeping auxiliary PVC stats intact.
+        merge_metrics_series_with_scope_in_place(
+            &mut cache,
+            vec![
+                mk(
+                    "node:alive:cpu",
+                    MetricUnit::Millicores,
+                    MetricsSourceKind::MetricsServer,
+                    2_000,
+                ),
+                mk(
+                    "node:alive:memory",
+                    MetricUnit::Bytes,
+                    MetricsSourceKind::MetricsServer,
+                    2_000,
+                ),
+                mk(
+                    "pod:app/alive:cpu",
+                    MetricUnit::Millicores,
+                    MetricsSourceKind::MetricsServer,
+                    2_000,
+                ),
+                mk(
+                    "pod:app/alive:memory",
+                    MetricUnit::Bytes,
+                    MetricsSourceKind::MetricsServer,
+                    2_000,
+                ),
+            ],
+            true,
+        );
+        let ids: HashSet<&str> = cache.iter().map(|s| s.id.as_str()).collect();
+        assert!(ids.contains("node:alive:cpu"));
+        assert!(ids.contains("node:alive:memory"));
+        assert!(ids.contains("pod:app/alive:cpu"));
+        assert!(ids.contains("pod:app/alive:memory"));
+        assert!(ids.contains("pvc:app/vol:used_bytes"));
+        assert!(!ids.contains("node:gone:cpu"));
+        assert!(!ids.contains("node:gone:memory"));
+        assert!(!ids.contains("pod:app/term:cpu"));
+        assert!(!ids.contains("pod:app/term:memory"));
+        assert!(!ids.contains("pod:other/new:cpu"));
+        assert!(!ids.contains("pod:other/new:memory"));
     }
 
     #[test]
@@ -2188,5 +2630,133 @@ users:
             val.pointer("/metadata/labels/app").and_then(Value::as_str),
             Some("existing")
         );
+    }
+
+    #[test]
+    fn hydrate_metrics_clears_absent_entries_only_for_authoritative_classes() {
+        let mk_node = |name: &str, cpu: Option<u64>, mem: Option<u64>| ResourceRecord {
+            key: ObjectKey {
+                cluster_id: ClusterId::new("c1"),
+                kind: ResourceKindRef {
+                    group: String::new(),
+                    version: "v1".to_owned(),
+                    kind: "Node".to_owned(),
+                    plural: "nodes".to_owned(),
+                    namespaced: false,
+                    ..ResourceKindRef::default()
+                },
+                namespace: None,
+                name: name.to_owned(),
+                uid: ResourceUid::new(format!("node-{name}")),
+            },
+            cpu_usage_m: cpu,
+            mem_usage_bytes: mem,
+            ..ResourceRecord::default()
+        };
+        let mk_pod = |ns: &str, name: &str, cpu: Option<u64>, mem: Option<u64>| ResourceRecord {
+            key: ObjectKey {
+                cluster_id: ClusterId::new("c1"),
+                kind: ResourceKindRef {
+                    group: String::new(),
+                    version: "v1".to_owned(),
+                    kind: "Pod".to_owned(),
+                    plural: "pods".to_owned(),
+                    namespaced: true,
+                    ..ResourceKindRef::default()
+                },
+                namespace: Some(ns.to_owned()),
+                name: name.to_owned(),
+                uid: ResourceUid::new(format!("pod-{ns}-{name}")),
+            },
+            cpu_usage_m: cpu,
+            mem_usage_bytes: mem,
+            ..ResourceRecord::default()
+        };
+        let mk_series =
+            |id: &str, unit: MetricUnit, source: MetricsSourceKind, val: f64| MetricsSeries {
+                id: id.to_owned(),
+                label: id.to_owned(),
+                unit,
+                source,
+                points: vec![MetricPoint {
+                    timestamp_epoch_ms: 1_000,
+                    value: val,
+                }],
+            };
+
+        let mut snapshot = ClusterSnapshot::default();
+        snapshot.resources_by_kind.insert(
+            "/v1/Node".to_owned(),
+            Arc::new(vec![
+                mk_node("n1", Some(100), Some(1024)),
+                mk_node("n2", Some(200), Some(2048)),
+            ]),
+        );
+        snapshot.resources_by_kind.insert(
+            "/v1/Pod".to_owned(),
+            Arc::new(vec![
+                mk_pod("app", "alive", Some(50), Some(512)),
+                mk_pod("app", "gone", Some(75), Some(768)),
+            ]),
+        );
+
+        // Non-authoritative series updates present entries without clearing absent ones.
+        hydrate_metrics_onto_snapshot(
+            &mut snapshot,
+            &[mk_series(
+                "node:n1:cpu",
+                MetricUnit::Millicores,
+                MetricsSourceKind::KubeletStats,
+                150.0,
+            )],
+        );
+        let nodes = &snapshot.resources_by_kind["/v1/Node"];
+        assert_eq!(nodes[0].cpu_usage_m, Some(150));
+        assert_eq!(nodes[1].cpu_usage_m, Some(200));
+        assert_eq!(nodes[1].mem_usage_bytes, Some(2048));
+
+        // Authoritative pod CPU series clears absent pod CPU while preserving pod memory
+        // and all node metrics (no authoritative series for those classes).
+        hydrate_metrics_onto_snapshot(
+            &mut snapshot,
+            &[mk_series(
+                "pod:app/alive:cpu",
+                MetricUnit::Millicores,
+                MetricsSourceKind::MetricsServer,
+                90.0,
+            )],
+        );
+        let pods = &snapshot.resources_by_kind["/v1/Pod"];
+        assert_eq!(pods[0].cpu_usage_m, Some(90));
+        assert_eq!(pods[0].mem_usage_bytes, Some(512));
+        assert_eq!(pods[1].cpu_usage_m, None);
+        assert_eq!(pods[1].mem_usage_bytes, Some(768));
+        let nodes = &snapshot.resources_by_kind["/v1/Node"];
+        assert_eq!(nodes[0].cpu_usage_m, Some(150));
+        assert_eq!(nodes[1].cpu_usage_m, Some(200));
+
+        // Authoritative node CPU + memory series clears absent node entries.
+        hydrate_metrics_onto_snapshot(
+            &mut snapshot,
+            &[
+                mk_series(
+                    "node:n1:cpu",
+                    MetricUnit::Millicores,
+                    MetricsSourceKind::PrometheusProxy,
+                    250.0,
+                ),
+                mk_series(
+                    "node:n1:memory",
+                    MetricUnit::Bytes,
+                    MetricsSourceKind::PrometheusExternal,
+                    4096.0,
+                ),
+            ],
+        );
+        let nodes = &snapshot.resources_by_kind["/v1/Node"];
+        assert_eq!(nodes[0].cpu_usage_m, Some(250));
+        assert_eq!(nodes[0].mem_usage_bytes, Some(4096));
+        assert_eq!(nodes[1].cpu_usage_m, None);
+        assert_eq!(nodes[1].mem_usage_bytes, None);
     }
 }

@@ -6,19 +6,20 @@
 //! - Configurable gRPC (`4317`) & HTTP (`4318`) ports, configurable ring cap, Clear, and JSON export.
 //! - Interactive span waterfall bars colored by service/error + span detail panel + Pod/Service jump links.
 
-use clustivo_i18n::tr;
-use clustivo_types::{
-    Language, OtlpReceiverConfig, TraceSpanStatus, TraceSummary, TraceWaterfallRow,
-};
+use clustivo_i18n::{tr, tr_fmt};
+use clustivo_types::{OtlpReceiverConfig, TraceSpanStatus, TraceSummary, TraceWaterfallRow};
 use rune::{Color, El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, StateColors, TextInput};
 
-use crate::host::GuiHost;
-use crate::state::GuiAction;
-use crate::theme::ClustivoTheme;
-use crate::views::{
-    ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, kv_row, status_pill, view_header,
+use crate::components::status::{StatusGlyph, status_pill as ds_status_pill};
+use crate::components::workbench::{
+    KpiItem, empty_state_with_action, kpi_strip as ds_kpi_strip, workbench_header,
 };
+use crate::host::GuiHost;
+use crate::sidebar_icons::ICON_OBSERVE;
+use crate::state::GuiAction;
+use crate::theme::{ClustivoTheme, chrome};
+use crate::views::{ViewRenderCtx, card_shell, chip_pill, h_divider, kv_row};
 
 fn service_accent_color(service: &str, is_error: bool, theme: &ClustivoTheme) -> Color {
     if is_error {
@@ -28,6 +29,14 @@ fn service_accent_color(service: &str, is_error: bool, theme: &ClustivoTheme) ->
         acc.wrapping_mul(31).wrapping_add(b as usize)
     });
     theme.pod_colors[hash % theme.pod_colors.len()]
+}
+
+fn span_status_glyph(status: TraceSpanStatus) -> StatusGlyph {
+    match status {
+        TraceSpanStatus::Error => StatusGlyph::Diamond,
+        TraceSpanStatus::Ok => StatusGlyph::CircleFilled,
+        TraceSpanStatus::Unset => StatusGlyph::CircleDashed,
+    }
 }
 
 fn span_status_colors(status: TraceSpanStatus, theme: &ClustivoTheme) -> StateColors {
@@ -169,9 +178,10 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .min_h(0.0)
         .padding(16.0)
         .gap(10.0)
-        .child(view_header(
+        .child(workbench_header(
             tr(lang, "traces.title"),
             tr(lang, "traces.subtitle"),
+            Some(&ICON_OBSERVE),
             Some(header_actions),
             theme,
         ));
@@ -185,11 +195,16 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .flex_wrap()
         .shrink()
         .center_y()
-        .child(status_pill(
+        .child(ds_status_pill(
             if is_running {
                 tr(lang, "traces.listening")
             } else {
                 tr(lang, "traces.stopped")
+            },
+            if is_running {
+                StatusGlyph::CircleFilled
+            } else {
+                StatusGlyph::Square
             },
             if is_running {
                 theme.k8s.running
@@ -199,27 +214,58 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             theme,
         ))
         .child(chip_pill(
-            &format!("gRPC {}:{}", recv.bind_address, recv.grpc_port),
+            &tr_fmt(
+                lang,
+                "traces.grpc_chip",
+                &[
+                    ("addr", &recv.bind_address),
+                    ("port", &recv.grpc_port.to_string()),
+                ],
+            ),
             theme,
         ))
         .child(chip_pill(
-            &format!("HTTP {}:{}/v1/traces", recv.bind_address, recv.http_port),
+            &tr_fmt(
+                lang,
+                "traces.http_chip",
+                &[
+                    ("addr", &recv.bind_address),
+                    ("port", &recv.http_port.to_string()),
+                ],
+            ),
             theme,
         ))
         .child(chip_pill(
-            &format!("Buffer {}/{} spans", recv.buffered_spans, recv.max_spans),
+            &tr_fmt(
+                lang,
+                "traces.buffer_chip",
+                &[
+                    ("buffered", &recv.buffered_spans.to_string()),
+                    ("max", &recv.max_spans.to_string()),
+                ],
+            ),
             theme,
         ))
         .child(chip_pill(
-            &format!(
-                "gRPC req: {} · HTTP req: {} · Dropped: {}",
-                recv.grpc_requests, recv.http_requests, recv.dropped_spans
+            &tr_fmt(
+                lang,
+                "traces.stats_chip",
+                &[
+                    ("grpc", &recv.grpc_requests.to_string()),
+                    ("http", &recv.http_requests.to_string()),
+                    ("dropped", &recv.dropped_spans.to_string()),
+                ],
             ),
             theme,
         ));
 
     if let Some(err) = &recv.last_error {
-        recv_status_bar = recv_status_bar.child(status_pill(err, theme.k8s.failed, theme));
+        recv_status_bar = recv_status_bar.child(ds_status_pill(
+            err,
+            StatusGlyph::Diamond,
+            theme.k8s.failed,
+            theme,
+        ));
     }
 
     let recv_inputs = row()
@@ -235,7 +281,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .shrink_by(0.0)
                 .gap(3.0)
                 .child(
-                    text("gRPC Port (127.0.0.1)")
+                    text(tr(lang, "traces.grpc_port_label"))
                         .font(theme.ty_overline)
                         .color(k.c.text_muted)
                         .truncate(),
@@ -243,7 +289,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .child(
                     TextInput::new(&gui.widgets.traces_grpc_port_edit)
                         .placeholder("4317")
-                        .label("gRPC Port (127.0.0.1)")
+                        .label(tr(lang, "traces.grpc_port_label"))
                         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.traces_grpc_port_edit)
                         .build(k)
                         .key("traces-grpc-port-input")
@@ -256,7 +302,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .shrink_by(0.0)
                 .gap(3.0)
                 .child(
-                    text("HTTP Port (127.0.0.1)")
+                    text(tr(lang, "traces.http_port_label"))
                         .font(theme.ty_overline)
                         .color(k.c.text_muted)
                         .truncate(),
@@ -264,7 +310,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .child(
                     TextInput::new(&gui.widgets.traces_http_port_edit)
                         .placeholder("4318")
-                        .label("HTTP Port (127.0.0.1)")
+                        .label(tr(lang, "traces.http_port_label"))
                         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.traces_http_port_edit)
                         .build(k)
                         .key("traces-http-port-input")
@@ -277,7 +323,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .shrink_by(0.0)
                 .gap(3.0)
                 .child(
-                    text("Ring Cap (spans)")
+                    text(tr(lang, "traces.ring_cap_label"))
                         .font(theme.ty_overline)
                         .color(k.c.text_muted)
                         .truncate(),
@@ -285,7 +331,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .child(
                     TextInput::new(&gui.widgets.traces_max_spans_edit)
                         .placeholder("5000")
-                        .label("Ring Cap (spans)")
+                        .label(tr(lang, "traces.ring_cap_label"))
                         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.traces_max_spans_edit)
                         .build(k)
                         .key("traces-max-spans-input")
@@ -300,7 +346,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .child(recv_inputs);
     if !ports_valid && !is_running {
         recv_card = recv_card.child(
-            text("gRPC and HTTP ports must be distinct integers in 1024..=65535.")
+            text(tr(lang, "traces.ports_validation_err"))
                 .font(k.ty.small)
                 .color(theme.k8s.failed.fg)
                 .wrap()
@@ -310,53 +356,64 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     }
 
     // KPI Summary Strip
-    let kpi_strip = row()
-        .key("traces-kpi-strip")
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .flex_wrap()
-        .shrink()
-        .child(kpi_chip(
-            "Traces",
-            &report.total_traces.to_string(),
-            theme.k8s.neutral,
-            theme,
-        ))
-        .child(kpi_chip(
-            "Spans",
-            &report.total_spans.to_string(),
-            theme.k8s.neutral,
-            theme,
-        ))
-        .child(kpi_chip(
-            "Error Rate",
-            &format!("{:.1}%", report.overall_error_rate_pct),
-            if report.overall_error_rate_pct > 0.0 {
-                theme.k8s.failed
-            } else {
-                theme.k8s.running
+    let traces_s = report.total_traces.to_string();
+    let spans_s = report.total_spans.to_string();
+    let err_rate_s = format!("{:.1}%", report.overall_error_rate_pct);
+    let p50_s = format_ms(report.p50_ms);
+    let p95_s = format_ms(report.p95_ms);
+    let p99_s = format_ms(report.p99_ms);
+    let kpi_strip = ds_kpi_strip(
+        &[
+            KpiItem {
+                key: "traces-kpi-traces",
+                label: tr(lang, "traces.kpi_traces"),
+                value: &traces_s,
+                value_color: Some(k.c.text_base),
+                active: false,
             },
-            theme,
-        ))
-        .child(kpi_chip(
-            "P50",
-            &format_ms(report.p50_ms),
-            theme.k8s.neutral,
-            theme,
-        ))
-        .child(kpi_chip(
-            "P95",
-            &format_ms(report.p95_ms),
-            theme.k8s.pending,
-            theme,
-        ))
-        .child(kpi_chip(
-            "P99",
-            &format_ms(report.p99_ms),
-            theme.k8s.pending,
-            theme,
-        ));
+            KpiItem {
+                key: "traces-kpi-spans",
+                label: tr(lang, "traces.kpi_spans"),
+                value: &spans_s,
+                value_color: Some(k.c.text_base),
+                active: false,
+            },
+            KpiItem {
+                key: "traces-kpi-error-rate",
+                label: tr(lang, "traces.kpi_error_rate"),
+                value: &err_rate_s,
+                value_color: Some(if report.overall_error_rate_pct > 0.0 {
+                    theme.k8s.failed.fg
+                } else {
+                    theme.k8s.running.fg
+                }),
+                active: ui.errors_only,
+            },
+            KpiItem {
+                key: "traces-kpi-p50",
+                label: "P50",
+                value: &p50_s,
+                value_color: Some(k.c.text_muted),
+                active: false,
+            },
+            KpiItem {
+                key: "traces-kpi-p95",
+                label: "P95",
+                value: &p95_s,
+                value_color: Some(theme.k8s.pending.fg),
+                active: false,
+            },
+            KpiItem {
+                key: "traces-kpi-p99",
+                label: "P99",
+                value: &p99_s,
+                value_color: Some(theme.k8s.pending.fg),
+                active: false,
+            },
+        ],
+        theme,
+    )
+    .key("traces-kpi-strip");
 
     // Filter Bar (Search + Service chips + Errors Only + Min Duration)
     let search_text = gui
@@ -375,11 +432,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .center_y()
         .child(
             TextInput::new(&gui.widgets.traces_search_edit)
-                .placeholder(if lang == Language::Vi {
-                    "Tìm trace ID, service, operation, pod..."
-                } else {
-                    "Filter trace ID, service, operation, pod..."
-                })
+                .placeholder(tr(lang, "traces.search_placeholder"))
                 .on_edit(|s: &mut S| &mut s.gui_mut().widgets.traces_search_edit)
                 .build(k)
                 .key("traces-search-input")
@@ -401,7 +454,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         );
 
     for (label, min_ms) in [
-        ("All dur", None),
+        (tr(lang, "traces.all_dur"), None),
         (">10ms", Some(10.0)),
         (">50ms", Some(50.0)),
         (">200ms", Some(200.0)),
@@ -466,11 +519,61 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         );
     }
 
+    // Clearable pinned Trace ID filter chip when jumped from logs (`UPG-2`, `rev-3` #8).
+    if let Some(pinned_tid) = gui.selected_trace_id_filter.as_deref() {
+        filter_bar = filter_bar.child(
+            row()
+                .key("traces-pinned-id-chip")
+                .shrink()
+                .min_w(0.0)
+                .gap(4.0)
+                .px(8.0)
+                .py(2.0)
+                .radius(999.0)
+                .center_y()
+                .fill(k.c.info.bg)
+                .border(1.0, k.c.info.border)
+                .child(
+                    text(format!("Trace: {pinned_tid}"))
+                        .font(theme.ty_mono_num)
+                        .color(k.c.info.fg)
+                        .truncate()
+                        .max_w(160.0)
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(
+                    Button::new("×")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::JumpToTraceId(String::new()));
+                        })
+                        .build(k)
+                        .key("traces-pinned-id-clear-btn")
+                        .label(clustivo_i18n::tr_key(
+                            lang,
+                            clustivo_i18n::MsgKey::ActionClear,
+                        )),
+                ),
+        );
+    }
+
     // Filter traces in memory
+    let pinned_trace_id = gui
+        .selected_trace_id_filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let filtered_traces: Vec<&TraceSummary> = report
         .traces
         .iter()
         .filter(|t| {
+            if let Some(pin) = pinned_trace_id
+                && !t.trace_id.eq_ignore_ascii_case(pin)
+            {
+                return false;
+            }
             if ui.errors_only && !t.has_errors {
                 return false;
             }
@@ -521,10 +624,15 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     }
 
     if filtered_traces.is_empty() {
-        body = body.child(empty_state(
+        body = body.child(empty_state_with_action(
+            Some(&ICON_OBSERVE),
             tr(lang, "traces.empty_title"),
             tr(lang, "traces.empty_detail"),
+            Some(tr(lang, "shell.refresh")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::RefreshOtlpTraces);
+            }),
         ));
     } else {
         // Select active trace (explicit selection or first visible)
@@ -541,16 +649,20 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .min_w(0.0)
                 .center_y()
                 .child(
-                    text(format!("Traces ({})", filtered_traces.len()))
-                        .font(theme.ty_section)
-                        .color(k.c.text_base)
-                        .truncate()
-                        .shrink()
-                        .min_w(0.0),
+                    text(tr_fmt(
+                        lang,
+                        "traces.list_title",
+                        &[("count", &filtered_traces.len().to_string())],
+                    ))
+                    .font(theme.ty_section)
+                    .color(k.c.text_base)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
                 )
                 .child(spacer())
                 .child(
-                    text("Click a trace to inspect span waterfall")
+                    text(tr(lang, "traces.list_hint"))
                         .font(k.ty.small)
                         .color(k.c.text_muted)
                         .truncate()
@@ -559,6 +671,11 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 ),
         );
 
+        let row_h = if theme.dense {
+            chrome::TABLE_ROW_H_DENSE
+        } else {
+            chrome::TABLE_ROW_H
+        };
         for (idx, tr_item) in filtered_traces.iter().take(25).enumerate() {
             let is_sel = tr_item.trace_id == selected_trace.trace_id;
             let tid_owned = tr_item.trace_id.clone();
@@ -573,6 +690,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .role("button")
                 .w_full()
                 .min_w(0.0)
+                .min_h(row_h)
                 .px(8.0)
                 .py(6.0)
                 .gap(8.0)
@@ -614,15 +732,22 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             .min_w(0.0),
                         )
                         .child(
-                            text(format!(
-                                "trace:{short_tid} · {} {} · {}",
-                                tr_item.span_count,
-                                if tr_item.span_count == 1 {
-                                    "span"
-                                } else {
-                                    "spans"
-                                },
-                                tr_item.services.join(" → ")
+                            text(tr_fmt(
+                                lang,
+                                "traces.row_meta",
+                                &[
+                                    ("tid", short_tid),
+                                    ("count", &tr_item.span_count.to_string()),
+                                    (
+                                        "unit",
+                                        if tr_item.span_count == 1 {
+                                            "span"
+                                        } else {
+                                            "spans"
+                                        },
+                                    ),
+                                    ("services", &tr_item.services.join(" → ")),
+                                ],
                             ))
                             .font(theme.ty_mono_num)
                             .color(k.c.text_muted)
@@ -632,8 +757,13 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         ),
                 );
             if tr_item.has_errors {
-                tr_row = tr_row.child(status_pill(
-                    &format!("{} err", tr_item.error_span_count),
+                tr_row = tr_row.child(ds_status_pill(
+                    &tr_fmt(
+                        lang,
+                        "traces.err_chip",
+                        &[("count", &tr_item.error_span_count.to_string())],
+                    ),
+                    StatusGlyph::Diamond,
                     theme.k8s.failed,
                     theme,
                 ));
@@ -667,10 +797,13 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     .shrink()
                     .center_y()
                     .child(
-                        text(format!(
-                            "Span Waterfall — {} ({})",
-                            selected_trace.root_operation,
-                            format_ms(selected_trace.duration_ms)
+                        text(tr_fmt(
+                            lang,
+                            "traces.waterfall_title",
+                            &[
+                                ("op", &selected_trace.root_operation),
+                                ("dur", &format_ms(selected_trace.duration_ms)),
+                            ],
                         ))
                         .font(theme.ty_section)
                         .color(k.c.text_base)
@@ -680,7 +813,11 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     )
                     .child(spacer())
                     .child(chip_pill(
-                        &format!("Trace ID: {}", selected_trace.trace_id),
+                        &tr_fmt(
+                            lang,
+                            "traces.trace_id_chip",
+                            &[("id", &selected_trace.trace_id)],
+                        ),
                         theme,
                     )),
             )
@@ -809,33 +946,42 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             .flex_wrap()
             .shrink()
             .center_y()
-            .child(status_pill(
+            .child(ds_status_pill(
                 match sp.status {
-                    TraceSpanStatus::Error => "ERROR",
-                    TraceSpanStatus::Ok => "OK",
-                    TraceSpanStatus::Unset => "UNSET",
+                    TraceSpanStatus::Error => tr(lang, "common.kpi_error"),
+                    TraceSpanStatus::Ok => tr(lang, "audit.status_ok"),
+                    TraceSpanStatus::Unset => tr(lang, "traces.status_unset"),
                 },
+                span_status_glyph(sp.status),
                 span_status_colors(sp.status, theme),
                 theme,
             ))
             .child(chip_pill(sp.kind.label(), theme))
             .child(chip_pill(
-                &format!(
-                    "Total {} · Self {}",
-                    format_ms(sp.duration_ms),
-                    format_ms(selected_wf_row.self_duration_ms)
+                &tr_fmt(
+                    lang,
+                    "traces.duration_chip",
+                    &[
+                        ("total", &format_ms(sp.duration_ms)),
+                        ("self_dur", &format_ms(selected_wf_row.self_duration_ms)),
+                    ],
                 ),
                 theme,
             ));
 
         if selected_wf_row.is_critical_path {
-            jump_bar = jump_bar.child(status_pill("Critical Path", theme.k8s.pending, theme));
+            jump_bar = jump_bar.child(ds_status_pill(
+                tr(lang, "traces.critical_path"),
+                StatusGlyph::Triangle,
+                theme.k8s.pending,
+                theme,
+            ));
         }
 
         if let Some(pod_name) = sp.k8s_pod_name.clone() {
             let ns_opt = sp.k8s_namespace.clone();
             jump_bar = jump_bar.child(
-                Button::new(format!("Jump to Pod: {pod_name}"))
+                Button::new(tr_fmt(lang, "traces.jump_pod", &[("pod", &pod_name)]))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -856,7 +1002,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         if let Some(svc_name) = sp.k8s_service_name.clone() {
             let ns_opt = sp.k8s_namespace.clone();
             jump_bar = jump_bar.child(
-                Button::new(format!("Jump to Service: {svc_name}"))
+                Button::new(tr_fmt(lang, "traces.jump_service", &[("svc", &svc_name)]))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -879,9 +1025,10 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             .key("traces-span-detail-card")
             .gap(6.0)
             .child(
-                text(format!(
-                    "Span Detail: {} ({})",
-                    sp.operation_name, sp.service_name
+                text(tr_fmt(
+                    lang,
+                    "traces.span_detail_title",
+                    &[("op", &sp.operation_name), ("svc", &sp.service_name)],
                 ))
                 .font(theme.ty_section)
                 .color(k.c.text_base)
@@ -891,13 +1038,15 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             )
             .child(jump_bar)
             .child(h_divider(k.c.border_weak))
-            .child(kv_row("Span ID", &sp.span_id, theme));
+            .child(kv_row(tr(lang, "traces.field_span_id"), &sp.span_id, theme));
 
         if let Some(ref parent) = sp.parent_span_id {
-            detail_card = detail_card.child(kv_row("Parent Span", parent, theme));
+            detail_card =
+                detail_card.child(kv_row(tr(lang, "traces.field_parent_span"), parent, theme));
         }
         if let Some(ref msg) = sp.status_message {
-            detail_card = detail_card.child(kv_row("Status Msg", msg, theme));
+            detail_card =
+                detail_card.child(kv_row(tr(lang, "traces.field_status_msg"), msg, theme));
         }
         for (ak, av) in &sp.attributes {
             detail_card = detail_card.child(kv_row(ak, av, theme));
@@ -908,12 +1057,16 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
 
         if !sp.events.is_empty() {
             detail_card = detail_card.child(h_divider(k.c.border_weak)).child(
-                text(format!("Events ({})", sp.events.len()))
-                    .font(k.ty.small_medium)
-                    .color(k.c.text_base)
-                    .truncate()
-                    .shrink()
-                    .min_w(0.0),
+                text(tr_fmt(
+                    lang,
+                    "traces.events_title",
+                    &[("count", &sp.events.len().to_string())],
+                ))
+                .font(k.ty.small_medium)
+                .color(k.c.text_base)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
             );
             for ev in &sp.events {
                 let attrs_inline = ev
@@ -941,18 +1094,4 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
 
     root = root.child(scroll);
     root
-}
-
-fn kpi_chip(label: &str, value: &str, colors: StateColors, theme: &ClustivoTheme) -> El {
-    let k = &theme.kit;
-    col()
-        .shrink_by(0.0)
-        .px(10.0)
-        .py(6.0)
-        .gap(2.0)
-        .radius(6.0)
-        .fill(k.c.layer_01)
-        .border(1.0, colors.border)
-        .child(text(label).font(theme.ty_overline).color(k.c.text_muted))
-        .child(text(value).font(theme.ty_mono_num).color(colors.fg))
 }

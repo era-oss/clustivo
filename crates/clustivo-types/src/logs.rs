@@ -195,6 +195,128 @@ pub struct LogLine {
     pub pod_terminated: bool,
     #[serde(default)]
     pub spans: Vec<LogSpan>,
+    /// Optional promoted JSON `trace_id` / `traceId` / `trace` field (`UPG-2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<Box<str>>,
+    /// Optional promoted JSON `span_id` / `spanId` / `spanID` field (`UPG-2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span_id: Option<Box<str>>,
+    /// Optional promoted JSON `level` / `severity` / `lvl` field (`UPG-2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub json_level: Option<Box<str>>,
+}
+
+/// Aggregated error/warn density bucket for the log minimap strip (`UPG-2`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogDensityBucket {
+    pub bucket_index: usize,
+    pub start_seq: u64,
+    pub end_seq: u64,
+    pub total_lines: u32,
+    pub warn_count: u32,
+    /// Combined count of `Error` and `Fatal` lines.
+    pub error_count: u32,
+}
+
+/// Maximum line length parsed by [`extract_json_log_fields`] (`16 KiB`).
+pub const MAX_JSON_LOG_EXTRACT_BYTES: usize = 16 * 1024;
+const MAX_TRACE_ID_LEN: usize = 128;
+const MAX_SPAN_ID_LEN: usize = 64;
+const MAX_JSON_LEVEL_LEN: usize = 24;
+
+fn sanitize_id_token(raw: &str, max_len: usize) -> Option<Box<str>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > max_len {
+        return None;
+    }
+    if trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        Some(trimmed.into())
+    } else {
+        None
+    }
+}
+
+fn sanitize_level_token(raw: &str) -> Option<Box<str>> {
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect::<String>();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let end = trimmed
+        .char_indices()
+        .nth(MAX_JSON_LEVEL_LEN)
+        .map_or(trimmed.len(), |(idx, _)| idx);
+    let slice = trimmed[..end].trim();
+    if slice.is_empty() {
+        None
+    } else {
+        Some(slice.into())
+    }
+}
+
+/// Extracts promoted `(trace_id, span_id, json_level)` fields from a JSON log line (`UPG-2`).
+///
+/// Placed in Layer 0 because `clustivo-terminal` does not depend on `serde_json`.
+/// Safely ignores non-JSON lines and lines exceeding [`MAX_JSON_LOG_EXTRACT_BYTES`].
+#[must_use]
+#[allow(clippy::type_complexity)]
+pub fn extract_json_log_fields(
+    line: &str,
+) -> (Option<Box<str>>, Option<Box<str>>, Option<Box<str>>) {
+    if line.len() > MAX_JSON_LOG_EXTRACT_BYTES {
+        return (None, None, None);
+    }
+    let trimmed = line.trim_start();
+    if !trimmed.starts_with('{') {
+        return (None, None, None);
+    }
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(trimmed)
+    else {
+        return (None, None, None);
+    };
+
+    let mut trace_id = None;
+    for key in ["trace_id", "traceId", "trace", "traceID", "otel.trace_id"] {
+        if let Some(val) = map.get(key).and_then(serde_json::Value::as_str)
+            && let Some(clean) = sanitize_id_token(val, MAX_TRACE_ID_LEN)
+        {
+            trace_id = Some(clean);
+            break;
+        }
+    }
+    if trace_id.is_none()
+        && let Some(gcp_trace) = map
+            .get("logging.googleapis.com/trace")
+            .and_then(serde_json::Value::as_str)
+        && let Some((_, suffix)) = gcp_trace.rsplit_once("/traces/")
+    {
+        trace_id = sanitize_id_token(suffix, MAX_TRACE_ID_LEN);
+    }
+
+    let mut span_id = None;
+    for key in ["span_id", "spanId", "spanID", "otel.span_id"] {
+        if let Some(val) = map.get(key).and_then(serde_json::Value::as_str)
+            && let Some(clean) = sanitize_id_token(val, MAX_SPAN_ID_LEN)
+        {
+            span_id = Some(clean);
+            break;
+        }
+    }
+
+    let mut json_level = None;
+    for key in ["level", "severity", "lvl"] {
+        if let Some(val) = map.get(key).and_then(serde_json::Value::as_str)
+            && let Some(clean) = sanitize_level_token(val)
+        {
+            json_level = Some(clean);
+            break;
+        }
+    }
+
+    (trace_id, span_id, json_level)
 }
 
 impl LogLine {
@@ -262,4 +384,59 @@ pub struct LogChunk {
     /// Pod names observed terminating so the UI can flag `[term]` markers (`F-07.1`).
     #[serde(default)]
     pub terminated_pods: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_json_log_fields_variants_and_bounds() {
+        assert_eq!(
+            extract_json_log_fields(
+                r#"{"level":"error","trace_id":"abc123def456","span_id":"span-01","msg":"boom"}"#
+            ),
+            (
+                Some("abc123def456".into()),
+                Some("span-01".into()),
+                Some("error".into())
+            )
+        );
+        assert_eq!(
+            extract_json_log_fields(
+                r#"{"severity":"WARNING","logging.googleapis.com/trace":"projects/p/traces/deadbeef01","spanID":"0011"}"#
+            ),
+            (
+                Some("deadbeef01".into()),
+                Some("0011".into()),
+                Some("WARNING".into())
+            )
+        );
+        assert_eq!(
+            extract_json_log_fields(r#"{"lvl":"info","otel.trace_id":"t_1","otel.span_id":"s_2"}"#),
+            (Some("t_1".into()), Some("s_2".into()), Some("info".into()))
+        );
+        assert_eq!(
+            extract_json_log_fields("plain text line trace_id=123"),
+            (None, None, None)
+        );
+        assert_eq!(
+            extract_json_log_fields(r#"{"trace_id":"bad space;id","level":"ok\n\r"}"#),
+            (None, None, Some("ok".into()))
+        );
+        let huge = format!(
+            r#"{{"trace_id":"abc","msg":"{}"}}"#,
+            "x".repeat(MAX_JSON_LOG_EXTRACT_BYTES)
+        );
+        assert_eq!(extract_json_log_fields(&huge), (None, None, None));
+    }
+
+    #[test]
+    fn log_line_legacy_json_deserializes_with_none_promoted_fields() {
+        let legacy = r#"{"seq":1,"timestamp_rfc3339":null,"pod_name":"p","container_name":"c","pod_color_index":0,"plain_text":"hi","severity":"info","is_json":false,"pod_terminated":false}"#;
+        let line: LogLine = serde_json::from_str(legacy).expect("legacy LogLine");
+        assert_eq!(line.trace_id, None);
+        assert_eq!(line.span_id, None);
+        assert_eq!(line.json_level, None);
+    }
 }

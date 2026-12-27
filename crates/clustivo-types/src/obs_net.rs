@@ -432,6 +432,31 @@ pub struct AuthContextHealthRow {
     pub issues: Vec<AuthHygieneIssue>,
 }
 
+/// Status of local kubeconfig filesystem permission inspection (`SEC-KC`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KubeconfigPermissionStatus {
+    #[default]
+    Ok,
+    OverlyPermissive,
+    NotApplicable,
+    Unreadable,
+}
+
+/// Finding emitted by the read-only local kubeconfig permission check (`SEC-KC`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KubeconfigPermissionFinding {
+    pub path: String,
+    pub display_path: String,
+    pub status: KubeconfigPermissionStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_octal: Option<String>,
+    #[serde(default)]
+    pub reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remediation_command: Option<String>,
+}
+
 /// Complete offline multi-cluster kubeconfig auth health & expiry hygiene report (`:auth-health`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KubeconfigAuthHealthReport {
@@ -447,4 +472,6 @@ pub struct KubeconfigAuthHealthReport {
     pub insecure_tls_count: usize,
     pub duplicate_contexts_count: usize,
     pub scanned_at_epoch_ms: i64,
+    #[serde(default)]
+    pub permission_findings: Vec<KubeconfigPermissionFinding>,
 }

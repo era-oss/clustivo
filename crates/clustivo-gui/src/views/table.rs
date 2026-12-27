@@ -20,26 +20,78 @@ type OwnerIndexMap = BTreeMap<(String, String), (ObjectKey, String)>;
 thread_local! {
     static OWNER_INDEX_CACHE: RefCell<Option<(u64, Rc<OwnerIndexMap>)>> =
         const { RefCell::new(None) };
+    static TOOLS_MENU_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-use clustivo_i18n::{format_bytes, format_millicores, tr};
+use clustivo_i18n::{MsgKey, format_bytes, format_millicores, tr, tr_key, tr_key_fmt};
 use clustivo_types::{
-    ClusterId, KubeletNodeStats, ObjectKey, ResourceRecord, WebhookKind, WebhookRiskLevel,
+    ClusterConnectionState, ClusterId, HealthLevel, KubectlCommandKind, KubectlCommandSpec,
+    KubeletNodeStats, NamespaceScope, ObjectKey, ResourceRecord, WebhookKind, WebhookRiskLevel,
     resolve_node_disk_summary,
 };
-use rune::{Align, Cursor, El, Tx, col, el, row, spacer, text};
+use rune::{Align, Cursor, El, Icon, ScrollSpec, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{
-    Button, ButtonVariant, Cell, ControlSize, SortDir, Table, TableColumn, TableStyle, TextInput,
-    Tooltip,
+    Button, ButtonVariant, Cell, ControlSize, ScrollBar, SortDir, StateColors, Table, TableColumn,
+    TableStyle, TextInput, Tooltip,
 };
 
+use crate::components::modal::ModalFrame;
+use crate::components::skeleton::skeleton_table_rows;
+use crate::components::status::{
+    StatusGlyph, classify_status_glyph, rbac_not_visible_badge, status_pill as dual_status_pill,
+};
+use crate::components::workbench::{ActionOverflowMenu, OverflowMenuItem, empty_state_with_action};
 use crate::host::GuiHost;
+use crate::sidebar_icons::ICON_SEARCH;
 use crate::state::{
     BulkTableActionKind, ConfirmActionKind, FilteredResourceRow, GuiAction, InspectorTab, RbacPerm,
     TableSortDir, collect_dynamic_extra_columns, effective_status_label, tokenize_filter_chips,
 };
-use crate::theme::ClustivoTheme;
-use crate::views::{ViewRenderCtx, chip_pill, empty_state, format_record_age, status_pill};
+use crate::theme::{ClustivoTheme, chrome, radius, spacing};
+use crate::views::{ViewRenderCtx, chip_pill, format_record_age};
+
+static ICON_CHECKBOX_UNCHECKED: Icon = Icon {
+    name: "clustivo-checkbox-unchecked",
+    view: 16.0,
+    body: r#"<rect x="2.2" y="2.2" width="11.6" height="11.6" rx="2.4" stroke="currentColor" stroke-width="1.4" fill="none"/>"#,
+};
+static ICON_CHECKBOX_CHECKED: Icon = Icon {
+    name: "clustivo-checkbox-checked",
+    view: 16.0,
+    body: r#"<rect x="2.2" y="2.2" width="11.6" height="11.6" rx="2.4" stroke="currentColor" stroke-width="1.5" fill="none"/><path d="M4.8 8.2L7 10.4L11.2 5.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+static ICON_CHECKBOX_INDETERMINATE: Icon = Icon {
+    name: "clustivo-checkbox-indeterminate",
+    view: 16.0,
+    body: r#"<rect x="2.2" y="2.2" width="11.6" height="11.6" rx="2.4" stroke="currentColor" stroke-width="1.5" fill="none"/><path d="M4.8 8H11.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" fill="none"/>"#,
+};
+
+/// Dual-coded status pill pairing an explicit SVG glyph with text and semantic tint.
+fn dual_pill(label: &str, glyph: StatusGlyph, colors: StateColors, theme: &ClustivoTheme) -> El {
+    dual_status_pill(label, glyph, colors, theme)
+}
+
+/// Dual-coded status pill automatically classified from a Kubernetes phase string & health level.
+fn record_status_pill(label: &str, health: HealthLevel, theme: &ClustivoTheme) -> El {
+    dual_status_pill(
+        label,
+        classify_status_glyph(label, health),
+        theme.status_colors(label, health),
+        theme,
+    )
+}
+
+/// Renders a crisp pure-stroke SVG checkbox icon (zero Unicode/emoji tofu).
+fn checkbox_svg(checked: bool, indeterminate: bool, color: rune::Color) -> El {
+    let glyph = if checked {
+        &ICON_CHECKBOX_CHECKED
+    } else if indeterminate {
+        &ICON_CHECKBOX_INDETERMINATE
+    } else {
+        &ICON_CHECKBOX_UNCHECKED
+    };
+    icon(glyph, 14.0).color(color).a11y_hidden()
+}
 
 pub(crate) const TABLE_VIEWPORT_KEY: &str = "resources-table/viewport-scroll-area/viewport";
 const MAX_CONTAINER_DOTS: usize = 8;
@@ -65,12 +117,21 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
     let rec_refs: Vec<&ResourceRecord> = rows.iter().map(|r| &r.record).collect();
     let dynamic_extra_cols =
         if !sweep_mode && !matches!(kind_name.as_str(), "Pod" | "Node" | "Event") {
-            collect_dynamic_extra_columns(&rec_refs, 4)
+            let mut cols = collect_dynamic_extra_columns(&rec_refs, 4);
+            if kind_name == "Service" {
+                // `svc_endpoints` and `ip` are already built-in columns for Service.
+                cols.retain(|c| {
+                    !c.eq_ignore_ascii_case("endpoints")
+                        && !c.eq_ignore_ascii_case("clusterip")
+                        && !c.eq_ignore_ascii_case("ip")
+                });
+            }
+            cols
         } else {
             Vec::new()
         };
 
-    // Filter DSL bar + Autocomplete + `:all` + JSONPath + Error Zoom
+    // Compact 1-row filter bar: Search + Suggest + Active NS/Error facets + Counter + Kind mode + Stick Top + Tools ▾
     let filter_input = TextInput::new(&gui.widgets.filter_edit)
         .placeholder(tr(lang, "shell.filter_placeholder"))
         .label(tr(lang, "table.filter_dsl_label"))
@@ -83,7 +144,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
         .build(k)
         .key("property-filter-input")
         .grow(1.0)
-        .min_w(160.0);
+        .min_w(105.0);
 
     let suggest_btn = Button::new(tr(lang, "table.suggest"))
         .variant(if gui.filter_suggest_open {
@@ -98,137 +159,6 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
         .build(k)
         .key("table-filter-suggest-btn");
 
-    let sweep_btn = Button::new(if sweep_mode {
-        format!("{} ●", tr(lang, "action.sweep_all"))
-    } else {
-        ":all".to_owned()
-    })
-    .help(tr(lang, "action.sweep_all"))
-    .variant(if sweep_mode {
-        ButtonVariant::Submit
-    } else {
-        ButtonVariant::Outline
-    })
-    .control_size(ControlSize::Small)
-    .on_press(move |s: &mut S, tx: &mut Tx| {
-        dispatch(s, tx, GuiAction::ToggleSweepAllMode);
-    })
-    .build(k)
-    .key("table-sweep-all-btn");
-
-    let jsonpath_btn = Button::new(if gui.jsonpath_bar.open {
-        format!("{} ●", tr(lang, "action.jsonpath_query"))
-    } else {
-        tr(lang, "action.jsonpath_query").to_owned()
-    })
-    .variant(if gui.jsonpath_bar.open {
-        ButtonVariant::Submit
-    } else {
-        ButtonVariant::Ghost
-    })
-    .control_size(ControlSize::Small)
-    .on_press(move |s: &mut S, tx: &mut Tx| {
-        dispatch(s, tx, GuiAction::ToggleJsonPathBar);
-    })
-    .build(k)
-    .key("table-jsonpath-btn");
-
-    let error_zoom_btn = Button::new(if gui.error_zoom {
-        format!("{} (ON)", tr(lang, "shell.error_zoom"))
-    } else {
-        tr(lang, "shell.error_zoom").to_owned()
-    })
-    .variant(if gui.error_zoom {
-        ButtonVariant::Danger
-    } else {
-        ButtonVariant::Outline
-    })
-    .control_size(ControlSize::Small)
-    .on_press(move |s: &mut S, tx: &mut Tx| {
-        dispatch(s, tx, GuiAction::ToggleErrorZoom);
-    })
-    .build(k)
-    .key("table-error-zoom-btn");
-
-    let autofit_btn = Button::new(tr(lang, "table.auto_fit"))
-        .variant(ButtonVariant::Ghost)
-        .control_size(ControlSize::Small)
-        .on_press(move |s: &mut S, tx: &mut Tx| {
-            dispatch(s, tx, GuiAction::AutoFitTableColumns);
-        })
-        .build(k)
-        .key("table-autofit-cols-btn");
-
-    let webhooks_btn = Button::new(if gui.webhooks_panel_expanded {
-        format!("{} ●", tr(lang, "nav.webhooks"))
-    } else {
-        tr(lang, "nav.webhooks").to_owned()
-    })
-    .variant(if gui.webhooks_panel_expanded {
-        ButtonVariant::Submit
-    } else {
-        ButtonVariant::Ghost
-    })
-    .control_size(ControlSize::Small)
-    .on_press(move |s: &mut S, tx: &mut Tx| {
-        dispatch(s, tx, GuiAction::ToggleWebhooksPanel);
-    })
-    .build(k)
-    .key("table-webhooks-btn");
-
-    let operators_btn = Button::new(if gui.operators_panel_expanded {
-        format!("{} ●", tr(lang, "nav.operators"))
-    } else {
-        tr(lang, "nav.operators").to_owned()
-    })
-    .variant(
-        if gui.operators_panel_expanded || gui.selected_operator_kind.is_some() {
-            ButtonVariant::Submit
-        } else {
-            ButtonVariant::Ghost
-        },
-    )
-    .control_size(ControlSize::Small)
-    .on_press(move |s: &mut S, tx: &mut Tx| {
-        dispatch(s, tx, GuiAction::ToggleOperatorsPanel);
-    })
-    .build(k)
-    .key("table-operators-btn");
-
-    let wide_btn = Button::new(if gui.table_wide_mode {
-        format!("{} ●", tr(lang, "views.wide_mode"))
-    } else {
-        tr(lang, "views.wide_mode").to_owned()
-    })
-    .variant(if gui.table_wide_mode {
-        ButtonVariant::Submit
-    } else {
-        ButtonVariant::Ghost
-    })
-    .control_size(ControlSize::Small)
-    .on_press(move |s: &mut S, tx: &mut Tx| {
-        dispatch(s, tx, GuiAction::ToggleTableWideMode);
-    })
-    .build(k)
-    .key("table-wide-mode-btn");
-
-    let export_ns = gui.selected_single_namespace();
-    let export_gitops_btn = Button::new(tr(lang, "slice.export_action"))
-        .variant(ButtonVariant::Ghost)
-        .control_size(ControlSize::Small)
-        .on_press(move |s: &mut S, tx: &mut Tx| {
-            dispatch(
-                s,
-                tx,
-                GuiAction::ExportSlicedGitOpsDirectory {
-                    namespace: export_ns.clone(),
-                    output_dir: "clustivo-gitops-export".to_owned(),
-                },
-            );
-        })
-        .build(k)
-        .key("table-export-gitops-btn");
-
     let active_gvk_api_key = format!("{}/{}", gui.active_kind.api_version(), gui.active_kind.kind);
     let has_custom_view_cols = gui.custom_views.iter().any(|v| {
         !v.columns.is_empty()
@@ -240,9 +170,9 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
         gui.sort_column == "age" && gui.sort_dir == crate::state::TableSortDir::Descending;
     let live_newest_btn = is_live_workload.then(|| {
         Button::new(if newest_active {
-            "Live: Newest (ON)"
+            tr_key(lang, MsgKey::TableLiveNewestOn)
         } else {
-            "Live: Newest"
+            tr_key(lang, MsgKey::TableLiveNewest)
         })
         .variant(if newest_active {
             ButtonVariant::Submit
@@ -280,20 +210,23 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
         .key("table-live-newest-btn")
     });
 
-    let mut filter_primary = row()
+    let mut filter_bar = row()
+        .key("resource-filter-bar")
         .w_full()
         .min_w(0.0)
-        .px(12.0)
-        .py(7.0)
-        .gap(6.0)
+        .px(spacing::MD)
+        .py(spacing::SM)
+        .gap(spacing::SM)
         .flex_wrap()
         .shrink()
         .center_y()
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_weak)
         .child(filter_input)
         .child(suggest_btn);
 
     if !gui.filter_query.is_empty() {
-        filter_primary = filter_primary.child(
+        filter_bar = filter_bar.child(
             Button::new(tr(lang, "table.clear"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
@@ -305,67 +238,30 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
         );
     }
 
-    filter_primary = filter_primary.child(chip_pill(
-        &format!(
-            "{total_rows} {}",
-            if sweep_mode {
-                "resources"
-            } else {
-                gui.active_kind.plural.as_str()
-            }
-        ),
-        theme,
-    ));
-
+    // Single-source-of-truth chrome: show active namespace scope as compact removable facet chips
+    // (global NS picker lives in the top Toolbar).
     if gui.active_kind.namespaced && !sweep_mode {
-        let mut ns_bar = row().min_w(0.0).gap(4.0).flex_wrap().shrink().center_y();
         match &gui.namespace_scope {
-            clustivo_types::NamespaceScope::All => {
-                ns_bar = ns_bar.child(
-                    Button::new(tr(lang, "shell.ns_filter_all"))
-                        .variant(if gui.ns_picker_open {
-                            ButtonVariant::Submit
-                        } else {
-                            ButtonVariant::Outline
-                        })
-                        .control_size(ControlSize::Small)
-                        .help(tr(lang, "shell.ns_scope_hint"))
-                        .on_press(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::ToggleNamespacePicker);
-                        })
-                        .build(k)
-                        .key("table-ns-scope-btn"),
-                );
-            }
-            clustivo_types::NamespaceScope::Named(ns) => {
+            NamespaceScope::All => {}
+            NamespaceScope::Named(ns) => {
                 let ns_rm = ns.clone();
-                ns_bar = ns_bar
-                    .child(removable_ns_scope_chip(
-                        &format!("table-ns-chip-{ns}"),
-                        ns,
-                        theme,
-                        move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::ToggleNamespaceInMultiScope(ns_rm.clone()));
-                        },
-                    ))
-                    .child(
-                        Button::new(tr(lang, "shell.ns_add_btn"))
-                            .variant(if gui.ns_picker_open {
-                                ButtonVariant::Submit
-                            } else {
-                                ButtonVariant::Outline
-                            })
-                            .control_size(ControlSize::Small)
-                            .help(tr(lang, "shell.ns_scope_hint"))
-                            .on_press(move |s: &mut S, tx: &mut Tx| {
-                                dispatch(s, tx, GuiAction::ToggleNamespacePicker);
-                            })
-                            .build(k)
-                            .key("table-ns-scope-btn"),
-                    );
+                filter_bar = filter_bar.child(removable_ns_scope_chip(
+                    &format!("table-ns-chip-{ns}"),
+                    ns,
+                    theme,
+                    move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ToggleNamespaceInMultiScope(ns_rm.clone()));
+                    },
+                ));
             }
-            clustivo_types::NamespaceScope::Multiple(list) => {
-                const MAX_INLINE_NS_CHIPS: usize = 3;
+            NamespaceScope::Multiple(list) => {
+                const MAX_INLINE_NS_CHIPS: usize = 2;
+                let mut ns_bar = row()
+                    .min_w(0.0)
+                    .gap(spacing::SM)
+                    .flex_wrap()
+                    .shrink()
+                    .center_y();
                 for ns in list.iter().take(MAX_INLINE_NS_CHIPS) {
                     let ns_rm = ns.clone();
                     ns_bar = ns_bar.child(removable_ns_scope_chip(
@@ -381,91 +277,84 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                     let extra = list.len() - MAX_INLINE_NS_CHIPS;
                     ns_bar = ns_bar.child(chip_pill(&format!("+{extra}"), theme));
                 }
-                ns_bar = ns_bar
-                    .child(
-                        Button::new(tr(lang, "shell.ns_add_btn"))
-                            .variant(if gui.ns_picker_open {
-                                ButtonVariant::Submit
-                            } else {
-                                ButtonVariant::Outline
-                            })
-                            .control_size(ControlSize::Small)
-                            .help(format!(
-                                "{} ({})",
-                                tr(lang, "shell.ns_scope_hint"),
-                                list.join(", ")
-                            ))
-                            .on_press(move |s: &mut S, tx: &mut Tx| {
-                                dispatch(s, tx, GuiAction::ToggleNamespacePicker);
-                            })
-                            .build(k)
-                            .key("table-ns-scope-btn"),
-                    )
-                    .child(
-                        Button::new(tr(lang, "shell.ns_clear_filter"))
-                            .variant(ButtonVariant::Ghost)
-                            .control_size(ControlSize::Small)
-                            .on_press(move |s: &mut S, tx: &mut Tx| {
-                                dispatch(
-                                    s,
-                                    tx,
-                                    GuiAction::SelectNamespace(clustivo_types::NamespaceScope::All),
-                                );
-                            })
-                            .build(k)
-                            .key("table-ns-clear-btn"),
-                    );
+                ns_bar = ns_bar.child(
+                    Button::new(tr(lang, "shell.ns_clear_filter"))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SelectNamespace(NamespaceScope::All));
+                        })
+                        .build(k)
+                        .key("table-ns-clear-btn"),
+                );
+                filter_bar = filter_bar.child(ns_bar);
             }
         }
-        filter_primary = filter_primary.child(ns_bar);
     }
 
-    filter_primary = filter_primary
-        .child(spacer())
-        .child(
-            el().w(1.0)
-                .h(18.0)
-                .fill(k.c.border_weak)
-                .shrink_by(0.0)
-                .a11y_hidden(),
-        )
-        .child(error_zoom_btn)
-        .child(sweep_btn);
+    if gui.error_zoom {
+        filter_bar = filter_bar.child(
+            Button::new(format!("{} ×", tr(lang, "shell.error_zoom")))
+                .variant(ButtonVariant::Danger)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleErrorZoom);
+                })
+                .build(k)
+                .key("table-error-zoom-active-chip"),
+        );
+    }
+
+    filter_bar = filter_bar.child(chip_pill(
+        &format!(
+            "{total_rows} {}",
+            if sweep_mode {
+                "resources"
+            } else {
+                gui.active_kind.plural.as_str()
+            }
+        ),
+        theme,
+    ));
 
     let events_stream_btn = (gui.active_kind.kind == "Event" && !sweep_mode).then(|| {
         let paused = gui.events_stream_paused;
-        Button::new(if paused { "Stream" } else { "Pause stream" })
-            .variant(if paused {
-                ButtonVariant::Outline
-            } else {
-                ButtonVariant::Submit
-            })
-            .control_size(ControlSize::Small)
-            .help(if paused {
-                "Event stream paused — click to resume live updates and catch up"
-            } else {
-                "Streaming live Kubernetes Events — click to pause updates"
-            })
-            .on_press(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::ToggleEventsStreamPaused);
-            })
-            .build(k)
-            .key("table-events-stream-toggle-btn")
+        Button::new(if paused {
+            tr_key(lang, MsgKey::TableResumeStream)
+        } else {
+            tr_key(lang, MsgKey::TablePauseStream)
+        })
+        .variant(if paused {
+            ButtonVariant::Outline
+        } else {
+            ButtonVariant::Submit
+        })
+        .control_size(ControlSize::Small)
+        .help(if paused {
+            "Event stream paused — click to resume live updates and catch up"
+        } else {
+            "Streaming live Kubernetes Events — click to pause updates"
+        })
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::ToggleEventsStreamPaused);
+        })
+        .build(k)
+        .key("table-events-stream-toggle-btn")
     });
 
     if let Some(btn) = events_stream_btn {
-        filter_primary = filter_primary.child(btn);
+        filter_bar = filter_bar.child(btn);
     }
 
     if let Some(btn) = live_newest_btn {
-        filter_primary = filter_primary.child(btn);
+        filter_bar = filter_bar.child(btn);
     }
 
     let pinned_top = gui.table_pinned_top;
     let stick_top_btn = Button::new(if pinned_top {
-        "Stick Top ●"
+        tr_key(lang, MsgKey::TableStickTop)
     } else {
-        "↑ Top"
+        tr_key(lang, MsgKey::TableJumpTop)
     })
     .variant(if pinned_top {
         ButtonVariant::Ghost
@@ -484,28 +373,116 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
     })
     .build(k)
     .key("table-stick-top-btn");
-    filter_primary = filter_primary.child(stick_top_btn);
+    filter_bar = filter_bar.child(stick_top_btn);
 
-    let mut utility_strip = row()
-        .w_full()
-        .min_w(0.0)
-        .px(12.0)
-        .py(4.0)
-        .gap(5.0)
-        .flex_wrap()
-        .shrink()
-        .center_y()
-        .fill(k.c.bg_deep)
-        .child(jsonpath_btn)
-        .child(webhooks_btn)
-        .child(operators_btn);
+    // Secondary tools/export/audit/column actions folded into `Tools ▾` overflow menu
+    let tools_menu_open = TOOLS_MENU_OPEN.with(std::cell::Cell::get);
+    let export_ns = gui.selected_single_namespace();
+    let sel_key_for_ai = gui.selected_key.clone();
+    let has_persisted_widths = !gui.persisted_column_widths.is_empty();
 
-    if let Some(sel_key) = gui.selected_key.clone() {
-        utility_strip = utility_strip.child(
-            Button::new(tr(lang, "ai.diagnose_selected"))
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut S, tx: &mut Tx| {
+    let mut tools_menu = ActionOverflowMenu::new(
+        "table-tools-menu",
+        tr_key(lang, MsgKey::TableToolsA11y),
+        tools_menu_open,
+        theme,
+    )
+    .trigger_text(tr_key(lang, MsgKey::TableTools))
+    .item(OverflowMenuItem {
+        key: "table-tool-error-zoom".to_owned(),
+        label: tr(lang, "shell.error_zoom").to_owned(),
+        checked: Some(gui.error_zoom),
+        danger: false,
+        disabled: false,
+        on_select: Box::new(move |s: &mut S, tx: &mut Tx| {
+            TOOLS_MENU_OPEN.with(|c| c.set(false));
+            dispatch(s, tx, GuiAction::ToggleErrorZoom);
+            s.gui_mut().bump_revision();
+        }),
+    })
+    .item(OverflowMenuItem {
+        key: "table-tool-sweep-all".to_owned(),
+        label: format!("{} (:all)", tr(lang, "action.sweep_all")),
+        checked: Some(sweep_mode),
+        danger: false,
+        disabled: false,
+        on_select: Box::new(move |s: &mut S, tx: &mut Tx| {
+            TOOLS_MENU_OPEN.with(|c| c.set(false));
+            dispatch(s, tx, GuiAction::ToggleSweepAllMode);
+            s.gui_mut().bump_revision();
+        }),
+    })
+    .item(OverflowMenuItem {
+        key: "table-tool-jsonpath".to_owned(),
+        label: tr(lang, "action.jsonpath_query").to_owned(),
+        checked: Some(gui.jsonpath_bar.open),
+        danger: false,
+        disabled: false,
+        on_select: Box::new(move |s: &mut S, tx: &mut Tx| {
+            TOOLS_MENU_OPEN.with(|c| c.set(false));
+            dispatch(s, tx, GuiAction::ToggleJsonPathBar);
+            s.gui_mut().bump_revision();
+        }),
+    })
+    .item(OverflowMenuItem {
+        key: "table-tool-webhooks".to_owned(),
+        label: tr(lang, "nav.webhooks").to_owned(),
+        checked: Some(gui.webhooks_panel_expanded),
+        danger: false,
+        disabled: false,
+        on_select: Box::new(move |s: &mut S, tx: &mut Tx| {
+            TOOLS_MENU_OPEN.with(|c| c.set(false));
+            dispatch(s, tx, GuiAction::ToggleWebhooksPanel);
+            s.gui_mut().bump_revision();
+        }),
+    })
+    .item(OverflowMenuItem {
+        key: "table-tool-operators".to_owned(),
+        label: tr(lang, "nav.operators").to_owned(),
+        checked: Some(gui.operators_panel_expanded || gui.selected_operator_kind.is_some()),
+        danger: false,
+        disabled: false,
+        on_select: Box::new(move |s: &mut S, tx: &mut Tx| {
+            TOOLS_MENU_OPEN.with(|c| c.set(false));
+            dispatch(s, tx, GuiAction::ToggleOperatorsPanel);
+            s.gui_mut().bump_revision();
+        }),
+    });
+
+    if let Some(sel_key) = sel_key_for_ai {
+        let sel_key_kubectl = sel_key.clone();
+        tools_menu = tools_menu
+            .item(OverflowMenuItem {
+                key: "table-tool-copy-kubectl".to_owned(),
+                label: tr_key(lang, MsgKey::KubectlCopyAs).to_owned(),
+                checked: None,
+                danger: false,
+                disabled: false,
+                on_select: Box::new(move |s: &mut S, tx: &mut Tx| {
+                    TOOLS_MENU_OPEN.with(|c| c.set(false));
+                    let spec = KubectlCommandSpec {
+                        kind: KubectlCommandKind::Get,
+                        resource_kind: Some(sel_key_kubectl.kind.kind.to_ascii_lowercase()),
+                        resource_name: Some(sel_key_kubectl.name.clone()),
+                        namespace: if sel_key_kubectl.kind.namespaced {
+                            sel_key_kubectl.namespace.clone()
+                        } else {
+                            None
+                        },
+                        ..KubectlCommandSpec::default()
+                    };
+                    dispatch(s, tx, GuiAction::CopyAsKubectl(spec));
+                    s.gui_mut().bump_revision();
+                }),
+            })
+            .item(OverflowMenuItem {
+                key: "table-tool-ask-ai".to_owned(),
+                label: tr(lang, "ai.diagnose_selected").to_owned(),
+                checked: None,
+                danger: false,
+                disabled: false,
+                on_select: Box::new(move |s: &mut S, tx: &mut Tx| {
+                    TOOLS_MENU_OPEN.with(|c| c.set(false));
                     dispatch(
                         s,
                         tx,
@@ -514,52 +491,84 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                             prompt_prefix: "Diagnose and summarize".to_owned(),
                         },
                     );
-                })
-                .build(k)
-                .key("table-ask-ai-btn"),
+                    s.gui_mut().bump_revision();
+                }),
+            });
+    }
+
+    tools_menu = tools_menu
+        .item(OverflowMenuItem {
+            key: "table-tool-wide-mode".to_owned(),
+            label: tr(lang, "views.wide_mode").to_owned(),
+            checked: Some(gui.table_wide_mode),
+            danger: false,
+            disabled: false,
+            on_select: Box::new(move |s: &mut S, tx: &mut Tx| {
+                TOOLS_MENU_OPEN.with(|c| c.set(false));
+                dispatch(s, tx, GuiAction::ToggleTableWideMode);
+                s.gui_mut().bump_revision();
+            }),
+        })
+        .item(OverflowMenuItem {
+            key: "table-tool-autofit".to_owned(),
+            label: tr(lang, "table.auto_fit").to_owned(),
+            checked: None,
+            danger: false,
+            disabled: false,
+            on_select: Box::new(move |s: &mut S, tx: &mut Tx| {
+                TOOLS_MENU_OPEN.with(|c| c.set(false));
+                dispatch(s, tx, GuiAction::AutoFitTableColumns);
+                s.gui_mut().bump_revision();
+            }),
+        });
+
+    if has_persisted_widths {
+        tools_menu = tools_menu.item(OverflowMenuItem {
+            key: "table-tool-reset-cols".to_owned(),
+            label: tr(lang, "table.reset_cols").to_owned(),
+            checked: None,
+            danger: false,
+            disabled: false,
+            on_select: Box::new(move |s: &mut S, tx: &mut Tx| {
+                TOOLS_MENU_OPEN.with(|c| c.set(false));
+                dispatch(s, tx, GuiAction::ResetTableColumnWidths);
+                s.gui_mut().bump_revision();
+            }),
+        });
+    }
+
+    let tools_trigger = tools_menu
+        .item(OverflowMenuItem {
+            key: "table-tool-export-gitops".to_owned(),
+            label: tr(lang, "slice.export_action").to_owned(),
+            checked: None,
+            danger: false,
+            disabled: false,
+            on_select: Box::new(move |s: &mut S, tx: &mut Tx| {
+                TOOLS_MENU_OPEN.with(|c| c.set(false));
+                dispatch(
+                    s,
+                    tx,
+                    GuiAction::ExportSlicedGitOpsDirectory {
+                        namespace: export_ns.clone(),
+                        output_dir: "clustivo-gitops-export".to_owned(),
+                    },
+                );
+                s.gui_mut().bump_revision();
+            }),
+        })
+        .build(
+            layer,
+            move |s: &mut S, _tx: &mut Tx| {
+                TOOLS_MENU_OPEN.with(|c| c.set(!c.get()));
+                s.gui_mut().bump_revision();
+            },
+            move |s: &mut S, _tx: &mut Tx| {
+                TOOLS_MENU_OPEN.with(|c| c.set(false));
+                s.gui_mut().bump_revision();
+            },
         );
-    }
-
-    if has_custom_view_cols {
-        utility_strip = utility_strip.child(chip_pill("Custom Views", theme));
-    }
-
-    utility_strip = utility_strip
-        .child(spacer())
-        .child(
-            el().w(1.0)
-                .h(16.0)
-                .fill(k.c.border_muted)
-                .shrink_by(0.0)
-                .a11y_hidden(),
-        )
-        .child(wide_btn)
-        .child(autofit_btn);
-
-    if !gui.persisted_column_widths.is_empty() {
-        utility_strip = utility_strip.child(
-            Button::new(tr(lang, "table.reset_cols"))
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::ResetTableColumnWidths);
-                })
-                .build(k)
-                .key("table-reset-cols-btn"),
-        );
-    }
-
-    utility_strip = utility_strip.child(export_gitops_btn);
-
-    let filter_bar = col()
-        .key("resource-filter-bar")
-        .w_full()
-        .min_w(0.0)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_weak)
-        .child(filter_primary)
-        .child(el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
-        .child(utility_strip);
+    filter_bar = filter_bar.child(tools_trigger);
 
     let mut container = col()
         .key("resource-table-view")
@@ -587,7 +596,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                 .center_y()
                 .fill(k.c.info.bg)
                 .border(1.0, k.c.info.border)
-                .child(status_pill("GitOps Export", k.c.info, theme))
+                .child(dual_pill(
+                    "GitOps Export",
+                    StatusGlyph::CircleFilled,
+                    k.c.info,
+                    theme,
+                ))
                 .child(
                     text(format!(
                         "{} files written ({} skipped) -> {}",
@@ -614,19 +628,27 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
 
     // Removable tokenized Property Filter DSL chips (`F-03.2`) + Custom Label Column bar (`F-03.5`)
     let filter_chips = tokenize_filter_chips(&gui.filter_query);
-    if !filter_chips.is_empty() || !custom_label_cols.is_empty() || gui.filter_suggest_open {
+    if !filter_chips.is_empty()
+        || !custom_label_cols.is_empty()
+        || gui.filter_suggest_open
+        || has_custom_view_cols
+    {
         let mut chip_strip = row()
             .key("table-filter-chips-bar")
             .w_full()
             .min_w(0.0)
-            .px(12.0)
-            .py(5.0)
-            .gap(6.0)
+            .px(spacing::LG)
+            .py(spacing::SM + 1.0)
+            .gap(spacing::SM + 2.0)
             .flex_wrap()
             .shrink()
             .center_y()
             .fill(k.c.bg_deep)
             .border(1.0, k.c.border_muted);
+
+        if has_custom_view_cols {
+            chip_strip = chip_strip.child(chip_pill("Custom Views", theme));
+        }
 
         for (idx, chip) in filter_chips.iter().enumerate() {
             chip_strip = chip_strip.child(
@@ -768,7 +790,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
             .center_y()
             .fill(k.c.info.bg)
             .border(1.0, k.c.info.border)
-            .child(status_pill(":all Sweep", k.c.info, theme));
+            .child(dual_pill(
+                ":all Sweep",
+                StatusGlyph::CirclePartial,
+                k.c.info,
+                theme,
+            ));
         if let Some(res) = &gui.sweep_all.result {
             sweep_bar = sweep_bar.child(chip_pill(
                 &format!(
@@ -931,8 +958,13 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
         );
     }
 
-    // Selected-row quick action strip gated by BOTH Read-Only AND RBAC (`F-13.3`)!
-    if let Some(sel_key) = gui.selected_key.clone() {
+    // Selected-row quick action strip gated by BOTH Read-Only AND RBAC (`F-13.3`),
+    // and scoped to match the active table kind so stale selections never confuse users!
+    if let Some(sel_key) = gui
+        .selected_key
+        .clone()
+        .filter(|sk| sweep_mode || sk.kind.kind == gui.active_kind.kind)
+    {
         let exec_gate = gui.action_gate_reason(Some(&sel_key.cluster_id), RbacPerm::ExecPods, true);
         let pf_gate =
             gui.action_gate_reason(Some(&sel_key.cluster_id), RbacPerm::PortForward, false);
@@ -942,9 +974,11 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
         let k_inspect = sel_key.clone();
         let k_yaml = sel_key.clone();
         let k_logs = sel_key.clone();
+        let k_kubectl = sel_key.clone();
         let k_exec = sel_key.clone();
         let k_pf = sel_key.clone();
         let k_del = sel_key.clone();
+        let imp_active = gui.active_impersonation().is_some();
 
         let exec_btn = gated_button(
             "row-action-exec",
@@ -997,9 +1031,9 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
             .key("table-selection-actions")
             .w_full()
             .min_w(0.0)
-            .px(12.0)
-            .py(6.0)
-            .gap(6.0)
+            .px(8.0)
+            .py(4.0)
+            .gap(4.0)
             .flex_wrap()
             .shrink()
             .center_y()
@@ -1071,15 +1105,102 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
             )
             .child(exec_btn)
             .child(pf_btn)
+            .child(
+                Button::new(tr_key(lang, MsgKey::KubectlCopyAs))
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .help(if imp_active {
+                        tr_key(lang, MsgKey::KubectlImpersonationActive)
+                    } else {
+                        tr_key(lang, MsgKey::KubectlCopyAs)
+                    })
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
+                        let spec = KubectlCommandSpec {
+                            kind: KubectlCommandKind::Get,
+                            resource_kind: Some(k_kubectl.kind.kind.to_ascii_lowercase()),
+                            resource_name: Some(k_kubectl.name.clone()),
+                            namespace: if k_kubectl.kind.namespaced {
+                                k_kubectl.namespace.clone()
+                            } else {
+                                None
+                            },
+                            ..KubectlCommandSpec::default()
+                        };
+                        dispatch(s, tx, GuiAction::CopyAsKubectl(spec));
+                    })
+                    .build(k)
+                    .key("row-action-copy-kubectl"),
+            )
             .child(del_btn);
         container = container.child(action_strip);
     }
 
     if total_rows == 0 {
-        return container.child(empty_state(
-            &format!("No {} match the current scope", gui.active_kind.plural),
-            "Try switching namespace, disabling Error Zoom (Ctrl+Shift+Z / Alt+Z), or clearing the Property Filter DSL.",
+        let is_connecting = gui.active_cluster_state().is_some_and(|c| {
+            matches!(c.entry.connection_state, ClusterConnectionState::Connecting)
+        });
+        let is_filtered = !gui.filter_query.is_empty()
+            || gui.error_zoom
+            || gui.namespace_scope != NamespaceScope::All;
+
+        if is_connecting && !is_filtered {
+            return container.child(
+                col()
+                    .key("table-loading-skeleton")
+                    .w_full()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .min_h(0.0)
+                    .padding(spacing::LG)
+                    .child(skeleton_table_rows(
+                        8,
+                        ctx.reduced_motion,
+                        theme,
+                        &format!("Loading {}…", gui.active_kind.plural),
+                    )),
+            );
+        }
+
+        if is_filtered {
+            let has_query = !gui.filter_query.is_empty();
+            let has_error_zoom = gui.error_zoom;
+            return container.child(empty_state_with_action(
+                Some(&ICON_SEARCH),
+                &tr_key_fmt(
+                    lang,
+                    MsgKey::TableEmptyKindTitle,
+                    &[("kind", &gui.active_kind.plural)],
+                ),
+                tr_key(lang, MsgKey::TableEmptyFilteredHint),
+                Some(tr(lang, "table.clear")),
+                theme,
+                Some(move |s: &mut S, tx: &mut Tx| {
+                    if has_query {
+                        dispatch(s, tx, GuiAction::ClearFilter);
+                    }
+                    if has_error_zoom {
+                        dispatch(s, tx, GuiAction::ToggleErrorZoom);
+                    }
+                    if !has_query && !has_error_zoom {
+                        dispatch(s, tx, GuiAction::SelectNamespace(NamespaceScope::All));
+                    }
+                }),
+            ));
+        }
+
+        return container.child(empty_state_with_action(
+            Some(&ICON_SEARCH),
+            &tr_key_fmt(
+                lang,
+                MsgKey::TableEmptyKindTitle,
+                &[("kind", &gui.active_kind.plural)],
+            ),
+            tr_key(lang, MsgKey::TableEmptyKindDetail),
+            Some(tr(lang, "shell.refresh")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::RefreshActiveView);
+            }),
         ));
     }
 
@@ -1114,9 +1235,9 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
             );
         let mut pills = row().w_full().min_w(0.0).gap(5.0).flex_wrap().shrink();
         for item in &derived.breakdown {
-            pills = pills.child(status_pill(
+            pills = pills.child(record_status_pill(
                 &format!("{} ({})", item.state, item.count),
-                theme.status_colors(&item.state, item.health),
+                item.health,
                 theme,
             ));
         }
@@ -1141,7 +1262,6 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                     .collect()
             })
             .unwrap_or_default();
-        let node_status_colors = theme.status_colors(&rec.status_phase, rec.health);
         let mut card = col()
             .key("node-condition-hover-card")
             .w(292.0)
@@ -1164,7 +1284,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                             .grow(1.0)
                             .min_w(0.0),
                     )
-                    .child(status_pill(&rec.status_phase, node_status_colors, theme)),
+                    .child(record_status_pill(&rec.status_phase, rec.health, theme)),
             );
         if active_flags.is_empty() {
             card = card.child(
@@ -1178,8 +1298,9 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
         } else {
             let mut pills = row().w_full().min_w(0.0).gap(4.0).flex_wrap().shrink();
             for flag in &active_flags {
-                pills = pills.child(status_pill(
+                pills = pills.child(dual_pill(
                     &format!("{flag} = True"),
+                    StatusGlyph::Diamond,
                     theme.k8s.failed,
                     theme,
                 ));
@@ -1291,16 +1412,17 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
             .center_y()
             .fill(k.c.bg_accent.alpha(0.10))
             .border(1.0, k.c.border_focus.alpha(0.45))
-            .child(status_pill(
+            .child(dual_pill(
                 &format!("{total_selected_count} selected"),
+                StatusGlyph::CirclePartial,
                 theme.k8s.creating,
                 theme,
             ))
             .child(
                 Button::new(if all_visible_selected {
-                    "Unselect All"
+                    tr_key(lang, MsgKey::TableUnselectAll)
                 } else {
-                    "Select All"
+                    tr_key(lang, MsgKey::TableSelectAll)
                 })
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
@@ -1311,7 +1433,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                 .key("table-bulk-select-all-btn"),
             )
             .child(
-                Button::new("Clear")
+                Button::new(tr(lang, "table.clear"))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -1386,13 +1508,13 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
     .column(
         TableColumn::new("name", tr(lang, "col.name"))
             .flex(2.0)
-            .min(156.0)
+            .min(120.0)
             .sortable(),
     );
 
     if sweep_mode {
         table = table.column(
-            TableColumn::new("kind", "Kind")
+            TableColumn::new("kind", tr_key(lang, MsgKey::ColKind))
                 .width(120.0)
                 .min(84.0)
                 .sortable(),
@@ -1409,8 +1531,8 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
     if namespaced {
         table = table.column(
             TableColumn::new("namespace", tr(lang, "col.namespace"))
-                .width(124.0)
-                .min(84.0)
+                .width(108.0)
+                .min(72.0)
                 .sortable(),
         );
     }
@@ -1463,7 +1585,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                             .sortable(),
                     )
                     .column(
-                        TableColumn::new("pod_last_exit", "LastExit")
+                        TableColumn::new("pod_last_exit", tr_key(lang, MsgKey::ColLastExit))
                             .width(116.0)
                             .min(84.0),
                     );
@@ -1473,7 +1595,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                         .is_some_and(|v| !v.is_empty() && v != "0")
                 }) {
                     table = table.column(
-                        TableColumn::new("pod_ephemeral", "Ephemeral")
+                        TableColumn::new("pod_ephemeral", tr_key(lang, MsgKey::ColEphemeral))
                             .width(82.0)
                             .min(64.0)
                             .align(Align::End),
@@ -1499,12 +1621,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
             "CronJob" => {
                 table = table
                     .column(
-                        TableColumn::new("cj_schedule", "Schedule")
+                        TableColumn::new("cj_schedule", tr_key(lang, MsgKey::ColSchedule))
                             .width(126.0)
                             .min(90.0),
                     )
                     .column(
-                        TableColumn::new("cj_suspend", "Suspend")
+                        TableColumn::new("cj_suspend", tr(lang, "action.suspend"))
                             .width(78.0)
                             .min(60.0),
                     )
@@ -1525,29 +1647,33 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
             "Node" => {
                 table = table
                     .column(
-                        TableColumn::new("node_cpu_bar", "CPU Alloc")
+                        TableColumn::new("node_cpu_bar", tr_key(lang, MsgKey::ColCpuAlloc))
                             .width(136.0)
                             .min(108.0)
                             .sortable(),
                     )
                     .column(
-                        TableColumn::new("node_mem_bar", "Mem Alloc")
+                        TableColumn::new("node_mem_bar", tr_key(lang, MsgKey::ColMemAlloc))
                             .width(136.0)
                             .min(108.0)
                             .sortable(),
                     )
                     .column(
-                        TableColumn::new("node_disk_bar", "Disk")
+                        TableColumn::new("node_disk_bar", tr_key(lang, MsgKey::ColDisk))
                             .width(142.0)
                             .min(112.0)
                             .sortable(),
                     )
                     .column(
-                        TableColumn::new("node_runtime", "Runtime")
+                        TableColumn::new("node_runtime", tr_key(lang, MsgKey::ColRuntime))
                             .width(132.0)
                             .min(92.0),
                     )
-                    .column(TableColumn::new("node_os", "OS").width(136.0).min(92.0));
+                    .column(
+                        TableColumn::new("node_os", tr_key(lang, MsgKey::ColOs))
+                            .width(136.0)
+                            .min(92.0),
+                    );
             }
             "Service" => {
                 table = table
@@ -1557,7 +1683,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                             .min(84.0),
                     )
                     .column(
-                        TableColumn::new("svc_endpoints", "Endpoints")
+                        TableColumn::new("svc_endpoints", tr_key(lang, MsgKey::ColEndpoints))
                             .width(126.0)
                             .min(96.0),
                     );
@@ -1565,23 +1691,23 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
             "Event" => {
                 table = table
                     .column(
-                        TableColumn::new("event_reason", "Reason")
+                        TableColumn::new("event_reason", tr_key(lang, MsgKey::ColReason))
                             .width(124.0)
                             .min(88.0),
                     )
                     .column(
-                        TableColumn::new("event_object", "Object")
+                        TableColumn::new("event_object", tr_key(lang, MsgKey::ColObject))
                             .width(156.0)
                             .min(100.0),
                     )
                     .column(
-                        TableColumn::new("event_count", "Count")
+                        TableColumn::new("event_count", tr_key(lang, MsgKey::ColCount))
                             .width(62.0)
                             .min(48.0)
                             .align(Align::End),
                     )
                     .column(
-                        TableColumn::new("event_message", "Message")
+                        TableColumn::new("event_message", tr_key(lang, MsgKey::ColMessage))
                             .flex(2.5)
                             .min(180.0),
                     );
@@ -1594,8 +1720,8 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
             let col_id = format!("extra:{extra_col}");
             table = table.column(
                 TableColumn::new(col_id, extra_col.clone())
-                    .width(130.0)
-                    .min(84.0),
+                    .width(108.0)
+                    .min(72.0),
             );
         }
 
@@ -1630,8 +1756,8 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
     table = table
         .column(
             TableColumn::new("status", tr(lang, "col.status"))
-                .width(154.0)
-                .min(110.0)
+                .width(136.0)
+                .min(96.0)
                 .sortable(),
         )
         .column(
@@ -1649,10 +1775,20 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                 .align(Align::End),
         );
     }
+    let base_row_h = if theme.dense {
+        chrome::TABLE_ROW_H_DENSE
+    } else {
+        chrome::TABLE_ROW_H
+    };
+    let base_header_h = if theme.dense {
+        chrome::TABLE_HEADER_H_DENSE
+    } else {
+        chrome::TABLE_HEADER_H
+    };
     table = table
         .style(TableStyle {
-            row_height: theme.row_height,
-            header_height: theme.header_height,
+            row_height: theme.row_height.max(base_row_h * 0.9),
+            header_height: theme.header_height.max(base_header_h * 0.9),
             cell_pad: theme.cell_pad,
             font: if theme.dense {
                 theme.ty_mono_num
@@ -1669,13 +1805,6 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
             if col_id != "select" {
                 return None;
             }
-            let glyph = if all_visible_selected {
-                "☑"
-            } else if some_visible_selected {
-                "⊟"
-            } else {
-                "☐"
-            };
             let color = if all_visible_selected || some_visible_selected {
                 hk.c.text_accent
             } else {
@@ -1686,9 +1815,9 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                     .key("table-select-all-checkbox")
                     .role("checkbox")
                     .label(if all_visible_selected {
-                        "Unselect all visible rows"
+                        tr_key(lang, MsgKey::TableUnselectAllVisible)
                     } else {
-                        "Select all visible rows"
+                        tr_key(lang, MsgKey::TableSelectAllVisible)
                     })
                     .size(24.0, 22.0)
                     .center()
@@ -1696,12 +1825,11 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                     .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::ToggleTableSelectAllVisible);
                     })
-                    .child(
-                        text(glyph)
-                            .font(hk.ty.text_small)
-                            .color(color)
-                            .a11y_hidden(),
-                    ),
+                    .child(checkbox_svg(
+                        all_visible_selected,
+                        some_visible_selected,
+                        color,
+                    )),
             )
         })
         .cell(move |_s: &S, idx: usize, col_id: &str| {
@@ -1714,7 +1842,6 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                     .get(rec.key.cluster_id.0.as_str())
                     .is_some_and(|set| set.contains(rec.key.uid.0.as_str()));
                 let key_for_cb = rec.key.clone();
-                let glyph = if checked { "☑" } else { "☐" };
                 let color = if checked {
                     theme_cloned.kit.c.text_accent
                 } else {
@@ -1744,12 +1871,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                                 },
                             );
                         })
-                        .child(
-                            text(glyph)
-                                .font(theme_cloned.kit.ty.text_small)
-                                .color(color)
-                                .a11y_hidden(),
-                        ),
+                        .child(checkbox_svg(checked, false, color)),
                 );
             }
             if let Some(extra_key) = col_id.strip_prefix("extra:") {
@@ -1969,8 +2091,9 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                         .cloned()
                         .unwrap_or_else(|| "False".to_owned());
                     if susp.eq_ignore_ascii_case("true") {
-                        Cell::el(status_pill(
+                        Cell::el(dual_pill(
                             "Suspended",
+                            StatusGlyph::Triangle,
                             theme_cloned.k8s.pending,
                             &theme_cloned,
                         ))
@@ -1980,8 +2103,16 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                 }
                 "status" => {
                     let label = effective_status_label(rec);
-                    let colors = theme_cloned.status_colors(&label, rec.health);
-                    let pill = status_pill(&label, colors, &theme_cloned);
+                    let lower = label.to_ascii_lowercase();
+                    let pill = if lower == "notvisible" || lower.contains("n/a (rbac)") {
+                        rbac_not_visible_badge(
+                            &label,
+                            "Missing RBAC permission to inspect this resource",
+                            &theme_cloned,
+                        )
+                    } else {
+                        record_status_pill(&label, rec.health, &theme_cloned)
+                    };
                     if rec.derived_pod_health.is_some() {
                         let uid_hover = rec.key.uid.0.clone();
                         Cell::el(pill.on_hover_change(
@@ -2022,27 +2153,58 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                     Cell::text(ip_val.to_owned()).mono()
                 }
                 "svc_endpoints" => {
-                    let is_zero = rec.ready_ratio.is_some_and(|(r, _)| r == 0)
-                        || rec
-                            .extra_columns
-                            .get("endpoints")
-                            .is_some_and(|v| v.trim() == "0" || v.contains("0 ready"));
-                    if is_zero {
-                        Cell::el(status_pill(
-                            "0 ready endpoints",
-                            theme_cloned.k8s.failed,
-                            &theme_cloned,
-                        ))
-                    } else if let Some((r, t)) = rec.ready_ratio {
-                        Cell::el(status_pill(
-                            &format!("{r}/{t} ready"),
-                            theme_cloned.k8s.running,
-                            &theme_cloned,
-                        ))
-                    } else if let Some(ep) = rec.extra_columns.get("endpoints") {
-                        Cell::text(ep.clone()).mono()
+                    let ep_raw = rec
+                        .extra_columns
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("endpoints"))
+                        .map(|(_, v)| v.trim());
+                    let parsed_ratio = rec.ready_ratio.or_else(|| {
+                        ep_raw.and_then(|s| {
+                            let (r, t) = s.split_once('/')?;
+                            Some((r.trim().parse::<u32>().ok()?, t.trim().parse::<u32>().ok()?))
+                        })
+                    });
+                    if let Some((r, t)) = parsed_ratio {
+                        if r == 0 && t > 0 {
+                            Cell::el(dual_pill(
+                                &format!("{r}/{t} ready"),
+                                StatusGlyph::Diamond,
+                                theme_cloned.k8s.failed,
+                                &theme_cloned,
+                            ))
+                        } else if r == 0 && t == 0 {
+                            Cell::el(dual_pill(
+                                "0/0 ready",
+                                StatusGlyph::CircleDashed,
+                                theme_cloned.k8s.pending,
+                                &theme_cloned,
+                            ))
+                        } else {
+                            Cell::el(dual_pill(
+                                &format!("{r}/{t} ready"),
+                                StatusGlyph::CircleFilled,
+                                theme_cloned.k8s.running,
+                                &theme_cloned,
+                            ))
+                        }
+                    } else if let Some(ep) = ep_raw.filter(|v| !v.is_empty()) {
+                        let is_zero = ep == "0" || ep.contains("0 ready");
+                        if is_zero {
+                            Cell::el(dual_pill(
+                                "0 ready endpoints",
+                                StatusGlyph::Diamond,
+                                theme_cloned.k8s.failed,
+                                &theme_cloned,
+                            ))
+                        } else {
+                            Cell::text(ep.to_owned()).mono()
+                        }
                     } else {
-                        Cell::text("unknown").muted()
+                        Cell::el(rbac_not_visible_badge(
+                            "unknown",
+                            "EndpointSlice data unavailable or RBAC-restricted",
+                            &theme_cloned,
+                        ))
                     }
                 }
                 "node_cpu_bar" => {
@@ -2290,9 +2452,14 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                     {
                         Some(v) => Cell::el(
                             row().w_full().min_w(0.0).center_y().child(
-                                status_pill(v, theme_cloned.k8s.pending, &theme_cloned)
-                                    .shrink()
-                                    .min_w(0.0),
+                                dual_pill(
+                                    v,
+                                    StatusGlyph::Triangle,
+                                    theme_cloned.k8s.pending,
+                                    &theme_cloned,
+                                )
+                                .shrink()
+                                .min_w(0.0),
                             ),
                         ),
                         None => Cell::text("—").muted(),
@@ -2609,45 +2776,72 @@ fn render_webhooks_audit_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option
         return None;
     }
 
-    let (banner_bg, banner_border, pill_colors) = match report {
+    let (banner_bg, banner_border, pill_colors, pill_glyph) = match report {
         Some(r) if r.critical_count > 0 => (
             theme.k8s.failed.bg,
             theme.k8s.failed.border,
             theme.k8s.failed,
+            StatusGlyph::Diamond,
         ),
         Some(r) if r.warning_count > 0 => (
             theme.k8s.pending.bg,
             theme.k8s.pending.border,
             theme.k8s.pending,
+            StatusGlyph::Triangle,
         ),
-        _ => (k.c.layer_01, k.c.border_weak, theme.k8s.running),
+        _ => (
+            k.c.layer_01,
+            k.c.border_weak,
+            theme.k8s.running,
+            StatusGlyph::CircleFilled,
+        ),
     };
 
     let mut header = row()
         .w_full()
         .min_w(0.0)
-        .gap(6.0)
+        .gap(spacing::SM + 2.0)
         .flex_wrap()
         .shrink()
         .center_y()
-        .child(status_pill(tr(lang, "webhooks.title"), pill_colors, theme));
+        .child(dual_pill(
+            tr(lang, "webhooks.title"),
+            pill_glyph,
+            pill_colors,
+            theme,
+        ));
 
     if let Some(r) = report {
         if r.critical_count > 0 {
-            header = header.child(status_pill(
-                &format!(
-                    "{} critical ({})",
-                    r.critical_count,
-                    tr(lang, "webhooks.failure_policy_fail")
-                ),
+            header = header.child(dual_pill(
+                &format!("{} CRITICAL", r.critical_count),
+                StatusGlyph::Diamond,
                 theme.k8s.failed,
                 theme,
             ));
         }
         if r.warning_count > 0 {
-            header = header.child(status_pill(
-                &format!("{} warnings", r.warning_count),
+            header = header.child(dual_pill(
+                &format!("{} WARNING", r.warning_count),
+                StatusGlyph::Triangle,
                 theme.k8s.pending,
+                theme,
+            ));
+        }
+        if r.info_count > 0 {
+            header = header.child(dual_pill(
+                &format!("{} {}", r.info_count, tr(lang, "webhooks.info")),
+                StatusGlyph::CirclePartial,
+                theme.k8s.creating,
+                theme,
+            ));
+        }
+        if r.fail_policy_count > 0 || r.ignore_policy_count > 0 {
+            header = header.child(chip_pill(
+                &format!(
+                    "Fail: {} / Ignore: {}",
+                    r.fail_policy_count, r.ignore_policy_count
+                ),
                 theme,
             ));
         }
@@ -2668,9 +2862,9 @@ fn render_webhooks_audit_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option
         )
         .child(
             Button::new(if gui.webhooks_panel_expanded {
-                "Collapse"
+                tr_key(lang, MsgKey::WebhooksCollapse)
             } else {
-                "Details"
+                tr_key(lang, MsgKey::WebhooksDetails)
             })
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
@@ -2704,15 +2898,17 @@ fn render_webhooks_audit_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option
         let issue_keys: Vec<String> = r
             .entries
             .iter()
-            .filter(|e| e.risk != WebhookRiskLevel::Healthy)
+            .filter(|e| e.risk.is_actionable_issue())
             .map(crate::state::webhook_entry_key)
             .collect();
         let has_issues = !issue_keys.is_empty();
+        let visible_entries = r.visible_entries(gui.webhooks_verbose);
+        let hidden_info_count = r.entries.len().saturating_sub(visible_entries.len());
         let sel_for_copy = selected_keys.clone();
         let sel_for_ai = selected_keys;
         let issues_for_copy = issue_keys;
 
-        let bulk_bar = row()
+        let mut bulk_bar = row()
             .key("webhooks-bulk-toolbar")
             .w_full()
             .min_w(0.0)
@@ -2721,7 +2917,7 @@ fn render_webhooks_audit_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option
             .shrink()
             .center_y()
             .child(
-                Button::new("Select Issues")
+                Button::new(tr_key(lang, MsgKey::WebhooksSelectIssues))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .disabled(!has_issues)
@@ -2732,7 +2928,7 @@ fn render_webhooks_audit_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option
                     .key("webhooks-select-issues-btn"),
             )
             .child(
-                Button::new("Select All")
+                Button::new(tr_key(lang, MsgKey::TableSelectAll))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .disabled(r.entries.is_empty())
@@ -2743,7 +2939,7 @@ fn render_webhooks_audit_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option
                     .key("webhooks-select-all-btn"),
             )
             .child(
-                Button::new("Clear")
+                Button::new(tr(lang, "table.clear"))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .disabled(selected_count == 0)
@@ -2754,29 +2950,35 @@ fn render_webhooks_audit_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option
                     .key("webhooks-clear-selection-btn"),
             )
             .child(
-                Button::new(format!("Copy Selected ({selected_count})"))
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Small)
-                    .disabled(selected_count == 0)
-                    .on_press(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::CopyWebhookIssues(sel_for_copy.clone()));
-                    })
-                    .build(k)
-                    .key("webhooks-copy-selected-btn"),
+                Button::new(format!(
+                    "{} ({selected_count})",
+                    tr_key(lang, MsgKey::WebhooksCopySelected)
+                ))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .disabled(selected_count == 0)
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::CopyWebhookIssues(sel_for_copy.clone()));
+                })
+                .build(k)
+                .key("webhooks-copy-selected-btn"),
             )
             .child(
-                Button::new(format!("Send Selected to AI ({selected_count})"))
-                    .variant(ButtonVariant::Submit)
-                    .control_size(ControlSize::Small)
-                    .disabled(selected_count == 0)
-                    .on_press(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::SendWebhookIssuesToAi(sel_for_ai.clone()));
-                    })
-                    .build(k)
-                    .key("webhooks-send-selected-ai-btn"),
+                Button::new(format!(
+                    "{} ({selected_count})",
+                    tr_key(lang, MsgKey::WebhooksSendSelectedAi)
+                ))
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .disabled(selected_count == 0)
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SendWebhookIssuesToAi(sel_for_ai.clone()));
+                })
+                .build(k)
+                .key("webhooks-send-selected-ai-btn"),
             )
             .child(
-                Button::new("Copy All Issues")
+                Button::new(tr_key(lang, MsgKey::WebhooksCopyAllIssues))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .disabled(!has_issues)
@@ -2786,9 +2988,52 @@ fn render_webhooks_audit_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option
                     .build(k)
                     .key("webhooks-copy-all-issues-btn"),
             );
+        if hidden_info_count > 0 || gui.webhooks_verbose {
+            let verbose_label = if gui.webhooks_verbose {
+                tr(lang, "webhooks.hide_info").to_owned()
+            } else {
+                format!("{} ({hidden_info_count})", tr(lang, "webhooks.show_info"))
+            };
+            bulk_bar = bulk_bar.child(
+                Button::new(verbose_label)
+                    .variant(if gui.webhooks_verbose {
+                        ButtonVariant::Submit
+                    } else {
+                        ButtonVariant::Outline
+                    })
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ToggleWebhooksVerbose);
+                    })
+                    .build(k)
+                    .key("webhooks-toggle-verbose-btn"),
+            );
+        }
         panel = panel.child(bulk_bar);
 
-        for entry in &r.entries {
+        if visible_entries.is_empty() && hidden_info_count > 0 {
+            panel = panel.child(
+                text(format!(
+                    "{hidden_info_count} {} hidden — click \"{}\" to view.",
+                    tr(lang, "webhooks.info"),
+                    tr(lang, "webhooks.show_info")
+                ))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+            );
+        }
+
+        // Bounded scrollable list (`max_h(260.0)`) so large webhook lists never push the table off-screen
+        let mut entries_list = col()
+            .key("webhooks-entries-list")
+            .w_full()
+            .min_w(0.0)
+            .gap(spacing::SM + 2.0);
+
+        for entry in visible_entries {
             let entry_key = crate::state::webhook_entry_key(entry);
             let is_checked = gui.selected_webhook_entries.contains(&entry_key);
             let key_toggle = entry_key.clone();
@@ -2801,10 +3046,11 @@ fn render_webhooks_audit_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option
                 WebhookKind::MutatingAdmissionPolicy => "MutatingPolicy",
                 WebhookKind::MutatingAdmissionPolicyBinding => "MutatingBinding",
             };
-            let risk_colors = match entry.risk {
-                WebhookRiskLevel::Critical => theme.k8s.failed,
-                WebhookRiskLevel::Warning => theme.k8s.pending,
-                WebhookRiskLevel::Healthy => theme.k8s.running,
+            let (risk_colors, risk_glyph) = match entry.risk {
+                WebhookRiskLevel::Critical => (theme.k8s.failed, StatusGlyph::Diamond),
+                WebhookRiskLevel::Warning => (theme.k8s.pending, StatusGlyph::Triangle),
+                WebhookRiskLevel::Info => (theme.k8s.creating, StatusGlyph::CirclePartial),
+                WebhookRiskLevel::Healthy => (theme.k8s.running, StatusGlyph::CircleFilled),
             };
             let ep_badge = if !entry.service_exists && entry.service_name.is_some() {
                 tr(lang, "webhooks.missing_service").to_owned()
@@ -2814,6 +3060,12 @@ fn render_webhooks_audit_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option
                 format!(
                     "{} ({} ep)",
                     tr(lang, "webhooks.healthy"),
+                    entry.ready_endpoints
+                )
+            } else if entry.risk == WebhookRiskLevel::Info {
+                format!(
+                    "{} ({} ep)",
+                    tr(lang, "webhooks.info"),
                     entry.ready_endpoints
                 )
             } else {
@@ -2835,31 +3087,25 @@ fn render_webhooks_audit_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option
                     .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::ToggleWebhookSelection(key_toggle.clone()));
                     })
-                    .child(
-                        text(if is_checked { "☑" } else { "☐" })
-                            .font(k.ty.text_small)
-                            .color(if is_checked {
-                                k.c.text_accent
-                            } else {
-                                k.c.text_muted
-                            })
-                            .a11y_hidden(),
-                    ),
+                    .child(checkbox_svg(
+                        is_checked,
+                        false,
+                        if is_checked {
+                            k.c.text_accent
+                        } else {
+                            k.c.text_muted
+                        },
+                    )),
             );
-            let mut row_el = row()
+            let top_row = row()
                 .w_full()
                 .min_w(0.0)
-                .px(8.0)
-                .py(5.0)
                 .gap(6.0)
                 .flex_wrap()
                 .shrink()
                 .center_y()
-                .radius(6.0)
-                .fill(k.c.layer_01)
-                .border(1.0, risk_colors.border)
                 .child(checkbox)
-                .child(status_pill(kind_short, risk_colors, theme))
+                .child(dual_pill(kind_short, risk_glyph, risk_colors, theme))
                 .child(
                     text(format!("{} / {}", entry.config_name, entry.webhook_name))
                         .font(theme.ty_mono_num)
@@ -2872,10 +3118,10 @@ fn render_webhooks_audit_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option
                     &format!("failurePolicy: {}", entry.failure_policy),
                     theme,
                 ))
-                .child(status_pill(&ep_badge, risk_colors, theme))
+                .child(dual_pill(&ep_badge, risk_glyph, risk_colors, theme))
                 .child(spacer())
                 .child(
-                    Button::new("Copy")
+                    Button::new(tr(lang, "action.copy"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -2885,7 +3131,7 @@ fn render_webhooks_audit_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option
                         .key(format!("webhook-copy-{entry_key}")),
                 )
                 .child(
-                    Button::new("Ask AI")
+                    Button::new(tr(lang, "inspector.ask_ai"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -2899,6 +3145,99 @@ fn render_webhooks_audit_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option
                         .key(format!("webhook-ask-ai-{entry_key}")),
                 );
 
+            let mut row_el = col()
+                .w_full()
+                .min_w(0.0)
+                .px(8.0)
+                .py(5.0)
+                .gap(4.0)
+                .radius(6.0)
+                .fill(k.c.layer_01)
+                .border(1.0, risk_colors.border)
+                .child(top_row);
+
+            if !entry.scope_summary.trim().is_empty() {
+                row_el = row_el.child(
+                    text(format!(
+                        "{}: {}",
+                        tr(lang, "webhooks.scope_label"),
+                        entry.scope_summary.trim()
+                    ))
+                    .font(k.ty.small)
+                    .color(k.c.text_base)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+                );
+            }
+            if let Some(obj_sel) = entry
+                .object_selector_summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                row_el = row_el.child(
+                    text(format!(
+                        "{}: {obj_sel}",
+                        tr(lang, "webhooks.object_selector")
+                    ))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+                );
+            }
+            if let Some(probe) = &entry.existing_objects_in_kube_system {
+                row_el = row_el.child(
+                    text(format!(
+                        "{}: {}",
+                        tr(lang, "webhooks.existing_in_kube_system"),
+                        probe.display_summary()
+                    ))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+                );
+            }
+            if let Some(note) = entry
+                .cluster_scoped_note
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                row_el = row_el.child(
+                    text(format!(
+                        "{}: {note}",
+                        tr(lang, "webhooks.cluster_scoped_note")
+                    ))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+                );
+            }
+            if let Some(managed) = entry
+                .managed_by_hint
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                row_el = row_el.child(
+                    text(format!(
+                        "{}: {managed}",
+                        tr_key(lang, MsgKey::WebhooksManagedBy)
+                    ))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+                );
+            }
             if !entry.finding.is_empty() {
                 row_el = row_el.child(
                     text(entry.finding.clone())
@@ -2909,8 +3248,34 @@ fn render_webhooks_audit_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option
                         .min_w(0.0),
                 );
             }
-            panel = panel.child(row_el);
+            if !entry.remediation.trim().is_empty() {
+                row_el = row_el.child(
+                    text(format!(
+                        "{}: {}",
+                        tr_key(lang, MsgKey::WebhooksRemediation),
+                        entry.remediation.trim()
+                    ))
+                    .font(k.ty.small)
+                    .color(k.c.text_base)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+                );
+            }
+            entries_list = entries_list.child(row_el);
         }
+
+        let bounded_entries = col()
+            .key("webhooks-entries-scroll")
+            .w_full()
+            .min_w(0.0)
+            .max_h(260.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(entries_list)
+            .scroll_bar(k);
+        panel = panel.child(bounded_entries);
     }
 
     Some(panel)
@@ -2983,7 +3348,7 @@ fn render_operators_microview_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> O
                 .key("operators-rescan-btn"),
         )
         .child(
-            Button::new("Close")
+            Button::new(tr(lang, "action.close"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -3052,7 +3417,6 @@ fn render_operators_microview_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> O
 
         for op_row in summary.rows.iter().take(8) {
             let nav_key = op_row.key.clone();
-            let colors = theme.status_colors(&op_row.status, op_row.health);
             let mut r_el = row()
                 .w_full()
                 .min_w(0.0)
@@ -3065,7 +3429,7 @@ fn render_operators_microview_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> O
                 .radius(5.0)
                 .fill(k.c.bg_deep)
                 .border(1.0, k.c.border_muted)
-                .child(status_pill(&op_row.status, colors, theme))
+                .child(record_status_pill(&op_row.status, op_row.health, theme))
                 .child(
                     text(format!(
                         "{}: {}",
@@ -3501,7 +3865,9 @@ fn extract_pod_controller(
     None
 }
 
-/// Renders the explicit `SafetyGuard` confirmation modal for bulk Delete/Restart actions.
+/// Renders the explicit `SafetyGuard` confirmation modal for bulk Delete/Restart actions
+/// using the unified [`ModalFrame`] (fixes `BUG-UI-01` focus trap & `BUG-UI-02` Light scrim)
+/// and listing every targeted Production cluster when deleting across multiple clusters (`BUG-07`).
 fn mount_bulk_table_modal<S: GuiHost>(
     ctx: &ViewRenderCtx<'_, S>,
     modal: &crate::state::BulkTableModalState,
@@ -3510,6 +3876,7 @@ fn mount_bulk_table_modal<S: GuiHost>(
     let gui = ctx.gui;
     let theme = ctx.theme;
     let k = &theme.kit;
+    let lang = ctx.lang;
     let dispatch = ctx.dispatch;
     let count = modal.keys.len();
     let verb = modal.action.label();
@@ -3522,9 +3889,9 @@ fn mount_bulk_table_modal<S: GuiHost>(
     let mut target_list = col()
         .w_full()
         .min_w(0.0)
-        .padding(8.0)
-        .gap(4.0)
-        .radius(6.0)
+        .padding(spacing::MD)
+        .gap(spacing::SM)
+        .radius(radius::MD)
         .fill(k.c.layer_02)
         .border(1.0, k.c.border_weak);
     for key in modal.keys.iter().take(6) {
@@ -3534,7 +3901,7 @@ fn mount_bulk_table_modal<S: GuiHost>(
             row()
                 .w_full()
                 .min_w(0.0)
-                .gap(6.0)
+                .gap(spacing::SM + 2.0)
                 .center_y()
                 .child(chip_pill(ns_txt, theme))
                 .child(
@@ -3561,71 +3928,118 @@ fn mount_bulk_table_modal<S: GuiHost>(
         );
     }
 
-    let mut card = col()
-        .key("bulk-table-confirm-modal")
-        .role("dialog")
-        .label(title.clone())
-        .w(460.0)
-        .max_w(520.0)
-        .padding(16.0)
-        .gap(12.0)
-        .radius(10.0)
-        .fill(k.c.layer_01)
-        .border(
-            1.5,
-            if modal.is_production {
-                theme.k8s.prod_lock.border
-            } else {
-                k.c.border_strong
-            },
-        )
+    let multi_prod = modal.required_prod_confirmations.len() > 1;
+    let single_expected = if modal.required_prod_confirmations.len() == 1 {
+        modal.required_prod_confirmations.first()
+    } else {
+        modal.requires_typed_confirmation.as_ref()
+    };
+    let needs_typed_confirm = multi_prod || single_expected.is_some();
+
+    let mut body = col()
+        .w_full()
+        .min_w(0.0)
+        .px(spacing::XL)
+        .py(spacing::LG)
+        .gap(spacing::LG)
         .child(
             row()
                 .w_full()
                 .min_w(0.0)
-                .gap(8.0)
+                .gap(spacing::MD)
                 .flex_wrap()
+                .shrink()
                 .center_y()
-                .child(
-                    text(title)
-                        .font(theme.ty_section)
-                        .color(k.c.text_base)
-                        .wrap()
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
                 .child(if modal.is_production {
-                    status_pill("PRODUCTION", theme.k8s.prod_lock, theme)
+                    dual_pill(
+                        tr(lang, "shell.prod_badge"),
+                        StatusGlyph::Diamond,
+                        theme.k8s.prod_lock,
+                        theme,
+                    )
                 } else {
                     chip_pill(verb, theme)
-                }),
-        )
-        .child(
-            text(if modal.is_production {
-                format!(
-                    "This will permanently {verb} {count} {} on a PRODUCTION cluster. Verify every target below before continuing.",
-                    modal.kind_label
-                )
-            } else {
-                format!(
-                    "{verb} {count} selected {}? This action will be submitted individually and reported with per-resource results.",
-                    modal.kind_label
-                )
-            })
-            .font(k.ty.small)
-            .color(if modal.is_production {
-                theme.k8s.prod_lock.fg
-            } else {
-                k.c.text_muted
-            })
-            .wrap()
-            .w_full()
-            .min_w(0.0),
+                })
+                .child(
+                    text(if multi_prod {
+                        format!(
+                            "This will permanently {verb} {count} {} across {} PRODUCTION clusters. Verify every target below before continuing.",
+                            modal.kind_label,
+                            modal.required_prod_confirmations.len()
+                        )
+                    } else if modal.is_production {
+                        format!(
+                            "This will permanently {verb} {count} {} on a PRODUCTION cluster. Verify every target below before continuing.",
+                            modal.kind_label
+                        )
+                    } else {
+                        format!(
+                            "{verb} {count} selected {}? This action will be submitted individually and reported with per-resource results.",
+                            modal.kind_label
+                        )
+                    })
+                    .font(k.ty.small)
+                    .color(if modal.is_production {
+                        theme.k8s.prod_lock.fg
+                    } else {
+                        k.c.text_muted
+                    })
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+                ),
         )
         .child(target_list);
 
-    if let Some(expected) = &modal.requires_typed_confirmation {
-        card = card
+    if multi_prod {
+        let mut prod_pills = row()
+            .key("bulk-prod-clusters-list")
+            .w_full()
+            .min_w(0.0)
+            .gap(spacing::SM + 2.0)
+            .flex_wrap()
+            .shrink()
+            .center_y();
+        for cluster_name in &modal.required_prod_confirmations {
+            prod_pills = prod_pills.child(dual_pill(
+                cluster_name,
+                StatusGlyph::Diamond,
+                theme.k8s.prod_lock,
+                theme,
+            ));
+        }
+        let placeholder = modal.required_prod_confirmations.join(", ");
+        body = body
+            .child(
+                col()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(spacing::SM)
+                    .child(
+                        text(tr_key(lang, MsgKey::BulkProdConfirmMultiHint))
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_base)
+                            .wrap()
+                            .w_full()
+                            .min_w(0.0),
+                    )
+                    .child(prod_pills),
+            )
+            .child(
+                TextInput::new(&gui.widgets.bulk_confirm_input_edit)
+                    .placeholder(placeholder)
+                    .label(tr_key(lang, MsgKey::BulkProdConfirmLabel))
+                    .on_edit(|s: &mut S| &mut s.gui_mut().widgets.bulk_confirm_input_edit)
+                    .on_change(move |s: &mut S, tx: &mut Tx| {
+                        let val = s.gui().widgets.bulk_confirm_input_edit.text.clone();
+                        dispatch(s, tx, GuiAction::SetBulkTableConfirmInput(val));
+                    })
+                    .build(k)
+                    .key("bulk-table-confirm-input")
+                    .w_full(),
+            );
+    } else if let Some(expected) = single_expected {
+        body = body
             .child(
                 text(format!("Type `{expected}` to confirm:"))
                     .font(k.ty.small_medium)
@@ -3650,57 +4064,75 @@ fn mount_bulk_table_modal<S: GuiHost>(
     }
 
     let can_submit = modal.can_confirm();
-    card = card.child(
-        row()
-            .w_full()
-            .min_w(0.0)
-            .gap(8.0)
-            .center_y()
-            .child(spacer())
-            .child(
-                Button::new("Cancel")
-                    .variant(ButtonVariant::Outline)
-                    .on_press(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::DismissBulkTableModal);
-                    })
-                    .build(k)
-                    .key("bulk-table-cancel-btn"),
-            )
-            .child(
-                Button::new(format!("{verb} {count} {}", modal.kind_label))
-                    .variant(if modal.action == BulkTableActionKind::Delete {
-                        ButtonVariant::Danger
-                    } else {
-                        ButtonVariant::Submit
-                    })
-                    .disabled(!can_submit)
-                    .on_press(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::SubmitBulkTableModal);
-                    })
-                    .build(k)
-                    .key("bulk-table-submit-btn"),
-            ),
-    );
+    let footer = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(spacing::MD)
+        .flex_wrap()
+        .shrink()
+        .center_y()
+        .child(spacer())
+        .child(
+            Button::new(tr(lang, "action.cancel"))
+                .variant(ButtonVariant::Outline)
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::DismissBulkTableModal);
+                })
+                .build(k)
+                .key("bulk-table-cancel-btn"),
+        )
+        .child(
+            Button::new(format!("{verb} {count} {}", modal.kind_label))
+                .variant(if modal.action == BulkTableActionKind::Delete {
+                    ButtonVariant::Danger
+                } else {
+                    ButtonVariant::Submit
+                })
+                .disabled(!can_submit)
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SubmitBulkTableModal);
+                })
+                .build(k)
+                .key("bulk-table-submit-btn"),
+        );
 
-    layer.push(
-        el().key("bulk-table-modal-backdrop")
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .fill(rune::Color::BLACK.alpha(0.55))
-            .on_press(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::DismissBulkTableModal);
-            })
-            .a11y_hidden(),
-    );
-    layer.push(
-        col()
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .padding(16.0)
-            .center()
-            .child(k.elevate(card, &k.elevation.overlay)),
+    let root_size_est = [
+        (ctx.topology_pane_size[0] + 280.0).max(640.0),
+        (ctx.topology_pane_size[1] + 200.0).max(480.0),
+    ];
+    let preferred_h = if multi_prod {
+        510.0
+    } else if needs_typed_confirm {
+        460.0
+    } else {
+        360.0
+    };
+
+    let mut frame = ModalFrame::new(
+        "bulk-table-confirm-modal",
+        title,
+        tr(lang, "action.close"),
+        500.0,
+        preferred_h,
+        root_size_est,
+        theme,
+        body,
+    )
+    .footer(footer);
+    if modal.is_production {
+        frame = frame.header_tint(theme.k8s.prod_lock.bg);
+    }
+    frame.mount(
+        layer,
+        move |s: &mut S| {
+            let gui = s.gui_mut();
+            gui.bulk_table_modal = None;
+            gui.bump_revision();
+            gui.maybe_flush_pending_update_modal();
+        },
+        move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::DismissBulkTableModal);
+        },
     );
 }
 

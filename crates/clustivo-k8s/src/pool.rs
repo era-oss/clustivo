@@ -11,11 +11,11 @@ use std::time::Duration;
 use clustivo_types::{
     AppError, ClusterConnectionState, ClusterId, ClusterUserSettings, ContainerFileContent,
     ContainerFileEntry, ControlPlaneHealth, ErrorKind, ExternalPrometheusConfig,
-    HttpBenchmarkResult, HttpBenchmarkSpec, KubeletNodeStats, LogChunk, LogStreamSpec, MetricUnit,
-    MetricsSeries, NetworkProfile, NodeTaintLabelPatch, ObjectKey, OpenApiSchemaDoc, PortForwardId,
-    PortForwardSpec, PortForwardStatus, PromQlQueryKind, PromQlQueryResult, PromQlQuerySpec,
-    PrometheusAlert, PrometheusConfig, RbacEffectiveSummary, ResourceKindRef, SweepAllFilter,
-    SweepAllResult, TrafficEdgeMetric,
+    HttpBenchmarkResult, HttpBenchmarkSpec, ImpersonationSpec, KubeletNodeStats, LogChunk,
+    LogStreamSpec, MetricUnit, MetricsSeries, NetworkProfile, NodeTaintLabelPatch, ObjectKey,
+    OpenApiSchemaDoc, PortForwardId, PortForwardSpec, PortForwardStatus, PromQlQueryKind,
+    PromQlQueryResult, PromQlQuerySpec, PrometheusAlert, PrometheusConfig, RbacEffectiveSummary,
+    ResourceKindRef, SweepAllFilter, SweepAllResult, TrafficEdgeMetric, WebhookAuditContext,
 };
 use dashmap::DashMap;
 use k8s_openapi::api::core::v1::Namespace;
@@ -58,13 +58,16 @@ use crate::openapi::OpenApiSchemaCache;
 use crate::portforward::PortForwardManager;
 use crate::rbac::RbacEvaluator;
 use crate::watch::{WatchBatch, WatchKey, WatchManager};
-use crate::webhooks::{AdmissionWebhookSnapshot, fetch_admission_webhooks};
+use crate::webhooks::{
+    AdmissionWebhookSnapshot, fetch_admission_webhooks, normalize_critical_namespaces,
+    probe_webhook_audit_context,
+};
 
 /// Isolated live session for a single connected Kubernetes cluster.
 pub struct ClusterSession {
     pub cluster_id: ClusterId,
     pub server_url: String,
-    pub client: Client,
+    client: Client,
     pub discovery: DiscoveryCache,
     pub watches: WatchManager,
     pub rbac: RbacEvaluator,
@@ -81,6 +84,13 @@ pub struct ClusterSession {
     /// Known fallback namespaces (kubeconfig context namespace + configured cluster namespaces)
     /// used when cluster-wide `LIST /api/v1/namespaces` or all-namespaces watches return `403`.
     fallback_namespaces: RwLock<Vec<String>>,
+    /// Base [`kube::Config`] cloned before constructing `self.client` so ephemeral RBAC
+    /// impersonation can clone clients inheriting exact TLS/proxy/SSH tunnel/exec settings.
+    base_kube_config: RwLock<Option<kube::Config>>,
+    /// Currently active ephemeral RBAC impersonation spec (`P0-1`, RAM-only).
+    active_impersonation: RwLock<Option<ImpersonationSpec>>,
+    /// Active impersonated [`kube::Client`] derived from `base_kube_config`.
+    impersonated_client: RwLock<Option<Client>>,
 }
 
 impl std::fmt::Debug for ClusterSession {
@@ -147,7 +157,101 @@ impl ClusterSession {
             ssh_tunnel: Mutex::new(None),
             ca_data_base64: RwLock::new(None),
             fallback_namespaces: RwLock::new(initial_fallbacks),
+            base_kube_config: RwLock::new(None),
+            active_impersonation: RwLock::new(None),
+            impersonated_client: RwLock::new(None),
         }
+    }
+
+    /// Stores the base [`kube::Config`] (pre-`Client::try_from`) so session-scoped RBAC
+    /// impersonation can clone clients without mutating kubeconfig files on disk.
+    pub fn set_base_kube_config(&self, cfg: kube::Config) {
+        if let Ok(mut guard) = self.base_kube_config.write() {
+            *guard = Some(cfg);
+        }
+    }
+
+    /// Returns the authentic, non-impersonated [`kube::Client`] for this session.
+    #[must_use]
+    pub fn base_client(&self) -> &Client {
+        &self.client
+    }
+
+    /// Returns the active impersonated [`kube::Client`] when RBAC impersonation is active,
+    /// otherwise clones `self.client` (O(1) `Arc` clone).
+    #[must_use]
+    pub fn effective_client(&self) -> Client {
+        if let Ok(guard) = self.impersonated_client.read()
+            && let Some(imp) = guard.as_ref()
+        {
+            return imp.clone();
+        }
+        self.client.clone()
+    }
+
+    /// Returns the active ephemeral [`ImpersonationSpec`], if any.
+    #[must_use]
+    pub fn active_impersonation(&self) -> Option<ImpersonationSpec> {
+        self.active_impersonation
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    /// Applies ephemeral RBAC impersonation (`P0-1`) onto this session by cloning
+    /// `base_kube_config` and setting `kube::Config.auth_info.impersonate*`.
+    /// Never mutates kubeconfig files on disk and preserves active TLS/proxy/SSH tunnel settings.
+    pub fn apply_impersonation(&self, spec: ImpersonationSpec) -> Result<(), AppError> {
+        let normalized = normalize_and_validate_impersonation(&spec)?;
+        let mut cfg = self
+            .base_kube_config
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .ok_or_else(|| {
+                AppError::validation(
+                    "base kubeconfig is unavailable for this session; cannot clone impersonated client",
+                )
+            })?;
+        // Strip any preexisting impersonate-* custom headers so kube's native auth_info fields
+        // remain the single source of truth on the wire.
+        cfg.headers
+            .retain(|(name, _)| !name.as_str().starts_with("impersonate-"));
+        cfg.auth_info.impersonate = Some(normalized.user.clone());
+        cfg.auth_info.impersonate_uid = normalized.uid.clone();
+        cfg.auth_info.impersonate_groups =
+            (!normalized.groups.is_empty()).then(|| normalized.groups.clone());
+        cfg.auth_info.impersonate_user_extra = (!normalized.extra.is_empty()).then(|| {
+            normalized
+                .extra
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        });
+
+        let imp_client = Client::try_from(cfg)
+            .map_err(|err| map_kube_error("build impersonated kube client", &err))?;
+
+        if let Ok(mut client_guard) = self.impersonated_client.write() {
+            *client_guard = Some(imp_client);
+        }
+        if let Ok(mut spec_guard) = self.active_impersonation.write() {
+            *spec_guard = Some(normalized);
+        }
+        self.rbac.clear_cache();
+        Ok(())
+    }
+
+    /// Clears any active RBAC impersonation on this session, immediately reverting
+    /// [`Self::effective_client`] back to the authentic base identity.
+    pub fn clear_impersonation(&self) {
+        if let Ok(mut client_guard) = self.impersonated_client.write() {
+            *client_guard = None;
+        }
+        if let Ok(mut spec_guard) = self.active_impersonation.write() {
+            *spec_guard = None;
+        }
+        self.rbac.clear_cache();
     }
 
     /// Sets fallback namespaces (e.g. kubeconfig default namespace + configured project namespaces)
@@ -292,8 +396,14 @@ impl ClusterSession {
     /// through this session's configured [`kube::Client`], inheriting its `NetworkProfile`,
     /// TLS CA bundle, exec-plugin auth, and client-side rate limiter.
     ///
-    /// Returns `(status_code, content_type, body_bytes)`. Non-read-only methods are rejected
-    /// fail-closed before any network request is attempted.
+    /// Returns `(status_code, content_type, body_bytes)`. Non-read-only methods and sensitive
+    /// endpoints (including `secrets`, `podcertificaterequests`, `exec`, `attach`, `portforward`,
+    /// `proxy`, `eviction`, `tokenreviews`, `certificatesigningrequests`, and
+    /// `/serviceaccounts/<name>/token`) are rejected fail-closed before any network request.
+    ///
+    /// Note: ESO/SealedSecret CRDs (`externalsecrets`, `sealedsecrets`, `secretstores`,
+    /// `clustersecretstores`) are passed through so `clustivo-core`'s `k8s_ro_proxy` (the sole
+    /// caller) can redact sensitive fields while preserving `status.conditions`.
     pub async fn forward_readonly_http(
         &self,
         method: &str,
@@ -314,11 +424,7 @@ impl ClusterSession {
                 ));
             }
         };
-        if !path_and_query.starts_with('/') {
-            return Err(AppError::validation(format!(
-                "read-only K8s forwarder requires an absolute API path starting with `/`, got `{path_and_query}`"
-            )));
-        }
+        validate_readonly_http_path(path_and_query)?;
 
         self.rate_limiter.acquire().await;
 
@@ -333,7 +439,7 @@ impl ClusterSession {
             .map_err(|e| AppError::validation(format!("invalid K8s API request: {e}")))?;
 
         let resp = self
-            .client
+            .effective_client()
             .send(req)
             .await
             .map_err(|e| map_kube_error(&format!("{method} {path_and_query}"), &e))?;
@@ -359,6 +465,124 @@ impl ClusterSession {
         }
         let body = collect_body_bounded(resp.into_body(), cap, "K8s proxy read failed").await?;
         Ok((status, content_type, body))
+    }
+}
+
+/// Validates that a path/query forwarded through [`ClusterSession::forward_readonly_http`]
+/// is an absolute API path free of traversal/control characters and does not target sensitive
+/// resources or subresources (`BUG-02` defense in depth, matching `clustivo-core`'s
+/// `k8s_ro_proxy::validate_ro_proxy_request`).
+pub fn validate_readonly_http_path(path_and_query: &str) -> Result<(), AppError> {
+    let trimmed = path_and_query.trim();
+    if !trimmed.starts_with('/') {
+        return Err(AppError::validation(format!(
+            "read-only K8s forwarder requires an absolute API path starting with `/`, got `{path_and_query}`"
+        )));
+    }
+    if trimmed.contains('#') {
+        return Err(AppError::new(
+            ErrorKind::Forbidden,
+            "read-only K8s forwarder rejects URL fragments (`#`) in request target",
+        ));
+    }
+    let raw_path = trimmed.split('?').next().unwrap_or(trimmed);
+    let decoded_path = decode_path_bounded(raw_path, 3)?;
+    if decoded_path.contains('\0') || decoded_path.contains('\\') || decoded_path.contains('#') {
+        return Err(AppError::new(
+            ErrorKind::Forbidden,
+            "read-only K8s forwarder rejects control, backslash, or fragment characters in request path",
+        ));
+    }
+    let segments: Vec<String> = decoded_path
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    if segments.iter().any(|s| s == ".." || s == ".") {
+        return Err(AppError::new(
+            ErrorKind::Forbidden,
+            "read-only K8s forwarder rejects path traversal segments",
+        ));
+    }
+    for seg in &segments {
+        if matches!(
+            seg.as_str(),
+            "secrets"
+                | "podcertificaterequests"
+                | "exec"
+                | "attach"
+                | "portforward"
+                | "proxy"
+                | "eviction"
+                | "tokenreviews"
+                | "certificatesigningrequests"
+        ) {
+            return Err(AppError::new(
+                ErrorKind::Forbidden,
+                format!("read-only K8s forwarder forbids sensitive path segment `/{seg}`"),
+            ));
+        }
+    }
+    for window in segments.windows(3) {
+        if window[0] == "serviceaccounts" && window[2] == "token" {
+            return Err(AppError::new(
+                ErrorKind::Forbidden,
+                "read-only K8s forwarder forbids serviceaccount token endpoint",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Iteratively percent-decodes a request path up to `max_passes` times until fixed point.
+/// Rejects paths that still contain `%` after bounded decoding to prevent double-/multi-encoding
+/// bypasses (valid Kubernetes API paths and RFC 1123 names never contain literal `%`).
+fn decode_path_bounded(raw: &str, max_passes: usize) -> Result<String, AppError> {
+    let mut current = raw.to_owned();
+    for _ in 0..max_passes {
+        if !current.contains('%') {
+            return Ok(current);
+        }
+        let next = percent_decode_lossy(&current);
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    if current.contains('%') {
+        return Err(AppError::new(
+            ErrorKind::Forbidden,
+            "read-only K8s forwarder rejects unresolved or excessively percent-encoded request path",
+        ));
+    }
+    Ok(current)
+}
+
+fn percent_decode_lossy(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -767,6 +991,7 @@ impl ClusterPool {
         self.set_state_if_epoch_current(&cluster_id, epoch, ClusterConnectionState::Connecting);
         let server_url = kube_config.cluster_url.to_string();
         let ca_b64 = extract_ca_pem_base64(&kube_config);
+        let base_kube_config = kube_config.clone();
         let client = match Client::try_from(kube_config) {
             Ok(c) => c,
             Err(err) => {
@@ -791,6 +1016,7 @@ impl ClusterPool {
             client,
             session_limiter,
         ));
+        session.set_base_kube_config(base_kube_config);
         session.set_ca_data_base64(ca_b64);
         if let Some(handle) = ssh_tunnel {
             session.attach_ssh_tunnel(handle);
@@ -1019,11 +1245,44 @@ impl ClusterPool {
             cancel.cancel();
         }
         if let Some((_, session)) = self.sessions.remove(cluster_id) {
+            session.clear_impersonation();
             session.shutdown_async().await;
         }
         self.states
             .insert(cluster_id.clone(), ClusterConnectionState::Disconnected);
         Ok(())
+    }
+
+    /// Applies ephemeral RBAC impersonation (`P0-1`) onto a connected cluster session.
+    pub fn set_session_impersonation(
+        &self,
+        cluster_id: &ClusterId,
+        spec: ImpersonationSpec,
+    ) -> Result<(), AppError> {
+        let session = self.session(cluster_id)?;
+        session.apply_impersonation(spec)
+    }
+
+    /// Clears active RBAC impersonation on a connected cluster session (idempotent when disconnected).
+    pub fn clear_session_impersonation(&self, cluster_id: &ClusterId) -> Result<(), AppError> {
+        if let Some(session) = self.sessions.get(cluster_id) {
+            session.value().clear_impersonation();
+        }
+        Ok(())
+    }
+
+    /// Returns the active [`ImpersonationSpec`] for `cluster_id`, if connected and impersonating.
+    #[must_use]
+    pub fn active_impersonation(&self, cluster_id: &ClusterId) -> Option<ImpersonationSpec> {
+        self.sessions
+            .get(cluster_id)
+            .and_then(|s| s.value().active_impersonation())
+    }
+
+    /// Returns the effective [`kube::Client`] for `cluster_id` (impersonated if active, else base).
+    pub fn effective_client(&self, cluster_id: &ClusterId) -> Result<Client, AppError> {
+        let session = self.session(cluster_id)?;
+        Ok(session.effective_client())
     }
 
     /// Returns the live [`ClusterSession`] if connected.
@@ -1054,7 +1313,8 @@ impl ClusterPool {
     pub async fn list_namespaces(&self, cluster_id: &ClusterId) -> Result<Vec<String>, AppError> {
         let session = self.session(cluster_id)?;
         session.rate_limiter.acquire().await;
-        let api: Api<Namespace> = Api::all(session.client.clone());
+        let client = session.effective_client();
+        let api: Api<Namespace> = Api::all(client);
         match api.list(&ListParams::default()).await {
             Ok(list) => {
                 let mut names: Vec<String> = list
@@ -1088,9 +1348,10 @@ impl ClusterPool {
     ) -> Result<ControlPlaneHealth, AppError> {
         let session = self.session(cluster_id)?;
         session.rate_limiter.acquire().await;
+        let client = session.effective_client();
         session
             .control_plane_prober
-            .probe(&session.client, &session.server_url)
+            .probe(&client, &session.server_url)
             .await
     }
 
@@ -1102,10 +1363,8 @@ impl ClusterPool {
     ) -> Result<RbacEffectiveSummary, AppError> {
         let session = self.session(cluster_id)?;
         session.rate_limiter.acquire().await;
-        session
-            .rbac
-            .evaluate_effective(&session.client, namespace)
-            .await
+        let client = session.effective_client();
+        session.rbac.evaluate_effective(&client, namespace).await
     }
 
     /// Fetches a Kubernetes object as YAML (optionally stripping `managedFields`) + raw JSON.
@@ -1116,13 +1375,8 @@ impl ClusterPool {
     ) -> Result<(String, serde_json::Value), AppError> {
         let session = self.session(&key.cluster_id)?;
         session.rate_limiter.acquire().await;
-        fetch_resource_yaml(
-            &session.client,
-            &session.discovery,
-            key,
-            strip_managed_fields,
-        )
-        .await
+        let client = session.effective_client();
+        fetch_resource_yaml(&client, &session.discovery, key, strip_managed_fields).await
     }
 
     /// Polls `metrics.k8s.io/v1beta1` metrics (`NodeMetrics` + `PodMetrics`).
@@ -1133,9 +1387,10 @@ impl ClusterPool {
     ) -> Result<Vec<MetricsSeries>, AppError> {
         let session = self.session(cluster_id)?;
         session.rate_limiter.acquire().await;
+        let client = session.effective_client();
         session
             .metrics
-            .poll_metrics_server(&session.client, namespace)
+            .poll_metrics_server(&client, namespace)
             .await
     }
 
@@ -1147,9 +1402,10 @@ impl ClusterPool {
         let session = self.session(cluster_id)?;
         session.rate_limiter.acquire().await;
         let cfg = session.prometheus_config();
+        let client = session.effective_client();
         session
             .metrics
-            .discover_prometheus_service(&session.client, cfg.as_ref())
+            .discover_prometheus_service(&client, cfg.as_ref())
             .await
     }
 
@@ -1163,9 +1419,10 @@ impl ClusterPool {
     ) -> Result<Vec<MetricsSeries>, AppError> {
         let session = self.session(cluster_id)?;
         session.rate_limiter.acquire().await;
+        let client = session.effective_client();
         session
             .metrics
-            .query_prometheus_instant(&session.client, service, promql, unit)
+            .query_prometheus_instant(&client, service, promql, unit)
             .await
     }
 
@@ -1183,16 +1440,11 @@ impl ClusterPool {
     ) -> Result<Vec<MetricsSeries>, AppError> {
         let session = self.session(cluster_id)?;
         session.rate_limiter.acquire().await;
+        let client = session.effective_client();
         session
             .metrics
             .query_prometheus_range(
-                &session.client,
-                service,
-                promql,
-                start_secs,
-                end_secs,
-                step_secs,
-                unit,
+                &client, service, promql, start_secs, end_secs, step_secs, unit,
             )
             .await
     }
@@ -1235,9 +1487,10 @@ impl ClusterPool {
             return ext.execute_query_spec(spec, unit).await;
         }
         let cfg = session.prometheus_config();
+        let client = session.effective_client();
         let service = session
             .metrics
-            .discover_prometheus_service(&session.client, cfg.as_ref())
+            .discover_prometheus_service(&client, cfg.as_ref())
             .await?
             .ok_or_else(|| {
                 AppError::not_found(format!(
@@ -1250,7 +1503,7 @@ impl ClusterPool {
             PromQlQueryKind::Instant => {
                 session
                     .metrics
-                    .query_prometheus_instant(&session.client, &service, &spec.query, unit)
+                    .query_prometheus_instant(&client, &service, &spec.query, unit)
                     .await?
             }
             PromQlQueryKind::Range => {
@@ -1263,7 +1516,7 @@ impl ClusterPool {
                 session
                     .metrics
                     .query_prometheus_range(
-                        &session.client,
+                        &client,
                         &service,
                         &spec.query,
                         start_secs,
@@ -1297,16 +1550,17 @@ impl ClusterPool {
             return ext.list_alerts().await;
         }
         let cfg = session.prometheus_config();
+        let client = session.effective_client();
         let Some(service) = session
             .metrics
-            .discover_prometheus_service(&session.client, cfg.as_ref())
+            .discover_prometheus_service(&client, cfg.as_ref())
             .await?
         else {
             return Ok(Vec::new());
         };
         session
             .metrics
-            .list_prometheus_alerts(&session.client, &service)
+            .list_prometheus_alerts(&client, &service)
             .await
     }
 
@@ -1318,9 +1572,10 @@ impl ClusterPool {
     ) -> Result<KubeletNodeStats, AppError> {
         let session = self.session(cluster_id)?;
         session.rate_limiter.acquire().await;
+        let client = session.effective_client();
         session
             .metrics
-            .fetch_kubelet_node_stats(&session.client, cluster_id, node_name)
+            .fetch_kubelet_node_stats(&client, cluster_id, node_name)
             .await
     }
 
@@ -1334,9 +1589,10 @@ impl ClusterPool {
     ) -> Result<OpenApiSchemaDoc, AppError> {
         let session = self.session(cluster_id)?;
         session.rate_limiter.acquire().await;
+        let client = session.effective_client();
         session
             .openapi
-            .fetch_schema(&session.client, cluster_id, api_version, kind)
+            .fetch_schema(&client, cluster_id, api_version, kind)
             .await
     }
 
@@ -1364,9 +1620,9 @@ impl ClusterPool {
                 truncated = true;
                 break;
             }
+            let client = session.effective_client();
             let partial =
-                sweep_all_resources(&session.client, &cid, &session.discovery, filter, remaining)
-                    .await?;
+                sweep_all_resources(&client, &cid, &session.discovery, filter, remaining).await?;
             total_scanned_kinds = total_scanned_kinds.saturating_add(partial.scanned_kinds);
             if partial.truncated {
                 truncated = true;
@@ -1416,7 +1672,7 @@ impl ClusterPool {
         let _bound = session
             .port_forwards
             .start_with_exit_token(
-                session.client.clone(),
+                session.effective_client(),
                 spec,
                 updates,
                 linked_cancel,
@@ -1442,7 +1698,8 @@ impl ClusterPool {
         let session = self.session(cluster_id)?;
         let kinds = session.discovery.list_kinds();
         if kinds.is_empty() {
-            return session.discovery.refresh(&session.client).await;
+            let client = session.effective_client();
+            return session.discovery.refresh(&client).await;
         }
         Ok(kinds)
     }
@@ -1473,7 +1730,7 @@ impl ClusterPool {
         let linked = link_cancellation_detached(&session.cancel, cancel);
         let exit_token = linked.clone();
         Ok(session.watches.start_watch_namespaces_with_exit_token(
-            session.client.clone(),
+            session.effective_client(),
             &session.discovery,
             kind,
             namespace,
@@ -1510,14 +1767,8 @@ impl ClusterPool {
     ) -> Result<ApplyOutcome, AppError> {
         let session = self.session(cluster_id)?;
         session.rate_limiter.acquire().await;
-        apply_yaml(
-            &session.client,
-            &session.discovery,
-            yaml,
-            dry_run,
-            force_conflicts,
-        )
-        .await
+        let client = session.effective_client();
+        apply_yaml(&client, &session.discovery, yaml, dry_run, force_conflicts).await
     }
 
     /// Patches a single Kubernetes object via RFC 7396 JSON Merge Patch (`kube::api::Patch::Merge`),
@@ -1532,15 +1783,16 @@ impl ClusterPool {
         let session = self.session(&key.cluster_id)?;
         session.rate_limiter.acquire().await;
         let (ar, _) = session.discovery.api_resource_for(&key.kind);
+        let client = session.effective_client();
         let api: Api<DynamicObject> = if key.kind.namespaced {
             let ns = key
                 .namespace
                 .as_deref()
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| session.client.default_namespace());
-            Api::namespaced_with(session.client.clone(), ns, &ar)
+                .unwrap_or_else(|| client.default_namespace());
+            Api::namespaced_with(client.clone(), ns, &ar)
         } else {
-            Api::all_with(session.client.clone(), &ar)
+            Api::all_with(client.clone(), &ar)
         };
         let mut pp = PatchParams::default();
         if dry_run {
@@ -1565,15 +1817,16 @@ impl ClusterPool {
         let session = self.session(&key.cluster_id)?;
         session.rate_limiter.acquire().await;
         let (ar, _) = session.discovery.api_resource_for(&key.kind);
+        let client = session.effective_client();
         let api: Api<DynamicObject> = if key.kind.namespaced {
             let ns = key
                 .namespace
                 .as_deref()
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| session.client.default_namespace());
-            Api::namespaced_with(session.client.clone(), ns, &ar)
+                .unwrap_or_else(|| client.default_namespace());
+            Api::namespaced_with(client.clone(), ns, &ar)
         } else {
-            Api::all_with(session.client.clone(), &ar)
+            Api::all_with(client.clone(), &ar)
         };
         let pp = PatchParams::default();
         api.patch_status(&key.name, &pp, &Patch::Merge(&patch))
@@ -1591,28 +1844,32 @@ impl ClusterPool {
     pub async fn scale_workload(&self, key: &ObjectKey, replicas: i32) -> Result<i32, AppError> {
         let session = self.session(&key.cluster_id)?;
         session.rate_limiter.acquire().await;
-        scale_workload(&session.client, &session.discovery, key, replicas).await
+        let client = session.effective_client();
+        scale_workload(&client, &session.discovery, key, replicas).await
     }
 
     /// Triggers a rolling restart on a Deployment, StatefulSet, or DaemonSet.
     pub async fn rollout_restart(&self, key: &ObjectKey) -> Result<String, AppError> {
         let session = self.session(&key.cluster_id)?;
         session.rate_limiter.acquire().await;
-        rollout_restart(&session.client, &session.discovery, key).await
+        let client = session.effective_client();
+        rollout_restart(&client, &session.discovery, key).await
     }
 
     /// Pauses rollout progression on a Deployment.
     pub async fn rollout_pause(&self, key: &ObjectKey) -> Result<(), AppError> {
         let session = self.session(&key.cluster_id)?;
         session.rate_limiter.acquire().await;
-        rollout_pause(&session.client, &session.discovery, key).await
+        let client = session.effective_client();
+        rollout_pause(&client, &session.discovery, key).await
     }
 
     /// Resumes a paused Deployment rollout.
     pub async fn rollout_resume(&self, key: &ObjectKey) -> Result<(), AppError> {
         let session = self.session(&key.cluster_id)?;
         session.rate_limiter.acquire().await;
-        rollout_resume(&session.client, &session.discovery, key).await
+        let client = session.effective_client();
+        rollout_resume(&client, &session.discovery, key).await
     }
 
     /// Rolls a Deployment back to `to_revision` (or the previous ReplicaSet revision when `None`).
@@ -1623,14 +1880,16 @@ impl ClusterPool {
     ) -> Result<u32, AppError> {
         let session = self.session(&key.cluster_id)?;
         session.rate_limiter.acquire().await;
-        rollout_rollback(&session.client, &session.discovery, key, to_revision).await
+        let client = session.effective_client();
+        rollout_rollback(&client, &session.discovery, key, to_revision).await
     }
 
     /// Triggers a manual `Job` from a `CronJob`'s `spec.jobTemplate`.
     pub async fn trigger_cronjob(&self, key: &ObjectKey) -> Result<String, AppError> {
         let session = self.session(&key.cluster_id)?;
         session.rate_limiter.acquire().await;
-        trigger_cronjob(&session.client, &session.discovery, key).await
+        let client = session.effective_client();
+        trigger_cronjob(&client, &session.discovery, key).await
     }
 
     /// Suspends or resumes a `Job` or `CronJob`.
@@ -1641,7 +1900,8 @@ impl ClusterPool {
     ) -> Result<bool, AppError> {
         let session = self.session(&key.cluster_id)?;
         session.rate_limiter.acquire().await;
-        suspend_job_or_cronjob(&session.client, &session.discovery, key, suspend).await
+        let client = session.effective_client();
+        suspend_job_or_cronjob(&client, &session.discovery, key, suspend).await
     }
 
     /// Evicts a single Pod via `policy/v1` Eviction (respecting PDB HTTP 429).
@@ -1652,21 +1912,24 @@ impl ClusterPool {
     ) -> Result<(), AppError> {
         let session = self.session(&key.cluster_id)?;
         session.rate_limiter.acquire().await;
-        evict_pod(&session.client, key, grace_period_seconds).await
+        let client = session.effective_client();
+        evict_pod(&client, key, grace_period_seconds).await
     }
 
     /// Resizes a PVC after verifying its `StorageClass.allowVolumeExpansion == true`.
     pub async fn resize_pvc(&self, key: &ObjectKey, new_size: &str) -> Result<String, AppError> {
         let session = self.session(&key.cluster_id)?;
         session.rate_limiter.acquire().await;
-        resize_pvc(&session.client, &session.discovery, key, new_size).await
+        let client = session.effective_client();
+        resize_pvc(&client, &session.discovery, key, new_size).await
     }
 
     /// Sets an `IngressClass` as the cluster default (clearing previous defaults).
     pub async fn set_default_ingress_class(&self, key: &ObjectKey) -> Result<(), AppError> {
         let session = self.session(&key.cluster_id)?;
         session.rate_limiter.acquire().await;
-        set_default_ingress_class(&session.client, &session.discovery, key).await
+        let client = session.effective_client();
+        set_default_ingress_class(&client, &session.discovery, key).await
     }
 
     /// Patches labels and/or taints on a Kubernetes Node.
@@ -1678,7 +1941,8 @@ impl ClusterPool {
     ) -> Result<(), AppError> {
         let session = self.session(cluster_id)?;
         session.rate_limiter.acquire().await;
-        patch_node_taints_labels(&session.client, &session.discovery, node_name, patch).await
+        let client = session.effective_client();
+        patch_node_taints_labels(&client, &session.discovery, node_name, patch).await
     }
 
     /// Exports a self-contained ServiceAccount kubeconfig via `authentication.k8s.io/v1` `TokenRequest`.
@@ -1697,8 +1961,9 @@ impl ClusterPool {
             .map(|c| c.cluster_name.clone())
             .unwrap_or_else(|| cluster_id.0.clone());
         let ca_b64 = session.ca_data_base64();
+        let client = session.effective_client();
         export_service_account_kubeconfig(
-            &session.client,
+            &client,
             &cluster_name,
             &session.server_url,
             ca_b64.as_deref(),
@@ -1718,7 +1983,8 @@ impl ClusterPool {
     ) -> Result<Vec<ContainerFileEntry>, AppError> {
         let session = self.session(&key.cluster_id)?;
         session.rate_limiter.acquire().await;
-        list_container_files(&session.client, key, container, path).await
+        let client = session.effective_client();
+        list_container_files(&client, key, container, path).await
     }
 
     /// Opt-in helper reading a bounded prefix of a file inside a running Pod container via `exec_pod`.
@@ -1731,7 +1997,8 @@ impl ClusterPool {
     ) -> Result<ContainerFileContent, AppError> {
         let session = self.session(&key.cluster_id)?;
         session.rate_limiter.acquire().await;
-        read_container_file(&session.client, key, container, path, max_bytes).await
+        let client = session.effective_client();
+        read_container_file(&client, key, container, path, max_bytes).await
     }
 
     /// Cordons a Node.
@@ -1742,7 +2009,8 @@ impl ClusterPool {
     ) -> Result<(), AppError> {
         let session = self.session(cluster_id)?;
         session.rate_limiter.acquire().await;
-        cordon_node(&session.client, &session.discovery, node_name).await
+        let client = session.effective_client();
+        cordon_node(&client, &session.discovery, node_name).await
     }
 
     /// Uncordons a Node.
@@ -1753,7 +2021,8 @@ impl ClusterPool {
     ) -> Result<(), AppError> {
         let session = self.session(cluster_id)?;
         session.rate_limiter.acquire().await;
-        uncordon_node(&session.client, &session.discovery, node_name).await
+        let client = session.effective_client();
+        uncordon_node(&client, &session.discovery, node_name).await
     }
 
     /// Safely drains a Node using PDB-aware Eviction.
@@ -1765,21 +2034,24 @@ impl ClusterPool {
     ) -> Result<DrainReport, AppError> {
         let session = self.session(cluster_id)?;
         session.rate_limiter.acquire().await;
-        drain_node(&session.client, &session.discovery, node_name, options).await
+        let client = session.effective_client();
+        drain_node(&client, &session.discovery, node_name, options).await
     }
 
     /// Deletes a resource (with optional `force` setting `gracePeriodSeconds=0`).
     pub async fn delete_resource(&self, key: &ObjectKey, force: bool) -> Result<(), AppError> {
         let session = self.session(&key.cluster_id)?;
         session.rate_limiter.acquire().await;
-        delete_resource(&session.client, &session.discovery, key, force).await
+        let client = session.effective_client();
+        delete_resource(&client, &session.discovery, key, force).await
     }
 
     /// Strips `metadata.finalizers` to unblock a stuck terminating resource.
     pub async fn force_finalize(&self, key: &ObjectKey) -> Result<(), AppError> {
         let session = self.session(&key.cluster_id)?;
         session.rate_limiter.acquire().await;
-        force_finalize(&session.client, &session.discovery, key).await
+        let client = session.effective_client();
+        force_finalize(&client, &session.discovery, key).await
     }
 
     /// Decodes a Secret's `.data` map into binary-safe [`DecodedSecretEntry`] records preserving
@@ -1790,7 +2062,8 @@ impl ClusterPool {
     ) -> Result<Vec<DecodedSecretEntry>, AppError> {
         let session = self.session(&key.cluster_id)?;
         session.rate_limiter.acquire().await;
-        reveal_secret_entries(&session.client, &session.discovery, key).await
+        let client = session.effective_client();
+        reveal_secret_entries(&client, &session.discovery, key).await
     }
 
     /// Decodes a Secret's `.data` map from Base64 into UTF-8 values.
@@ -1800,7 +2073,8 @@ impl ClusterPool {
     ) -> Result<BTreeMap<String, String>, AppError> {
         let session = self.session(&key.cluster_id)?;
         session.rate_limiter.acquire().await;
-        reveal_secret(&session.client, &session.discovery, key).await
+        let client = session.effective_client();
+        reveal_secret(&client, &session.discovery, key).await
     }
 
     /// Patches a Secret's `.data` keys in place using validated raw Base64 payloads (binary-safe,
@@ -1813,14 +2087,8 @@ impl ClusterPool {
     ) -> Result<Vec<DecodedSecretEntry>, AppError> {
         let session = self.session(&key.cluster_id)?;
         session.rate_limiter.acquire().await;
-        patch_secret_data_raw(
-            &session.client,
-            &session.discovery,
-            key,
-            updates_base64,
-            removals,
-        )
-        .await
+        let client = session.effective_client();
+        patch_secret_data_raw(&client, &session.discovery, key, updates_base64, removals).await
     }
 
     /// Patches a Secret's `.data` keys in place (encoding values to Base64 and removing listed keys).
@@ -1832,14 +2100,8 @@ impl ClusterPool {
     ) -> Result<BTreeMap<String, String>, AppError> {
         let session = self.session(&key.cluster_id)?;
         session.rate_limiter.acquire().await;
-        patch_secret_data(
-            &session.client,
-            &session.discovery,
-            key,
-            updates,
-            remove_keys,
-        )
-        .await
+        let client = session.effective_client();
+        patch_secret_data(&client, &session.discovery, key, updates, remove_keys).await
     }
 
     /// Executes an authenticated HTTP `GET` against a Kubernetes API Server service proxy path
@@ -1863,7 +2125,7 @@ impl ClusterPool {
                 AppError::validation(format!("invalid Kubernetes proxy request URI: {err}"))
             })?;
         let reader = session
-            .client
+            .effective_client()
             .request_stream(req)
             .await
             .map_err(|err| map_kube_error(&format!("proxy GET {validated}"), &err))?;
@@ -1891,7 +2153,14 @@ impl ClusterPool {
     ) -> Result<(), AppError> {
         let session = self.session(&spec.cluster_id)?;
         let (linked, _cancel_guard) = link_cancellation(&session.cancel, cancel);
-        stream_logs(session.client.clone(), &session.discovery, spec, tx, linked).await
+        stream_logs(
+            session.effective_client(),
+            &session.discovery,
+            spec,
+            tx,
+            linked,
+        )
+        .await
     }
 
     /// Opens an interactive or non-interactive WebSocket `exec` session inside a Pod container.
@@ -1901,7 +2170,8 @@ impl ClusterPool {
         options: &PodExecOptions,
     ) -> Result<PodExecSession, AppError> {
         let session = self.session(cluster_id)?;
-        exec_pod(&session.client, options).await
+        let client = session.effective_client();
+        exec_pod(&client, options).await
     }
 
     /// Attaches to an existing running container inside a Pod.
@@ -1914,7 +2184,8 @@ impl ClusterPool {
         tty: bool,
     ) -> Result<PodExecSession, AppError> {
         let session = self.session(cluster_id)?;
-        attach_pod(&session.client, namespace, pod, container, tty).await
+        let client = session.effective_client();
+        attach_pod(&client, namespace, pod, container, tty).await
     }
 
     /// Spawns a Clustivo-labeled ephemeral Node Debug Pod.
@@ -1924,7 +2195,8 @@ impl ClusterPool {
         spec: &NodeDebugPodSpec,
     ) -> Result<(String, String), AppError> {
         let session = self.session(cluster_id)?;
-        create_node_debug_pod(&session.client, spec).await
+        let client = session.effective_client();
+        create_node_debug_pod(&client, spec).await
     }
 
     /// Waits with bounded polling and cooperative cancellation until `namespace/pod_name` reaches
@@ -1939,7 +2211,8 @@ impl ClusterPool {
     ) -> Result<(), AppError> {
         let session = self.session(cluster_id)?;
         let (linked, _guard) = link_cancellation(&session.cancel, cancel);
-        wait_for_pod_running(&session.client, namespace, pod_name, linked, timeout).await
+        let client = session.effective_client();
+        wait_for_pod_running(&client, namespace, pod_name, linked, timeout).await
     }
 
     /// Cleans up a previously spawned Node Debug Pod.
@@ -1950,7 +2223,8 @@ impl ClusterPool {
         pod_name: &str,
     ) -> Result<(), AppError> {
         let session = self.session(cluster_id)?;
-        delete_node_debug_pod(&session.client, namespace, pod_name).await
+        let client = session.effective_client();
+        delete_node_debug_pod(&client, namespace, pod_name).await
     }
 
     /// Attaches an ephemeral debug container (`kubectl debug`) to a running Pod.
@@ -1966,8 +2240,9 @@ impl ClusterPool {
         command: &[String],
     ) -> Result<String, AppError> {
         let session = self.session(cluster_id)?;
+        let client = session.effective_client();
         attach_ephemeral_container(
-            &session.client,
+            &client,
             namespace,
             pod_name,
             debug_container_name,
@@ -1986,7 +2261,34 @@ impl ClusterPool {
     ) -> Result<AdmissionWebhookSnapshot, AppError> {
         let session = self.session(cluster_id)?;
         session.rate_limiter.acquire().await;
-        fetch_admission_webhooks(&session.client).await
+        let client = session.effective_client();
+        fetch_admission_webhooks(&client).await
+    }
+
+    /// Probes CRD scopes, critical namespace labels, and live namespaced CRD object counts for
+    /// admission webhook auditing (`F-05.8`). Never fails on RBAC `403`/`404`; returns a default
+    /// context with `critical_namespaces` set if the cluster session is unavailable.
+    pub async fn probe_webhook_audit_context(
+        &self,
+        cluster_id: &ClusterId,
+        webhook_configs: &[serde_json::Value],
+        critical_namespaces: &[String],
+    ) -> WebhookAuditContext {
+        let Ok(session) = self.session(cluster_id) else {
+            return WebhookAuditContext {
+                critical_namespaces: normalize_critical_namespaces(critical_namespaces),
+                ..WebhookAuditContext::default()
+            };
+        };
+        session.rate_limiter.acquire().await;
+        let client = session.effective_client();
+        probe_webhook_audit_context(
+            &client,
+            &session.discovery,
+            webhook_configs,
+            critical_namespaces,
+        )
+        .await
     }
 
     /// Queries NVIDIA `dcgm-exporter` GPU utilization and framebuffer memory metrics via the
@@ -2004,16 +2306,17 @@ impl ClusterPool {
             return ext.query_dcgm_gpu_utilization(node, namespace, pod).await;
         }
         let cfg = session.prometheus_config();
+        let client = session.effective_client();
         let Some(svc) = session
             .metrics
-            .discover_prometheus_service(&session.client, cfg.as_ref())
+            .discover_prometheus_service(&client, cfg.as_ref())
             .await?
         else {
             return Ok(DcgmGpuMetrics::default());
         };
         session
             .metrics
-            .query_dcgm_gpu_utilization(&session.client, &svc, node, namespace, pod)
+            .query_dcgm_gpu_utilization(&client, &svc, node, namespace, pod)
             .await
     }
 
@@ -2030,16 +2333,17 @@ impl ClusterPool {
             return ext.query_hubble_istio_edges(namespace).await;
         }
         let cfg = session.prometheus_config();
+        let client = session.effective_client();
         let Some(svc) = session
             .metrics
-            .discover_prometheus_service(&session.client, cfg.as_ref())
+            .discover_prometheus_service(&client, cfg.as_ref())
             .await?
         else {
             return Ok(Vec::new());
         };
         session
             .metrics
-            .query_hubble_istio_edges(&session.client, &svc, namespace)
+            .query_hubble_istio_edges(&client, &svc, namespace)
             .await
     }
 }
@@ -2138,6 +2442,96 @@ fn validate_service_proxy_path(proxy_path: &str) -> Result<&str, AppError> {
         ));
     }
     Ok(proxy_path)
+}
+
+fn normalize_and_validate_impersonation(
+    spec: &ImpersonationSpec,
+) -> Result<ImpersonationSpec, AppError> {
+    const MAX_GROUPS: usize = 16;
+    const MAX_EXTRA_KEYS: usize = 16;
+
+    let has_ctrl = |s: &str| s.chars().any(char::is_control);
+
+    let user = spec.user.trim();
+    if user.is_empty() {
+        return Err(AppError::validation("impersonation user must not be empty"));
+    }
+    if has_ctrl(user) {
+        return Err(AppError::validation(
+            "impersonation user must not contain control characters",
+        ));
+    }
+
+    let uid = match spec.uid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(u) if has_ctrl(u) => {
+            return Err(AppError::validation(
+                "impersonation uid must not contain control characters",
+            ));
+        }
+        Some(u) => Some(u.to_owned()),
+        None => None,
+    };
+
+    if spec.groups.len() > MAX_GROUPS {
+        return Err(AppError::validation(format!(
+            "impersonation supports at most {MAX_GROUPS} groups (got {})",
+            spec.groups.len()
+        )));
+    }
+    let mut groups = Vec::with_capacity(spec.groups.len());
+    for g in &spec.groups {
+        let trimmed = g.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if has_ctrl(trimmed) {
+            return Err(AppError::validation(
+                "impersonation group must not contain control characters",
+            ));
+        }
+        groups.push(trimmed.to_owned());
+    }
+
+    if spec.extra.len() > MAX_EXTRA_KEYS {
+        return Err(AppError::validation(format!(
+            "impersonation supports at most {MAX_EXTRA_KEYS} extra header keys (got {})",
+            spec.extra.len()
+        )));
+    }
+    let mut extra = BTreeMap::new();
+    for (k, values) in &spec.extra {
+        let key = k.trim();
+        if key.is_empty() {
+            return Err(AppError::validation(
+                "impersonation extra key must not be empty",
+            ));
+        }
+        if has_ctrl(key) {
+            return Err(AppError::validation(
+                "impersonation extra key must not contain control characters",
+            ));
+        }
+        let mut norm_vals = Vec::with_capacity(values.len());
+        for v in values {
+            if has_ctrl(v) {
+                return Err(AppError::validation(
+                    "impersonation extra value must not contain control characters",
+                ));
+            }
+            norm_vals.push(v.clone());
+        }
+        if !norm_vals.is_empty() {
+            extra.insert(key.to_owned(), norm_vals);
+        }
+    }
+
+    Ok(ImpersonationSpec {
+        user: user.to_owned(),
+        groups,
+        uid,
+        extra,
+        allow_mutations: spec.allow_mutations,
+    })
 }
 
 fn extract_ca_pem_base64(cfg: &kube::Config) -> Option<String> {
@@ -2322,5 +2716,13 @@ mod tests {
             .expect_err("stream exceeding cap must return error");
         assert_eq!(err_s.kind, ErrorKind::Network);
         assert!(err_s.message.contains("exceeds maximum size"));
+    }
+
+    #[test]
+    fn validate_readonly_http_path_rejects_fragments() {
+        assert!(validate_readonly_http_path("/api/v1/pods?limit=10").is_ok());
+        assert!(validate_readonly_http_path("/api/v1/secrets#frag").is_err());
+        assert!(validate_readonly_http_path("/api/v1/secrets%23frag").is_err());
+        assert!(validate_readonly_http_path("/api/v1/pods#frag").is_err());
     }
 }

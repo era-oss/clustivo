@@ -4,25 +4,31 @@
 //! Kubescape, Falco, and `MutatingAdmissionPolicy` findings with Pass/Fail/Warn KPI strip,
 //! engine/source filters, severity pills, and clickable resource jumps.
 
-use clustivo_i18n::tr;
-use clustivo_types::{PolicyReportFinding, PolicyReportResult, SecuritySeverity};
+use clustivo_i18n::{tr, tr_fmt};
+use clustivo_types::{
+    ClusterConnectionState, PolicyReportFinding, PolicyReportResult, SecuritySeverity,
+};
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, StateColors};
 
-use crate::host::GuiHost;
-use crate::state::{GuiAction, InspectorTab};
-use crate::theme::ClustivoTheme;
-use crate::views::{
-    ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, status_pill, view_header,
+use crate::components::skeleton::skeleton_table_rows;
+use crate::components::status::{StatusGlyph, status_pill as ds_status_pill};
+use crate::components::workbench::{
+    KpiItem, empty_state_with_action, kpi_strip as ds_kpi_strip, workbench_header,
 };
+use crate::host::GuiHost;
+use crate::sidebar_icons::ICON_SECURITY;
+use crate::state::{GuiAction, InspectorTab};
+use crate::theme::{ClustivoTheme, chrome};
+use crate::views::{ViewRenderCtx, card_shell, chip_pill, h_divider};
 
 fn result_label(lang: clustivo_types::Language, result: PolicyReportResult) -> &'static str {
     match result {
         PolicyReportResult::Pass => tr(lang, "policy_reports.pass"),
         PolicyReportResult::Fail => tr(lang, "policy_reports.fail"),
         PolicyReportResult::Warn => tr(lang, "policy_reports.warn"),
-        PolicyReportResult::Error => "Error",
-        PolicyReportResult::Skip => "Skip",
+        PolicyReportResult::Error => tr(lang, "pf.state_error"),
+        PolicyReportResult::Skip => tr(lang, "security.skip"),
     }
 }
 
@@ -35,13 +41,31 @@ fn result_colors(result: PolicyReportResult, theme: &ClustivoTheme) -> StateColo
     }
 }
 
-fn severity_label(sev: SecuritySeverity) -> &'static str {
+fn severity_label(lang: clustivo_types::Language, sev: SecuritySeverity) -> &'static str {
     match sev {
-        SecuritySeverity::Critical => "Critical",
-        SecuritySeverity::High => "High",
-        SecuritySeverity::Medium => "Medium",
-        SecuritySeverity::Low => "Low",
-        SecuritySeverity::Unknown => "Unknown",
+        SecuritySeverity::Critical => tr(lang, "rca.step_critical"),
+        SecuritySeverity::High => tr(lang, "security.kpi_high"),
+        SecuritySeverity::Medium => tr(lang, "security.sev_medium"),
+        SecuritySeverity::Low => tr(lang, "security.sev_low"),
+        SecuritySeverity::Unknown => tr(lang, "inspector.conditions.state_unknown"),
+    }
+}
+
+fn result_glyph(result: PolicyReportResult) -> StatusGlyph {
+    match result {
+        PolicyReportResult::Pass => StatusGlyph::CircleFilled,
+        PolicyReportResult::Fail | PolicyReportResult::Error => StatusGlyph::Diamond,
+        PolicyReportResult::Warn => StatusGlyph::Triangle,
+        PolicyReportResult::Skip => StatusGlyph::CircleDashed,
+    }
+}
+
+fn severity_glyph(sev: SecuritySeverity) -> StatusGlyph {
+    match sev {
+        SecuritySeverity::Critical | SecuritySeverity::High => StatusGlyph::Diamond,
+        SecuritySeverity::Medium => StatusGlyph::Triangle,
+        SecuritySeverity::Low => StatusGlyph::CirclePartial,
+        SecuritySeverity::Unknown => StatusGlyph::CircleDashed,
     }
 }
 
@@ -78,62 +102,91 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .min_h(0.0)
         .padding(16.0)
         .gap(12.0)
-        .child(view_header(
+        .child(workbench_header(
             tr(lang, "policy_reports.title"),
             tr(lang, "policy_reports.nav"),
+            Some(&ICON_SECURITY),
             Some(refresh_btn),
             theme,
         ));
 
+    let is_connecting = gui.active_cluster_state().is_some_and(|cs| {
+        matches!(
+            cs.entry.connection_state,
+            ClusterConnectionState::Connecting
+        )
+    });
     let Some(summary) = gui
         .active_cluster_state()
         .and_then(|cs| cs.policy_reports.as_ref())
     else {
-        return root.child(empty_state(
+        if is_connecting {
+            return root.child(skeleton_table_rows(
+                6,
+                ctx.reduced_motion,
+                theme,
+                tr(lang, "policy_reports.loading"),
+            ));
+        }
+        return root.child(empty_state_with_action(
+            Some(&ICON_SECURITY),
             tr(lang, "policy_reports.title"),
-            "No wgpolicyk8s.io, Gatekeeper, or MutatingAdmissionPolicy reports loaded yet.",
+            tr(lang, "policy_reports.empty_detail"),
+            Some(tr(lang, "shell.refresh")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::InspectPolicyReports);
+            }),
         ));
     };
 
     // 1. Pass / Fail / Warn / Error / Skip KPI strip
-    let kpi_strip = row()
-        .key("policy-reports-kpi-strip")
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .flex_wrap()
-        .shrink()
-        .child(kpi_card(
-            tr(lang, "policy_reports.pass"),
-            summary.pass_count,
-            theme.k8s.running,
-            theme,
-        ))
-        .child(kpi_card(
-            tr(lang, "policy_reports.fail"),
-            summary.fail_count,
-            theme.k8s.failed,
-            theme,
-        ))
-        .child(kpi_card(
-            tr(lang, "policy_reports.warn"),
-            summary.warn_count,
-            theme.k8s.pending,
-            theme,
-        ))
-        .child(kpi_card(
-            "Error",
-            summary.error_count,
-            theme.k8s.failed,
-            theme,
-        ))
-        .child(kpi_card(
-            "Skip",
-            summary.skip_count,
-            theme.k8s.neutral,
-            theme,
-        ));
+    let pass_s = summary.pass_count.to_string();
+    let fail_s = summary.fail_count.to_string();
+    let warn_s = summary.warn_count.to_string();
+    let err_s = summary.error_count.to_string();
+    let skip_s = summary.skip_count.to_string();
+    let kpi_strip = ds_kpi_strip(
+        &[
+            KpiItem {
+                key: "policy-kpi-pass",
+                label: tr(lang, "policy_reports.pass"),
+                value: &pass_s,
+                value_color: Some(theme.k8s.running.fg),
+                active: false,
+            },
+            KpiItem {
+                key: "policy-kpi-fail",
+                label: tr(lang, "policy_reports.fail"),
+                value: &fail_s,
+                value_color: Some(theme.k8s.failed.fg),
+                active: false,
+            },
+            KpiItem {
+                key: "policy-kpi-warn",
+                label: tr(lang, "policy_reports.warn"),
+                value: &warn_s,
+                value_color: Some(theme.k8s.pending.fg),
+                active: false,
+            },
+            KpiItem {
+                key: "policy-kpi-error",
+                label: tr(lang, "pf.state_error"),
+                value: &err_s,
+                value_color: Some(theme.k8s.failed.fg),
+                active: false,
+            },
+            KpiItem {
+                key: "policy-kpi-skip",
+                label: tr(lang, "security.skip"),
+                value: &skip_s,
+                value_color: Some(theme.k8s.neutral.fg),
+                active: false,
+            },
+        ],
+        theme,
+    )
+    .key("policy-reports-kpi-strip");
 
     // 2. Engine source filter pills
     let mut source_bar = row()
@@ -146,18 +199,22 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .center_y()
         .child(chip_pill(tr(lang, "policy_reports.source_filter"), theme))
         .child(
-            Button::new(format!("All ({})", summary.findings.len()))
-                .variant(if gui.policy_source_filter.is_none() {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Ghost
-                })
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetPolicySourceFilter(None));
-                })
-                .build(k)
-                .key("policy-source-all"),
+            Button::new(tr_fmt(
+                lang,
+                "security.filter_all_count",
+                &[("count", &summary.findings.len().to_string())],
+            ))
+            .variant(if gui.policy_source_filter.is_none() {
+                ButtonVariant::Submit
+            } else {
+                ButtonVariant::Ghost
+            })
+            .control_size(ControlSize::Small)
+            .on_press(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::SetPolicySourceFilter(None));
+            })
+            .build(k)
+            .key("policy-source-all"),
         );
 
     for src in &summary.detected_sources {
@@ -225,22 +282,58 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .flex_wrap()
         .shrink()
         .center_y()
-        .child(status_pill(
-            &format!("Critical: {crit}"),
+        .child(ds_status_pill(
+            &tr_fmt(
+                lang,
+                "policy_reports.critical_count",
+                &[("count", &crit.to_string())],
+            ),
+            if crit > 0 {
+                StatusGlyph::Diamond
+            } else {
+                StatusGlyph::CircleFilled
+            },
             theme.k8s.failed,
             theme,
         ))
-        .child(status_pill(
-            &format!("High: {high}"),
+        .child(ds_status_pill(
+            &tr_fmt(
+                lang,
+                "policy_reports.high_count",
+                &[("count", &high.to_string())],
+            ),
+            if high > 0 {
+                StatusGlyph::Diamond
+            } else {
+                StatusGlyph::CircleFilled
+            },
             theme.k8s.failed,
             theme,
         ))
-        .child(status_pill(
-            &format!("Medium: {med}"),
+        .child(ds_status_pill(
+            &tr_fmt(
+                lang,
+                "policy_reports.medium_count",
+                &[("count", &med.to_string())],
+            ),
+            if med > 0 {
+                StatusGlyph::Triangle
+            } else {
+                StatusGlyph::CircleFilled
+            },
             theme.k8s.pending,
             theme,
         ))
-        .child(status_pill(&format!("Low: {low}"), theme.kit.c.info, theme));
+        .child(ds_status_pill(
+            &tr_fmt(
+                lang,
+                "policy_reports.low_count",
+                &[("count", &low.to_string())],
+            ),
+            StatusGlyph::CirclePartial,
+            theme.kit.c.info,
+            theme,
+        ));
     if has_mutating {
         sev_row = sev_row.child(chip_pill(
             tr(lang, "policy_reports.mutating_admission"),
@@ -257,10 +350,15 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     );
 
     if filtered.is_empty() {
-        return root.child(empty_state(
-            "No Matching Findings",
-            "All policy findings are filtered out by the selected engine source.",
+        return root.child(empty_state_with_action(
+            Some(&ICON_SECURITY),
+            tr(lang, "security.no_matching_findings"),
+            tr(lang, "policy_reports.empty_filter_detail"),
+            Some(tr(lang, "policy_reports.show_all_sources")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::SetPolicySourceFilter(None));
+            }),
         ));
     }
 
@@ -297,20 +395,28 @@ fn render_finding_row<S: GuiHost>(
     let lang = ctx.lang;
     let dispatch = ctx.dispatch;
 
+    let row_h = if theme.dense {
+        chrome::TABLE_ROW_H_DENSE
+    } else {
+        chrome::TABLE_ROW_H
+    };
     let mut header_row = row()
         .w_full()
         .min_w(0.0)
+        .min_h(row_h)
         .gap(6.0)
         .flex_wrap()
         .shrink()
         .center_y()
-        .child(status_pill(
+        .child(ds_status_pill(
             result_label(lang, finding.result),
+            result_glyph(finding.result),
             result_colors(finding.result, theme),
             theme,
         ))
-        .child(status_pill(
-            severity_label(finding.severity),
+        .child(ds_status_pill(
+            severity_label(lang, finding.severity),
+            severity_glyph(finding.severity),
             severity_colors(finding.severity, theme),
             theme,
         ))
@@ -361,34 +467,6 @@ fn render_finding_row<S: GuiHost>(
                 .color(k.c.text_muted)
                 .wrap()
                 .w_full()
-                .min_w(0.0),
-        )
-}
-
-fn kpi_card(label: &str, count: usize, colors: StateColors, theme: &ClustivoTheme) -> El {
-    col()
-        .shrink()
-        .min_w(104.0)
-        .px(10.0)
-        .py(6.0)
-        .gap(2.0)
-        .radius(6.0)
-        .fill(colors.bg)
-        .border(1.0, colors.border)
-        .child(
-            text(label)
-                .font(theme.kit.ty.small)
-                .color(colors.fg)
-                .truncate()
-                .shrink()
-                .min_w(0.0),
-        )
-        .child(
-            text(count.to_string())
-                .font(theme.ty_section)
-                .color(colors.fg)
-                .truncate()
-                .shrink()
                 .min_w(0.0),
         )
 }

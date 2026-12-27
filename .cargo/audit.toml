@@ -1,0 +1,7 @@
+[advisories]
+# zbus 5.19.0 is pinned transitively via keyring 4.2.0 ->
+# zbus-secret-service-keyring-store 1.0.1 (no stable keyring 5.x yet;
+# latest is 5.0.0-alpha.2). Clustivo is a desktop client speaking only to
+# the user's local Secret Service session bus. Remove once keyring ships a
+# stable release using zbus-secret-service-keyring-store 2.x (zbus >= 6.9).
+ignore = ["RUSTSEC-2026-0724"]

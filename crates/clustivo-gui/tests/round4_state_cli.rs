@@ -593,6 +593,9 @@ fn gui09_catalog_pruning_disconnect_cache_clear_timeline_log_bytes_and_ai_caps()
                 is_json: false,
                 pod_terminated: false,
                 spans: Vec::new(),
+                trace_id: None,
+                span_id: None,
+                json_level: None,
             }],
         }));
     }
@@ -2019,8 +2022,8 @@ fn wave_c1_f19_f20_f23_views_k9s_aliases_events_and_break_glass() {
         YamlBlameReport,
     };
 
-    // 1. All 46 ActiveView variants round-trip via slug & have non-empty EN+VI labels
-    assert_eq!(ActiveView::ALL.len(), 46);
+    // 1. All 49 ActiveView variants round-trip via slug & have non-empty EN+VI labels
+    assert_eq!(ActiveView::ALL.len(), 49);
     for view in ActiveView::ALL {
         let slug = view.as_slug();
         assert_eq!(

@@ -63,7 +63,11 @@ async fn fakekube_kubeconfig_load_connect_discovery_and_legacy_fallback() {
     assert_eq!(namespaces, vec!["default", "kube-system", "monitoring"]);
 
     server.set_disable_aggregated_discovery(true);
-    let legacy_kinds = session.discovery.refresh(&session.client).await.unwrap();
+    let legacy_kinds = session
+        .discovery
+        .refresh(session.base_client())
+        .await
+        .unwrap();
     assert!(!session.discovery.used_aggregated());
     assert!(legacy_kinds.iter().any(|k| k.kind == "Pod"));
     assert!(legacy_kinds.iter().any(|k| k.kind == "Deployment"));

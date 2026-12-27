@@ -10,6 +10,65 @@ use rune_kit::{Kit, PaletteFocus, PaletteSeed, StateColors};
 
 use crate::state::{FONT_SCALE_DEFAULT, clamp_font_scale};
 
+/// Density = 8 spacing scale tokens (`clustivo_ui_redesign.md` §3.4).
+pub mod spacing {
+    pub const XS: f32 = 2.0;
+    pub const SM: f32 = 4.0;
+    pub const MD: f32 = 8.0;
+    pub const LG: f32 = 12.0;
+    pub const XL: f32 = 16.0;
+    pub const XXL: f32 = 24.0;
+    pub const XXXL: f32 = 32.0;
+
+    /// Compact `K9sDense` spacing overrides.
+    pub const DENSE_XS: f32 = 2.0;
+    pub const DENSE_SM: f32 = 3.0;
+    pub const DENSE_MD: f32 = 6.0;
+    pub const DENSE_LG: f32 = 8.0;
+    pub const DENSE_XL: f32 = 12.0;
+    pub const DENSE_XXL: f32 = 16.0;
+}
+
+/// Corner radius scale tokens (`clustivo_ui_redesign.md` §3.4).
+pub mod radius {
+    pub const SM: f32 = 4.0;
+    pub const MD: f32 = 6.0;
+    pub const LG: f32 = 8.0;
+    pub const XL: f32 = 10.0;
+    pub const PILL: f32 = 999.0;
+
+    pub const DENSE_SM: f32 = 3.0;
+    pub const DENSE_MD: f32 = 4.0;
+    pub const DENSE_LG: f32 = 6.0;
+}
+
+/// Standardized shell chrome heights and widths (`clustivo_ui_redesign.md` §3.4).
+pub mod chrome {
+    pub const HOTBAR_W: f32 = 52.0;
+    pub const ICON_RAIL_W: f32 = 52.0;
+    pub const TOOLBAR_H: f32 = 40.0;
+    pub const TOOLBAR_H_DENSE: f32 = 36.0;
+    pub const TABSTRIP_H: f32 = 30.0;
+    pub const TABSTRIP_H_DENSE: f32 = 26.0;
+    pub const STATUSBAR_H: f32 = 26.0;
+    pub const STATUSBAR_H_DENSE: f32 = 24.0;
+    pub const TABLE_ROW_H: f32 = 32.0;
+    pub const TABLE_ROW_H_DENSE: f32 = 24.0;
+    pub const TABLE_HEADER_H: f32 = 30.0;
+    pub const TABLE_HEADER_H_DENSE: f32 = 25.0;
+    pub const INSPECTOR_OVERLAY_BREAKPOINT_W: f32 = 1080.0;
+}
+
+/// Deterministic layer z-order contract for `rune_kit::root(body, layer)`.
+pub mod z_index {
+    pub const BASE_SHELL: u8 = 0;
+    pub const STICKY_HEADERS: u8 = 10;
+    pub const POPOVERS: u8 = 20;
+    pub const FLOATING_MODALS: u8 = 30;
+    pub const SAFETY_DIALOGS: u8 = 40;
+    pub const TOASTS_TOOLTIPS: u8 = 50;
+}
+
 /// Semantic Kubernetes status colors tuned per theme.
 #[derive(Clone, Copy, Debug)]
 pub struct K8sStatusPalette {
@@ -133,6 +192,27 @@ pub fn contrast_ratio(a: Color, b: Color) -> f32 {
     let lb = relative_luminance(b);
     let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
     (hi + 0.05) / (lo + 0.05)
+}
+
+/// Picks either near-black (`#0B1018`) or pure white (`#FFFFFF`) text ink, whichever achieves
+/// the higher WCAG 2.1 contrast ratio against `bg`.
+#[must_use]
+pub fn contrasting_ink(bg: Color) -> Color {
+    let dark = rgb(11, 16, 24);
+    let light = rgb(255, 255, 255);
+    if contrast_ratio(dark, bg) >= contrast_ratio(light, bg) {
+        dark
+    } else {
+        light
+    }
+}
+
+/// Applies a subtle cluster accent tint to chrome surfaces (`3%` non-prod, `4%` prod)
+/// so operators maintain instant cluster awareness while keeping foreground contrast safe.
+#[must_use]
+pub fn tint_surface_for_cluster(base: Color, accent: Color, is_prod: bool) -> Color {
+    let factor = if is_prod { 0.04 } else { 0.03 };
+    base.mix(accent, factor)
 }
 
 fn scale_text_style(mut ts: TextStyle, scale: f32) -> TextStyle {
@@ -292,93 +372,94 @@ impl ClustivoTheme {
         ) = match kind {
             ThemeKind::StudioLight => (
                 PaletteSeed {
-                    bg: rgb(244, 247, 250),
-                    fg: rgb(19, 24, 34),
-                    accent: rgb(2, 132, 199),
+                    bg: rgb(246, 248, 251),
+                    fg: rgb(15, 23, 42),
+                    accent: rgb(3, 105, 161),
                 },
                 false,
                 ElevationStops {
                     bg_deep: rgb(234, 238, 244),
-                    bg_base: rgb(244, 247, 250),
+                    bg_base: rgb(246, 248, 251),
                     layer_01: rgb(255, 255, 255),
-                    layer_02: rgb(238, 242, 247),
+                    layer_02: rgb(237, 241, 247),
                     layer_03: rgb(226, 232, 240),
                     layer_04: rgb(209, 218, 230),
                 },
-                rgb(17, 108, 52),
-                rgb(146, 76, 4),
-                rgb(178, 24, 24),
-                rgb(107, 33, 168),
-                rgb(166, 15, 52),
-                rgb(3, 98, 152),
+                rgb(20, 83, 45),
+                rgb(133, 77, 14),
+                rgb(153, 27, 27),
+                rgb(109, 40, 217),
+                rgb(159, 18, 57),
+                rgb(3, 105, 161),
                 PaletteFocus::Accent,
             ),
             ThemeKind::Adaptive if !system_dark => (
                 PaletteSeed {
-                    bg: rgb(244, 247, 250),
-                    fg: rgb(19, 24, 34),
-                    accent: rgb(2, 132, 199),
+                    bg: rgb(246, 248, 251),
+                    fg: rgb(15, 23, 42),
+                    accent: rgb(3, 105, 161),
                 },
                 false,
                 ElevationStops {
                     bg_deep: rgb(234, 238, 244),
-                    bg_base: rgb(244, 247, 250),
+                    bg_base: rgb(246, 248, 251),
                     layer_01: rgb(255, 255, 255),
-                    layer_02: rgb(238, 242, 247),
+                    layer_02: rgb(237, 241, 247),
                     layer_03: rgb(226, 232, 240),
                     layer_04: rgb(209, 218, 230),
                 },
-                rgb(17, 108, 52),
-                rgb(146, 76, 4),
-                rgb(178, 24, 24),
-                rgb(107, 33, 168),
-                rgb(166, 15, 52),
-                rgb(3, 98, 152),
+                rgb(20, 83, 45),
+                rgb(133, 77, 14),
+                rgb(153, 27, 27),
+                rgb(109, 40, 217),
+                rgb(159, 18, 57),
+                rgb(3, 105, 161),
                 PaletteFocus::Accent,
             ),
             ThemeKind::Adaptive => (
+                // Obsidian Slate Dark (`#0C1018` canvas / `#131926` surface)
                 PaletteSeed {
-                    bg: rgb(17, 22, 34),
-                    fg: rgb(234, 238, 246),
+                    bg: rgb(12, 16, 24),
+                    fg: rgb(241, 245, 249),
                     accent: rgb(56, 189, 248),
                 },
                 true,
                 ElevationStops {
-                    bg_deep: rgb(11, 15, 23),
-                    bg_base: rgb(17, 22, 34),
-                    layer_01: rgb(23, 30, 46),
-                    layer_02: rgb(32, 41, 61),
-                    layer_03: rgb(42, 53, 77),
-                    layer_04: rgb(54, 67, 96),
+                    bg_deep: rgb(8, 11, 17),
+                    bg_base: rgb(12, 16, 24),
+                    layer_01: rgb(19, 25, 38),
+                    layer_02: rgb(27, 35, 53),
+                    layer_03: rgb(36, 47, 70),
+                    layer_04: rgb(46, 60, 88),
                 },
                 rgb(74, 222, 128),
                 rgb(251, 191, 36),
-                rgb(252, 134, 134),
-                rgb(216, 168, 255),
-                rgb(253, 130, 158),
-                rgb(125, 196, 255),
+                rgb(252, 165, 165),
+                rgb(216, 180, 254),
+                rgb(253, 164, 175),
+                rgb(125, 211, 252),
                 PaletteFocus::Accent,
             ),
             ThemeKind::HighContrast => (
                 PaletteSeed {
                     bg: rgb(5, 5, 5),
                     fg: rgb(255, 255, 255),
-                    accent: rgb(0, 229, 255),
+                    accent: rgb(56, 242, 255),
                 },
                 true,
                 ElevationStops {
                     bg_deep: rgb(0, 0, 0),
                     bg_base: rgb(5, 5, 5),
-                    layer_01: rgb(18, 18, 18),
+                    layer_01: rgb(17, 17, 17),
                     layer_02: rgb(31, 31, 31),
                     layer_03: rgb(46, 46, 46),
                     layer_04: rgb(62, 62, 62),
                 },
-                rgb(0, 255, 136),
-                rgb(255, 232, 48),
+                rgb(52, 255, 158),
+                rgb(255, 232, 56),
                 rgb(255, 148, 148),
                 rgb(232, 168, 255),
-                rgb(255, 144, 174),
+                rgb(255, 143, 177),
                 rgb(84, 236, 255),
                 PaletteFocus::Ink,
             ),
@@ -424,22 +505,44 @@ impl ClustivoTheme {
         kit.c.surface_raised_hover = stops.layer_03;
 
         if is_light {
-            kit.c.border_muted = rgb(232, 236, 243);
-            kit.c.border_weak = rgb(220, 227, 237);
-            kit.c.border_base = rgb(206, 215, 228);
-            kit.c.border_strong = rgb(176, 188, 206);
-            kit.c.std_border = rgb(194, 204, 219);
+            kit.c.text_base = rgb(15, 23, 42);
+            kit.c.text_strong = rgb(15, 23, 42);
+            kit.c.text_muted = rgb(71, 85, 105);
+            kit.c.text_weak = rgb(71, 85, 105);
+            kit.c.text_faint = rgb(100, 116, 139);
+            kit.c.text_accent = rgb(3, 105, 161);
+            kit.c.border_focus = rgb(3, 105, 161);
+            kit.c.border_muted = rgb(230, 236, 244);
+            kit.c.border_weak = rgb(214, 223, 236);
+            kit.c.border_base = rgb(196, 208, 224);
+            kit.c.border_strong = rgb(154, 169, 190);
+            kit.c.std_border = rgb(196, 208, 224);
         } else if high_contrast {
             kit.c.text_base = rgb(255, 255, 255);
             kit.c.text_strong = rgb(255, 255, 255);
-            kit.c.text_muted = rgb(228, 232, 240);
-            kit.c.text_weak = rgb(228, 232, 240);
+            kit.c.text_muted = rgb(226, 232, 240);
+            kit.c.text_weak = rgb(226, 232, 240);
             kit.c.text_faint = rgb(196, 202, 212);
+            kit.c.text_accent = rgb(56, 242, 255);
+            kit.c.border_focus = rgb(56, 242, 255);
             kit.c.border_muted = rgb(140, 144, 156);
             kit.c.border_weak = rgb(180, 184, 196);
             kit.c.border_base = rgb(224, 228, 236);
             kit.c.border_strong = rgb(255, 255, 255);
             kit.c.std_border = rgb(224, 228, 236);
+        } else if kind == ThemeKind::Adaptive {
+            kit.c.text_base = rgb(241, 245, 249);
+            kit.c.text_strong = rgb(241, 245, 249);
+            kit.c.text_muted = rgb(168, 181, 200);
+            kit.c.text_weak = rgb(168, 181, 200);
+            kit.c.text_faint = rgb(125, 141, 166);
+            kit.c.text_accent = rgb(56, 189, 248);
+            kit.c.border_focus = rgb(56, 189, 248);
+            kit.c.border_muted = rgb(30, 39, 59);
+            kit.c.border_weak = rgb(40, 52, 77);
+            kit.c.border_base = rgb(54, 69, 100);
+            kit.c.border_strong = rgb(78, 98, 138);
+            kit.c.std_border = rgb(54, 69, 100);
         } else {
             kit.c.border_muted = stops.layer_02;
             kit.c.border_weak = stops.layer_03;
@@ -447,6 +550,11 @@ impl ClustivoTheme {
             kit.c.border_strong = stops.layer_04.mix(kit.c.text_muted, 0.35);
             kit.c.std_border = stops.layer_04;
         }
+
+        let min_text_ratio = if high_contrast { 7.0 } else { 4.5 };
+        kit.c.text_faint = ensure_contrast(kit.c.text_faint, stops.bg_base, min_text_ratio);
+        kit.c.text_faint = ensure_contrast(kit.c.text_faint, stops.layer_01, min_text_ratio);
+        kit.c.text_faint = ensure_contrast(kit.c.text_faint, stops.layer_02, min_text_ratio);
 
         let role_base_bg = if high_contrast {
             stops.bg_deep
@@ -456,9 +564,9 @@ impl ClustivoTheme {
         let creating_fg = if high_contrast {
             rgb(102, 224, 255)
         } else if is_light {
-            rgb(3, 105, 161)
+            rgb(14, 116, 144)
         } else {
-            rgb(56, 189, 248)
+            rgb(103, 232, 249)
         };
         let k8s = K8sStatusPalette {
             running: state_role(role_base_bg, running_fg, high_contrast, dark),
@@ -485,11 +593,11 @@ impl ClustivoTheme {
         kit.c.danger = k8s.failed;
         kit.c.info = state_role(role_base_bg, info_fg, high_contrast, dark);
         kit.c.scrim = if high_contrast {
-            Color::BLACK.alpha(0.78)
+            Color::BLACK.alpha(0.82)
         } else if is_light {
-            Color::BLACK.alpha(0.45)
+            rgb(15, 23, 42).alpha(0.46)
         } else {
-            Color::BLACK.alpha(0.66)
+            Color::BLACK.alpha(0.68)
         };
 
         let surface_glass = if high_contrast {
@@ -607,9 +715,17 @@ impl ClustivoTheme {
         );
 
         let (row_height, header_height, cell_pad) = if dense {
-            (24.0 * font_scale, 26.0 * font_scale, 6.0)
+            (
+                chrome::TABLE_ROW_H_DENSE * font_scale,
+                chrome::TABLE_HEADER_H_DENSE * font_scale,
+                spacing::DENSE_MD,
+            )
         } else {
-            (34.0 * font_scale, 32.0 * font_scale, 10.0)
+            (
+                chrome::TABLE_ROW_H * font_scale,
+                chrome::TABLE_HEADER_H * font_scale,
+                10.0,
+            )
         };
 
         let pod_colors = if dark {
@@ -778,6 +894,7 @@ mod tests {
             let roles = [
                 ("running", theme.k8s.running),
                 ("pending", theme.k8s.pending),
+                ("creating", theme.k8s.creating),
                 ("failed", theme.k8s.failed),
                 ("terminating", theme.k8s.terminating),
                 ("prod_lock", theme.k8s.prod_lock),
@@ -810,6 +927,7 @@ mod tests {
             let text_roles = [
                 ("text_base", theme.kit.c.text_base),
                 ("text_muted", theme.kit.c.text_muted),
+                ("text_accent", theme.kit.c.text_accent),
             ];
             let surfaces = [
                 ("layer_00", theme.kit.c.bg_base),
@@ -825,6 +943,33 @@ mod tests {
                     );
                 }
             }
+            for (surface_name, bg) in surfaces {
+                let ratio = contrast_ratio(theme.kit.c.text_faint, bg);
+                assert!(
+                    ratio >= min_ratio,
+                    "{name} `text_faint` on `{surface_name}` contrast {ratio:.2}:1 < required {min_ratio:.1}:1"
+                );
+            }
+
+            let status_roles = [
+                ("running", theme.k8s.running.fg),
+                ("pending", theme.k8s.pending.fg),
+                ("creating", theme.k8s.creating.fg),
+                ("failed", theme.k8s.failed.fg),
+                ("terminating", theme.k8s.terminating.fg),
+                ("prod_lock", theme.k8s.prod_lock.fg),
+                ("read_only", theme.k8s.read_only.fg),
+                ("info", theme.kit.c.info.fg),
+            ];
+            for (role_name, fg) in status_roles {
+                for (surface_name, bg) in surfaces {
+                    let ratio = contrast_ratio(fg, bg);
+                    assert!(
+                        ratio >= min_ratio,
+                        "{name} status `{role_name}` on `{surface_name}` contrast {ratio:.2}:1 < required {min_ratio:.1}:1"
+                    );
+                }
+            }
 
             let pod_surfaces = [
                 ("layer_00", theme.kit.c.bg_base),
@@ -836,6 +981,87 @@ mod tests {
                     assert!(
                         ratio >= min_ratio,
                         "{name} `pod_colors[{idx}]` on `{surface_name}` contrast {ratio:.2}:1 < required {min_ratio:.1}:1"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn contrasting_ink_picks_higher_wcag_ratio() {
+        let samples = [
+            rgb(11, 16, 24),
+            rgb(255, 255, 255),
+            rgb(250, 204, 21), // bright yellow
+            rgb(163, 230, 53), // lime
+            rgb(56, 189, 248), // sky cyan
+            rgb(3, 105, 161),  // deep sky
+            rgb(153, 27, 27),  // dark red
+            rgb(220, 38, 38),  // mid red
+            rgb(148, 163, 184),
+        ];
+        for bg in samples {
+            let fg = contrasting_ink(bg);
+            let ratio = contrast_ratio(fg, bg);
+            assert!(
+                ratio >= 4.5,
+                "contrasting_ink ratio {ratio:.2}:1 < 4.5:1 for bg {bg:?}"
+            );
+            let alt = if fg == rgb(255, 255, 255) {
+                rgb(11, 16, 24)
+            } else {
+                rgb(255, 255, 255)
+            };
+            assert!(ratio >= contrast_ratio(alt, bg));
+        }
+    }
+
+    #[test]
+    fn obsidian_slate_and_precision_paper_tokens_and_cluster_tint_stay_accessible() {
+        let dark = ClustivoTheme::resolve(ThemeKind::Adaptive, true);
+        assert_eq!(dark.kit.c.bg_base, rgb(12, 16, 24));
+        assert_eq!(dark.kit.c.layer_01, rgb(19, 25, 38));
+        assert_eq!(dark.kit.c.bg_deep, rgb(8, 11, 17));
+        assert!(dark.kit.c.scrim.a >= 0.65);
+
+        let light = ClustivoTheme::resolve(ThemeKind::StudioLight, false);
+        assert_eq!(light.kit.c.bg_base, rgb(246, 248, 251));
+        assert_eq!(light.kit.c.layer_01, rgb(255, 255, 255));
+        assert!(light.kit.c.scrim.a >= 0.45);
+        assert!(relative_luminance(light.kit.c.scrim) < 0.05);
+
+        let hc = ClustivoTheme::resolve(ThemeKind::HighContrast, true);
+        assert_eq!(hc.kit.c.bg_base, rgb(5, 5, 5));
+        assert!(hc.kit.c.scrim.a >= 0.80);
+
+        let accents = [
+            rgb(239, 68, 68),
+            rgb(250, 204, 21),
+            rgb(34, 197, 94),
+            rgb(56, 189, 248),
+            rgb(168, 85, 247),
+            rgb(255, 255, 255),
+            rgb(0, 0, 0),
+        ];
+        for (kind, sys_dark, min_ratio, name) in [
+            (ThemeKind::Adaptive, true, 4.5, "ObsidianSlate"),
+            (ThemeKind::StudioLight, false, 4.5, "PrecisionPaper"),
+            (ThemeKind::K9sDense, true, 4.5, "K9sDense"),
+            (ThemeKind::HighContrast, true, 7.0, "HighContrast"),
+        ] {
+            let theme = ClustivoTheme::resolve(kind, sys_dark);
+            for accent in accents {
+                for is_prod in [false, true] {
+                    let tinted = tint_surface_for_cluster(theme.kit.c.bg_deep, accent, is_prod);
+                    let base_ratio = contrast_ratio(theme.kit.c.text_base, tinted);
+                    let muted_ratio = contrast_ratio(theme.kit.c.text_muted, tinted);
+                    assert!(
+                        base_ratio >= min_ratio,
+                        "{name} tinted text_base contrast {base_ratio:.2}:1 < {min_ratio:.1}:1 (prod={is_prod})"
+                    );
+                    assert!(
+                        muted_ratio >= min_ratio,
+                        "{name} tinted text_muted contrast {muted_ratio:.2}:1 < {min_ratio:.1}:1 (prod={is_prod})"
                     );
                 }
             }

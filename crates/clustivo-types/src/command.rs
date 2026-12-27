@@ -5,7 +5,12 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::autoscaling::{AutoScalingReport, DetectedEcosystemModules};
+use crate::billing::{BillingCsvImportRequest, BillingImportSummary, BillingReconciliationReport};
+use crate::case_bundle::{
+    CaseRedactedLogExcerpt, CaseRedactionReport, ExportIncidentCaseRequest, OpenedCaseReplaySummary,
+};
 use crate::cnpg::CnpgDashboardReport;
+use crate::compare::{EnvironmentCompareMatrix, MultiClusterCompareSpec};
 use crate::config::{
     AppConfig, BreakGlassDuration, BreakGlassUnlockState, ClusterWorkspaceDef,
     ExternalPrometheusConfig, FavoriteResourceRef, KeymapBinding,
@@ -15,7 +20,7 @@ use crate::daemon::DaemonStatusInfo;
 use crate::dra::DeviceResourcesReport;
 use crate::ecosystem::{
     AiAgentInfo, AiEvent, AiSessionId, CloudProviderKind, DiscoveredCloudCluster, McpServerState,
-    PluginExecutionResult, SshConfigHost, WasmExtensionSummary,
+    PluginExecutionResult, RoProxyAuditSummary, SshConfigHost, WasmExtensionSummary,
 };
 use crate::error::AppError;
 use crate::error_logs::{
@@ -37,15 +42,17 @@ use crate::expansion::{
 use crate::helm::{
     ArgoCdDashboardReport, ArgoRolloutAction, ArgoSyncOptions, FluxDashboardReport,
     GitOpsFleetMatrix, GitOpsProvenanceChain, GitOpsTool, HelmChartReadme, HelmChartSearchHit,
-    HelmInstallSpec, HelmReleaseDetail, HelmReleaseSummary, HelmRepoEntry, HelmRevisionDiff,
-    HelmTemplateDryRunResult, HelmUpgradeSpec,
+    HelmInstallSpec, HelmLiveDriftReport, HelmReleaseDetail, HelmReleaseSummary, HelmRepoEntry,
+    HelmRevisionDiff, HelmTemplateDryRunResult, HelmUpgradeSpec,
 };
 use crate::identity::{ClusterId, ObjectKey, ResourceKindRef, ResourceUid};
+use crate::impersonation::{ImpersonationSpec, SessionImpersonationState};
 use crate::intelligence::{
     AttackPathReport, CloudIamReport, OpenApiSchemaDoc, OperatorMicroViewSummary,
-    PolicyEvaluationReport, PolicyReportSummary, SecurityReportSummary, TlsCertInfo,
-    UpgradeReadinessReport, WebhookAuditReport, YamlTemplateEntry,
+    PodCertificateRequestInfo, PolicyEvaluationReport, PolicyReportSummary, SecurityReportSummary,
+    TlsCertInfo, UpgradeReadinessReport, WebhookAuditReport, YamlTemplateEntry,
 };
+use crate::kueue::KueueDashboardReport;
 use crate::logs::{LogChunk, LogStreamId, LogStreamSpec};
 use crate::metrics::{
     CapacityRow, ControlPlaneHealth, KubeletNodeStats, MetricsSeries, OpenCostAllocation,
@@ -53,19 +60,21 @@ use crate::metrics::{
     RightsizingRecommendation, SavedPromQlSnippet,
 };
 use crate::obs_net::{
-    ActiveDnsProbeSpec, DnsProbeReport, KubeconfigAuthHealthReport, OtlpReceiverConfig,
-    TraceAnalyticsReport,
+    ActiveDnsProbeSpec, DnsProbeReport, KubeconfigAuthHealthReport, KubeconfigPermissionFinding,
+    OtlpReceiverConfig, TraceAnalyticsReport,
 };
+use crate::oci_layers::{ImageInspectSource, ImageLayerInspectionReport};
 use crate::openeverest::OpenEverestDashboardReport;
 use crate::ops::{
     AppProject, AuditHistoryItem, ConfigSnapshotDiff, ConfigSnapshotMeta, ContainerFileContent,
     ContainerFileEntry, DrainOptions, DrainReport, EphemeralContainerSpec, GlobalSearchHit,
-    GlobalSearchQuery, HttpBenchmarkResult, HttpBenchmarkSpec, JsonPathQueryResult,
-    LocalDevClusterInfo, LocalDriftEntry, NodeTaintLabelPatch, PodContainerResizeSpec,
-    PodResizePreview, PodResizeStatus, SecretPatchEntry, SweepAllFilter, SweepAllResult,
-    YamlBlameReport,
+    GlobalSearchQuery, HttpBenchmarkResult, HttpBenchmarkSpec, HttpDiagnosticBenchResult,
+    JsonPathQueryResult, LocalDevClusterInfo, LocalDriftEntry, NodeTaintLabelPatch,
+    PodContainerResizeSpec, PodResizePreview, PodResizeStatus, SecretPatchEntry, SweepAllFilter,
+    SweepAllResult, YamlBlameReport,
 };
 use crate::portforward::{PortForwardId, PortForwardSpec, PortForwardStatus};
+use crate::rca::{RcaDossier, RcaExportFormat, RcaPlaybookRequest};
 use crate::resource::{
     ClusterCatalogEntry, ClusterConnectionState, RbacEffectiveSummary, ResourceRecord,
 };
@@ -84,6 +93,9 @@ use crate::v020::{
     ContainerTailChunk, CustomGvkViewConfig, CustomThemeSpec, DesktopAlertPayload,
     ImageInventoryReport, ProgressiveDeliveryAction, SlicedExportResult, StrandedCapacityReport,
     VClusterLineageReport,
+};
+use crate::wasm_catalog::{
+    TrustedWasmPublisherKey, WasmCatalogInstallRequest, WasmCatalogSnapshot,
 };
 use crate::what_if::{WhatIfImpactReport, WhatIfSimulationRequest};
 
@@ -986,6 +998,94 @@ pub enum CoreCommand {
         kubeconfig_paths: Vec<String>,
     },
 
+    // P0 Features (P0-1..P0-5)
+    SetSessionImpersonation {
+        cluster_id: ClusterId,
+        spec: ImpersonationSpec,
+    },
+    ClearSessionImpersonation {
+        cluster_id: ClusterId,
+    },
+    InspectImageLayers {
+        source: ImageInspectSource,
+    },
+    CompareEnvironments(MultiClusterCompareSpec),
+    ExportCompareMatrix {
+        matrix: Box<EnvironmentCompareMatrix>,
+        format: RcaExportFormat,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_path: Option<String>,
+    },
+    RunRcaPlaybook(RcaPlaybookRequest),
+    ExportRcaDossier {
+        dossier: Box<RcaDossier>,
+        format: RcaExportFormat,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_path: Option<String>,
+    },
+    InspectPodCertificateRequests {
+        cluster_id: ClusterId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        namespace: Option<String>,
+    },
+    InspectKueueAndJobSet {
+        cluster_id: ClusterId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        namespace: Option<String>,
+    },
+
+    // Existing-Feature Upgrades + P1 + Local Kubeconfig Permission Check
+    CheckHelmLiveDrift {
+        cluster_id: ClusterId,
+        namespace: String,
+        release_name: String,
+        revision: u32,
+    },
+    GetAiRoProxyAudit,
+    RunHttpDiagnosticBench(HttpBenchmarkSpec),
+    CheckKubeconfigPermissions,
+
+    // P2-1: Signed WASM Extension Catalog
+    RefreshWasmCatalog {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_id: Option<String>,
+    },
+    InstallWasmFromCatalog(WasmCatalogInstallRequest),
+    AddTrustedWasmPublisherKey {
+        label: String,
+        minisign_pubkey: String,
+    },
+    RemoveTrustedWasmPublisherKey {
+        key_id_hex: String,
+    },
+    ListTrustedWasmPublisherKeys,
+
+    // P2-2: Local Cloud Billing CSV Importer
+    ImportCloudBillingCsv(BillingCsvImportRequest),
+    ListBillingImports,
+    ReconcileBillingImport {
+        import_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cluster_id: Option<ClusterId>,
+    },
+    DeleteBillingImport {
+        import_id: String,
+    },
+    ExportBillingReconciliationCsv {
+        report: Box<BillingReconciliationReport>,
+        output_path: String,
+    },
+
+    // P2-3: Encrypted Offline `.clustivo-case` Replay
+    ExportIncidentCase(Box<ExportIncidentCaseRequest>),
+    OpenIncidentCase {
+        file_path: String,
+        passphrase: RedactedSecret,
+    },
+    CloseIncidentCase {
+        replay_cluster_id: ClusterId,
+    },
+
     // Config & Keychain Persistence
     StoreNetworkProfileSecret {
         secret_ref: String,
@@ -1034,6 +1134,10 @@ impl CoreCommand {
             | Self::CrossplaneMutateAnnotation { .. }
             | Self::VeleroTriggerBackup { .. }
             | Self::FlaggerCanaryAction { .. }
+            | Self::ListContainerFiles { .. }
+            | Self::ReadContainerFile { .. }
+            | Self::TailContainerFile { .. }
+            | Self::DownloadContainerTarArchive { .. }
             | Self::UploadContainerFile { .. }
             | Self::DeleteOrphanedResources { .. }
             | Self::ResizePodInPlace { .. }
@@ -1053,8 +1157,10 @@ impl CoreCommand {
             Self::HelmUpgrade(spec) => !spec.dry_run,
             Self::GitOpsSync { options, .. } => !options.dry_run,
             Self::RunLocalClusterAction(spec) => {
-                matches!(spec.provider, LocalClusterProvider::VCluster)
-                    && !matches!(spec.action, LocalClusterActionKind::ImportKubeconfig)
+                matches!(
+                    spec.provider,
+                    LocalClusterProvider::VCluster | LocalClusterProvider::DevPod
+                ) && !matches!(spec.action, LocalClusterActionKind::ImportKubeconfig)
             }
             Self::ReloadKubeconfigs
             | Self::ConnectCluster { .. }
@@ -1072,8 +1178,6 @@ impl CoreCommand {
             | Self::RevealSecret { .. }
             | Self::StartLogStream(_)
             | Self::StopLogStream { .. }
-            | Self::ListContainerFiles { .. }
-            | Self::ReadContainerFile { .. }
             | Self::TerminalInput { .. }
             | Self::TerminalResize { .. }
             | Self::CloseTerminal { .. }
@@ -1085,6 +1189,9 @@ impl CoreCommand {
             | Self::LoadFavorites
             | Self::ToggleFavorite(_)
             | Self::RunHttpBenchmark(_)
+            | Self::RunHttpDiagnosticBench(_)
+            | Self::GetAiRoProxyAudit
+            | Self::CheckKubeconfigPermissions
             | Self::BuildChangeTimeline { .. }
             | Self::BuildNodeTopology { .. }
             | Self::LoadAuditHistory { .. }
@@ -1220,8 +1327,6 @@ impl CoreCommand {
             | Self::AnalyzeStrandedCapacity { .. }
             | Self::LoadCustomViews
             | Self::SaveCustomViews { .. }
-            | Self::TailContainerFile { .. }
-            | Self::DownloadContainerTarArchive { .. }
             | Self::ExportSlicedGitOpsDirectory { .. }
             | Self::ListCustomThemes
             | Self::SaveCustomTheme(_)
@@ -1241,6 +1346,29 @@ impl CoreCommand {
             | Self::SetWasmExtensionEnabled { .. }
             | Self::RemoveWasmExtension { .. }
             | Self::DispatchWasmExtensionReadOnly(_)
+            | Self::SetSessionImpersonation { .. }
+            | Self::ClearSessionImpersonation { .. }
+            | Self::InspectImageLayers { .. }
+            | Self::CompareEnvironments(_)
+            | Self::ExportCompareMatrix { .. }
+            | Self::RunRcaPlaybook(_)
+            | Self::ExportRcaDossier { .. }
+            | Self::InspectPodCertificateRequests { .. }
+            | Self::InspectKueueAndJobSet { .. }
+            | Self::CheckHelmLiveDrift { .. }
+            | Self::RefreshWasmCatalog { .. }
+            | Self::InstallWasmFromCatalog(_)
+            | Self::AddTrustedWasmPublisherKey { .. }
+            | Self::RemoveTrustedWasmPublisherKey { .. }
+            | Self::ListTrustedWasmPublisherKeys
+            | Self::ImportCloudBillingCsv(_)
+            | Self::ListBillingImports
+            | Self::ReconcileBillingImport { .. }
+            | Self::DeleteBillingImport { .. }
+            | Self::ExportBillingReconciliationCsv { .. }
+            | Self::ExportIncidentCase(_)
+            | Self::OpenIncidentCase { .. }
+            | Self::CloseIncidentCase { .. }
             | Self::StoreNetworkProfileSecret { .. }
             | Self::SaveConfig(_) => false,
         }
@@ -1333,7 +1461,21 @@ impl CoreCommand {
             | Self::InspectAiWorkloads { cluster_id, .. }
             | Self::InspectVClusterLineage {
                 host_cluster_id: cluster_id,
-            } => Some(cluster_id),
+            }
+            | Self::SetSessionImpersonation { cluster_id, .. }
+            | Self::ClearSessionImpersonation { cluster_id }
+            | Self::InspectPodCertificateRequests { cluster_id, .. }
+            | Self::InspectKueueAndJobSet { cluster_id, .. }
+            | Self::CheckHelmLiveDrift { cluster_id, .. } => Some(cluster_id),
+            Self::InspectImageLayers { source } => source.cluster_id(),
+            Self::CompareEnvironments(spec) => spec.targets.first().map(|t| &t.cluster_id),
+            Self::RunRcaPlaybook(req) => Some(&req.cluster_id),
+            Self::ExportRcaDossier { dossier, .. } => Some(&dossier.cluster_id),
+            Self::ExportIncidentCase(req) => Some(&req.cluster_id),
+            Self::CloseIncidentCase { replay_cluster_id } => Some(replay_cluster_id),
+            Self::ImportCloudBillingCsv(req) => req.cluster_id.as_ref(),
+            Self::ReconcileBillingImport { cluster_id, .. } => cluster_id.as_ref(),
+            Self::ExportBillingReconciliationCsv { report, .. } => report.cluster_id.as_ref(),
             Self::LoadAuditHistory { cluster_id, .. }
             | Self::ListYamlTemplates { cluster_id }
             | Self::SendAiPrompt { cluster_id, .. } => cluster_id.as_ref(),
@@ -1424,6 +1566,9 @@ impl CoreCommand {
             | Self::LoadFavorites
             | Self::ToggleFavorite(_)
             | Self::RunHttpBenchmark(_)
+            | Self::RunHttpDiagnosticBench(_)
+            | Self::GetAiRoProxyAudit
+            | Self::CheckKubeconfigPermissions
             | Self::DiffConfigSnapshots { .. }
             | Self::SaveAppProject(_)
             | Self::ListAppProjects
@@ -1499,6 +1644,15 @@ impl CoreCommand {
             | Self::ListCustomThemes
             | Self::SaveCustomTheme(_)
             | Self::TestDesktopNotification { .. }
+            | Self::ExportCompareMatrix { .. }
+            | Self::RefreshWasmCatalog { .. }
+            | Self::InstallWasmFromCatalog(_)
+            | Self::AddTrustedWasmPublisherKey { .. }
+            | Self::RemoveTrustedWasmPublisherKey { .. }
+            | Self::ListTrustedWasmPublisherKeys
+            | Self::ListBillingImports
+            | Self::DeleteBillingImport { .. }
+            | Self::OpenIncidentCase { .. }
             | Self::StoreNetworkProfileSecret { .. }
             | Self::SaveConfig(_) => None,
         }
@@ -1876,6 +2030,61 @@ pub enum CoreEvent {
     },
     DnsProbeReportReady(Box<DnsProbeReport>),
     AuthHealthReportReady(KubeconfigAuthHealthReport),
+
+    // P0 Features (P0-1..P0-5)
+    SessionImpersonationUpdated(SessionImpersonationState),
+    ImageLayersInspected(Box<ImageLayerInspectionReport>),
+    EnvironmentCompareReady(Box<EnvironmentCompareMatrix>),
+    RcaDossierReady(Box<RcaDossier>),
+    RcaDossierExported {
+        path: String,
+        format: RcaExportFormat,
+        bytes_written: usize,
+    },
+    PodCertificateRequestsReady {
+        cluster_id: ClusterId,
+        items: Vec<PodCertificateRequestInfo>,
+    },
+    KueueDashboardReady(Box<KueueDashboardReport>),
+
+    // Existing-Feature Upgrades + P1 + Local Kubeconfig Permission Check
+    HelmLiveDriftReady(Box<HelmLiveDriftReport>),
+    AiRoProxyAuditUpdated(RoProxyAuditSummary),
+    HttpDiagnosticBenchCompleted(Box<HttpDiagnosticBenchResult>),
+    KubeconfigPermissionsChecked(Vec<KubeconfigPermissionFinding>),
+
+    // P2-1: Signed WASM Extension Catalog
+    WasmCatalogRefreshed {
+        catalogs: Vec<WasmCatalogSnapshot>,
+    },
+    TrustedWasmPublisherKeysUpdated {
+        keys: Vec<TrustedWasmPublisherKey>,
+    },
+
+    // P2-2: Local Cloud Billing CSV Importer
+    BillingReconciliationReady(Box<BillingReconciliationReport>),
+    BillingImportsListed {
+        imports: Vec<BillingImportSummary>,
+    },
+    BillingReconciliationExported {
+        output_path: String,
+        bytes_written: usize,
+    },
+
+    // P2-3: Encrypted Offline `.clustivo-case` Replay
+    IncidentCaseExported {
+        output_path: String,
+        bytes_written: usize,
+        redaction_report: CaseRedactionReport,
+    },
+    IncidentCaseOpened(Box<OpenedCaseReplaySummary>),
+    IncidentCaseClosed {
+        replay_cluster_id: ClusterId,
+    },
+    IncidentCaseLogsLoaded {
+        replay_cluster_id: ClusterId,
+        excerpts: Vec<CaseRedactedLogExcerpt>,
+    },
 
     WarningToast(String),
     Error(AppError),
@@ -2497,6 +2706,92 @@ impl std::fmt::Debug for CoreEvent {
             Self::AuthHealthReportReady(v) => {
                 f.debug_tuple("AuthHealthReportReady").field(v).finish()
             }
+            Self::SessionImpersonationUpdated(v) => f
+                .debug_tuple("SessionImpersonationUpdated")
+                .field(v)
+                .finish(),
+            Self::ImageLayersInspected(v) => {
+                f.debug_tuple("ImageLayersInspected").field(v).finish()
+            }
+            Self::EnvironmentCompareReady(v) => {
+                f.debug_tuple("EnvironmentCompareReady").field(v).finish()
+            }
+            Self::RcaDossierReady(v) => f.debug_tuple("RcaDossierReady").field(v).finish(),
+            Self::RcaDossierExported {
+                path,
+                format,
+                bytes_written,
+            } => f
+                .debug_struct("RcaDossierExported")
+                .field("path", path)
+                .field("format", format)
+                .field("bytes_written", bytes_written)
+                .finish(),
+            Self::PodCertificateRequestsReady { cluster_id, items } => f
+                .debug_struct("PodCertificateRequestsReady")
+                .field("cluster_id", cluster_id)
+                .field("items", items)
+                .finish(),
+            Self::KueueDashboardReady(v) => f.debug_tuple("KueueDashboardReady").field(v).finish(),
+            Self::HelmLiveDriftReady(v) => f.debug_tuple("HelmLiveDriftReady").field(v).finish(),
+            Self::AiRoProxyAuditUpdated(v) => {
+                f.debug_tuple("AiRoProxyAuditUpdated").field(v).finish()
+            }
+            Self::HttpDiagnosticBenchCompleted(v) => f
+                .debug_tuple("HttpDiagnosticBenchCompleted")
+                .field(v)
+                .finish(),
+            Self::KubeconfigPermissionsChecked(v) => f
+                .debug_tuple("KubeconfigPermissionsChecked")
+                .field(v)
+                .finish(),
+            Self::WasmCatalogRefreshed { catalogs } => f
+                .debug_struct("WasmCatalogRefreshed")
+                .field("catalogs", catalogs)
+                .finish(),
+            Self::TrustedWasmPublisherKeysUpdated { keys } => f
+                .debug_struct("TrustedWasmPublisherKeysUpdated")
+                .field("keys", keys)
+                .finish(),
+            Self::BillingReconciliationReady(v) => f
+                .debug_tuple("BillingReconciliationReady")
+                .field(v)
+                .finish(),
+            Self::BillingImportsListed { imports } => f
+                .debug_struct("BillingImportsListed")
+                .field("imports", imports)
+                .finish(),
+            Self::BillingReconciliationExported {
+                output_path,
+                bytes_written,
+            } => f
+                .debug_struct("BillingReconciliationExported")
+                .field("output_path", output_path)
+                .field("bytes_written", bytes_written)
+                .finish(),
+            Self::IncidentCaseExported {
+                output_path,
+                bytes_written,
+                redaction_report,
+            } => f
+                .debug_struct("IncidentCaseExported")
+                .field("output_path", output_path)
+                .field("bytes_written", bytes_written)
+                .field("redaction_report", redaction_report)
+                .finish(),
+            Self::IncidentCaseOpened(v) => f.debug_tuple("IncidentCaseOpened").field(v).finish(),
+            Self::IncidentCaseClosed { replay_cluster_id } => f
+                .debug_struct("IncidentCaseClosed")
+                .field("replay_cluster_id", replay_cluster_id)
+                .finish(),
+            Self::IncidentCaseLogsLoaded {
+                replay_cluster_id,
+                excerpts,
+            } => f
+                .debug_struct("IncidentCaseLogsLoaded")
+                .field("replay_cluster_id", replay_cluster_id)
+                .field("excerpts", excerpts)
+                .finish(),
             Self::WarningToast(v) => f.debug_tuple("WarningToast").field(v).finish(),
             Self::Error(v) => f.debug_tuple("Error").field(v).finish(),
         }

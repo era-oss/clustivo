@@ -4,35 +4,47 @@
 //! VPA, Cluster Autoscaler, and Pending Pods without any in-cluster agent.
 //! All KEDA Pause/Resume mutations route through `GuiAction::RequestMutation` (`SafetyGuard`).
 
-use clustivo_i18n::{format_age, tr};
+use clustivo_i18n::{format_age, tr, tr_fmt};
 use clustivo_types::{
     AutoScalingOperatorState, AutoScalingOperatorStatus, AutoScalingOverallStatus,
-    AutoScalingReport, HealthLevel, Language, NodePoolScalingRow, NodePoolStatus,
-    ScalingActivityEvent, ScalingAttentionCategory, ScalingAttentionItem,
+    AutoScalingReport, ClusterConnectionState, HealthLevel, Language, NodePoolScalingRow,
+    NodePoolStatus, ScalingActivityEvent, ScalingAttentionCategory, ScalingAttentionItem,
 };
 use rune::{El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Progress, ScrollBar, StateColors};
 
+use crate::components::skeleton::skeleton_card;
+use crate::components::status::{StatusGlyph, status_pill as ds_status_pill};
+use crate::components::workbench::{
+    KpiItem, empty_state_with_action, kpi_strip as ds_kpi_strip, workbench_header,
+};
 use crate::host::GuiHost;
+use crate::sidebar_icons::ICON_CAPACITY;
 use crate::state::{AutoScalingAttentionFilter, ConfirmActionKind, GuiAction, InspectorTab};
-use crate::theme::ClustivoTheme;
-use crate::views::{ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, status_pill};
+use crate::theme::{ClustivoTheme, chrome};
+use crate::views::{ViewRenderCtx, card_shell, chip_pill, h_divider};
 
 fn overall_status_meta(
     lang: Language,
     status: AutoScalingOverallStatus,
     theme: &ClustivoTheme,
-) -> (&'static str, StateColors) {
+) -> (&'static str, StatusGlyph, StateColors) {
     match status {
-        AutoScalingOverallStatus::Healthy => {
-            (tr(lang, "autoscaling.status_healthy"), theme.k8s.running)
-        }
-        AutoScalingOverallStatus::Degraded => {
-            (tr(lang, "autoscaling.status_degraded"), theme.k8s.pending)
-        }
-        AutoScalingOverallStatus::Blocked => {
-            (tr(lang, "autoscaling.status_blocked"), theme.k8s.failed)
-        }
+        AutoScalingOverallStatus::Healthy => (
+            tr(lang, "autoscaling.status_healthy"),
+            StatusGlyph::CircleFilled,
+            theme.k8s.running,
+        ),
+        AutoScalingOverallStatus::Degraded => (
+            tr(lang, "autoscaling.status_degraded"),
+            StatusGlyph::Triangle,
+            theme.k8s.pending,
+        ),
+        AutoScalingOverallStatus::Blocked => (
+            tr(lang, "autoscaling.status_blocked"),
+            StatusGlyph::Diamond,
+            theme.k8s.failed,
+        ),
     }
 }
 
@@ -40,47 +52,94 @@ fn operator_state_meta(
     lang: Language,
     state: AutoScalingOperatorState,
     theme: &ClustivoTheme,
-) -> (&'static str, StateColors) {
+) -> (&'static str, StatusGlyph, StateColors) {
     match state {
-        AutoScalingOperatorState::Running => {
-            (tr(lang, "autoscaling.op_running"), theme.k8s.running)
-        }
-        AutoScalingOperatorState::Degraded => {
-            (tr(lang, "autoscaling.op_degraded"), theme.k8s.pending)
-        }
-        AutoScalingOperatorState::CrdsOnly => {
-            (tr(lang, "autoscaling.op_crds_only"), theme.kit.c.info)
-        }
-        AutoScalingOperatorState::NotInstalled => {
-            (tr(lang, "autoscaling.op_not_installed"), theme.k8s.neutral)
-        }
+        AutoScalingOperatorState::Running => (
+            tr(lang, "autoscaling.op_running"),
+            StatusGlyph::CircleFilled,
+            theme.k8s.running,
+        ),
+        AutoScalingOperatorState::Degraded => (
+            tr(lang, "autoscaling.op_degraded"),
+            StatusGlyph::Triangle,
+            theme.k8s.pending,
+        ),
+        AutoScalingOperatorState::CrdsOnly => (
+            tr(lang, "autoscaling.op_crds_only"),
+            StatusGlyph::CirclePartial,
+            theme.kit.c.info,
+        ),
+        AutoScalingOperatorState::NotInstalled => (
+            tr(lang, "autoscaling.op_not_installed"),
+            StatusGlyph::CircleDashed,
+            theme.k8s.neutral,
+        ),
     }
 }
 
 fn node_pool_status_meta(
+    lang: Language,
     status: NodePoolStatus,
     theme: &ClustivoTheme,
-) -> (&'static str, StateColors) {
+) -> (&'static str, StatusGlyph, StateColors) {
     match status {
-        NodePoolStatus::Ready => ("Ready", theme.k8s.running),
-        NodePoolStatus::AtLimit => ("At Limit", theme.k8s.failed),
-        NodePoolStatus::Drifted => ("Drifted", theme.k8s.pending),
-        NodePoolStatus::Degraded => ("Degraded", theme.k8s.failed),
+        NodePoolStatus::Ready => (
+            tr(lang, "col.ready"),
+            StatusGlyph::CircleFilled,
+            theme.k8s.running,
+        ),
+        NodePoolStatus::AtLimit => (
+            tr(lang, "common.at_limit"),
+            StatusGlyph::Diamond,
+            theme.k8s.failed,
+        ),
+        NodePoolStatus::Drifted => (
+            tr(lang, "drift.drifted"),
+            StatusGlyph::Triangle,
+            theme.k8s.pending,
+        ),
+        NodePoolStatus::Degraded => (
+            tr(lang, "autoscaling.status_degraded"),
+            StatusGlyph::Diamond,
+            theme.k8s.failed,
+        ),
     }
 }
 
 fn attention_meta(
+    lang: Language,
     category: ScalingAttentionCategory,
     severity: HealthLevel,
     theme: &ClustivoTheme,
-) -> (&'static str, StateColors) {
+) -> (&'static str, StatusGlyph, StateColors) {
     match category {
-        ScalingAttentionCategory::Failing => ("Failing", theme.k8s.failed),
-        ScalingAttentionCategory::AtLimit => ("At Limit", theme.k8s.failed),
-        ScalingAttentionCategory::Pending => ("Pending", theme.k8s.pending),
-        ScalingAttentionCategory::Drifted => ("Drifted", theme.k8s.pending),
+        ScalingAttentionCategory::Failing => (
+            tr(lang, "flux.filter_failing"),
+            StatusGlyph::Diamond,
+            theme.k8s.failed,
+        ),
+        ScalingAttentionCategory::AtLimit => (
+            tr(lang, "common.at_limit"),
+            StatusGlyph::Diamond,
+            theme.k8s.failed,
+        ),
+        ScalingAttentionCategory::Pending => (
+            tr(lang, "alerts.pending"),
+            StatusGlyph::Triangle,
+            theme.k8s.pending,
+        ),
+        ScalingAttentionCategory::Drifted => (
+            tr(lang, "drift.drifted"),
+            StatusGlyph::Triangle,
+            theme.k8s.pending,
+        ),
         ScalingAttentionCategory::Paused => (
-            "Paused",
+            tr(lang, "argo.status_paused"),
+            if severity == HealthLevel::Error {
+                StatusGlyph::Diamond
+            } else {
+                StatusGlyph::Square
+            },
             if severity == HealthLevel::Error {
                 theme.k8s.failed
             } else {
@@ -145,41 +204,24 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
 
     let mut header_trailing = row().shrink().min_w(0.0).gap(8.0).flex_wrap().center_y();
     if let Some(report) = report_opt {
-        let (status_label, status_colors) = overall_status_meta(lang, report.overall_status, theme);
-        header_trailing = header_trailing.child(status_pill(status_label, status_colors, theme));
+        let (status_label, status_glyph, status_colors) =
+            overall_status_meta(lang, report.overall_status, theme);
+        header_trailing = header_trailing.child(ds_status_pill(
+            status_label,
+            status_glyph,
+            status_colors,
+            theme,
+        ));
     }
     header_trailing = header_trailing.child(refresh_btn);
 
-    let header = row()
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .flex_wrap()
-        .shrink()
-        .center_y()
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(180.0)
-                .gap(2.0)
-                .child(
-                    text(tr(lang, "autoscaling.title"))
-                        .font(theme.ty_page_title)
-                        .color(k.c.text_base)
-                        .truncate()
-                        .shrink()
-                        .min_w(0.0),
-                )
-                .child(
-                    text("KEDA · HPA · Karpenter · VPA · Cluster Autoscaler")
-                        .font(k.ty.small)
-                        .color(k.c.text_muted)
-                        .truncate()
-                        .shrink()
-                        .min_w(0.0),
-                ),
-        )
-        .child(header_trailing);
+    let header = workbench_header(
+        tr(lang, "autoscaling.title"),
+        tr(lang, "autoscaling.subtitle"),
+        Some(&ICON_CAPACITY),
+        Some(header_trailing),
+        theme,
+    );
 
     let root = col()
         .key("view-autoscaling")
@@ -193,37 +235,46 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .child(h_divider(k.c.border_weak));
 
     if gui.active_cluster.is_none() {
-        return root.child(empty_state(
+        return root.child(empty_state_with_action(
+            Some(&ICON_CAPACITY),
             tr(lang, "autoscaling.title"),
-            "Select a cluster to inspect KEDA, HPA, Karpenter, VPA, and Cluster Autoscaler health.",
+            tr(lang, "autoscaling.connect_hint"),
+            None,
             theme,
+            None::<fn(&mut S, &mut Tx)>,
         ));
     }
 
+    let is_connecting = gui.active_cluster_state().is_some_and(|cs| {
+        matches!(
+            cs.entry.connection_state,
+            ClusterConnectionState::Connecting
+        )
+    });
     let Some(report) = report_opt else {
-        let empty_cta = Button::new(tr(lang, "shell.refresh"))
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Small)
-            .on_press(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::InspectAutoScaling);
-            })
-            .build(k)
-            .key("autoscaling-empty-refresh-btn");
-        return root.child(
-            col()
-                .w_full()
-                .grow(1.0)
-                .min_w(0.0)
-                .min_h(0.0)
-                .center()
-                .gap(12.0)
-                .child(empty_state(
-                    tr(lang, "autoscaling.title"),
-                    "No autoscaling snapshot collected yet. Click Refresh to scan scaling resources.",
+        if is_connecting {
+            return root
+                .child(skeleton_card(
+                    ctx.reduced_motion,
                     theme,
+                    tr(lang, "autoscaling.loading"),
                 ))
-                .child(empty_cta),
-        );
+                .child(skeleton_card(
+                    ctx.reduced_motion,
+                    theme,
+                    tr(lang, "autoscaling.loading"),
+                ));
+        }
+        return root.child(empty_state_with_action(
+            Some(&ICON_CAPACITY),
+            tr(lang, "autoscaling.title"),
+            tr(lang, "autoscaling.empty"),
+            Some(tr(lang, "shell.refresh")),
+            theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::InspectAutoScaling);
+            }),
+        ));
     };
 
     let body = col()
@@ -265,7 +316,7 @@ fn render_operator_strip<S: GuiHost>(report: &AutoScalingReport, ctx: &ViewRende
         .center_y();
 
     if report.operators.is_empty() {
-        strip = strip.child(chip_pill("No operator telemetry", theme));
+        strip = strip.child(chip_pill(tr(lang, "autoscaling.no_telemetry"), theme));
     } else {
         for (idx, op) in report.operators.iter().enumerate() {
             strip = strip.child(render_operator_pill(op, idx, lang, theme));
@@ -304,7 +355,7 @@ fn render_operator_pill(
     theme: &ClustivoTheme,
 ) -> El {
     let k = &theme.kit;
-    let (state_label, colors) = operator_state_meta(lang, op.state, theme);
+    let (state_label, state_glyph, colors) = operator_state_meta(lang, op.state, theme);
     let mut card = col()
         .key(format!("autoscaling-op-{idx}"))
         .grow(1.0)
@@ -323,13 +374,6 @@ fn render_operator_pill(
                 .gap(6.0)
                 .center_y()
                 .child(
-                    el().size(6.5, 6.5)
-                        .radius(3.25)
-                        .fill(colors.fg)
-                        .shrink_by(0.0)
-                        .a11y_hidden(),
-                )
-                .child(
                     text(&op.name)
                         .font(k.ty.small_medium)
                         .color(k.c.text_base)
@@ -343,7 +387,7 @@ fn render_operator_pill(
                     el().a11y_hidden()
                 }),
         )
-        .child(status_pill(state_label, colors, theme));
+        .child(ds_status_pill(state_label, state_glyph, colors, theme));
     if let Some(detail) = &op.detail
         && !detail.trim().is_empty()
     {
@@ -365,14 +409,6 @@ fn render_kpi_strip<S: GuiHost>(report: &AutoScalingReport, ctx: &ViewRenderCtx<
             kpis.scaled_objects_active, kpis.scaled_objects_total
         )
     };
-    let scaled_secondary = if !report.keda_installed && kpis.scaled_objects_total == 0 {
-        tr(lang, "autoscaling.op_not_installed").to_owned()
-    } else {
-        format!(
-            "{} failing · {} paused",
-            kpis.scaled_objects_failing, kpis.scaled_objects_paused
-        )
-    };
     let scaled_accent = if kpis.scaled_objects_failing > 0 {
         theme.k8s.failed.fg
     } else if kpis.scaled_objects_paused > 0 {
@@ -384,7 +420,6 @@ fn render_kpi_strip<S: GuiHost>(report: &AutoScalingReport, ctx: &ViewRenderCtx<
     };
 
     let hpa_primary = format!("{} / {}", kpis.hpas_scaling_freely, kpis.hpas_total);
-    let hpa_secondary = format!("{} at max", kpis.hpas_at_max);
     let hpa_accent = if kpis.hpas_at_max > 0 {
         theme.k8s.pending.fg
     } else {
@@ -392,7 +427,6 @@ fn render_kpi_strip<S: GuiHost>(report: &AutoScalingReport, ctx: &ViewRenderCtx<
     };
 
     let pending_primary = kpis.pending_pods_total.to_string();
-    let pending_secondary = format!("{} nominated", kpis.pending_pods_nominated);
     let pending_accent = if kpis.pending_pods_total > 0 {
         theme.k8s.pending.fg
     } else {
@@ -400,7 +434,6 @@ fn render_kpi_strip<S: GuiHost>(report: &AutoScalingReport, ctx: &ViewRenderCtx<
     };
 
     let pools_primary = format!("{} / {}", kpis.node_pools_ready, kpis.node_pools_total);
-    let pools_secondary = format!("{} at limit", kpis.node_pools_at_limit);
     let pools_accent = if kpis.node_pools_at_limit > 0 {
         theme.k8s.failed.fg
     } else {
@@ -412,11 +445,6 @@ fn render_kpi_strip<S: GuiHost>(report: &AutoScalingReport, ctx: &ViewRenderCtx<
     } else {
         format!("{} / {}", kpis.node_claims_ready, kpis.node_claims_total)
     };
-    let claims_secondary = if !report.karpenter_installed && kpis.node_claims_total == 0 {
-        tr(lang, "autoscaling.op_not_installed").to_owned()
-    } else {
-        format!("{} launching", kpis.node_claims_launching)
-    };
     let claims_accent = if kpis.node_claims_launching > 0 {
         theme.k8s.pending.fg
     } else if report.karpenter_installed {
@@ -425,108 +453,47 @@ fn render_kpi_strip<S: GuiHost>(report: &AutoScalingReport, ctx: &ViewRenderCtx<
         theme.kit.c.text_muted
     };
 
-    row()
-        .key("autoscaling-kpi-strip")
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .flex_wrap()
-        .shrink()
-        .child(render_kpi_card(
-            "autoscaling-kpi-scaled",
-            tr(lang, "autoscaling.kpi_scaled_objects"),
-            &scaled_primary,
-            &scaled_secondary,
-            scaled_accent,
-            theme,
-        ))
-        .child(render_kpi_card(
-            "autoscaling-kpi-hpa",
-            tr(lang, "autoscaling.kpi_hpas"),
-            &hpa_primary,
-            &hpa_secondary,
-            hpa_accent,
-            theme,
-        ))
-        .child(render_kpi_card(
-            "autoscaling-kpi-pending",
-            tr(lang, "autoscaling.kpi_pending_pods"),
-            &pending_primary,
-            &pending_secondary,
-            pending_accent,
-            theme,
-        ))
-        .child(render_kpi_card(
-            "autoscaling-kpi-pools",
-            tr(lang, "autoscaling.kpi_node_pools"),
-            &pools_primary,
-            &pools_secondary,
-            pools_accent,
-            theme,
-        ))
-        .child(render_kpi_card(
-            "autoscaling-kpi-claims",
-            tr(lang, "autoscaling.kpi_node_claims"),
-            &claims_primary,
-            &claims_secondary,
-            claims_accent,
-            theme,
-        ))
-}
-
-fn render_kpi_card(
-    key: &'static str,
-    title: &str,
-    primary: &str,
-    secondary: &str,
-    accent: rune::Color,
-    theme: &ClustivoTheme,
-) -> El {
-    let k = &theme.kit;
-    let mut card = col()
-        .key(key)
-        .grow(1.0)
-        .shrink()
-        .min_w(148.0)
-        .radius(8.0)
-        .fill(k.c.layer_01)
-        .border(if theme.high_contrast { 1.5 } else { 1.0 }, k.c.border_weak)
-        .child(el().w_full().h(2.5).radius(1.5).fill(accent).a11y_hidden())
-        .child(
-            col()
-                .w_full()
-                .min_w(0.0)
-                .padding(11.0)
-                .gap(4.0)
-                .child(
-                    text(title.to_ascii_uppercase())
-                        .font(theme.ty_overline)
-                        .color(k.c.text_muted)
-                        .truncate()
-                        .shrink()
-                        .min_w(0.0),
-                )
-                .child(
-                    text(primary)
-                        .font(theme.ty_page_title)
-                        .color(accent)
-                        .truncate()
-                        .shrink()
-                        .min_w(0.0),
-                )
-                .child(
-                    text(secondary)
-                        .font(k.ty.small)
-                        .color(k.c.text_muted)
-                        .truncate()
-                        .shrink()
-                        .min_w(0.0),
-                ),
-        );
-    if !theme.card_shadow.is_empty() {
-        card = k.elevate(card, &theme.card_shadow);
-    }
-    card
+    ds_kpi_strip(
+        &[
+            KpiItem {
+                key: "autoscaling-kpi-scaled",
+                label: tr(lang, "autoscaling.kpi_scaled_objects"),
+                value: &scaled_primary,
+                value_color: Some(scaled_accent),
+                active: false,
+            },
+            KpiItem {
+                key: "autoscaling-kpi-hpa",
+                label: tr(lang, "autoscaling.kpi_hpas"),
+                value: &hpa_primary,
+                value_color: Some(hpa_accent),
+                active: false,
+            },
+            KpiItem {
+                key: "autoscaling-kpi-pending",
+                label: tr(lang, "autoscaling.kpi_pending_pods"),
+                value: &pending_primary,
+                value_color: Some(pending_accent),
+                active: false,
+            },
+            KpiItem {
+                key: "autoscaling-kpi-pools",
+                label: tr(lang, "autoscaling.kpi_node_pools"),
+                value: &pools_primary,
+                value_color: Some(pools_accent),
+                active: false,
+            },
+            KpiItem {
+                key: "autoscaling-kpi-claims",
+                label: tr(lang, "autoscaling.kpi_node_claims"),
+                value: &claims_primary,
+                value_color: Some(claims_accent),
+                active: false,
+            },
+        ],
+        theme,
+    )
+    .key("autoscaling-kpi-strip")
 }
 
 fn render_node_pools_section<S: GuiHost>(
@@ -561,7 +528,7 @@ fn render_node_pools_section<S: GuiHost>(
 
     if report.node_pools.is_empty() {
         return card.child(
-            text("No Karpenter NodePools or node pools discovered yet.")
+            text(tr(lang, "autoscaling.no_node_pools"))
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .wrap()
@@ -589,7 +556,8 @@ fn render_node_pool_row<S: GuiHost>(
     let lang = ctx.lang;
     let dispatch = ctx.dispatch;
 
-    let (status_label, status_colors) = node_pool_status_meta(pool.status, theme);
+    let (status_label, status_glyph, status_colors) =
+        node_pool_status_meta(lang, pool.status, theme);
 
     let name_el = if let Some(key) = pool.object_key.clone() {
         Button::new(pool.name.clone())
@@ -617,27 +585,53 @@ fn render_node_pool_row<S: GuiHost>(
     };
 
     let nodes_label = match pool.nodes_max {
-        Some(max) => format!(
-            "Nodes: {}/{} (max {max})",
-            pool.nodes_ready, pool.nodes_total
+        Some(max) => tr_fmt(
+            lang,
+            "autoscaling.nodes_max",
+            &[
+                ("ready", &pool.nodes_ready.to_string()),
+                ("total", &pool.nodes_total.to_string()),
+                ("max", &max.to_string()),
+            ],
         ),
-        None => format!("Nodes: {}/{}", pool.nodes_ready, pool.nodes_total),
+        None => tr_fmt(
+            lang,
+            "autoscaling.nodes",
+            &[
+                ("ready", &pool.nodes_ready.to_string()),
+                ("total", &pool.nodes_total.to_string()),
+            ],
+        ),
     };
     let cpu_label = match pool.cpu_limit_cores {
-        Some(limit) => format!(
-            "CPU: {}/{} cores",
-            format_cores(pool.cpu_used_cores),
-            format_cores(limit)
+        Some(limit) => tr_fmt(
+            lang,
+            "autoscaling.cpu_limit",
+            &[
+                ("used", &format_cores(pool.cpu_used_cores)),
+                ("limit", &format_cores(limit)),
+            ],
         ),
-        None => format!("CPU: {} cores", format_cores(pool.cpu_used_cores)),
+        None => tr_fmt(
+            lang,
+            "autoscaling.cpu",
+            &[("used", &format_cores(pool.cpu_used_cores))],
+        ),
     };
     let mem_label = match pool.mem_limit_gib {
-        Some(limit) => format!(
-            "Mem: {} / {}",
-            format_gib(pool.mem_used_gib),
-            format_gib(limit)
+        Some(limit) => tr_fmt(
+            lang,
+            "autoscaling.mem_limit",
+            &[
+                ("used", &format_gib(pool.mem_used_gib)),
+                ("limit", &format_gib(limit)),
+            ],
         ),
-        None => format!("Mem: {}", format_gib(pool.mem_used_gib)),
+        None => tr_fmt(
+            lang,
+            "autoscaling.mem",
+            &[("used", &format_gib(pool.mem_used_gib))],
+        ),
     };
 
     let req_pct = pool.cpu_requested_pct.clamp(0.0, 100.0);
@@ -655,7 +649,12 @@ fn render_node_pool_row<S: GuiHost>(
         top = top.child(chip_pill(tr(lang, "autoscaling.virtual_pool"), theme));
     }
     top = top
-        .child(status_pill(status_label, status_colors, theme))
+        .child(ds_status_pill(
+            status_label,
+            status_glyph,
+            status_colors,
+            theme,
+        ))
         .child(spacer())
         .child(chip_pill(&nodes_label, theme))
         .child(chip_pill(&cpu_label, theme))
@@ -675,7 +674,7 @@ fn render_node_pool_row<S: GuiHost>(
                 .gap(6.0)
                 .center_y()
                 .child(
-                    text("CPU Req")
+                    text(tr(lang, "autoscaling.cpu_req"))
                         .font(k.ty.small)
                         .color(k.c.text_muted)
                         .truncate()
@@ -700,22 +699,37 @@ fn render_node_pool_row<S: GuiHost>(
         meta = meta.child(chip_pill(&format!("{} spot", pool.spot_count), theme));
     }
     if pool.expiring_soon_count > 0 {
-        meta = meta.child(status_pill(
-            &format!("{} expiring soon", pool.expiring_soon_count),
+        meta = meta.child(ds_status_pill(
+            &tr_fmt(
+                lang,
+                "autoscaling.expiring_soon",
+                &[("count", &pool.expiring_soon_count.to_string())],
+            ),
+            StatusGlyph::Triangle,
             theme.k8s.pending,
             theme,
         ));
     }
     if pool.drifted_count > 0 {
-        meta = meta.child(status_pill(
-            &format!("{} drifted", pool.drifted_count),
+        meta = meta.child(ds_status_pill(
+            &tr_fmt(
+                lang,
+                "autoscaling.drifted_count",
+                &[("count", &pool.drifted_count.to_string())],
+            ),
+            StatusGlyph::Triangle,
             theme.k8s.pending,
             theme,
         ));
     }
     if pool.not_ready_count > 0 {
-        meta = meta.child(status_pill(
-            &format!("{} not ready", pool.not_ready_count),
+        meta = meta.child(ds_status_pill(
+            &tr_fmt(
+                lang,
+                "autoscaling.not_ready_count",
+                &[("count", &pool.not_ready_count.to_string())],
+            ),
+            StatusGlyph::Diamond,
             theme.k8s.failed,
             theme,
         ));
@@ -767,11 +781,31 @@ fn render_needs_attention_section<S: GuiHost>(
         .collect();
 
     let filters = [
-        (AutoScalingAttentionFilter::All, "All"),
-        (AutoScalingAttentionFilter::Errors, "Errors"),
-        (AutoScalingAttentionFilter::AtLimit, "At Limit"),
-        (AutoScalingAttentionFilter::Pending, "Pending"),
-        (AutoScalingAttentionFilter::Drifted, "Drifted"),
+        (
+            AutoScalingAttentionFilter::All,
+            tr(lang, "timeline.filter_all"),
+            "All",
+        ),
+        (
+            AutoScalingAttentionFilter::Errors,
+            tr(lang, "error_logs.filter_errors"),
+            "Errors",
+        ),
+        (
+            AutoScalingAttentionFilter::AtLimit,
+            tr(lang, "common.at_limit"),
+            "At Limit",
+        ),
+        (
+            AutoScalingAttentionFilter::Pending,
+            tr(lang, "alerts.pending"),
+            "Pending",
+        ),
+        (
+            AutoScalingAttentionFilter::Drifted,
+            tr(lang, "drift.drifted"),
+            "Drifted",
+        ),
     ];
 
     let mut filter_bar = row()
@@ -785,7 +819,7 @@ fn render_needs_attention_section<S: GuiHost>(
         .border(1.0, k.c.border_muted)
         .flex_wrap()
         .center_y();
-    for (filter_val, label) in filters {
+    for (filter_val, label, key_suffix) in filters {
         let variant = if active_filter == filter_val {
             ButtonVariant::Submit
         } else {
@@ -799,7 +833,7 @@ fn render_needs_attention_section<S: GuiHost>(
                     dispatch(s, tx, GuiAction::SetAutoScalingAttentionFilter(filter_val));
                 })
                 .build(k)
-                .key(format!("autoscaling-filter-{label}")),
+                .key(format!("autoscaling-filter-{key_suffix}")),
         );
     }
 
@@ -863,7 +897,13 @@ fn render_attention_row<S: GuiHost>(
     let lang = ctx.lang;
     let dispatch = ctx.dispatch;
 
-    let (cat_label, cat_colors) = attention_meta(item.category, item.severity, theme);
+    let (cat_label, cat_glyph, cat_colors) =
+        attention_meta(lang, item.category, item.severity, theme);
+    let row_h = if theme.dense {
+        chrome::TABLE_ROW_H_DENSE
+    } else {
+        chrome::TABLE_ROW_H
+    };
     let obj_display = match &item.namespace {
         Some(ns) if !ns.is_empty() => format!("{ns}/{}", item.name),
         _ => item.name.clone(),
@@ -907,7 +947,7 @@ fn render_attention_row<S: GuiHost>(
     let inspect_label = if item.category == ScalingAttentionCategory::Pending {
         tr(lang, "autoscaling.triage")
     } else {
-        "Inspect"
+        tr(lang, "table.inspect")
     };
     actions = actions.child(
         Button::new(inspect_label)
@@ -931,6 +971,7 @@ fn render_attention_row<S: GuiHost>(
         .key(format!("autoscaling-attention-row-{idx}"))
         .w_full()
         .min_w(0.0)
+        .min_h(row_h)
         .gap(8.0)
         .py(4.0)
         .child(
@@ -953,7 +994,7 @@ fn render_attention_row<S: GuiHost>(
                         .flex_wrap()
                         .shrink()
                         .center_y()
-                        .child(status_pill(cat_label, cat_colors, theme))
+                        .child(ds_status_pill(cat_label, cat_glyph, cat_colors, theme))
                         .child(chip_pill(&item.kind, theme))
                         .child(
                             text(obj_display)
@@ -996,9 +1037,9 @@ fn render_recent_activity_section<S: GuiHost>(
         .collect();
 
     let toggle_btn = Button::new(if warnings_only {
-        "Warnings Only: ON"
+        tr(lang, "autoscaling.warnings_only_on")
     } else {
-        "Warnings Only: OFF"
+        tr(lang, "autoscaling.warnings_only_off")
     })
     .variant(if warnings_only {
         ButtonVariant::Submit
@@ -1041,7 +1082,7 @@ fn render_recent_activity_section<S: GuiHost>(
 
     if events.is_empty() {
         return card.child(
-            text("No scaling events match the current filter.")
+            text(tr(lang, "autoscaling.no_events"))
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .wrap()
@@ -1151,7 +1192,16 @@ fn render_activity_row<S: GuiHost>(
                                 .color(k.c.text_muted)
                                 .shrink_by(0.0),
                         )
-                        .child(status_pill(&ev.event_type, type_colors, theme))
+                        .child(ds_status_pill(
+                            &ev.event_type,
+                            if is_warn {
+                                StatusGlyph::Triangle
+                            } else {
+                                StatusGlyph::CircleFilled
+                            },
+                            type_colors,
+                            theme,
+                        ))
                         .child(chip_pill(&ev.reason, theme))
                         .child(chip_pill(&ev.involved_kind, theme))
                         .child(involved_el)

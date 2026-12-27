@@ -691,6 +691,7 @@ fn well_known_short_names(group: &str, kind: &str) -> Vec<String> {
         ("admissionregistration.k8s.io", "ValidatingAdmissionPolicyBinding") => &["vapb"],
         ("admissionregistration.k8s.io", "MutatingAdmissionPolicy") => &["map"],
         ("admissionregistration.k8s.io", "MutatingAdmissionPolicyBinding") => &["mapb"],
+        ("certificates.k8s.io", "PodCertificateRequest") => &["pcr"],
         ("wgpolicyk8s.io", "PolicyReport") => &["polr"],
         ("wgpolicyk8s.io", "ClusterPolicyReport") => &["cpolr"],
         ("apiextensions.k8s.io", "CustomResourceDefinition") => &["crd", "crds"],
@@ -1153,6 +1154,127 @@ pub async fn fetch_dra_resources(
         resource_claim_templates,
         device_classes,
         resource_slices,
+    })
+}
+
+/// Raw Kubernetes Kueue (`kueue.x-k8s.io/*`) and JobSet (`jobset.x-k8s.io/*`) objects fetched
+/// gracefully across supported API versions (`P0-5`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct KueueJobSetRawSnapshot {
+    pub kueue_detected: bool,
+    pub jobset_detected: bool,
+    pub cluster_queues: Vec<serde_json::Value>,
+    pub local_queues: Vec<serde_json::Value>,
+    pub workloads: Vec<serde_json::Value>,
+    pub resource_flavors: Vec<serde_json::Value>,
+    pub jobsets: Vec<serde_json::Value>,
+}
+
+impl KueueJobSetRawSnapshot {
+    /// Returns all fetched Kueue and JobSet raw JSON objects concatenated deterministically.
+    #[must_use]
+    pub fn all_objects(&self) -> Vec<serde_json::Value> {
+        let mut out = Vec::with_capacity(
+            self.cluster_queues.len()
+                + self.local_queues.len()
+                + self.workloads.len()
+                + self.resource_flavors.len()
+                + self.jobsets.len(),
+        );
+        out.extend(self.cluster_queues.iter().cloned());
+        out.extend(self.local_queues.iter().cloned());
+        out.extend(self.workloads.iter().cloned());
+        out.extend(self.resource_flavors.iter().cloned());
+        out.extend(self.jobsets.iter().cloned());
+        out
+    }
+}
+
+/// Gracefully fetches K8s 1.35–1.36 `PodCertificateRequest` objects across
+/// `certificates.k8s.io/{v1,v1beta1,v1alpha1}`, returning an empty list on `403`/`404` (`P0-5`).
+pub async fn fetch_pod_certificate_requests(
+    client: &Client,
+    namespace: Option<&str>,
+) -> Result<Vec<serde_json::Value>, AppError> {
+    const PCR_VERSIONS: &[&str] = &["v1", "v1beta1", "v1alpha1"];
+    list_optional_resource_with_version_fallback(
+        client,
+        "certificates.k8s.io",
+        PCR_VERSIONS,
+        "PodCertificateRequest",
+        "podcertificaterequests",
+        namespace,
+    )
+    .await
+}
+
+/// Gracefully probes and fetches Kueue (`ClusterQueue`, `LocalQueue`, `Workload`, `ResourceFlavor`)
+/// across `kueue.x-k8s.io/{v1beta1,v1beta2,v1}` and `JobSet` across
+/// `jobset.x-k8s.io/{v1alpha2,v1beta1,v1}` concurrently, tolerating `403`/`404` (`P0-5`).
+pub async fn fetch_kueue_and_jobset_resources(
+    client: &Client,
+    namespace: Option<&str>,
+) -> Result<KueueJobSetRawSnapshot, AppError> {
+    const KUEUE_VERSIONS: &[&str] = &["v1beta1", "v1beta2", "v1"];
+    const JOBSET_VERSIONS: &[&str] = &["v1alpha2", "v1beta1", "v1"];
+
+    let (cluster_queues, local_queues, workloads, resource_flavors, jobsets) = tokio::try_join!(
+        list_optional_resource_with_version_fallback(
+            client,
+            "kueue.x-k8s.io",
+            KUEUE_VERSIONS,
+            "ClusterQueue",
+            "clusterqueues",
+            None,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "kueue.x-k8s.io",
+            KUEUE_VERSIONS,
+            "LocalQueue",
+            "localqueues",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "kueue.x-k8s.io",
+            KUEUE_VERSIONS,
+            "Workload",
+            "workloads",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "kueue.x-k8s.io",
+            KUEUE_VERSIONS,
+            "ResourceFlavor",
+            "resourceflavors",
+            None,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "jobset.x-k8s.io",
+            JOBSET_VERSIONS,
+            "JobSet",
+            "jobsets",
+            namespace,
+        ),
+    )?;
+
+    let kueue_detected = !cluster_queues.is_empty()
+        || !local_queues.is_empty()
+        || !workloads.is_empty()
+        || !resource_flavors.is_empty();
+    let jobset_detected = !jobsets.is_empty();
+
+    Ok(KueueJobSetRawSnapshot {
+        kueue_detected,
+        jobset_detected,
+        cluster_queues,
+        local_queues,
+        workloads,
+        resource_flavors,
+        jobsets,
     })
 }
 

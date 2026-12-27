@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anstyle_parse::{Params, Parser, Perform};
-use clustivo_types::{LogLine, LogSeverity, LogSpan, LogStreamId};
+use clustivo_types::{
+    LogDensityBucket, LogLine, LogSeverity, LogSpan, LogStreamId, extract_json_log_fields,
+};
 use dashmap::DashMap;
 use memchr::memmem;
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
@@ -175,6 +177,9 @@ fn line_byte_size(line: &LogLine) -> usize {
         + line.pod_name.len()
         + line.container_name.len()
         + line.timestamp_rfc3339.as_ref().map_or(0, String::len)
+        + line.trace_id.as_ref().map_or(0, |t| t.len())
+        + line.span_id.as_ref().map_or(0, |s| s.len())
+        + line.json_level.as_ref().map_or(0, |l| l.len())
         + line.spans.len() * std::mem::size_of::<LogSpan>()
         + 64
 }
@@ -265,6 +270,11 @@ impl LogEngine {
         let (plain_text, spans) = parse_ansi_spans(raw_text);
         let is_json = looks_like_json(&plain_text);
         let severity = detect_severity(&plain_text, is_json);
+        let (trace_id, span_id, json_level) = if is_json {
+            extract_json_log_fields(&plain_text)
+        } else {
+            (None, None, None)
+        };
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let raw_opt = (raw_text != plain_text).then(|| raw_text.to_owned().into_boxed_str());
         let line = LogLine {
@@ -279,6 +289,9 @@ impl LogEngine {
             is_json,
             pod_terminated,
             spans,
+            trace_id,
+            span_id,
+            json_level,
         };
         self.push_line(stream_id, line.clone());
         line
@@ -1824,4 +1837,151 @@ fn ansi256_to_rgb(idx: u8) -> [u8; 3] {
     let b = n % 6;
     let map = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
     [map(r), map(g), map(b)]
+}
+
+/// Aggregates `lines` into up to `bucket_count` sequential density buckets for the log minimap
+/// (`UPG-2`), counting `total_lines`, `warn_count`, and `error_count` (`Error` + `Fatal`).
+///
+/// Returns an empty `Vec` when `lines` is empty or `bucket_count == 0`.
+#[must_use]
+pub fn compute_log_density_buckets(
+    lines: &[LogLine],
+    bucket_count: usize,
+) -> Vec<LogDensityBucket> {
+    if lines.is_empty() || bucket_count == 0 {
+        return Vec::new();
+    }
+    let len = lines.len();
+    let effective = bucket_count.min(len);
+    let mut out = Vec::with_capacity(effective);
+
+    for bucket_index in 0..effective {
+        let start = (bucket_index as u128 * len as u128 / effective as u128) as usize;
+        let end = ((bucket_index + 1) as u128 * len as u128 / effective as u128) as usize;
+        let slice = &lines[start..end];
+        let mut start_seq = slice[0].seq;
+        let mut end_seq = slice[0].seq;
+        let mut warn_count = 0u32;
+        let mut error_count = 0u32;
+
+        for line in slice {
+            start_seq = start_seq.min(line.seq);
+            end_seq = end_seq.max(line.seq);
+            match line.severity {
+                LogSeverity::Warn => warn_count = warn_count.saturating_add(1),
+                LogSeverity::Error | LogSeverity::Fatal => {
+                    error_count = error_count.saturating_add(1);
+                }
+                LogSeverity::Trace | LogSeverity::Debug | LogSeverity::Info => {}
+            }
+        }
+
+        out.push(LogDensityBucket {
+            bucket_index,
+            start_seq,
+            end_seq,
+            total_lines: u32::try_from(slice.len()).unwrap_or(u32::MAX),
+            warn_count,
+            error_count,
+        });
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ingest_raw_promotes_json_trace_span_and_level_fields() {
+        let engine = LogEngine::new();
+        let stream = LogStreamId::new("upg2-json");
+
+        let json_line = engine.ingest_raw(
+            &stream,
+            "api-0",
+            "server",
+            r#"{"level":"error","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","msg":"upstream timeout"}"#,
+            Some("2026-12-27T11:00:00Z".to_owned()),
+            false,
+        );
+        assert!(json_line.is_json);
+        assert_eq!(json_line.severity, LogSeverity::Error);
+        assert_eq!(
+            json_line.trace_id.as_deref(),
+            Some("4bf92f3577b34da6a3ce929d0e0e4736")
+        );
+        assert_eq!(json_line.span_id.as_deref(), Some("00f067aa0ba902b7"));
+        assert_eq!(json_line.json_level.as_deref(), Some("error"));
+
+        let ansi_json = engine.ingest_raw(
+            &stream,
+            "api-0",
+            "server",
+            "\x1b[33m{\"severity\":\"WARNING\",\"traceId\":\"trace-abc\",\"spanID\":\"span-9\"}\x1b[0m",
+            None,
+            false,
+        );
+        assert_eq!(ansi_json.trace_id.as_deref(), Some("trace-abc"));
+        assert_eq!(ansi_json.span_id.as_deref(), Some("span-9"));
+        assert_eq!(ansi_json.json_level.as_deref(), Some("WARNING"));
+
+        let plain = engine.ingest_raw(
+            &stream,
+            "api-0",
+            "server",
+            "INFO plain text trace_id=should-not-extract",
+            None,
+            false,
+        );
+        assert!(!plain.is_json);
+        assert_eq!(plain.trace_id, None);
+        assert_eq!(plain.span_id, None);
+        assert_eq!(plain.json_level, None);
+    }
+
+    #[test]
+    fn compute_log_density_buckets_handles_empty_single_and_multi() {
+        assert!(compute_log_density_buckets(&[], 8).is_empty());
+
+        let engine = LogEngine::new();
+        let stream = LogStreamId::new("upg2-buckets");
+        let lines = vec![
+            engine.ingest_raw(&stream, "p", "c", "INFO started", None, false),
+            engine.ingest_raw(&stream, "p", "c", "WARN retrying", None, false),
+            engine.ingest_raw(&stream, "p", "c", "ERROR failed", None, false),
+            engine.ingest_raw(&stream, "p", "c", "FATAL crash", None, false),
+        ];
+
+        assert!(compute_log_density_buckets(&lines, 0).is_empty());
+
+        let single = compute_log_density_buckets(&lines, 1);
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].bucket_index, 0);
+        assert_eq!(single[0].total_lines, 4);
+        assert_eq!(single[0].warn_count, 1);
+        assert_eq!(single[0].error_count, 2);
+        assert_eq!(single[0].start_seq, lines[0].seq);
+        assert_eq!(single[0].end_seq, lines[3].seq);
+
+        let two = compute_log_density_buckets(&lines, 2);
+        assert_eq!(two.len(), 2);
+        assert_eq!(two[0].total_lines, 2);
+        assert_eq!(two[0].warn_count, 1);
+        assert_eq!(two[0].error_count, 0);
+        assert_eq!(two[1].total_lines, 2);
+        assert_eq!(two[1].warn_count, 0);
+        assert_eq!(two[1].error_count, 2);
+
+        // Requesting more buckets than lines clamps to lines.len() non-empty buckets.
+        let clamped = compute_log_density_buckets(&lines, 32);
+        assert_eq!(clamped.len(), lines.len());
+
+        // Out-of-order seqs still keep start_seq <= end_seq per bucket.
+        let mut reversed = lines;
+        reversed.reverse();
+        let rev_buckets = compute_log_density_buckets(&reversed, 2);
+        assert!(rev_buckets.iter().all(|b| b.start_seq <= b.end_seq));
+    }
 }

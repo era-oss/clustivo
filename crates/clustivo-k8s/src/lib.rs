@@ -17,6 +17,7 @@ pub mod fakekube;
 mod fakekube_tests;
 pub mod image_freshness;
 pub mod kubeconfig;
+pub mod local_clusters;
 pub mod logs;
 pub mod metrics;
 pub mod mutations;
@@ -35,7 +36,9 @@ pub use auth_health::{
 };
 pub use benchmark::{
     MAX_BENCHMARK_CONCURRENCY, MAX_BENCHMARK_DURATION, MAX_BENCHMARK_REQUESTS,
-    build_latency_histogram, compute_percentile, run_http_benchmark_for_endpoint,
+    build_latency_histogram, compute_percentile, is_sensitive_response_header,
+    parse_http1_response_head, parse_x509_cert_summary, redact_response_headers,
+    resolve_verified_loopback_addr, run_http_benchmark_for_endpoint, run_http_diagnostic_bench,
 };
 pub use codec::{
     DecodedSecretEntry, build_secret_data_patch_raw, decode_secret_entries,
@@ -52,16 +55,17 @@ pub use discovery::{
     AiWorkloadRawSnapshot, ArgoCdRawSnapshot, AutoScalingRawSnapshot, CapiRawSnapshot,
     CnpgRawSnapshot, DEFAULT_SWEEP_ALL_MAX_RECORDS, DiscoveredResource, DiscoveryCache,
     DraRawSnapshot, EsoRawSnapshot, FederationRawSnapshot, FlaggerRawSnapshot, FluxRawSnapshot,
-    OpenEverestRawSnapshot, PipelinesRawSnapshot, PrinterColumnSpec, RuntimeSecurityPodKind,
-    RuntimeSecurityPodTarget, RuntimeSecurityRawSnapshot, VeleroRawSnapshot,
-    classify_resource_category, detect_pipeline_crds, fetch_ai_workload_resources,
-    fetch_argocd_resources, fetch_autoscaling_resources, fetch_capi_resources,
-    fetch_cnpg_resources, fetch_dra_resources, fetch_eso_resources, fetch_federation_resources,
-    fetch_flagger_resources, fetch_flux_resources, fetch_flux_resources_with_discovery,
-    fetch_openeverest_resources, fetch_pipeline_resources, fetch_runtime_security_resources,
-    fetch_velero_resources, find_runtime_security_pods, has_capi_crds, has_federation_crds,
-    has_tetragon_crds, list_ip_addresses, list_service_cidrs, list_volume_attributes_classes,
-    sweep_all_resources,
+    KueueJobSetRawSnapshot, OpenEverestRawSnapshot, PipelinesRawSnapshot, PrinterColumnSpec,
+    RuntimeSecurityPodKind, RuntimeSecurityPodTarget, RuntimeSecurityRawSnapshot,
+    VeleroRawSnapshot, classify_resource_category, detect_pipeline_crds,
+    fetch_ai_workload_resources, fetch_argocd_resources, fetch_autoscaling_resources,
+    fetch_capi_resources, fetch_cnpg_resources, fetch_dra_resources, fetch_eso_resources,
+    fetch_federation_resources, fetch_flagger_resources, fetch_flux_resources,
+    fetch_flux_resources_with_discovery, fetch_kueue_and_jobset_resources,
+    fetch_openeverest_resources, fetch_pipeline_resources, fetch_pod_certificate_requests,
+    fetch_runtime_security_resources, fetch_velero_resources, find_runtime_security_pods,
+    has_capi_crds, has_federation_crds, has_tetragon_crds, list_ip_addresses, list_service_cidrs,
+    list_volume_attributes_classes, sweep_all_resources,
 };
 pub use dns_probe_exec::{
     DEFAULT_DNS_PROBE_IMAGE, DNS_PROBE_POD_LABEL_KEY, DNS_PROBE_POD_LABEL_VALUE,
@@ -79,8 +83,9 @@ pub use exec::{
     wait_for_pod_running,
 };
 pub use image_freshness::{
-    DockerRegistryAuth, ParsedImageRef, load_docker_registry_auth_readonly, parse_image_ref,
-    parse_oci_tags_json, pick_latest_semver_tag,
+    DockerRegistryAuth, ParsedImageRef, load_docker_registry_auth_readonly,
+    load_local_container_registry_auth_readonly, parse_image_ref, parse_oci_tags_json,
+    pick_latest_semver_tag,
 };
 pub use kubeconfig::{
     DetectedAuthProvider, InteractiveExecOutcome, InteractiveExecProgress, KubeconfigCatalog,
@@ -88,6 +93,12 @@ pub use kubeconfig::{
     build_kube_config_for_context, build_kube_config_with_options, clamp_interactive_exec_timeout,
     detect_auth_provider, parse_kubeconfig_file, parse_kubeconfig_str, probe_exec_plugin,
     stable_cluster_id, wait_for_interactive_exec_plugin,
+};
+pub use local_clusters::{
+    build_devpod_delete_argv, build_devpod_ssh_argv, build_devpod_stop_argv, build_devpod_up_argv,
+    build_vcluster_sleep_argv, build_vcluster_wakeup_argv, detect_devpod_binary,
+    detect_vcluster_binary, list_devpod_workspaces, list_vcluster_sleep_statuses,
+    parse_devpod_workspaces, parse_vcluster_sleep_statuses, validate_local_target_name,
 };
 pub use logs::{
     DEFAULT_MAX_LOG_STREAMS, ResolvedLogTarget, deduplicated_log_namespaces,
@@ -129,8 +140,9 @@ pub use network::{
     validate_client_key_not_encrypted, validate_client_key_not_encrypted_with_base_dir,
 };
 pub use openapi::{
-    DEFAULT_OPENAPI_CACHE_CAPACITY, OpenApiSchemaCache, group_version_index_key,
-    parse_openapi_v2_document, parse_openapi_v3_document,
+    DEFAULT_OPENAPI_CACHE_CAPACITY, MAX_RAW_SCHEMA_DEFS, MAX_RAW_SCHEMA_JSON_BYTES,
+    OpenApiSchemaCache, group_version_index_key, parse_openapi_v2_document,
+    parse_openapi_v3_document,
 };
 pub use pool::{ClusterPool, ClusterSession, active_cancel_bridge_count};
 pub use portforward::{PortForwardManager, resolve_target_pod};
@@ -141,5 +153,5 @@ pub use watch::{
 };
 pub use webhooks::{
     AdmissionWebhookSnapshot, PolicyReportFetchSnapshot, fetch_admission_webhooks,
-    fetch_policy_reports,
+    fetch_policy_reports, probe_webhook_audit_context,
 };

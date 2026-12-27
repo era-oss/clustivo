@@ -12,8 +12,10 @@ use rune_kit::{
     TextInput,
 };
 
+use crate::components::modal::ModalFrame;
 use crate::host::GuiHost;
 use crate::state::{GuiAction, GuiToastLevel, PaletteMode};
+use crate::theme::spacing;
 use crate::views::{ViewRenderCtx, chip_pill, h_divider, kv_row, status_pill};
 
 /// Linux in-window popup/field menu callback bundle.
@@ -27,13 +29,14 @@ pub struct OverlayMenuHooks<'a, S: 'static> {
 /// Mounts all active global overlays into `layer` (passed to `rune_kit::root`).
 pub fn mount_overlays<S: GuiHost>(
     ctx: &ViewRenderCtx<'_, S>,
+    root_size: [f32; 2],
     menus: OverlayMenuHooks<'_, S>,
     layer: &mut Vec<El>,
 ) {
-    mount_command_palette(ctx, layer);
-    mount_confirm_modal(ctx, layer);
-    mount_update_modal(ctx, layer);
-    mount_shortcuts_modal(ctx, layer);
+    mount_command_palette(ctx, root_size, layer);
+    mount_confirm_modal(ctx, root_size, layer);
+    mount_update_modal(ctx, root_size, layer);
+    mount_shortcuts_modal(ctx, root_size, layer);
     mount_toasts(ctx, layer);
 
     if let Some(req) = menus.popup_menu {
@@ -104,7 +107,11 @@ pub fn palette_visible_range(
     start..(start + window)
 }
 
-fn mount_command_palette<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) {
+fn mount_command_palette<S: GuiHost>(
+    ctx: &ViewRenderCtx<'_, S>,
+    root_size: [f32; 2],
+    layer: &mut Vec<El>,
+) {
     let Some(mode) = ctx.gui.palette_mode else {
         return;
     };
@@ -123,7 +130,7 @@ fn mount_command_palette<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
         PaletteMode::CommandPalette => tr(lang, "shell.command_palette_placeholder"),
     };
     let title = match mode {
-        PaletteMode::K9sCommand => "k9s Command Mode (:)",
+        PaletteMode::K9sCommand => tr(lang, "palette.command_mode_title"),
         PaletteMode::CommandPalette => tr(lang, "shell.command_palette"),
     };
 
@@ -143,7 +150,7 @@ fn mount_command_palette<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
         .w_full();
 
     let visible_range = palette_visible_range(items.len(), selected_idx, PALETTE_VISIBLE_WINDOW);
-    let mut list = col().w_full().min_w(0.0).gap(2.0).padding(6.0);
+    let mut list = col().w_full().min_w(0.0).gap(2.0).px(6.0).pt(6.0).pb(10.0);
     for idx in visible_range {
         let item = &items[idx];
         let is_sel = idx == selected_idx;
@@ -156,7 +163,7 @@ fn mount_command_palette<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
             .w_full()
             .min_w(0.0)
             .px(10.0)
-            .py(7.0)
+            .py(6.0)
             .gap(8.0)
             .center_y()
             .radius(6.0)
@@ -230,7 +237,7 @@ fn mount_command_palette<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
 
     if items.is_empty() {
         list = list.child(
-            text("No matching commands. Press Enter to run raw `:command`.")
+            text(tr(lang, "palette.empty_hint"))
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .padding(12.0),
@@ -259,25 +266,24 @@ fn mount_command_palette<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
         );
     }
 
+    let palette_w = 580.0_f32.min((root_size[0] - 32.0).max(280.0));
+    let palette_max_h = (root_size[1] - 96.0).clamp(260.0, 540.0);
+    let palette_h = 492.0_f32.min(palette_max_h);
+
     let card = col()
         .key("command-palette-modal")
         .role("dialog")
         .label(title)
-        .w(580.0)
+        .w(palette_w)
         .max_w(620.0)
-        .h(460.0)
-        .max_h(520.0)
+        .h(palette_h)
+        .max_h(palette_max_h)
         .radius(10.0)
         .fill(theme.surface_glass)
-        .border(if theme.high_contrast { 1.5 } else { 1.0 }, k.c.border_strong)
-        .modal(true, |s: &mut S| {
-            let gui = s.gui_mut();
-            gui.palette_mode = None;
-            gui.palette_query.clear();
-            gui.palette_history.reset_cursor();
-            gui.maybe_flush_pending_update_modal();
-        })
-        .modal_click_outside(true)
+        .border(
+            if theme.high_contrast { 1.5 } else { 1.0 },
+            k.c.border_strong,
+        )
         .child(
             row()
                 .w_full()
@@ -306,23 +312,26 @@ fn mount_command_palette<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
                 .grow(1.0)
                 .min_w(0.0)
                 .min_h(0.0)
-                .scroll(ScrollSpec { stick_bottom: false })
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
                 .child(list)
                 .scroll_bar(k),
         )
-        .child(h_divider(k.c.border_muted))
+        .child(h_divider(k.c.border_base))
         .child(
             row()
                 .w_full()
                 .min_w(0.0)
                 .px(12.0)
-                .py(6.0)
+                .py(8.0)
                 .gap(8.0)
                 .flex_wrap()
                 .shrink()
                 .center_y()
+                .fill(k.c.layer_01.alpha(0.65))
                 .child(
-                    text("↑/↓ navigate & history · Enter run · Prefixes: > actions  @ clusters  # ns  ! plugins · :po -A /regex · :logs · :pf · :scale")
+                    text(tr(lang, "palette.footer_hint"))
                         .font(k.ty.small)
                         .color(k.c.text_faint)
                         .wrap()
@@ -331,7 +340,16 @@ fn mount_command_palette<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
                 ),
         );
 
-    let card = k.elevate(card, &k.elevation.overlay);
+    let card = k
+        .elevate(card, &k.elevation.overlay)
+        .modal(true, |s: &mut S| {
+            let gui = s.gui_mut();
+            gui.palette_mode = None;
+            gui.palette_query.clear();
+            gui.palette_history.reset_cursor();
+            gui.maybe_flush_pending_update_modal();
+        })
+        .modal_click_outside(true);
     layer.push(
         el().key("command-palette-scrim")
             .absolute(0.0, 0.0)
@@ -352,7 +370,11 @@ fn mount_command_palette<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
     );
 }
 
-fn mount_confirm_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) {
+fn mount_confirm_modal<S: GuiHost>(
+    ctx: &ViewRenderCtx<'_, S>,
+    root_size: [f32; 2],
+    layer: &mut Vec<El>,
+) {
     let Some(modal) = &ctx.gui.confirm_modal else {
         return;
     };
@@ -362,48 +384,19 @@ fn mount_confirm_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<E
     let dispatch = ctx.dispatch;
     let can_confirm = modal.can_confirm();
 
-    let mut card = col()
-        .key("confirm-safety-modal")
-        .role("dialog")
-        .label(modal.title.clone())
-        .w(480.0)
-        .max_w(520.0)
-        .padding(16.0)
-        .gap(12.0)
-        .radius(10.0)
-        .fill(k.c.layer_01)
-        .border(
-            1.5,
-            if modal.is_production {
-                theme.k8s.prod_lock.fg
-            } else {
-                k.c.border_strong
-            },
-        )
-        .modal(true, |s: &mut S| {
-            let gui = s.gui_mut();
-            gui.confirm_modal = None;
-            gui.maybe_flush_pending_update_modal();
-        })
-        .modal_click_outside(true)
+    let mut body = col()
+        .w_full()
+        .min_w(0.0)
+        .padding(spacing::XL)
+        .gap(spacing::LG)
         .child(
             row()
                 .w_full()
                 .min_w(0.0)
-                .gap(8.0)
+                .gap(spacing::MD)
+                .flex_wrap()
+                .shrink()
                 .center_y()
-                .child(
-                    text(modal.title.clone())
-                        .font(theme.ty_section)
-                        .color(if modal.is_production {
-                            theme.k8s.prod_lock.fg
-                        } else {
-                            k.c.text_base
-                        })
-                        .wrap()
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
                 .child(if modal.is_production {
                     status_pill(tr(lang, "shell.prod_badge"), theme.k8s.prod_lock, theme)
                 } else {
@@ -419,10 +412,16 @@ fn mount_confirm_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<E
                 .min_w(0.0),
         );
 
+    let mut preferred_h = 220.0;
     if let Some(expected) = &modal.requires_typed_name {
+        preferred_h = 276.0;
         let confirm_input = TextInput::new(&ctx.gui.widgets.confirm_input_edit)
-            .placeholder(format!("Type `{expected}`"))
-            .label("Confirmation resource name")
+            .placeholder(tr_fmt(
+                lang,
+                "palette.confirm_type_hint",
+                &[("name", expected)],
+            ))
+            .label(tr(lang, "palette.confirm_input_label"))
             .on_edit(|s: &mut S| &mut s.gui_mut().widgets.confirm_input_edit)
             .on_change(move |s: &mut S, tx: &mut Tx| {
                 let val = s.gui().widgets.confirm_input_edit.text.clone();
@@ -434,60 +433,71 @@ fn mount_confirm_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<E
             .build(k)
             .key("confirm-typed-name-input")
             .w_full();
-        card = card.child(confirm_input);
+        body = body.child(confirm_input);
     }
 
-    card = card.child(
-        row()
-            .w_full()
-            .min_w(0.0)
-            .gap(8.0)
-            .center_y()
-            .child(spacer())
-            .child(
-                Button::new(tr(lang, "action.cancel"))
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::DismissConfirmModal);
-                    })
-                    .build(k)
-                    .key("confirm-cancel-btn"),
-            )
-            .child(
-                Button::new(tr(lang, "action.confirm"))
-                    .variant(ButtonVariant::Danger)
-                    .control_size(ControlSize::Small)
-                    .disabled(!can_confirm)
-                    .on_press(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::SubmitConfirmModal);
-                    })
-                    .build(k)
-                    .key("confirm-submit-btn"),
-            ),
-    );
+    let footer = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(spacing::MD)
+        .flex_wrap()
+        .shrink()
+        .center_y()
+        .child(spacer())
+        .child(
+            Button::new(tr(lang, "action.cancel"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::DismissConfirmModal);
+                })
+                .build(k)
+                .key("confirm-cancel-btn"),
+        )
+        .child(
+            Button::new(tr(lang, "action.confirm"))
+                .variant(ButtonVariant::Danger)
+                .control_size(ControlSize::Small)
+                .disabled(!can_confirm)
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SubmitConfirmModal);
+                })
+                .build(k)
+                .key("confirm-submit-btn"),
+        );
 
-    let card = k.elevate(card, &k.elevation.overlay);
-    layer.push(
-        el().key("confirm-modal-scrim")
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .fill(k.c.scrim)
-            .a11y_hidden(),
-    );
-    layer.push(
-        col()
-            .key("confirm-modal-layer")
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .center()
-            .child(card),
+    let mut frame = ModalFrame::new(
+        "confirm-safety-modal",
+        modal.title.clone(),
+        tr(lang, "a11y.close_dialog"),
+        480.0,
+        preferred_h,
+        root_size,
+        theme,
+        body,
+    )
+    .footer(footer);
+    if modal.is_production {
+        frame = frame.header_tint(theme.k8s.prod_lock.bg);
+    }
+    frame.mount(
+        layer,
+        |s: &mut S| {
+            let gui = s.gui_mut();
+            gui.confirm_modal = None;
+            gui.maybe_flush_pending_update_modal();
+        },
+        move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::DismissConfirmModal);
+        },
     );
 }
 
-fn mount_shortcuts_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) {
+fn mount_shortcuts_modal<S: GuiHost>(
+    ctx: &ViewRenderCtx<'_, S>,
+    root_size: [f32; 2],
+    layer: &mut Vec<El>,
+) {
     if !ctx.gui.shortcuts_help_open {
         return;
     }
@@ -666,89 +676,42 @@ fn mount_shortcuts_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
         }
     }
 
-    // Explicit height (`h(520.0)`) prevents Taffy flexbox from collapsing `.grow(1.0).min_h(0.0).scroll(...)`
-    // to 0 px height inside an auto-height centered overlay container.
-    let card = col()
-        .key("shortcuts-help-modal")
-        .role("dialog")
-        .label(tr(lang, "shell.shortcuts_title"))
-        .w(560.0)
-        .max_w(600.0)
-        .h(520.0)
-        .max_h(540.0)
-        .padding(16.0)
-        .gap(12.0)
-        .radius(10.0)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_strong)
-        .child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .center_y()
-                .child(
-                    text(tr(lang, "shell.shortcuts_title"))
-                        .font(theme.ty_section)
-                        .color(k.c.text_base),
-                )
-                .child(spacer())
-                .child(
-                    Button::new(tr(lang, "action.close"))
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::ToggleShortcutsHelp);
-                        })
-                        .build(k),
-                ),
-        )
-        .child(h_divider(k.c.border_weak))
-        .child(
-            col()
-                .key("shortcuts-help-scroll-body")
-                .w_full()
-                .grow(1.0)
-                .min_w(0.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .child(rows)
-                .scroll_bar(k),
-        );
-
-    let card = k
-        .elevate(card, &k.elevation.overlay)
-        .modal(true, |s: &mut S| {
+    let frame = ModalFrame::new(
+        "shortcuts-help-modal",
+        tr(lang, "shell.shortcuts_title"),
+        tr(lang, "action.close"),
+        560.0,
+        520.0,
+        root_size,
+        theme,
+        col()
+            .key("shortcuts-help-scroll-body")
+            .w_full()
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(col().w_full().min_w(0.0).padding(spacing::XL).child(rows))
+            .scroll_bar(k),
+    )
+    .scrollable(false);
+    frame.mount(
+        layer,
+        |s: &mut S| {
             let gui = s.gui_mut();
             gui.shortcuts_help_open = false;
             gui.maybe_flush_pending_update_modal();
-        })
-        .modal_click_outside(true);
-    layer.push(
-        el().key("shortcuts-scrim")
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .fill(k.c.scrim)
-            .on_press(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::ToggleShortcutsHelp);
-            })
-            .a11y_hidden(),
-    );
-    layer.push(
-        col()
-            .key("shortcuts-layer")
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .center()
-            .child(card),
+        },
+        move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::ToggleShortcutsHelp);
+        },
     );
 }
 
 fn mount_toasts<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) {
-    if ctx.gui.toasts.is_empty() {
+    if ctx.gui.toasts.is_empty() || ctx.gui.has_any_modal_open() {
         return;
     }
     let theme = ctx.theme;
@@ -823,7 +786,11 @@ fn mount_toasts<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) {
 
 /// F-17 Cross-Platform Fail-Closed Auto-Updater Modal (Changelog, Channel, Progress,
 /// External Package Manager Copyable Command, K8s Active-Session Warning & Install/Restart).
-fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) {
+fn mount_update_modal<S: GuiHost>(
+    ctx: &ViewRenderCtx<'_, S>,
+    root_size: [f32; 2],
+    layer: &mut Vec<El>,
+) {
     if !ctx.gui.update_modal_open {
         return;
     }
@@ -1660,14 +1627,18 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
                 .key("update-modal-check-btn"),
         );
 
+    let upd_w = 580.0_f32.min((root_size[0] - 32.0).max(280.0));
+    let upd_max_h = (root_size[1] - 64.0).clamp(260.0, 540.0);
+    let upd_h = 520.0_f32.min(upd_max_h);
+
     let card = col()
         .key("auto-update-modal")
         .role("dialog")
         .label(tr(lang, "update.title"))
-        .w(580.0)
+        .w(upd_w)
         .max_w(640.0)
-        .h(520.0)
-        .max_h(540.0)
+        .h(upd_h)
+        .max_h(upd_max_h)
         .padding(16.0)
         .gap(12.0)
         .radius(10.0)

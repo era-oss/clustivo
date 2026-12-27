@@ -232,7 +232,9 @@ fn r2_d1_webhooks_operators_terminal_close_logs_sync_and_inspector_form_render_c
                 }],
                 critical_count: 1,
                 warning_count: 0,
+                fail_policy_count: 1,
                 scanned_at_epoch_ms: 1_735_000_000_000,
+                ..Default::default()
             },
         });
         state.apply_core_event(clustivo_types::CoreEvent::OperatorsReady {
@@ -319,6 +321,214 @@ fn r2_d1_webhooks_operators_terminal_close_logs_sync_and_inspector_form_render_c
                 "missing inspector-form-tab at {viewport:?}"
             );
         }
+    });
+}
+
+#[test]
+fn webhook_audit_info_summary_verbose_toggle_and_narrow_pane_wrapping() {
+    run_on_large_stack(|| {
+        let base = build_mock_preview_state("workloads-inspector");
+        let cid = base.active_cluster.clone().expect("active cluster");
+        let info_entry = clustivo_types::WebhookAuditEntry {
+            config_name: "vm-operator-validating-webhook-configuration".to_owned(),
+            webhook_name: "vvmservicescrape.kb.io".to_owned(),
+            kind: clustivo_types::WebhookKind::ValidatingWebhookConfiguration,
+            failure_policy: "Ignore".to_owned(),
+            service_namespace: Some("monitoring".to_owned()),
+            service_name: Some("vm-operator-webhook".to_owned()),
+            service_exists: true,
+            ready_endpoints: 2,
+            risk: clustivo_types::WebhookRiskLevel::Info,
+            scope_class: clustivo_types::WebhookScopeClass::CrdOnlyMixed,
+            scope_summary: "CRD-only (Mixed): operator.victoriametrics.com/vmservicescrapes (Namespaced), keda.sh/clustertriggerauthentications (Cluster)".to_owned(),
+            namespace_selector_summary: Some("{}".to_owned()),
+            object_selector_summary: Some("matchLabels: app=vm".to_owned()),
+            existing_objects_in_kube_system: Some(clustivo_types::WebhookNamespaceObjectProbe {
+                namespace: "kube-system".to_owned(),
+                status: clustivo_types::WebhookObjectProbeStatus::Counted,
+                total_count: 5,
+                counts_by_kind: vec![("VMServiceScrape".to_owned(), 5)],
+                detail: None,
+            }),
+            cluster_scoped_note: Some(
+                "namespaceSelector is ignored by kube-apiserver for cluster-scoped CRDs."
+                    .to_owned(),
+            ),
+            managed_by_hint: Some("Helm (patch via postRenderers / Kustomize)".to_owned()),
+            finding: "CRD-only webhook with failurePolicy: Ignore does not exclude kube-system."
+                .to_owned(),
+            remediation: "Do NOT exclude `kube-system`: 5 existing `VMServiceScrape` resources live in `kube-system`; excluding it would silently bypass validation.".to_owned(),
+            ..Default::default()
+        };
+        let report = clustivo_types::WebhookAuditReport {
+            cluster_id: cid.clone(),
+            entries: vec![info_entry.clone()],
+            critical_count: 0,
+            warning_count: 0,
+            info_count: 1,
+            healthy_count: 0,
+            fail_policy_count: 0,
+            ignore_policy_count: 1,
+            scanned_at_epoch_ms: 1_735_000_000_000,
+        };
+
+        // Markdown export includes summary line, INFO badge, and all new audit detail fields.
+        let md = clustivo_gui::state::format_webhook_entries_markdown("staging", &[&info_entry]);
+        assert!(md.contains("INFO: 1"), "missing INFO summary in md: {md}");
+        assert!(
+            md.contains("Fail: 0 / Ignore: 1"),
+            "missing Fail/Ignore summary in md: {md}"
+        );
+        assert!(md.contains("[INFO]"), "missing [INFO] badge in md: {md}");
+        assert!(
+            md.contains("Scope / Matched APIs:"),
+            "missing scope line in md: {md}"
+        );
+        assert!(
+            md.contains("Object Selector:"),
+            "missing object selector in md: {md}"
+        );
+        assert!(
+            md.contains("5 (VMServiceScrape: 5)"),
+            "missing existing kube-system count in md: {md}"
+        );
+        assert!(
+            md.contains("Cluster-scoped note:"),
+            "missing cluster-scoped note in md: {md}"
+        );
+        assert!(md.contains("Managed By:"), "missing managed by in md: {md}");
+
+        let make_state = |expanded: bool, verbose: bool| {
+            let mut s = build_mock_preview_state("workloads-inspector");
+            s.webhooks_panel_expanded = expanded;
+            s.webhooks_verbose = verbose;
+            s.apply_core_event(clustivo_types::CoreEvent::WebhooksReady {
+                cluster_id: cid.clone(),
+                report: report.clone(),
+            });
+            s
+        };
+
+        // INFO-only report must NOT trigger the banner when panel is collapsed.
+        let mut rt_collapsed = Runtime::new(
+            make_state(false, false),
+            view_gui,
+            (960.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        rt_collapsed.frame(0.0);
+        rt_collapsed.settle_all();
+        rt_collapsed.frame(0.0);
+        assert!(
+            !rt_collapsed
+                .elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("webhooks-audit-banner")),
+            "INFO-only report must not trigger alarm banner when collapsed"
+        );
+
+        // When expanded with verbose=false, CRD-only Ignore INFO entry is hidden behind Show Info (1).
+        let mut rt_hidden = Runtime::new(
+            make_state(true, false),
+            view_gui,
+            (960.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        rt_hidden.frame(0.0);
+        rt_hidden.settle_all();
+        rt_hidden.frame(0.0);
+        let hidden_els = rt_hidden.elements();
+        let hidden_texts: Vec<&str> = hidden_els
+            .iter()
+            .filter_map(|e| e.text.as_deref())
+            .collect();
+        assert!(
+            hidden_texts.iter().any(|t| t.contains("1 Info")),
+            "missing Info summary pill: {hidden_texts:?}"
+        );
+        assert!(
+            hidden_texts
+                .iter()
+                .any(|t| t.contains("Fail: 0 / Ignore: 1")),
+            "missing Fail/Ignore summary pill: {hidden_texts:?}"
+        );
+        assert!(
+            hidden_texts.iter().any(|t| t.contains("Show Info (1)")),
+            "missing Show Info (1) button: {hidden_texts:?}"
+        );
+        assert!(
+            hidden_els
+                .iter()
+                .any(|e| e.key.as_deref() == Some("webhooks-toggle-verbose-btn")),
+            "missing webhooks-toggle-verbose-btn"
+        );
+        assert!(
+            !hidden_els
+                .iter()
+                .any(|e| e.key.as_deref() == Some("webhook-copy-validating:vm-operator-validating-webhook-configuration:vvmservicescrape.kb.io")),
+            "CRD-only Ignore INFO entry should be hidden when webhooks_verbose is false"
+        );
+
+        // When verbose=true at narrow 960x620 viewport, entry details render cleanly with Hide Info.
+        let mut rt_verbose = Runtime::new(
+            make_state(true, true),
+            view_gui,
+            (960.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        rt_verbose.frame(0.0);
+        rt_verbose.settle_all();
+        rt_verbose.frame(0.0);
+        let verbose_els = rt_verbose.elements();
+        let verbose_texts: Vec<&str> = verbose_els
+            .iter()
+            .filter_map(|e| e.text.as_deref())
+            .collect();
+        assert!(
+            verbose_texts.iter().any(|t| t.contains("Hide Info")),
+            "missing Hide Info button when verbose=true: {verbose_texts:?}"
+        );
+        assert!(
+            verbose_texts
+                .iter()
+                .any(|t| t.contains("operator.victoriametrics.com/vmservicescrapes")),
+            "missing scope summary when verbose=true: {verbose_texts:?}"
+        );
+        assert!(
+            verbose_texts
+                .iter()
+                .any(|t| t.contains("matchLabels: app=vm")),
+            "missing objectSelector when verbose=true: {verbose_texts:?}"
+        );
+        assert!(
+            verbose_texts
+                .iter()
+                .any(|t| t.contains("5 (VMServiceScrape: 5)")),
+            "missing kube-system count when verbose=true: {verbose_texts:?}"
+        );
+        assert!(
+            verbose_texts
+                .iter()
+                .any(|t| t.contains("cluster-scoped CRDs")),
+            "missing cluster-scoped note when verbose=true: {verbose_texts:?}"
+        );
+        assert!(
+            verbose_texts.iter().any(|t| t.contains("postRenderers")),
+            "missing managed_by_hint when verbose=true: {verbose_texts:?}"
+        );
+        assert!(
+            verbose_texts
+                .iter()
+                .any(|t| t.contains("Do NOT exclude `kube-system`")),
+            "missing remediation when verbose=true: {verbose_texts:?}"
+        );
+        assert!(
+            !report
+                .visible_entries(false)
+                .iter()
+                .any(|e| e.risk == clustivo_types::WebhookRiskLevel::Info),
+            "visible_entries(false) must omit CRD-only Ignore INFO entry"
+        );
     });
 }
 
@@ -635,8 +845,7 @@ fn toolbar_pills_never_overlap_across_viewports_locales_and_inspector() {
             "header-error-zoom-btn",
             "header-ro-lock-btn",
             "header-palette-btn",
-            "header-theme-btn",
-            "header-lang-btn",
+            "header-quick-prefs-btn",
         ];
 
         struct Case {
@@ -997,5 +1206,125 @@ fn pods_table_captures_and_renders_cleanly_across_themes_and_narrow_pane() {
                 assert_eq!((w, h), (viewport.0 as u32, viewport.1 as u32));
             }
         }
+    });
+}
+
+#[test]
+fn phase2_tab_strip_autohide_quick_prefs_and_narrow_inspector_overlay() {
+    run_on_large_stack(|| {
+        // 1. Single-tab auto-hides `clustivo-workspace-tabs` (+30px vertical space),
+        //    exposing compact `+` and Split buttons in the toolbar.
+        let single_tab = build_mock_preview_state("workloads");
+        assert_eq!(single_tab.workspace_tabs.len(), 1);
+        let mut rt_single = Runtime::new(single_tab, view_gui, (960.0, 620.0), Env::new(true, 1.0));
+        rt_single.frame(0.0);
+        rt_single.settle_all();
+        rt_single.frame(0.0);
+        let els_single = rt_single.elements();
+        assert!(
+            !els_single
+                .iter()
+                .any(|e| e.key.as_deref() == Some("clustivo-workspace-tabs")),
+            "single-tab mode must auto-hide clustivo-workspace-tabs"
+        );
+        assert!(
+            els_single
+                .iter()
+                .any(|e| e.key.as_deref() == Some("workspace-new-tab-btn")),
+            "compact workspace-new-tab-btn must remain accessible in toolbar"
+        );
+        assert!(
+            els_single
+                .iter()
+                .any(|e| e.key.as_deref() == Some("workspace-split-pane-btn")),
+            "compact workspace-split-pane-btn must remain accessible in toolbar"
+        );
+
+        // 2. Multi-tab (`tabs.len() > 1`) displays the full `clustivo-workspace-tabs` strip.
+        let mut multi_tab = build_mock_preview_state("workloads");
+        multi_tab.open_new_workspace_tab();
+        assert!(multi_tab.workspace_tabs.len() > 1);
+        let mut rt_multi = Runtime::new(multi_tab, view_gui, (960.0, 620.0), Env::new(true, 1.0));
+        rt_multi.frame(0.0);
+        rt_multi.settle_all();
+        rt_multi.frame(0.0);
+        assert!(
+            rt_multi
+                .elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("clustivo-workspace-tabs")),
+            "multi-tab mode must show clustivo-workspace-tabs"
+        );
+
+        // 3. Quick Prefs popover opens/closes cleanly within narrow 960x620 viewport.
+        let mut prefs_state = build_mock_preview_state("workloads");
+        prefs_state.quick_prefs_open = true;
+        let mut rt_prefs = Runtime::new(prefs_state, view_gui, (960.0, 620.0), Env::new(true, 1.0));
+        rt_prefs.frame(0.0);
+        rt_prefs.settle_all();
+        rt_prefs.frame(0.0);
+        let prefs_els = rt_prefs.elements();
+        let pop = prefs_els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("quick-prefs-popover"))
+            .expect("quick-prefs-popover must render when quick_prefs_open=true");
+        assert!(
+            pop.rect[0] >= 0.0
+                && pop.rect[1] >= 0.0
+                && pop.rect[0] + pop.rect[2] <= 961.0
+                && pop.rect[1] + pop.rect[3] <= 621.0,
+            "quick-prefs-popover out of 960x620 viewport: {:?}",
+            pop.rect
+        );
+        assert!(
+            prefs_els
+                .iter()
+                .any(|e| e.key.as_deref() == Some("quick-prefs-density-dense"))
+        );
+
+        // 4. Narrow pane (< 1080px, 960x620) renders Inspector as a 440px slide-over overlay
+        //    with scrim backdrop so the table is never crushed.
+        let mut narrow_insp = build_mock_preview_state("workloads-inspector");
+        narrow_insp.inspector.open = true;
+        narrow_insp.inspector.presentation =
+            clustivo_gui::state::InspectorPresentationMode::SideDrawer;
+        let mut rt_narrow =
+            Runtime::new(narrow_insp, view_gui, (960.0, 620.0), Env::new(true, 1.0));
+        rt_narrow.frame(0.0);
+        rt_narrow.settle_all();
+        rt_narrow.frame(0.0);
+        let narrow_els = rt_narrow.elements();
+        assert!(
+            narrow_els
+                .iter()
+                .any(|e| e.key.as_deref() == Some("inspector-slideover-scrim")),
+            "expected inspector-slideover-scrim at 960x620"
+        );
+        let overlay = narrow_els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("inspector-slideover-overlay"))
+            .expect("expected inspector-slideover-overlay at 960x620");
+        assert!(
+            overlay.rect[2] <= 442.0 && overlay.rect[0] + overlay.rect[2] <= 961.0,
+            "inspector-slideover-overlay width out of bounds: {:?}",
+            overlay.rect
+        );
+
+        // 5. Wide pane (>= 1080px, 1280x800) keeps docked SplitView inspector without overlay.
+        let mut wide_insp = build_mock_preview_state("workloads-inspector");
+        wide_insp.inspector.open = true;
+        wide_insp.inspector.presentation =
+            clustivo_gui::state::InspectorPresentationMode::SideDrawer;
+        let mut rt_wide = Runtime::new(wide_insp, view_gui, (1280.0, 800.0), Env::new(true, 1.0));
+        rt_wide.frame(0.0);
+        rt_wide.settle_all();
+        rt_wide.frame(0.0);
+        let wide_els = rt_wide.elements();
+        assert!(
+            !wide_els
+                .iter()
+                .any(|e| e.key.as_deref() == Some("inspector-slideover-overlay")),
+            "wide viewport (1280x800) must use docked SplitView, not slide-over overlay"
+        );
     });
 }
