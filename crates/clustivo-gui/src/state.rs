@@ -19,42 +19,51 @@ use clustivo_types::{
     AiActionProposal, AiAgentInfo, AiEvent, AiProviderKind, AiWorkloadsReport, AppConfig, AppError,
     AppErrorLogEntry, AppErrorLogFilter, AppErrorLogOrigin, AppErrorSessionFilter,
     AppErrorSeverity, AppErrorSource, AppProject, ArgoCdDashboardReport, ArgoRolloutAction,
-    ArgoSyncOptions, AttackPathReport, AutoFixPatchProposal, AutoScalingReport, BreakGlassDuration,
-    BreakGlassUnlockState, CapacityRow, CapacityRowLevel, CapiInventoryReport, ChangeTimelineEntry,
+    ArgoSyncOptions, AttackPathReport, AutoFixPatchProposal, AutoScalingReport,
+    BillingCsvImportRequest, BillingImportSummary, BillingProviderKind,
+    BillingReconciliationReport, BreakGlassDuration, BreakGlassUnlockState, CapacityRow,
+    CapacityRowLevel, CapiInventoryReport, CaseRedactedLogExcerpt, ChangeTimelineEntry,
     ChangeTimelineKind, CloudIamReport, CloudProviderKind, ClusterCatalogEntry,
     ClusterConnectionState, ClusterEnvironment, ClusterId, ClusterWorkspaceDef,
-    CnpgDashboardReport, ColumnFilterExpr, ComplianceFramework, ComplianceScorecard,
-    ConfigSnapshotDiff, ConfigSnapshotMeta, ContainerTailChunk, ControlPlaneHealth, CoreCommand,
-    CoreEvent, CorrelatedIncident, CrossplaneMutationAction, CrossplaneReport, CustomGvkViewConfig,
-    CustomThemeSpec, DaemonStatusInfo, DetectedEcosystemModules, DeviceResourcesReport,
-    DiagnosticExportFormat, DiscoveredCloudCluster, DnsProbeReport, DnsProbeSeverity, DrainOptions,
-    EphemeralContainerSpec, ErrorKind, EsoDashboardReport, FalcoWebhookReceiverState,
-    FavoriteResourceRef, FederationReport, FluxDashboardReport, GitOpsFleetMatrix, GitOpsPrRequest,
-    GitOpsPrResult, GitOpsProvenanceChain, GitOpsTool, GlobalSearchQuery, HealthLevel,
-    HelmChartReadme, HelmChartSearchHit, HelmDiffLine, HelmDiffLineKind, HelmInstallSpec,
-    HelmReleaseDetail, HelmReleaseSummary, HelmRepoEntry, HelmRevisionDiff,
-    HelmTemplateDryRunResult, HelmUpgradeSpec, HttpBenchmarkResult, HubbleFlowBatch,
-    HubbleStreamFilter, ImageInventoryReport, KeymapBinding, KubeconfigAuthHealthReport,
-    KubeletNodeStats, Language, LocalClusterActionResult, LocalClusterActionSpec,
-    LocalClusterProviderStatus, LocalDevClusterInfo, LocalDriftEntry, LogChunk, LogLine,
-    LogSeverity, LogStreamId, LogStreamSpec, LogTarget, McpServerState, MetricsSeries,
-    NamespaceScope, NodeTaintLabelPatch, NodeTopology, ObjectKey, OpenApiSchemaDoc,
-    OpenCostAllocation, OpenEverestDashboardReport, OperatorKind, OperatorMicroViewSummary,
-    OptimizationPlan, OrphanDeleteResult, OrphanSweepReport, OtlpReceiverConfig, PipelineHubReport,
-    PlatformProfile, PluginActionDef, PluginExecutionResult, PodStartupWaterfall, PodTriageCard,
-    PolicyEvaluationReport, PolicyReportSummary, PortForwardId, PortForwardSpec, PortForwardState,
-    PortForwardStatus, PortForwardTarget, ProgressiveDeliveryAction, PromQlQueryKind,
-    PromQlQueryResult, PromQlQuerySpec, PrometheusAlert, PvcDiskUsageRow, RbacEffectiveSummary,
-    RbacSubjectTree, ReachabilityMatrix, RedactedSecret, ResourceCategory, ResourceKindRef,
-    ResourceRecord, ResourceUid, RightsizingRecommendation, RuntimeSecurityReport, SanitizerReport,
-    SanitizerSeverity, SavedPromQlSnippet, SecretPatchEntry, SecurityReportSummary, SidebarPersona,
+    CnpgDashboardReport, ColumnFilterExpr, CompareEnvironmentTarget, ComplianceFramework,
+    ComplianceScorecard, ConfigSnapshotDiff, ConfigSnapshotMeta, ContainerTailChunk,
+    ControlPlaneHealth, CoreCommand, CoreEvent, CorrelatedIncident, CrossplaneMutationAction,
+    CrossplaneReport, CustomGvkViewConfig, CustomThemeSpec, DaemonStatusInfo,
+    DetectedEcosystemModules, DeviceResourcesReport, DiagnosticExportFormat,
+    DiscoveredCloudCluster, DnsProbeReport, DnsProbeSeverity, DrainOptions,
+    EnvironmentCompareMatrix, EphemeralContainerSpec, ErrorKind, EsoDashboardReport,
+    FalcoWebhookReceiverState, FavoriteResourceRef, FederationReport, FluxDashboardReport,
+    GitOpsFleetMatrix, GitOpsPrRequest, GitOpsPrResult, GitOpsProvenanceChain, GitOpsTool,
+    GlobalSearchQuery, HealthLevel, HelmChartReadme, HelmChartSearchHit, HelmDiffLine,
+    HelmDiffLineKind, HelmInstallSpec, HelmLiveDriftReport, HelmReleaseDetail, HelmReleaseSummary,
+    HelmRepoEntry, HelmRevisionDiff, HelmTemplateDryRunResult, HelmUpgradeSpec,
+    HttpBenchmarkResult, HttpDiagnosticBenchResult, HubbleFlowBatch, HubbleStreamFilter,
+    ImageInspectSource, ImageInventoryReport, ImageLayerInspectionReport, ImpersonationSpec,
+    KeymapBinding, KubeconfigAuthHealthReport, KubeconfigPermissionFinding, KubectlCommandSpec,
+    KubeletNodeStats, KueueDashboardReport, Language, LocalClusterActionResult,
+    LocalClusterActionSpec, LocalClusterProviderStatus, LocalDevClusterInfo, LocalDriftEntry,
+    LogChunk, LogLine, LogSeverity, LogStreamId, LogStreamSpec, LogTarget, McpServerState,
+    MetricsSeries, MultiClusterCompareSpec, NamespaceScope, NodeTaintLabelPatch, NodeTopology,
+    ObjectKey, OpenApiSchemaDoc, OpenCostAllocation, OpenEverestDashboardReport,
+    OpenedCaseReplaySummary, OperatorKind, OperatorMicroViewSummary, OptimizationPlan,
+    OrphanDeleteResult, OrphanSweepReport, OtlpReceiverConfig, PipelineHubReport, PlatformProfile,
+    PluginActionDef, PluginExecutionResult, PodCertificateRequestInfo, PodStartupWaterfall,
+    PodTriageCard, PolicyEvaluationReport, PolicyReportSummary, PortForwardId, PortForwardSpec,
+    PortForwardState, PortForwardStatus, PortForwardTarget, ProgressiveDeliveryAction,
+    PromQlQueryKind, PromQlQueryResult, PromQlQuerySpec, PrometheusAlert, PvcDiskUsageRow,
+    REPLAY_CLUSTER_ID_PREFIX, RbacEffectiveSummary, RbacSubjectTree, RcaDossier, RcaExportFormat,
+    RcaPlaybookKind, RcaPlaybookRequest, ReachabilityMatrix, RedactedSecret, ResourceCategory,
+    ResourceKindRef, ResourceRecord, ResourceUid, RightsizingRecommendation, RoProxyAuditSummary,
+    RuntimeSecurityReport, SanitizerReport, SanitizerSeverity, SavedPromQlSnippet,
+    SecretPatchEntry, SecurityReportSummary, SessionImpersonationState, SidebarPersona,
     SlicedExportResult, SshConfigHost, StrandedCapacityReport, SyncConflictResolution,
     TeamSyncConfig, TeamSyncSpaceSummary, TeamSyncStatusReport, TemplatePreviewReport,
     TemplatePreviewRequest, TerminalSessionId, TerminalSize, TerminalTarget, ThemeKind,
     TlsCertInfo, TopologyGraph, TopologyLayoutKind, TopologyOverlayMode, TraceAnalyticsReport,
     TrafficEdgeMetric, TrafficInterceptMode, TrafficInterceptTool, TrafficInterceptToolStatus,
-    UpdateChannel, UpdateStatusSnapshot, UpgradeReadinessReport, VClusterLineageReport,
-    VtGridSnapshot, WasmExtensionInstallSpec, WasmExtensionSummary, WasmHostDispatchRequest,
+    TrustedWasmPublisherKey, UpdateChannel, UpdateStatusSnapshot, UpgradeReadinessReport,
+    VClusterLineageReport, VtGridSnapshot, WasmCatalogInstallRequest, WasmCatalogSnapshot,
+    WasmCatalogSource, WasmExtensionInstallSpec, WasmExtensionSummary, WasmHostDispatchRequest,
     WasmHostDispatchResult, WebServerConfig, WebServerState, WebhookAuditReport, WhatIfAction,
     WhatIfImpactReport, WhatIfSimulationRequest, XRayTreeNode, YamlBlameReport,
     YamlTemplateCategory, YamlTemplateEntry,
@@ -68,7 +77,7 @@ pub use crate::state_models::{
     DirtyYamlGuardAction, DnsProbeSubTab, DnsProbeViewState, DrainDialogState,
     ExternalSecretsSubTab, FluxCdSubTab, FluxLineageDisplayMode, FluxStatusFilter,
     GlobalSearchModalState, HeatmapColorBy, HeatmapGroupBy, InspectorPresentationMode,
-    InspectorYamlSubMode, JsonPathBarState, LARGE_YAML_DEBOUNCE_THRESHOLD_BYTES,
+    InspectorYamlSubMode, JsonPathBarState, KueueSubTab, LARGE_YAML_DEBOUNCE_THRESHOLD_BYTES,
     LogContainerOption, LogsPresentationMode, OpenEverestSubTab, PersistedUiWorkspaceState,
     PodResizeModalState, PromQlSubTab, PromQlWindowMode, RbacPerm, SecretEditRow, SecuritySubTab,
     SettingsSubTab, SidebarPinnedItem, SidebarSectionId, SignInHint, StructuredResourceForm,
@@ -352,10 +361,13 @@ pub enum ActiveView {
     Traces,
     DnsProbe,
     AuthHealth,
+    Compare,
+    Rca,
+    Kueue,
 }
 
 impl ActiveView {
-    pub const ALL: [Self; 46] = [
+    pub const ALL: [Self; 49] = [
         Self::Catalog,
         Self::Fleet,
         Self::Pulse,
@@ -402,6 +414,9 @@ impl ActiveView {
         Self::Traces,
         Self::DnsProbe,
         Self::AuthHealth,
+        Self::Compare,
+        Self::Rca,
+        Self::Kueue,
     ];
 
     #[must_use]
@@ -418,7 +433,8 @@ impl ActiveView {
             | Self::Updates
             | Self::Settings
             | Self::Traces
-            | Self::AuthHealth => ViewScope::Global,
+            | Self::AuthHealth
+            | Self::Compare => ViewScope::Global,
             Self::Pulse
             | Self::Workloads
             | Self::Topology
@@ -452,7 +468,9 @@ impl ActiveView {
             | Self::OpenEverest
             | Self::Crossplane
             | Self::WhatIf
-            | Self::DnsProbe => ViewScope::Cluster,
+            | Self::DnsProbe
+            | Self::Rca
+            | Self::Kueue => ViewScope::Cluster,
         }
     }
 
@@ -505,6 +523,9 @@ impl ActiveView {
             Self::Traces => "nav.traces",
             Self::DnsProbe => "nav.dns_probe",
             Self::AuthHealth => "nav.auth_health",
+            Self::Compare => "nav.compare",
+            Self::Rca => "nav.rca",
+            Self::Kueue => "nav.kueue",
         }
     }
 
@@ -572,6 +593,9 @@ impl ActiveView {
             Self::Traces => "OTLP Traces",
             Self::DnsProbe => "DNS & Net Probe",
             Self::AuthHealth => "Auth Health",
+            Self::Compare => "Compare",
+            Self::Rca => "RCA Playbooks",
+            Self::Kueue => "Kueue & JobSet",
         }
     }
 }
@@ -587,12 +611,13 @@ pub enum InspectorTab {
     Events,
     EgoMap,
     Files,
+    Layers,
     Secrets,
     Actions,
 }
 
 impl InspectorTab {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Overview,
         Self::Form,
         Self::Yaml,
@@ -600,6 +625,7 @@ impl InspectorTab {
         Self::Events,
         Self::EgoMap,
         Self::Files,
+        Self::Layers,
         Self::Secrets,
         Self::Actions,
     ];
@@ -614,6 +640,7 @@ impl InspectorTab {
             Self::Events => "Events",
             Self::EgoMap => "Object Map",
             Self::Files => "Files",
+            Self::Layers => "Layers",
             Self::Secrets => "Secrets",
             Self::Actions => "Actions",
         }
@@ -1121,12 +1148,26 @@ pub struct BulkTableModalState {
     pub kind_label: String,
     pub is_production: bool,
     pub requires_typed_confirmation: Option<String>,
+    /// Deduplicated display names of every Production cluster targeted by this bulk action.
+    pub required_prod_confirmations: Vec<String>,
     pub typed_input: String,
 }
 
 impl BulkTableModalState {
     #[must_use]
     pub fn can_confirm(&self) -> bool {
+        if !self.required_prod_confirmations.is_empty() {
+            let entered: std::collections::BTreeSet<&str> = self
+                .typed_input
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            return self
+                .required_prod_confirmations
+                .iter()
+                .all(|expected| entered.contains(expected.as_str()));
+        }
         match &self.requires_typed_confirmation {
             Some(expected) => self.typed_input.trim() == expected.as_str(),
             None => true,
@@ -1278,6 +1319,22 @@ pub enum TaskSlot {
     OtlpTraces,
     DnsProbe,
     AuthHealth,
+    // P0 Feature Slots (P0-1..P0-5)
+    ImpersonationControl,
+    ImageLayersInspect,
+    EnvironmentCompare,
+    RcaPlaybook,
+    PodCertRequestsInspect,
+    KueueInspect,
+    // UPG-1..3, P1-1..P1-4, SEC-KC Slots
+    HelmLiveDrift,
+    AiRoProxyAudit,
+    HttpDiagnosticBench,
+    KubeconfigPermissions,
+    // P2-1..P2-3 Slots
+    WasmCatalog,
+    BillingCsv,
+    IncidentCase,
     Mutation,
 }
 
@@ -1750,6 +1807,7 @@ pub enum HelmDetailTab {
     Values,
     Manifest,
     Notes,
+    LiveDrift,
 }
 
 /// Which Helm diff payload is mounted in the right `DiffView`.
@@ -1974,8 +2032,38 @@ pub fn format_webhook_entries_markdown(
     cluster_name: &str,
     entries: &[&clustivo_types::WebhookAuditEntry],
 ) -> String {
+    let mut critical_count = 0usize;
+    let mut warning_count = 0usize;
+    let mut info_count = 0usize;
+    let mut healthy_count = 0usize;
+    let mut fail_policy_count = 0usize;
+    let mut ignore_policy_count = 0usize;
+    for entry in entries {
+        match entry.risk {
+            clustivo_types::WebhookRiskLevel::Critical => critical_count += 1,
+            clustivo_types::WebhookRiskLevel::Warning => warning_count += 1,
+            clustivo_types::WebhookRiskLevel::Info => info_count += 1,
+            clustivo_types::WebhookRiskLevel::Healthy => healthy_count += 1,
+        }
+        if entry.failure_policy.eq_ignore_ascii_case("Fail") {
+            fail_policy_count += 1;
+        } else if entry.failure_policy.eq_ignore_ascii_case("Ignore") {
+            ignore_policy_count += 1;
+        }
+    }
+    let summary_line = WebhookAuditReport {
+        cluster_id: ClusterId::from(cluster_name),
+        critical_count,
+        warning_count,
+        info_count,
+        healthy_count,
+        fail_policy_count,
+        ignore_policy_count,
+        ..Default::default()
+    }
+    .summary_line();
     let mut raw = format!(
-        "### Admission Webhook Audit — `{cluster_name}` ({} entr{})\n",
+        "### Admission Webhook Audit — `{cluster_name}` ({} entr{})\n\n- **Summary:** {summary_line}\n",
         entries.len(),
         if entries.len() == 1 { "y" } else { "ies" }
     );
@@ -1996,6 +2084,7 @@ pub fn format_webhook_entries_markdown(
         let risk_label = match entry.risk {
             clustivo_types::WebhookRiskLevel::Critical => "CRITICAL",
             clustivo_types::WebhookRiskLevel::Warning => "WARNING",
+            clustivo_types::WebhookRiskLevel::Info => "INFO",
             clustivo_types::WebhookRiskLevel::Healthy => "HEALTHY",
         };
         let svc = match (&entry.service_namespace, &entry.service_name) {
@@ -2015,6 +2104,50 @@ pub fn format_webhook_entries_markdown(
         ));
         if let Some(t) = entry.timeout_seconds {
             raw.push_str(&format!("- **Timeout:** `{t}s`\n"));
+        }
+        if !entry.scope_summary.trim().is_empty() {
+            raw.push_str(&format!(
+                "- **Scope / Matched APIs:** {}\n",
+                entry.scope_summary.trim()
+            ));
+        }
+        if let Some(ns_sel) = entry
+            .namespace_selector_summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            raw.push_str(&format!("- **Namespace Selector:** `{ns_sel}`\n"));
+        }
+        if let Some(obj_sel) = entry
+            .object_selector_summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            raw.push_str(&format!("- **Object Selector:** `{obj_sel}`\n"));
+        }
+        if let Some(probe) = &entry.existing_objects_in_kube_system {
+            raw.push_str(&format!(
+                "- **Existing objects in kube-system:** {}\n",
+                probe.display_summary()
+            ));
+        }
+        if let Some(note) = entry
+            .cluster_scoped_note
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            raw.push_str(&format!("- **Cluster-scoped note:** {note}\n"));
+        }
+        if let Some(managed) = entry
+            .managed_by_hint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            raw.push_str(&format!("- **Managed By:** {managed}\n"));
         }
         if !entry.finding.trim().is_empty() {
             raw.push_str(&format!("- **Finding:** {}\n", entry.finding.trim()));
@@ -2248,6 +2381,8 @@ pub enum GuiAction {
     SetSidebarPersona(SidebarPersona),
     ToggleNamespacePicker,
     SetNamespacePickerFilter(String),
+    ToggleQuickPrefs,
+    CloseQuickPrefs,
     NewWorkspaceTab,
     SelectWorkspaceTab(String),
     CloseWorkspaceTab(String),
@@ -2522,6 +2657,7 @@ pub enum GuiAction {
     SubmitNodeTaintRemove(String),
     InspectWebhooks,
     ToggleWebhooksPanel,
+    ToggleWebhooksVerbose,
     ToggleOperatorsPanel,
     InspectOperators,
     SelectOperatorMicroView(Option<OperatorKind>),
@@ -2962,6 +3098,138 @@ pub enum GuiAction {
         cluster_id: ClusterId,
         gvk_key: String,
     },
+
+    // P0-1..P0-5 Actions
+    OpenImpersonationModal {
+        prefill_user: Option<String>,
+        prefill_groups: Option<String>,
+    },
+    CloseImpersonationModal,
+    ToggleImpersonationAllowMutations,
+    SubmitImpersonation {
+        spec: ImpersonationSpec,
+    },
+    ExitImpersonation,
+    ToggleAirGappedMode(bool),
+    InspectImageLayers {
+        source: ImageInspectSource,
+    },
+    SelectImageLayerIndex(Option<usize>),
+    SetImageLayerLocalTarPath(String),
+    SetImageLayerSelectedImage(Option<String>),
+    OpenImageLayersForRef {
+        image_ref: String,
+        key: Option<ObjectKey>,
+    },
+    RunEnvironmentCompare(MultiClusterCompareSpec),
+    ToggleCompareOnlyDrifted,
+    SetCompareNameFilter(Option<String>),
+    CompareOpenYamlDiff {
+        left: ObjectKey,
+        right: ObjectKey,
+    },
+    ExportCompareMatrix {
+        format: RcaExportFormat,
+        as_csv: bool,
+    },
+    SetRcaPlaybook(RcaPlaybookKind),
+    SetRcaTarget {
+        target: Option<ObjectKey>,
+        alert_name: Option<String>,
+    },
+    RunRcaPlaybook(RcaPlaybookRequest),
+    ExportRcaDossier {
+        format: RcaExportFormat,
+    },
+    HandoffRcaToAi,
+    InspectPodCertificateRequests,
+    InspectKueueAndJobSet,
+    SetKueueSubTab(KueueSubTab),
+
+    // UPG-1..3, P1-1..P1-4, SEC-KC Actions
+    CheckHelmLiveDrift {
+        namespace: String,
+        release_name: String,
+        revision: u32,
+    },
+    GetAiRoProxyAudit,
+    ToggleRoProxyAuditExpanded,
+    RunHttpDiagnosticBench {
+        port_forward_id: PortForwardId,
+        path: String,
+        method: String,
+        total_requests: u32,
+        concurrency: u16,
+    },
+    ToggleHttpDiagTls,
+    ToggleHttpDiagInsecure,
+    SetHttpDiagSni(String),
+    CheckKubeconfigPermissions,
+    DismissKubeconfigPermsBanner,
+    CopyAsKubectl(KubectlCommandSpec),
+    JumpToTraceId(String),
+    OpenDevPodSshPty {
+        name: String,
+    },
+
+    // P2-1: Signed WASM Catalog & Trusted Publishers
+    RefreshWasmCatalog {
+        source_id: Option<String>,
+    },
+    InstallWasmFromCatalog(WasmCatalogInstallRequest),
+    ListTrustedWasmPublisherKeys,
+    AddTrustedWasmPublisherKey {
+        label: String,
+        minisign_pubkey: String,
+    },
+    RemoveTrustedWasmPublisherKey {
+        key_id_hex: String,
+    },
+    AddWasmCatalogSource(WasmCatalogSource),
+    RemoveWasmCatalogSource {
+        source_id: String,
+    },
+
+    // P2-2: Local Cloud Billing CSV Importer
+    SetBillingProviderHint(BillingProviderKind),
+    SetBillingCsvPath(String),
+    ImportCloudBillingCsv(BillingCsvImportRequest),
+    ListBillingImports,
+    ReconcileBillingImport {
+        import_id: String,
+        cluster_id: Option<ClusterId>,
+    },
+    DeleteBillingImport {
+        import_id: String,
+    },
+    ExportBillingReconciliationCsv {
+        output_path: String,
+    },
+    ApplyCalibratedBillingPricing,
+
+    // P2-3: Encrypted Offline `.clustivo-case` Replay
+    OpenCaseExportModal,
+    CloseCaseExportModal,
+    OpenCaseOpenModal,
+    CloseCaseOpenModal,
+    ToggleCaseExportIncludeRca,
+    ToggleCaseExportIncludeWebhooks,
+    ToggleCaseExportIncludeHelmDrift,
+    ToggleCaseExportIncludeLogs,
+    SubmitExportIncidentCase {
+        title: String,
+        notes: String,
+        output_path: String,
+        passphrase: String,
+        passphrase_confirm: String,
+    },
+    SubmitOpenIncidentCase {
+        file_path: String,
+        passphrase: String,
+    },
+    CloseIncidentCase {
+        replay_cluster_id: ClusterId,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3164,6 +3432,7 @@ pub struct GuiState {
     pub inspector_click_outside_close: bool,
     pub persisted_column_widths: BTreeMap<String, f32>,
     pub webhooks_panel_expanded: bool,
+    pub webhooks_verbose: bool,
     pub operators_panel_expanded: bool,
     pub selected_operator_kind: Option<OperatorKind>,
     pub selected_webhook_entries: BTreeSet<String>,
@@ -3179,6 +3448,7 @@ pub struct GuiState {
     pub crd_search_query: String,
     pub ns_picker_open: bool,
     pub ns_picker_filter: String,
+    pub quick_prefs_open: bool,
     pub workspace_tabs: Vec<WorkspaceTab>,
     pub active_tab_id: String,
     pub split_pane_open: bool,
@@ -3378,6 +3648,105 @@ pub struct GuiState {
     pub dns_probe_ui: DnsProbeViewState,
     pub auth_health_ui: AuthHealthViewState,
 
+    // P0-1..P0-5 State
+    pub impersonation_by_cluster: BTreeMap<ClusterId, SessionImpersonationState>,
+    pub impersonation_modal_open: bool,
+    pub impersonation_draft_user: String,
+    pub impersonation_draft_groups: String,
+    pub impersonation_draft_uid: String,
+    pub impersonation_draft_extra: String,
+    pub impersonation_draft_allow_mutations: bool,
+    pub impersonation_error: Option<String>,
+    pub image_layer_report: Option<ImageLayerInspectionReport>,
+    pub image_layer_loading: bool,
+    pub image_layer_error: Option<String>,
+    pub image_layer_selected_idx: Option<usize>,
+    pub image_layer_local_tar_path: String,
+    pub image_layer_selected_image: Option<String>,
+    pub compare_spec: MultiClusterCompareSpec,
+    pub compare_matrix: Option<EnvironmentCompareMatrix>,
+    pub compare_loading: bool,
+    pub compare_error: Option<String>,
+    pub rca_dossier: Option<RcaDossier>,
+    pub rca_selected_playbook: RcaPlaybookKind,
+    pub rca_target: Option<ObjectKey>,
+    pub rca_alert_name: Option<String>,
+    pub rca_loading: bool,
+    pub rca_error: Option<String>,
+    pub pod_cert_requests_by_cluster: BTreeMap<ClusterId, Vec<PodCertificateRequestInfo>>,
+    pub pcr_loading: bool,
+    pub pcr_error: Option<String>,
+    pub kueue_report_by_cluster: BTreeMap<ClusterId, KueueDashboardReport>,
+    pub kueue_sub_tab: KueueSubTab,
+    pub kueue_loading: bool,
+    pub kueue_error: Option<String>,
+
+    // UPG-1..3, P1-1..P1-4, SEC-KC State
+    pub helm_live_drift_report: Option<HelmLiveDriftReport>,
+    pub helm_live_drift_target: Option<(ClusterId, String, String)>,
+    pub helm_live_drift_loading: bool,
+    pub helm_live_drift_error: Option<String>,
+    pub ro_proxy_audit: Option<RoProxyAuditSummary>,
+    pub ro_proxy_audit_expanded: bool,
+    pub http_diag_result: Option<HttpDiagnosticBenchResult>,
+    pub http_diag_loading: bool,
+    pub http_diag_error: Option<String>,
+    pub http_diag_use_tls: bool,
+    pub http_diag_sni: String,
+    pub http_diag_insecure_skip_verify: bool,
+    pub kubeconfig_permission_findings: Vec<KubeconfigPermissionFinding>,
+    pub kubeconfig_perms_banner_dismissed: bool,
+    pub selected_trace_id_filter: Option<String>,
+
+    // P2-1: Signed WASM Catalog & Trusted Publishers
+    pub wasm_catalogs: Vec<WasmCatalogSnapshot>,
+    pub wasm_trusted_publishers: Vec<TrustedWasmPublisherKey>,
+    pub wasm_catalog_loading: bool,
+    pub wasm_catalog_error: Option<String>,
+
+    // P2-2: Local Cloud Billing CSV Importer
+    pub billing_imports: Vec<BillingImportSummary>,
+    pub billing_report: Option<BillingReconciliationReport>,
+    pub billing_csv_path: String,
+    pub billing_provider_hint: BillingProviderKind,
+    pub billing_loading: bool,
+    pub billing_error: Option<String>,
+
+    // P2-3: Encrypted Offline `.clustivo-case` Replay (passphrases zeroized on close/submit/error/drop)
+    pub open_case_replays: BTreeMap<ClusterId, OpenedCaseReplaySummary>,
+    pub active_replay_summary: Option<OpenedCaseReplaySummary>,
+    pub case_replay_logs: BTreeMap<ClusterId, Vec<CaseRedactedLogExcerpt>>,
+    pub case_export_modal_open: bool,
+    pub case_open_modal_open: bool,
+    pub case_export_title: String,
+    pub case_export_notes: String,
+    pub case_export_path: String,
+    pub case_export_passphrase: String,
+    pub case_export_include_rca: bool,
+    pub case_export_include_webhooks: bool,
+    pub case_export_include_helm_drift: bool,
+    pub case_export_include_logs: bool,
+    pub case_open_path: String,
+    pub case_open_passphrase: String,
+    pub case_modal_error: Option<String>,
+    pub case_loading: bool,
+
+    // P0 Rune TextEdit state (kept on GuiState to avoid modifying widgets.rs)
+    #[cfg(feature = "rune-ui")]
+    pub impersonation_user_edit: rune::TextEdit,
+    #[cfg(feature = "rune-ui")]
+    pub impersonation_groups_edit: rune::TextEdit,
+    #[cfg(feature = "rune-ui")]
+    pub impersonation_uid_edit: rune::TextEdit,
+    #[cfg(feature = "rune-ui")]
+    pub impersonation_extra_edit: rune::TextEdit,
+    #[cfg(feature = "rune-ui")]
+    pub image_layer_local_path_edit: rune::TextEdit,
+    #[cfg(feature = "rune-ui")]
+    pub compare_filter_edit: rune::TextEdit,
+    #[cfg(feature = "rune-ui")]
+    pub http_diag_sni_edit: rune::TextEdit,
+
     // Persistent Rune widget states (gated behind `rune-ui`)
     #[cfg(feature = "rune-ui")]
     pub widgets: crate::widgets::GuiWidgets,
@@ -3520,6 +3889,7 @@ impl GuiState {
             inspector_click_outside_close: true,
             persisted_column_widths: BTreeMap::new(),
             webhooks_panel_expanded: false,
+            webhooks_verbose: false,
             operators_panel_expanded: false,
             selected_operator_kind: None,
             selected_webhook_entries: BTreeSet::new(),
@@ -3530,6 +3900,7 @@ impl GuiState {
             crd_search_query: String::new(),
             ns_picker_open: false,
             ns_picker_filter: String::new(),
+            quick_prefs_open: false,
             workspace_tabs: vec![initial_tab],
             active_tab_id: "tab-1".to_owned(),
             split_pane_open: false,
@@ -3718,6 +4089,93 @@ impl GuiState {
             traces_ui: TracesViewState::default(),
             dns_probe_ui: DnsProbeViewState::default(),
             auth_health_ui: AuthHealthViewState::default(),
+            impersonation_by_cluster: BTreeMap::new(),
+            impersonation_modal_open: false,
+            impersonation_draft_user: String::new(),
+            impersonation_draft_groups: String::new(),
+            impersonation_draft_uid: String::new(),
+            impersonation_draft_extra: String::new(),
+            impersonation_draft_allow_mutations: false,
+            impersonation_error: None,
+            image_layer_report: None,
+            image_layer_loading: false,
+            image_layer_error: None,
+            image_layer_selected_idx: None,
+            image_layer_local_tar_path: String::new(),
+            image_layer_selected_image: None,
+            compare_spec: MultiClusterCompareSpec::default(),
+            compare_matrix: None,
+            compare_loading: false,
+            compare_error: None,
+            rca_dossier: None,
+            rca_selected_playbook: RcaPlaybookKind::AutoDetect,
+            rca_target: None,
+            rca_alert_name: None,
+            rca_loading: false,
+            rca_error: None,
+            pod_cert_requests_by_cluster: BTreeMap::new(),
+            pcr_loading: false,
+            pcr_error: None,
+            kueue_report_by_cluster: BTreeMap::new(),
+            kueue_sub_tab: KueueSubTab::Workloads,
+            kueue_loading: false,
+            kueue_error: None,
+            helm_live_drift_report: None,
+            helm_live_drift_target: None,
+            helm_live_drift_loading: false,
+            helm_live_drift_error: None,
+            ro_proxy_audit: None,
+            ro_proxy_audit_expanded: false,
+            http_diag_result: None,
+            http_diag_loading: false,
+            http_diag_error: None,
+            http_diag_use_tls: false,
+            http_diag_sni: String::new(),
+            http_diag_insecure_skip_verify: false,
+            kubeconfig_permission_findings: Vec::new(),
+            kubeconfig_perms_banner_dismissed: false,
+            selected_trace_id_filter: None,
+            wasm_catalogs: Vec::new(),
+            wasm_trusted_publishers: Vec::new(),
+            wasm_catalog_loading: false,
+            wasm_catalog_error: None,
+            billing_imports: Vec::new(),
+            billing_report: None,
+            billing_csv_path: String::new(),
+            billing_provider_hint: BillingProviderKind::AutoDetect,
+            billing_loading: false,
+            billing_error: None,
+            open_case_replays: BTreeMap::new(),
+            active_replay_summary: None,
+            case_replay_logs: BTreeMap::new(),
+            case_export_modal_open: false,
+            case_open_modal_open: false,
+            case_export_title: String::new(),
+            case_export_notes: String::new(),
+            case_export_path: String::new(),
+            case_export_passphrase: String::new(),
+            case_export_include_rca: true,
+            case_export_include_webhooks: true,
+            case_export_include_helm_drift: true,
+            case_export_include_logs: true,
+            case_open_path: String::new(),
+            case_open_passphrase: String::new(),
+            case_modal_error: None,
+            case_loading: false,
+            #[cfg(feature = "rune-ui")]
+            impersonation_user_edit: rune::TextEdit::new(""),
+            #[cfg(feature = "rune-ui")]
+            impersonation_groups_edit: rune::TextEdit::new(""),
+            #[cfg(feature = "rune-ui")]
+            impersonation_uid_edit: rune::TextEdit::new(""),
+            #[cfg(feature = "rune-ui")]
+            impersonation_extra_edit: rune::TextEdit::new(""),
+            #[cfg(feature = "rune-ui")]
+            image_layer_local_path_edit: rune::TextEdit::new(""),
+            #[cfg(feature = "rune-ui")]
+            compare_filter_edit: rune::TextEdit::new(""),
+            #[cfg(feature = "rune-ui")]
+            http_diag_sni_edit: rune::TextEdit::new(""),
             #[cfg(feature = "rune-ui")]
             widgets: crate::widgets::GuiWidgets::default(),
             query_cache: Mutex::new(GuiQueryCache::default()),
@@ -3891,7 +4349,10 @@ impl GuiState {
             || self.argo_sync_dialog_open
             || self.app_error_detail_modal_open
             || self.global_search.open
+            || self.impersonation_modal_open
             || self.break_glass_modal.open
+            || self.case_export_modal_open
+            || self.case_open_modal_open
             || self.pod_resize_modal.open
             || self.traffic_intercept_modal.open
             || self.new_manifest_open
@@ -3903,7 +4364,10 @@ impl GuiState {
     /// Returns `true` when ANY modal or blocking picker overlay is open (`GUI-04`).
     #[must_use]
     pub fn has_any_modal_open(&self) -> bool {
-        self.has_other_modal_open() || self.update_modal_open || self.ns_picker_open
+        self.has_other_modal_open()
+            || self.update_modal_open
+            || self.ns_picker_open
+            || self.quick_prefs_open
     }
 
     /// Allocates a collision-free monotonic workspace tab ID (`GUI-17`).
@@ -4477,18 +4941,199 @@ impl GuiState {
         self.break_glass_states.len() != before
     }
 
-    /// Returns `true` if `cluster_id` is currently read-only (global, explicit per-cluster
-    /// override, or auto-inferred Production read-only lock aligned with `SafetyGuard`, `SEC-02`).
+    /// Returns `true` when `cluster_id` identifies an offline `.clustivo-case` replay cluster (`P2-3`).
+    #[must_use]
+    pub fn is_replay_cluster_id(cluster_id: &ClusterId) -> bool {
+        cluster_id.as_str().starts_with(REPLAY_CLUSTER_ID_PREFIX)
+    }
+
+    /// Returns `true` when the active cluster is a read-only offline `.clustivo-case` replay (`P2-3`).
+    #[must_use]
+    pub fn is_active_cluster_replay(&self) -> bool {
+        self.active_cluster
+            .as_ref()
+            .is_some_and(Self::is_replay_cluster_id)
+    }
+
+    /// Returns the mounted replay summary for the active cluster, if viewing a `replay:*` case (`P2-3`).
+    #[must_use]
+    pub fn active_case_replay(&self) -> Option<&OpenedCaseReplaySummary> {
+        let cid = self.active_cluster.as_ref()?;
+        if let Some(summary) = self.open_case_replays.get(cid) {
+            return Some(summary);
+        }
+        self.active_replay_summary
+            .as_ref()
+            .filter(|s| &s.replay_cluster_id == cid)
+    }
+
+    /// Keeps [`Self::active_replay_summary`] synchronized with [`Self::active_cluster`].
+    pub fn sync_active_replay_summary(&mut self) {
+        self.active_replay_summary = self
+            .active_cluster
+            .as_ref()
+            .and_then(|cid| self.open_case_replays.get(cid).cloned());
+    }
+
+    /// Zeroizes and clears all `.clustivo-case` passphrase buffers (headless + Rune widgets) (`P2-3`).
+    pub fn zeroize_case_passphrases(&mut self) {
+        zeroize_string(&mut self.case_export_passphrase);
+        zeroize_string(&mut self.case_open_passphrase);
+        #[cfg(feature = "rune-ui")]
+        self.widgets.zeroize_case_passphrases();
+    }
+
+    /// Returns active ephemeral RBAC impersonation state for the current cluster, if any (`P0-1`).
+    /// Always returns `None` on offline `.clustivo-case` replay clusters (`P2-3`).
+    #[must_use]
+    pub fn active_impersonation(&self) -> Option<&SessionImpersonationState> {
+        let cid = self.active_cluster.as_ref()?;
+        if Self::is_replay_cluster_id(cid) {
+            return None;
+        }
+        self.impersonation_by_cluster
+            .get(cid)
+            .filter(|st| st.spec.is_some())
+    }
+
+    /// Builds default 2..=4 connected cluster compare targets when none are configured (`P0-3`).
+    #[must_use]
+    pub fn default_compare_targets(&self) -> Vec<CompareEnvironmentTarget> {
+        self.cluster_order
+            .iter()
+            .filter_map(|cid| {
+                let cs = self.clusters.get(cid)?;
+                if !matches!(cs.entry.connection_state, ClusterConnectionState::Connected) {
+                    return None;
+                }
+                Some(CompareEnvironmentTarget {
+                    cluster_id: cid.clone(),
+                    label: self.cluster_display_name(cid),
+                    namespace: self.selected_single_namespace(),
+                })
+            })
+            .take(4)
+            .collect()
+    }
+
+    /// Parses the impersonation modal draft fields into an [`ImpersonationSpec`] (`P0-1`).
+    pub fn parse_impersonation_draft(&self) -> Result<ImpersonationSpec, String> {
+        #[cfg(feature = "rune-ui")]
+        let (raw_user, raw_groups, raw_uid, raw_extra) = (
+            self.impersonation_user_edit.text.as_str(),
+            self.impersonation_groups_edit.text.as_str(),
+            self.impersonation_uid_edit.text.as_str(),
+            self.impersonation_extra_edit.text.as_str(),
+        );
+        #[cfg(not(feature = "rune-ui"))]
+        let (raw_user, raw_groups, raw_uid, raw_extra) = (
+            self.impersonation_draft_user.as_str(),
+            self.impersonation_draft_groups.as_str(),
+            self.impersonation_draft_uid.as_str(),
+            self.impersonation_draft_extra.as_str(),
+        );
+
+        let lang = self.config.language;
+        let user = raw_user.trim().to_owned();
+        if user.is_empty() {
+            return Err(clustivo_i18n::tr_key(
+                lang,
+                clustivo_i18n::MsgKey::ImpersonationErrEmptyUser,
+            )
+            .to_owned());
+        }
+        if raw_user.chars().any(char::is_control)
+            || raw_groups.chars().any(char::is_control)
+            || raw_uid.chars().any(char::is_control)
+            || raw_extra
+                .chars()
+                .any(|c| c.is_control() && c != '\n' && c != '\r')
+        {
+            return Err(clustivo_i18n::tr_key(
+                lang,
+                clustivo_i18n::MsgKey::ImpersonationErrControlChars,
+            )
+            .to_owned());
+        }
+        let groups: Vec<String> = raw_groups
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        let uid = {
+            let trimmed = raw_uid.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        };
+        let mut extra: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for entry in raw_extra.split([';', '\n']) {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let Some((k, vals)) = entry.split_once('=') else {
+                return Err(clustivo_i18n::tr_key(
+                    lang,
+                    clustivo_i18n::MsgKey::ImpersonationErrInvalidExtra,
+                )
+                .to_owned());
+            };
+            let key = k.trim();
+            if key.is_empty() {
+                return Err(clustivo_i18n::tr_key(
+                    lang,
+                    clustivo_i18n::MsgKey::ImpersonationErrInvalidExtra,
+                )
+                .to_owned());
+            }
+            let list: Vec<String> = vals
+                .split(',')
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+            if !list.is_empty() {
+                extra.entry(key.to_owned()).or_default().extend(list);
+            }
+        }
+        Ok(ImpersonationSpec {
+            user,
+            groups,
+            uid,
+            extra,
+            allow_mutations: self.impersonation_draft_allow_mutations,
+        })
+    }
+
+    /// Returns `true` if `cluster_id` is currently read-only (offline replay, global, explicit
+    /// per-cluster override, active impersonation forcing read-only, or auto-inferred Production
+    /// read-only lock aligned with `SafetyGuard`, `SEC-02`, `P0-1`, `P2-3`).
     ///
-    /// Break-Glass temporary unlocks (`F-20.8`) NEVER bypass `global_read_only`.
+    /// Offline `.clustivo-case` replay clusters (`replay:*`) are ALWAYS read-only regardless of
+    /// `global_read_only` or Break-Glass state.
+    /// Break-Glass temporary unlocks (`F-20.8`) NEVER bypass `global_read_only` or forced
+    /// read-only impersonation.
     #[must_use]
     pub fn is_read_only(&self, cluster_id: Option<&ClusterId>) -> bool {
+        let target_cid = cluster_id.or(self.active_cluster.as_ref());
+        if let Some(cid) = target_cid
+            && Self::is_replay_cluster_id(cid)
+        {
+            return true;
+        }
         if self.config.global_read_only {
             return true;
         }
-        let Some(cid) = cluster_id.or(self.active_cluster.as_ref()) else {
+        let Some(cid) = target_cid else {
             return false;
         };
+        if self
+            .impersonation_by_cluster
+            .get(cid)
+            .is_some_and(|st| st.forced_read_only)
+        {
+            return true;
+        }
         if self.active_break_glass_for(cid).is_some() {
             return false;
         }
@@ -6157,7 +6802,7 @@ impl GuiState {
                     }
                 }
             }
-            ParsedK9sCommand::Simple { cmd, .. } => match cmd.as_str() {
+            ParsedK9sCommand::Simple { cmd, rest } => match cmd.as_str() {
                 "helm" | "argo" | "gitops" => {
                     self.active_view = ActiveView::Helm;
                     if let Some(cid) = active_cid {
@@ -6435,6 +7080,89 @@ impl GuiState {
                     cmds.push(CoreCommand::InspectAuthHealth {
                         kubeconfig_paths: self.config.kubeconfig_paths.clone(),
                     });
+                }
+                "compare" | "env-compare" | "env-diff" | "env_compare" => {
+                    self.active_view = ActiveView::Compare;
+                    if self.compare_spec.targets.len() < 2 {
+                        let defaults = self.default_compare_targets();
+                        if defaults.len() >= 2 {
+                            self.compare_spec.targets = defaults;
+                        }
+                    }
+                    if self.compare_spec.targets.len() >= 2 {
+                        self.compare_loading = true;
+                        self.compare_error = None;
+                        cmds.push(CoreCommand::CompareEnvironments(self.compare_spec.clone()));
+                    }
+                }
+                "rca" | "playbook" | "playbooks" | "diagnose" => {
+                    self.active_view = ActiveView::Rca;
+                    if let Some(cid) = active_cid {
+                        self.rca_loading = true;
+                        self.rca_error = None;
+                        cmds.push(CoreCommand::RunRcaPlaybook(RcaPlaybookRequest {
+                            cluster_id: cid,
+                            playbook: self.rca_selected_playbook,
+                            target: self.rca_target.clone(),
+                            namespace: self.selected_single_namespace(),
+                            alert_name: self.rca_alert_name.clone(),
+                            incident_id: None,
+                            max_log_lines: 50,
+                        }));
+                    }
+                }
+                "kueue" | "jobset" | "jobsets" => {
+                    self.active_view = ActiveView::Kueue;
+                    if let Some(cid) = active_cid {
+                        self.kueue_loading = true;
+                        self.kueue_error = None;
+                        cmds.push(CoreCommand::InspectKueueAndJobSet {
+                            cluster_id: cid,
+                            namespace: self.selected_single_namespace(),
+                        });
+                    }
+                }
+                "layers" | "oci-layers" => {
+                    if self.inspector.key.is_some() {
+                        self.inspector.open = true;
+                        self.inspector.tab = InspectorTab::Layers;
+                    } else {
+                        self.active_view = ActiveView::Images;
+                    }
+                }
+                "as" | "impersonate" | "view-as" => {
+                    let arg = rest.trim();
+                    if arg.eq_ignore_ascii_case("clear") || arg.eq_ignore_ascii_case("exit") {
+                        if let Some(cid) = active_cid {
+                            cmds.push(CoreCommand::ClearSessionImpersonation { cluster_id: cid });
+                        }
+                    } else if arg.is_empty() {
+                        self.impersonation_modal_open = true;
+                        self.impersonation_error = None;
+                    } else {
+                        let spec = if let Some(sa) = arg.strip_prefix("system:serviceaccount:") {
+                            let mut parts = sa.splitn(2, ':');
+                            if let (Some(ns), Some(name)) = (parts.next(), parts.next()) {
+                                ImpersonationSpec::service_account(ns, name)
+                            } else {
+                                ImpersonationSpec {
+                                    user: arg.to_owned(),
+                                    ..Default::default()
+                                }
+                            }
+                        } else {
+                            ImpersonationSpec {
+                                user: arg.to_owned(),
+                                ..Default::default()
+                            }
+                        };
+                        if let Some(cid) = active_cid {
+                            cmds.push(CoreCommand::SetSessionImpersonation {
+                                cluster_id: cid,
+                                spec,
+                            });
+                        }
+                    }
                 }
                 "federation" | "karmada" | "ocm" | "rancher-fleet" => {
                     self.active_view = ActiveView::Federation;
@@ -6714,6 +7442,29 @@ impl GuiState {
         }
     }
 
+    /// Clears cluster-scoped P0/P1/P2 transient report, loading, and error fields (`rev-3` #6).
+    pub fn clear_cluster_scoped_diagnostics(&mut self) {
+        self.rca_dossier = None;
+        self.rca_loading = false;
+        self.rca_error = None;
+        self.http_diag_result = None;
+        self.http_diag_loading = false;
+        self.http_diag_error = None;
+        self.helm_live_drift_report = None;
+        self.helm_live_drift_target = None;
+        self.helm_live_drift_loading = false;
+        self.helm_live_drift_error = None;
+        self.pcr_loading = false;
+        self.pcr_error = None;
+        self.kueue_loading = false;
+        self.kueue_error = None;
+        self.image_layer_report = None;
+        self.image_layer_loading = false;
+        self.image_layer_error = None;
+        self.image_layer_selected_idx = None;
+        self.image_layer_selected_image = None;
+    }
+
     /// Selects a single active cluster, resets single-cluster selection list, and clears stale
     /// cluster-scoped transient overlays/selections (`GUI-03`, `GUI-08`).
     pub fn select_cluster_local(&mut self, cluster_id: ClusterId) {
@@ -6722,7 +7473,11 @@ impl GuiState {
             self.previous_cluster = Some(prev);
         }
         self.active_cluster = Some(cluster_id.clone());
-        self.selected_clusters = vec![cluster_id];
+        self.selected_clusters = vec![cluster_id.clone()];
+        if Self::is_replay_cluster_id(&cluster_id) {
+            self.impersonation_by_cluster.remove(&cluster_id);
+        }
+        self.sync_active_replay_summary();
         if changed {
             self.confirm_modal = None;
             self.selected_key = None;
@@ -6736,6 +7491,7 @@ impl GuiState {
             self.argo_sync_target = None;
             self.hover_workload_uid = None;
             self.hover_node_uid = None;
+            self.clear_cluster_scoped_diagnostics();
             self.view_states.on_cluster_switched();
         }
         self.bump_revision();
@@ -6848,16 +7604,93 @@ impl GuiState {
             })
     }
 
+    /// Maps a bulk table action + resource kind to the appropriate [`RbacPerm`].
+    #[must_use]
+    fn rbac_perm_for_bulk_key(action: BulkTableActionKind, kind: &ResourceKindRef) -> RbacPerm {
+        match action {
+            BulkTableActionKind::Restart => RbacPerm::MutateWorkloads,
+            BulkTableActionKind::Delete => {
+                if kind.kind == "Secret" {
+                    RbacPerm::ReadSecrets
+                } else {
+                    RbacPerm::MutateWorkloads
+                }
+            }
+        }
+    }
+
+    /// Checks whether a cluster's `RbacEffectiveSummary::denied_resources` explicitly denies
+    /// bulk-mutating `kind` (handles `"secrets"`, `"secrets:delete"`, `"apps/deployments:patch"`,
+    /// etc., case-insensitively).
+    #[must_use]
+    fn rbac_denied_resource_reason(
+        &self,
+        cluster_id: &ClusterId,
+        action: BulkTableActionKind,
+        kind: &ResourceKindRef,
+    ) -> Option<&'static str> {
+        let summary = self
+            .clusters
+            .get(cluster_id)
+            .and_then(|cs| cs.rbac_summary.as_ref())?;
+        if summary.is_cluster_admin {
+            return None;
+        }
+        let plural = kind.plural.to_ascii_lowercase();
+        let kind_lower = kind.kind.to_ascii_lowercase();
+        let group_plural = if kind.group.is_empty() {
+            plural.clone()
+        } else {
+            format!("{}/{plural}", kind.group.to_ascii_lowercase())
+        };
+        let denied = summary.denied_resources.iter().any(|entry| {
+            let e = entry.trim().to_ascii_lowercase();
+            let (resource_part, verb_part) = match e.split_once(':') {
+                Some((r, v)) => (r, Some(v)),
+                None => (e.as_str(), None),
+            };
+            let resource_matches = resource_part == plural
+                || resource_part == kind_lower
+                || resource_part == group_plural;
+            if !resource_matches {
+                return false;
+            }
+            match verb_part {
+                None | Some("*") => true,
+                Some("delete") => action == BulkTableActionKind::Delete,
+                Some("patch" | "update") => action == BulkTableActionKind::Restart,
+                Some("get") => kind.kind == "Secret",
+                _ => false,
+            }
+        });
+        if denied {
+            return Some(match action {
+                BulkTableActionKind::Delete => {
+                    "RBAC denied: missing delete permission for resource"
+                }
+                BulkTableActionKind::Restart => "RBAC denied: missing workload write permission",
+            });
+        }
+        None
+    }
+
     /// Checks Read-Only & RBAC gating for a bulk table action across all selected clusters.
     #[must_use]
-    pub fn bulk_action_gate_reason(&self, _action: BulkTableActionKind) -> Option<&'static str> {
+    pub fn bulk_action_gate_reason(&self, action: BulkTableActionKind) -> Option<&'static str> {
         if self.table_selected_keys.is_empty() {
             return Some("No rows selected");
         }
         for key in &self.table_selected_keys {
+            if self.is_read_only(Some(&key.cluster_id)) {
+                return Some("Blocked: Read-Only lock is enabled");
+            }
             if let Some(reason) =
-                self.action_gate_reason(Some(&key.cluster_id), RbacPerm::MutateWorkloads, true)
+                self.rbac_denied_resource_reason(&key.cluster_id, action, &key.kind)
             {
+                return Some(reason);
+            }
+            let perm = Self::rbac_perm_for_bulk_key(action, &key.kind);
+            if let Some(reason) = self.action_gate_reason(Some(&key.cluster_id), perm, true) {
                 return Some(reason);
             }
         }
@@ -6882,19 +7715,26 @@ impl GuiState {
             return Err(msg);
         }
         let keys = self.table_selected_keys.clone();
-        let prod_cid = keys
-            .iter()
-            .find(|k| self.is_production(Some(&k.cluster_id)))
-            .map(|k| k.cluster_id.clone());
-        let is_production = prod_cid.is_some();
-        let requires_typed_confirmation = prod_cid.as_ref().map(|cid| {
-            let display = self.cluster_display_name(cid);
-            if display.trim().is_empty() {
-                cid.0.clone()
-            } else {
-                display
+        let mut seen_prod: std::collections::BTreeSet<ClusterId> =
+            std::collections::BTreeSet::new();
+        let mut required_prod_confirmations: Vec<String> = Vec::new();
+        for key in &keys {
+            if self.is_production(Some(&key.cluster_id)) && seen_prod.insert(key.cluster_id.clone())
+            {
+                let display = self.cluster_display_name(&key.cluster_id);
+                let name = if display.trim().is_empty() {
+                    key.cluster_id.0.clone()
+                } else {
+                    display
+                };
+                if !required_prod_confirmations.contains(&name) {
+                    required_prod_confirmations.push(name);
+                }
             }
-        });
+        }
+        let is_production = !required_prod_confirmations.is_empty();
+        let requires_typed_confirmation =
+            is_production.then(|| required_prod_confirmations.join(", "));
         let kind_label = if keys.iter().all(|k| k.kind.kind == keys[0].kind.kind) {
             keys[0].kind.plural.clone()
         } else {
@@ -6906,6 +7746,7 @@ impl GuiState {
             kind_label,
             is_production,
             requires_typed_confirmation,
+            required_prod_confirmations,
             typed_input: String::new(),
         });
         #[cfg(feature = "rune-ui")]
@@ -7327,6 +8168,37 @@ impl GuiState {
                     "Captured runtime errors, panics & sanitized bug reports",
                     "view",
                     GuiAction::ExecuteK9sCommand(":errors".into()),
+                ),
+                (
+                    ":compare",
+                    "Environment Compare Matrix",
+                    "Dev/Staging/Prod Drift Matrix (Secret keys only)",
+                    "view",
+                    GuiAction::ExecuteK9sCommand(":compare".into()),
+                ),
+                (
+                    ":rca",
+                    "RCA Playbooks",
+                    "100% Offline Deterministic Incident Diagnosis",
+                    "view",
+                    GuiAction::ExecuteK9sCommand(":rca".into()),
+                ),
+                (
+                    ":kueue",
+                    "Kueue & JobSet",
+                    "AI/ML GPU Queues, Preemption & JobSets",
+                    "view",
+                    GuiAction::ExecuteK9sCommand(":kueue".into()),
+                ),
+                (
+                    ":as",
+                    "Impersonate Identity (View As)",
+                    "Session-only RBAC Impersonation (Read-Only by default)",
+                    "safety",
+                    GuiAction::OpenImpersonationModal {
+                        prefill_user: None,
+                        prefill_groups: None,
+                    },
                 ),
                 (
                     ":ro",
@@ -8015,6 +8887,9 @@ impl GuiState {
                 {
                     self.selected_clusters.push(active);
                 }
+                self.impersonation_by_cluster
+                    .retain(|cid, _| !Self::is_replay_cluster_id(cid));
+                self.sync_active_replay_summary();
             }
             CoreEvent::ClusterStateChanged {
                 cluster_id,
@@ -8030,6 +8905,12 @@ impl GuiState {
                 }
                 if matches!(state, ClusterConnectionState::Disconnected) {
                     cs.clear_heavy_caches();
+                    self.impersonation_by_cluster.remove(&cluster_id);
+                    self.pod_cert_requests_by_cluster.remove(&cluster_id);
+                    self.kueue_report_by_cluster.remove(&cluster_id);
+                    if self.active_cluster.as_ref() == Some(&cluster_id) {
+                        self.clear_cluster_scoped_diagnostics();
+                    }
                 } else if is_connected
                     && self.daemon_status.running
                     && cs.resources_by_kind.is_empty()
@@ -9054,7 +9935,20 @@ impl GuiState {
                 self.pending_update_relaunch = Some((handoff_path, active_sessions_warning));
             }
             CoreEvent::WasmExtensionsListed { extensions } => {
+                let installed: std::collections::HashMap<&str, &str> = extensions
+                    .iter()
+                    .map(|ext| (ext.id.as_str(), ext.version.as_str()))
+                    .collect();
+                for catalog in &mut self.wasm_catalogs {
+                    for entry in &mut catalog.entries {
+                        entry.installed_version = installed
+                            .get(entry.id.as_str())
+                            .map(|ver| (*ver).to_owned());
+                    }
+                }
                 self.wasm_extensions = extensions;
+                self.wasm_catalog_loading = false;
+                self.wasm_catalog_error = None;
             }
             CoreEvent::KeymapsLoaded { bindings } => {
                 self.keymaps = bindings;
@@ -9419,7 +10313,130 @@ impl GuiState {
                 cs.dns_probe = Some(report);
             }
             CoreEvent::AuthHealthReportReady(report) => {
+                if !report.permission_findings.is_empty() {
+                    if self.kubeconfig_permission_findings != report.permission_findings {
+                        self.kubeconfig_perms_banner_dismissed = false;
+                    }
+                    self.kubeconfig_permission_findings = report.permission_findings.clone();
+                }
                 self.auth_health = Some(report);
+            }
+            CoreEvent::SessionImpersonationUpdated(state) => {
+                let cid = state.cluster_id.clone();
+                let lang = self.config.language;
+                if let Some(spec) = &state.spec {
+                    let summary = spec.display_summary();
+                    self.impersonation_by_cluster.insert(cid, state);
+                    self.impersonation_modal_open = false;
+                    self.impersonation_error = None;
+                    self.push_toast(
+                        GuiToastLevel::Warn,
+                        clustivo_i18n::tr(lang, "impersonation.modal_title"),
+                        clustivo_i18n::tr_fmt(
+                            lang,
+                            "impersonation.banner_prefix",
+                            &[("identity", &summary)],
+                        ),
+                    );
+                } else {
+                    self.impersonation_by_cluster.remove(&cid);
+                    self.impersonation_error = None;
+                    self.push_toast(
+                        GuiToastLevel::Info,
+                        clustivo_i18n::tr(lang, "impersonation.modal_title"),
+                        clustivo_i18n::tr(lang, "impersonation.exit"),
+                    );
+                }
+            }
+            CoreEvent::ImageLayersInspected(report) => {
+                self.image_layer_loading = false;
+                self.image_layer_error = None;
+                self.image_layer_selected_idx = (!report.layers.is_empty()).then_some(0);
+                self.image_layer_report = Some(*report);
+            }
+            CoreEvent::EnvironmentCompareReady(matrix) => {
+                self.compare_loading = false;
+                self.compare_error = None;
+                self.compare_matrix = Some(*matrix);
+            }
+            CoreEvent::RcaDossierReady(dossier) => {
+                self.rca_loading = false;
+                self.rca_error = None;
+                self.rca_dossier = Some(*dossier);
+            }
+            CoreEvent::RcaDossierExported {
+                path,
+                format: _,
+                bytes_written: _,
+            } => {
+                let lang = self.config.language;
+                self.last_export_path = Some(path.clone());
+                let lower = path.to_ascii_lowercase();
+                let is_compare = lower.contains("env-compare")
+                    || lower.contains("clustivo-compare")
+                    || lower.ends_with(".csv");
+                let title = if is_compare {
+                    clustivo_i18n::tr_key(lang, clustivo_i18n::MsgKey::CompareExportedToast)
+                } else {
+                    clustivo_i18n::tr(lang, "rca.title")
+                };
+                self.push_toast(
+                    GuiToastLevel::Success,
+                    title,
+                    clustivo_i18n::tr_fmt(lang, "rca.exported_toast", &[("path", &path)]),
+                );
+            }
+            CoreEvent::PodCertificateRequestsReady { cluster_id, items } => {
+                self.pcr_loading = false;
+                self.pcr_error = None;
+                self.pod_cert_requests_by_cluster.insert(cluster_id, items);
+            }
+            CoreEvent::KueueDashboardReady(report) => {
+                self.kueue_loading = false;
+                self.kueue_error = None;
+                let cid = report.cluster_id.clone();
+                self.kueue_report_by_cluster.insert(cid, *report);
+            }
+            CoreEvent::HelmLiveDriftReady(report) => {
+                self.helm_live_drift_loading = false;
+                self.helm_live_drift_error = None;
+                if self
+                    .helm_live_drift_target
+                    .as_ref()
+                    .is_some_and(|(c, ns, r)| {
+                        c != &report.cluster_id
+                            || ns != &report.namespace
+                            || r != &report.release_name
+                    })
+                {
+                    self.helm_live_drift_target = None;
+                }
+                self.helm_live_drift_report = Some(*report);
+            }
+            CoreEvent::AiRoProxyAuditUpdated(summary) => {
+                self.ro_proxy_audit = Some(summary);
+            }
+            CoreEvent::HttpDiagnosticBenchCompleted(result) => {
+                self.http_diag_loading = false;
+                self.http_diag_error = None;
+                self.push_toast(
+                    GuiToastLevel::Success,
+                    "HTTP/TLS Diagnostic",
+                    format!(
+                        "{:.1} req/s | p50 {:.1}ms | p95 {:.1}ms | p99 {:.1}ms",
+                        result.base.requests_per_sec,
+                        result.base.p50_ms,
+                        result.base.p95_ms,
+                        result.base.p99_ms
+                    ),
+                );
+                self.http_diag_result = Some(*result);
+            }
+            CoreEvent::KubeconfigPermissionsChecked(findings) => {
+                if self.kubeconfig_permission_findings != findings {
+                    self.kubeconfig_perms_banner_dismissed = false;
+                }
+                self.kubeconfig_permission_findings = findings;
             }
             CoreEvent::FederationReady(report) => {
                 let cid = report.hub_cluster_id.clone();
@@ -9599,6 +10616,136 @@ impl GuiState {
                     msg,
                 );
             }
+            // P2-1: Signed WASM Catalog & Trusted Publishers
+            CoreEvent::WasmCatalogRefreshed { catalogs } => {
+                self.wasm_catalogs = catalogs;
+                self.wasm_catalog_loading = false;
+                self.wasm_catalog_error = None;
+            }
+            CoreEvent::TrustedWasmPublisherKeysUpdated { keys } => {
+                self.wasm_trusted_publishers = keys;
+                self.wasm_catalog_loading = false;
+                self.wasm_catalog_error = None;
+            }
+            // P2-2: Local Cloud Billing CSV Importer
+            CoreEvent::BillingReconciliationReady(report) => {
+                self.billing_loading = false;
+                self.billing_error = None;
+                self.billing_report = Some(*report);
+            }
+            CoreEvent::BillingImportsListed { imports } => {
+                self.billing_loading = false;
+                self.billing_imports = imports;
+            }
+            CoreEvent::BillingReconciliationExported {
+                output_path,
+                bytes_written: _,
+            } => {
+                self.billing_loading = false;
+                self.billing_error = None;
+                self.last_export_path = Some(output_path.clone());
+                self.push_toast(
+                    GuiToastLevel::Success,
+                    clustivo_i18n::tr(self.config.language, "billing.tab_title"),
+                    output_path,
+                );
+            }
+            // P2-3: Encrypted Offline `.clustivo-case` Replay
+            CoreEvent::IncidentCaseExported {
+                output_path,
+                bytes_written: _,
+                redaction_report,
+            } => {
+                let lang = self.config.language;
+                self.case_loading = false;
+                self.case_modal_error = None;
+                self.case_export_modal_open = false;
+                self.zeroize_case_passphrases();
+                self.last_export_path = Some(output_path.clone());
+                let stripped = clustivo_i18n::tr_fmt(
+                    lang,
+                    "case_replay.stripped_secrets_fmt",
+                    &[(
+                        "count",
+                        &redaction_report.stripped_secret_objects.to_string(),
+                    )],
+                );
+                self.push_toast(
+                    GuiToastLevel::Success,
+                    clustivo_i18n::tr(lang, "case_replay.export_modal_title"),
+                    format!("{output_path} · {stripped}"),
+                );
+            }
+            CoreEvent::IncidentCaseOpened(summary) => {
+                let lang = self.config.language;
+                let summary = *summary;
+                let replay_cid = summary.replay_cluster_id.clone();
+                let title = summary.title.clone();
+                self.case_loading = false;
+                self.case_modal_error = None;
+                self.case_open_modal_open = false;
+                self.zeroize_case_passphrases();
+                self.impersonation_by_cluster.remove(&replay_cid);
+                let cs = self.clusters.entry(replay_cid.clone()).or_default();
+                cs.entry.cluster_id = replay_cid.clone();
+                if cs.entry.context_name.is_empty() {
+                    cs.entry.context_name = title.clone();
+                }
+                cs.entry.read_only = true;
+                cs.entry.connection_state = ClusterConnectionState::Connected;
+                if !self.cluster_order.contains(&replay_cid) {
+                    self.cluster_order.push(replay_cid.clone());
+                }
+                self.open_case_replays.insert(replay_cid.clone(), summary);
+                self.select_cluster_local(replay_cid);
+                self.inspector.zeroize_sensitive();
+                self.inspector.open = false;
+                #[cfg(feature = "rune-ui")]
+                self.widgets.inspector_pane.set_open(false);
+                self.push_toast(
+                    GuiToastLevel::Info,
+                    clustivo_i18n::tr(lang, "case_replay.banner_badge"),
+                    title,
+                );
+            }
+            CoreEvent::IncidentCaseClosed { replay_cluster_id } => {
+                self.case_loading = false;
+                self.open_case_replays.remove(&replay_cluster_id);
+                self.case_replay_logs.remove(&replay_cluster_id);
+                self.impersonation_by_cluster.remove(&replay_cluster_id);
+                self.clusters.remove(&replay_cluster_id);
+                self.cluster_order.retain(|cid| cid != &replay_cluster_id);
+                self.selected_clusters
+                    .retain(|cid| cid != &replay_cluster_id);
+                if self.active_cluster.as_ref() == Some(&replay_cluster_id) {
+                    let next = self
+                        .cluster_order
+                        .iter()
+                        .find(|cid| !Self::is_replay_cluster_id(cid))
+                        .or_else(|| self.cluster_order.first())
+                        .cloned();
+                    if let Some(next_cid) = next {
+                        self.select_cluster_local(next_cid);
+                    } else {
+                        self.active_cluster = None;
+                        self.selected_clusters.clear();
+                        self.clear_cluster_scoped_diagnostics();
+                        self.sync_active_replay_summary();
+                    }
+                    self.inspector.zeroize_sensitive();
+                    self.inspector.open = false;
+                    #[cfg(feature = "rune-ui")]
+                    self.widgets.inspector_pane.set_open(false);
+                } else {
+                    self.sync_active_replay_summary();
+                }
+            }
+            CoreEvent::IncidentCaseLogsLoaded {
+                replay_cluster_id,
+                excerpts,
+            } => {
+                self.case_replay_logs.insert(replay_cluster_id, excerpts);
+            }
             CoreEvent::WarningToast(msg) => {
                 self.push_toast(GuiToastLevel::Warn, "Clustivo", msg);
             }
@@ -9606,8 +10753,52 @@ impl GuiState {
                 // DR-38: Clear transient modal loading flags and surface Break-Glass error inline.
                 self.global_search.loading = false;
                 self.pod_resize_modal.loading = false;
+                if self.image_layer_loading {
+                    self.image_layer_loading = false;
+                    self.image_layer_error = Some(err.message.clone());
+                }
+                if self.compare_loading {
+                    self.compare_loading = false;
+                    self.compare_error = Some(err.message.clone());
+                }
+                if self.rca_loading {
+                    self.rca_loading = false;
+                    self.rca_error = Some(err.message.clone());
+                }
+                if self.pcr_loading {
+                    self.pcr_loading = false;
+                    self.pcr_error = Some(err.message.clone());
+                }
+                if self.kueue_loading {
+                    self.kueue_loading = false;
+                    self.kueue_error = Some(err.message.clone());
+                }
+                if self.helm_live_drift_loading {
+                    self.helm_live_drift_loading = false;
+                    self.helm_live_drift_error = Some(err.message.clone());
+                }
+                if self.http_diag_loading {
+                    self.http_diag_loading = false;
+                    self.http_diag_error = Some(err.message.clone());
+                }
+                if self.impersonation_modal_open {
+                    self.impersonation_error = Some(err.message.clone());
+                }
                 if self.break_glass_modal.open {
                     self.break_glass_modal.error = Some(err.message.clone());
+                }
+                if self.wasm_catalog_loading {
+                    self.wasm_catalog_loading = false;
+                    self.wasm_catalog_error = Some(err.message.clone());
+                }
+                if self.billing_loading {
+                    self.billing_loading = false;
+                    self.billing_error = Some(err.message.clone());
+                }
+                if self.case_loading || self.case_export_modal_open || self.case_open_modal_open {
+                    self.case_loading = false;
+                    self.case_modal_error = Some(err.message.clone());
+                    self.zeroize_case_passphrases();
                 }
                 // F-17.4: Always clear quitting_for_update on backend error so tray-close behavior stays intact.
                 if self.quitting_for_update {
@@ -10588,6 +11779,13 @@ fn derive_short_cluster_badge(tokens: &[String], fallback_name: &str) -> String 
     }
 }
 
+impl Drop for GuiState {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.case_export_passphrase);
+        zeroize_string(&mut self.case_open_passphrase);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use clustivo_core::mock_seed::default_mock_config;
@@ -10949,6 +12147,124 @@ mod tests {
         assert!(
             state
                 .action_gate_reason(Some(&cid), RbacPerm::MutateWorkloads, true)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn bulk_delete_requires_all_production_clusters_and_kind_aware_rbac() {
+        let mut state = GuiState::new(PlatformProfile::default(), AppConfig::default());
+        let prod_a = ClusterId::from("prod-us");
+        let prod_b = ClusterId::from("prod-eu");
+        let dev = ClusterId::from("dev-local");
+        for (cid, env) in [
+            (&prod_a, ClusterEnvironment::Production),
+            (&prod_b, ClusterEnvironment::Production),
+            (&dev, ClusterEnvironment::Development),
+        ] {
+            state.config.cluster_overrides.insert(
+                cid.clone(),
+                clustivo_types::ClusterUserSettings {
+                    environment: env,
+                    ..Default::default()
+                },
+            );
+        }
+
+        let mk_key = |cid: &ClusterId, kind: ResourceKindRef, name: &str| ObjectKey {
+            cluster_id: cid.clone(),
+            kind,
+            namespace: Some("default".to_owned()),
+            name: name.to_owned(),
+            uid: ResourceUid::from(format!("{}-{name}", cid.0)),
+        };
+
+        // Multi-cluster production bulk delete must require BOTH production cluster names.
+        state.table_selected_keys = vec![
+            mk_key(&prod_a, ResourceKindRef::pod(), "api-1"),
+            mk_key(&prod_b, ResourceKindRef::pod(), "api-2"),
+            mk_key(&dev, ResourceKindRef::pod(), "api-3"),
+        ];
+        state
+            .request_bulk_table_action(BulkTableActionKind::Delete)
+            .expect("multi-cluster prod delete opens modal");
+        let modal = state.bulk_table_modal.as_ref().expect("modal open");
+        assert!(modal.is_production);
+        assert_eq!(modal.required_prod_confirmations.len(), 2);
+        assert!(modal.requires_typed_confirmation.as_deref() == Some("prod-us, prod-eu"));
+        assert!(!modal.can_confirm());
+
+        // Entering only one production cluster name must still be rejected.
+        state.bulk_table_modal.as_mut().unwrap().typed_input = "prod-us".to_owned();
+        assert!(state.submit_bulk_table_modal().is_err());
+        state.bulk_table_modal.as_mut().unwrap().typed_input = "prod-eu".to_owned();
+        assert!(state.submit_bulk_table_modal().is_err());
+
+        // Entering both production cluster names (even reversed) succeeds.
+        state.bulk_table_modal.as_mut().unwrap().typed_input = "prod-eu, prod-us".to_owned();
+        let cmds = state
+            .submit_bulk_table_modal()
+            .expect("both prod clusters confirmed");
+        assert_eq!(cmds.len(), 3);
+
+        // Kind-aware RBAC: Secret bulk delete checks ReadSecrets instead of MutateWorkloads.
+        let secret_kind = ResourceKindRef {
+            group: String::new(),
+            version: "v1".to_owned(),
+            kind: "Secret".to_owned(),
+            plural: "secrets".to_owned(),
+            namespaced: true,
+            short_names: vec!["sec".to_owned()],
+            category: ResourceCategory::Config,
+        };
+        state.apply_core_event(CoreEvent::RbacPermissionsUpdated {
+            cluster_id: dev.clone(),
+            summary: RbacEffectiveSummary {
+                is_cluster_admin: false,
+                can_list_namespaces: true,
+                can_read_secrets: false,
+                can_exec_pods: false,
+                can_port_forward: false,
+                can_mutate_workloads: true,
+                checked_namespace: Some("default".to_owned()),
+                denied_resources: Vec::new(),
+            },
+        });
+        state.table_selected_keys = vec![mk_key(&dev, secret_kind.clone(), "db-creds")];
+        assert!(
+            state
+                .bulk_action_gate_reason(BulkTableActionKind::Delete)
+                .is_some_and(|r| r.contains("secrets")),
+            "Secret delete must check RbacPerm::ReadSecrets"
+        );
+
+        // denied_resources blocks deleting a specific resource kind even when can_mutate_workloads is true.
+        let cm_kind = ResourceKindRef::config_map();
+        state.apply_core_event(CoreEvent::RbacPermissionsUpdated {
+            cluster_id: dev.clone(),
+            summary: RbacEffectiveSummary {
+                is_cluster_admin: false,
+                can_list_namespaces: true,
+                can_read_secrets: true,
+                can_exec_pods: false,
+                can_port_forward: false,
+                can_mutate_workloads: true,
+                checked_namespace: Some("default".to_owned()),
+                denied_resources: vec!["configmaps:delete".to_owned()],
+            },
+        });
+        state.table_selected_keys = vec![mk_key(&dev, cm_kind, "app-cfg")];
+        assert!(
+            state
+                .bulk_action_gate_reason(BulkTableActionKind::Delete)
+                .is_some_and(|r| r.contains("delete permission")),
+            "denied_resources entry must block bulk delete"
+        );
+        // Secret delete now passes when can_read_secrets is true and secrets is not denied.
+        state.table_selected_keys = vec![mk_key(&dev, secret_kind, "db-creds")];
+        assert!(
+            state
+                .bulk_action_gate_reason(BulkTableActionKind::Delete)
                 .is_none()
         );
     }
@@ -11490,6 +12806,7 @@ status:
                 critical_count: 1,
                 warning_count: 0,
                 scanned_at_epoch_ms: 1_735_000_000_000,
+                ..Default::default()
             },
         });
         assert_eq!(

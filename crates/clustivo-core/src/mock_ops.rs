@@ -11,7 +11,7 @@ use clustivo_analysis::template_lint::lint_rendered_manifests;
 use clustivo_analysis::{
     DEFAULT_TLS_EXPIRY_WARN_DAYS, aggregate_hubble_l7_summaries, analyze_attack_paths_with_scope,
     analyze_autoscaling_raw, analyze_cloud_iam, analyze_cnpg_raw, analyze_device_resources_raw,
-    analyze_external_secrets_raw, analyze_openeverest_raw, analyze_webhook_objects,
+    analyze_external_secrets_raw, analyze_openeverest_raw, analyze_webhook_objects_with_context,
     assess_drain_pdb_risks, build_change_timeline, build_correlated_incidents, build_node_topology,
     compute_pvc_disk_usage, compute_rightsizing_recommendations, compute_yaml_blame,
     default_pod_security_policy_pack, detect_local_dev_clusters, detect_operators,
@@ -39,22 +39,21 @@ use clustivo_types::{
     HealthLevel, HelmChartReadme, HelmChartSearchHit, HelmInstallSpec, HelmReleaseDetail,
     HelmReleaseSummary, HelmRepoEntry, HelmStorageDriver, HelmTemplateDryRunResult,
     HelmUpgradeSpec, HttpBenchmarkResult, HttpBenchmarkSpec, HubbleFlowBatch, HubbleStreamFilter,
-    KeymapBinding, KubeletNodeStats, KubeletVolumeStat, LocalClusterActionKind,
-    LocalClusterActionResult, LocalClusterActionSpec, LocalClusterProvider,
-    LocalClusterProviderStatus, LocalDriftEntry, LocalDriftStatus, LocalManifestSourceKind,
-    MemoryBytes, NodeTaintLabelPatch, ObjectKey, OpenApiFieldDoc, OpenApiSchemaDoc,
-    OrphanDeleteResult, PluginExecutionResult, PodContainerResizeSpec, PodResizePreview,
-    PodResizeStatus, PodStartupPhase, PodStartupWaterfall, PortForwardId, PortForwardSpec,
-    PromQlQueryResult, PromQlQuerySpec, PrometheusAlert, PrometheusAlertState, RbacSubjectTree,
-    ReachabilityMatrix, RedactedSecret, RenderedTemplateDoc, ResourceCategory, ResourceKindRef,
-    ResourceRecord, ResourceUid, RuntimeSecuritySource, SavedPromQlSnippet, SecretPatchEntry,
-    SecurityReportKind, SecurityReportSummary, SecuritySeverity, SshConfigHost,
+    KeymapBinding, KubeletNodeStats, KubeletVolumeStat, LocalDriftEntry, LocalDriftStatus,
+    LocalManifestSourceKind, MemoryBytes, NodeTaintLabelPatch, ObjectKey, OpenApiFieldDoc,
+    OpenApiSchemaDoc, OrphanDeleteResult, PluginExecutionResult, PodContainerResizeSpec,
+    PodResizePreview, PodResizeStatus, PodStartupPhase, PodStartupWaterfall, PortForwardId,
+    PortForwardSpec, PromQlQueryResult, PromQlQuerySpec, PrometheusAlert, PrometheusAlertState,
+    RbacSubjectTree, ReachabilityMatrix, RedactedSecret, RenderedTemplateDoc, ResourceCategory,
+    ResourceKindRef, ResourceRecord, ResourceUid, RuntimeSecuritySource, SavedPromQlSnippet,
+    SecretPatchEntry, SecurityReportKind, SecurityReportSummary, SecuritySeverity, SshConfigHost,
     SshConfigHostSource, SweepAllFilter, SyncConflictResolution, TeamSyncConfig,
     TeamSyncSpaceSummary, TeamSyncStatusReport, TemplatePreviewReport, TemplatePreviewRequest,
     TerminalSessionId, TerminalSize, TopologyLayoutKind, TrafficEdgeMetric, TrafficInterceptSpec,
     TrafficInterceptTool, TrafficInterceptToolStatus, TrafficOverlaySource, VulnerabilityItem,
     WasmExtensionInstallSpec, WasmExtensionSummary, WasmHostDispatchRequest,
-    WasmHostDispatchResult, WebServerConfig,
+    WasmHostDispatchResult, WebServerConfig, WebhookAuditContext, WebhookObjectProbeStatus,
+    WebhookResourceMeta, WebhookResourceObjectCount,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -63,7 +62,6 @@ use tokio_util::sync::CancellationToken;
 use crate::CoreBackend;
 use crate::ai_acp::{PendingAiProposal, attach_confirmation_name};
 use crate::gitops_pr::{orchestrate_optimization_plan, validate_gitops_branch_name};
-use crate::local_clusters::{managed_local_kubeconfig_path, validate_local_cluster_action};
 use crate::mcp::StaticMcpDataSource;
 use crate::mock::{MockCoreBackend, current_epoch_ms, json_to_simple_yaml};
 use crate::mock_seed::{
@@ -104,10 +102,11 @@ impl MockCoreBackend {
             .get(cluster_id)
             .ok_or_else(|| AppError::not_found(format!("unknown cluster `{cluster_id}`")))?;
         let mut snap = cluster_state_to_snapshot(cluster, world.now_epoch_ms);
-        snap.read_only = SafetyGuard::is_effective_read_only_with_break_glass(
+        snap.read_only = SafetyGuard::is_effective_read_only_full(
             cluster_id,
             &cfg,
             &self.break_glass,
+            &self.impersonation,
             current_epoch_ms(),
         );
         Ok(snap)
@@ -124,10 +123,11 @@ impl MockCoreBackend {
             .iter()
             .map(|(cid, c)| {
                 let mut snap = cluster_state_to_snapshot(c, world.now_epoch_ms);
-                snap.read_only = SafetyGuard::is_effective_read_only_with_break_glass(
+                snap.read_only = SafetyGuard::is_effective_read_only_full(
                     cid,
                     &cfg,
                     &self.break_glass,
+                    &self.impersonation,
                     now_ms,
                 );
                 (cid.clone(), snap)
@@ -1593,7 +1593,7 @@ impl MockCoreBackend {
                     installed_version: "3.0.11".to_owned(),
                     fixed_version: Some("3.0.15".to_owned()),
                     severity: SecuritySeverity::Critical,
-                    title: "Mock TLS parser vulnerability".to_owned(),
+                    title: "OpenSSL TLS record parser vulnerability".to_owned(),
                     primary_url: Some("https://avd.aquasec.com/nvd/cve-2026-0001".to_owned()),
                 }]
             },
@@ -1688,6 +1688,7 @@ impl MockCoreBackend {
                 },
             ],
             source_spec: "openapi/v3".to_owned(),
+            raw_schema_json: None,
         };
         drop(events.send(CoreEvent::OpenApiSchemaReady(doc)).await);
         Ok(())
@@ -1864,10 +1865,11 @@ impl MockCoreBackend {
                 )));
             }
             if let Some(ref cid) = effective_cid
-                && SafetyGuard::is_effective_read_only_with_break_glass(
+                && SafetyGuard::is_effective_read_only_full(
                     cid,
                     &cfg,
                     &self.break_glass,
+                    &self.impersonation,
                     current_epoch_ms(),
                 )
             {
@@ -2075,11 +2077,13 @@ impl MockCoreBackend {
         attach_confirmation_name(&mut pending, confirmation_name);
         let summary = if let Some(cmd) = pending.command {
             let cfg = self.config();
-            SafetyGuard::check_command_with_break_glass(
+            SafetyGuard::check_command_full(
                 &cmd,
                 &cfg,
                 &self.break_glass,
+                &self.impersonation,
                 current_epoch_ms(),
+                &[],
             )?;
             let _ = self.ai_approvals().take(&proposal_id);
             self.execute(cmd, events.clone(), cancel).await?;
@@ -2557,6 +2561,68 @@ impl MockCoreBackend {
             }),
             json!({
                 "apiVersion": "admissionregistration.k8s.io/v1",
+                "kind": "MutatingWebhookConfiguration",
+                "metadata": {
+                    "name": "keda-admission",
+                    "labels": {
+                        "app.kubernetes.io/managed-by": "Helm",
+                        "helm.sh/chart": "keda-2.16.0"
+                    }
+                },
+                "webhooks": [{
+                    "name": "vscaledobject.kb.io",
+                    "failurePolicy": "Ignore",
+                    "timeoutSeconds": 10,
+                    "namespaceSelector": {},
+                    "clientConfig": {
+                        "service": {
+                            "namespace": "keda-system",
+                            "name": "keda-admission-webhooks",
+                            "port": 443
+                        }
+                    },
+                    "rules": [{
+                        "apiGroups": ["keda.sh"],
+                        "apiVersions": ["v1alpha1"],
+                        "operations": ["CREATE", "UPDATE"],
+                        "resources": ["scaledobjects", "clustertriggerauthentications"],
+                        "scope": "*"
+                    }]
+                }]
+            }),
+            json!({
+                "apiVersion": "admissionregistration.k8s.io/v1",
+                "kind": "ValidatingWebhookConfiguration",
+                "metadata": {
+                    "name": "victoria-metrics-k8s-stack-vm-operator-admission",
+                    "labels": {
+                        "app.kubernetes.io/managed-by": "Helm",
+                        "helm.sh/chart": "victoria-metrics-operator-0.44.0"
+                    }
+                },
+                "webhooks": [{
+                    "name": "vmservicescrape.kb.io",
+                    "failurePolicy": "Ignore",
+                    "timeoutSeconds": 10,
+                    "namespaceSelector": {},
+                    "clientConfig": {
+                        "service": {
+                            "namespace": "monitoring",
+                            "name": "vm-operator-webhook",
+                            "port": 443
+                        }
+                    },
+                    "rules": [{
+                        "apiGroups": ["operator.victoriametrics.com"],
+                        "apiVersions": ["v1beta1"],
+                        "operations": ["CREATE", "UPDATE"],
+                        "resources": ["vmservicescrapes"],
+                        "scope": "*"
+                    }]
+                }]
+            }),
+            json!({
+                "apiVersion": "admissionregistration.k8s.io/v1",
                 "kind": "ValidatingAdmissionPolicy",
                 "metadata": { "name": "restrict-hostpath-volumes.clustivo.io" },
                 "spec": {
@@ -2594,6 +2660,18 @@ impl MockCoreBackend {
                 "apiVersion": "v1",
                 "kind": "Service",
                 "metadata": { "name": "cert-manager-webhook", "namespace": "cert-manager" },
+                "spec": { "type": "ClusterIP", "ports": [{ "port": 443 }] }
+            }),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": { "name": "keda-admission-webhooks", "namespace": "keda-system" },
+                "spec": { "type": "ClusterIP", "ports": [{ "port": 443 }] }
+            }),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": { "name": "vm-operator-webhook", "namespace": "monitoring" },
                 "spec": { "type": "ClusterIP", "ports": [{ "port": 443 }] }
             }),
         ];
@@ -2639,14 +2717,116 @@ impl MockCoreBackend {
                     "conditions": { "ready": true }
                 }]
             }),
+            json!({
+                "apiVersion": "discovery.k8s.io/v1",
+                "kind": "EndpointSlice",
+                "metadata": {
+                    "name": "keda-admission-webhooks-0001",
+                    "namespace": "keda-system",
+                    "labels": { "kubernetes.io/service-name": "keda-admission-webhooks" }
+                },
+                "endpoints": [{
+                    "addresses": ["10.244.4.12"],
+                    "conditions": { "ready": true }
+                }]
+            }),
+            json!({
+                "apiVersion": "discovery.k8s.io/v1",
+                "kind": "EndpointSlice",
+                "metadata": {
+                    "name": "vm-operator-webhook-0001",
+                    "namespace": "monitoring",
+                    "labels": { "kubernetes.io/service-name": "vm-operator-webhook" }
+                },
+                "endpoints": [
+                    { "addresses": ["10.244.5.20"], "conditions": { "ready": true } },
+                    { "addresses": ["10.244.5.21"], "conditions": { "ready": true } }
+                ]
+            }),
         ];
 
-        let report = analyze_webhook_objects(
+        let mut resource_scopes = BTreeMap::new();
+        for (group, version, plural, kind, namespaced) in [
+            ("cert-manager.io", "v1", "certificates", "Certificate", true),
+            ("cert-manager.io", "v1", "issuers", "Issuer", true),
+            ("keda.sh", "v1alpha1", "scaledobjects", "ScaledObject", true),
+            (
+                "keda.sh",
+                "v1alpha1",
+                "clustertriggerauthentications",
+                "ClusterTriggerAuthentication",
+                false,
+            ),
+            (
+                "operator.victoriametrics.com",
+                "v1beta1",
+                "vmservicescrapes",
+                "VMServiceScrape",
+                true,
+            ),
+        ] {
+            resource_scopes.insert(
+                format!("{group}/{plural}"),
+                WebhookResourceMeta {
+                    group: group.to_owned(),
+                    version: version.to_owned(),
+                    plural: plural.to_owned(),
+                    kind: kind.to_owned(),
+                    namespaced,
+                },
+            );
+        }
+
+        let mut namespace_labels = BTreeMap::new();
+        namespace_labels.insert(
+            "kube-system".to_owned(),
+            BTreeMap::from([(
+                "kubernetes.io/metadata.name".to_owned(),
+                "kube-system".to_owned(),
+            )]),
+        );
+        namespace_labels.insert(
+            "kube-node-lease".to_owned(),
+            BTreeMap::from([(
+                "kubernetes.io/metadata.name".to_owned(),
+                "kube-node-lease".to_owned(),
+            )]),
+        );
+
+        let mut existing_objects = BTreeMap::new();
+        existing_objects.insert(
+            "kube-system|keda.sh/scaledobjects".to_owned(),
+            WebhookResourceObjectCount {
+                kind: "ScaledObject".to_owned(),
+                status: WebhookObjectProbeStatus::Counted,
+                count: 0,
+                detail: None,
+            },
+        );
+        existing_objects.insert(
+            "kube-system|operator.victoriametrics.com/vmservicescrapes".to_owned(),
+            WebhookResourceObjectCount {
+                kind: "VMServiceScrape".to_owned(),
+                status: WebhookObjectProbeStatus::Counted,
+                count: 5,
+                detail: None,
+            },
+        );
+
+        let audit_context = WebhookAuditContext {
+            critical_namespaces: self.config().webhook_critical_namespaces,
+            resource_scopes,
+            namespace_labels,
+            existing_objects,
+        };
+
+        let report = analyze_webhook_objects_with_context(
             &cluster_id,
             &webhook_objs,
             &services,
             &endpoint_slices,
             &[],
+            &audit_context,
             self.mock_now_ms(),
         );
         drop(
@@ -4684,95 +4864,6 @@ impl MockCoreBackend {
                     pr_url,
                     summary,
                 }))
-                .await,
-        );
-        Ok(())
-    }
-
-    pub(crate) async fn mock_probe_local_cluster_providers(
-        &self,
-        events: &mpsc::Sender<CoreEvent>,
-    ) -> Result<(), AppError> {
-        let providers = vec![
-            LocalClusterProviderStatus {
-                provider: LocalClusterProvider::K3d,
-                available: true,
-                binary_path: Some("/usr/local/bin/k3d".to_owned()),
-                version: Some("v5.8.3".to_owned()),
-                existing_clusters: vec!["local-k3d-dev".to_owned()],
-            },
-            LocalClusterProviderStatus {
-                provider: LocalClusterProvider::Kind,
-                available: true,
-                binary_path: Some("/usr/local/bin/kind".to_owned()),
-                version: Some("v0.27.0".to_owned()),
-                existing_clusters: vec!["kind-sandbox".to_owned()],
-            },
-            LocalClusterProviderStatus {
-                provider: LocalClusterProvider::Minikube,
-                available: true,
-                binary_path: Some("/usr/local/bin/minikube".to_owned()),
-                version: Some("v1.35.0".to_owned()),
-                existing_clusters: Vec::new(),
-            },
-            LocalClusterProviderStatus {
-                provider: LocalClusterProvider::VCluster,
-                available: true,
-                binary_path: Some("/usr/local/bin/vcluster".to_owned()),
-                version: Some("v0.24.1".to_owned()),
-                existing_clusters: vec!["vc-staging-preview".to_owned()],
-            },
-        ];
-        drop(
-            events
-                .send(CoreEvent::LocalClusterProvidersReady(providers))
-                .await,
-        );
-        Ok(())
-    }
-
-    pub(crate) async fn mock_run_local_cluster_action(
-        &self,
-        cmd: &CoreCommand,
-        spec: &LocalClusterActionSpec,
-        events: &mpsc::Sender<CoreEvent>,
-    ) -> Result<(), AppError> {
-        validate_local_cluster_action(spec)?;
-        let kubeconfig_path =
-            managed_local_kubeconfig_path(&self.paths, spec.provider, &spec.cluster_name)?;
-        let imported_kubeconfig_path = matches!(
-            spec.action,
-            LocalClusterActionKind::Create | LocalClusterActionKind::ImportKubeconfig
-        )
-        .then(|| kubeconfig_path.to_string_lossy().into_owned());
-
-        let summary = format!(
-            "Executed mock {:?} {:?} for `{}` (isolated kubeconfig: {})",
-            spec.provider,
-            spec.action,
-            spec.cluster_name,
-            kubeconfig_path.display()
-        );
-        if matches!(spec.provider, LocalClusterProvider::VCluster)
-            && !matches!(spec.action, LocalClusterActionKind::ImportKubeconfig)
-        {
-            self.audit(cmd, &summary);
-        }
-
-        drop(
-            events
-                .send(CoreEvent::LocalClusterActionCompleted(
-                    LocalClusterActionResult {
-                        provider: spec.provider,
-                        action: spec.action,
-                        cluster_name: spec.cluster_name.clone(),
-                        exit_code: 0,
-                        summary: summary.clone(),
-                        imported_kubeconfig_path,
-                        stdout: format!("[mock] {summary}\n"),
-                        stderr: String::new(),
-                    },
-                ))
                 .await,
         );
         Ok(())

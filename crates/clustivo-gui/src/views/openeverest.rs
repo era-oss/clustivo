@@ -2,21 +2,22 @@
 //! `monitoring.openeverest.io/*`, `extensions.openeverest.io/*`) view, with legacy v1
 //! (`everest.percona.com/v1alpha1`) fallback compatibility.
 
-use clustivo_i18n::tr;
+use clustivo_i18n::{tr, tr_fmt};
 use clustivo_types::{
-    HealthLevel, NamespaceScope, OpenEverestBackupRow, OpenEverestDashboardReport,
+    HealthLevel, Language, NamespaceScope, OpenEverestBackupRow, OpenEverestDashboardReport,
     OpenEverestExtensionRow, OpenEverestInstanceRow, OpenEverestProviderRow, OpenEverestRestoreRow,
     OpenEverestStorageRow,
 };
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, StateColors};
 
+use crate::components::status::{StatusGlyph, classify_status_glyph, status_pill};
+use crate::components::workbench::{KpiItem, empty_state_with_action, kpi_strip, workbench_header};
 use crate::host::GuiHost;
+use crate::sidebar_icons::ICON_OPEN_EVEREST;
 use crate::state::{ActiveView, GuiAction, InspectorTab, OpenEverestSubTab};
-use crate::theme::ClustivoTheme;
-use crate::views::{
-    ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, status_pill, view_header,
-};
+use crate::theme::{ClustivoTheme, spacing};
+use crate::views::{ViewRenderCtx, card_shell, chip_pill, h_divider};
 
 fn sanitize_key(raw: &str) -> String {
     let cleaned: String = raw
@@ -45,49 +46,13 @@ fn health_colors(health: HealthLevel, theme: &ClustivoTheme) -> StateColors {
     }
 }
 
-fn kpi_card(
-    key: &str,
-    title: &str,
-    total: String,
-    detail: String,
-    accent: StateColors,
-    theme: &ClustivoTheme,
-) -> El {
-    let k = &theme.kit;
-    col()
-        .key(key.to_owned())
-        .shrink()
-        .grow(1.0)
-        .min_w(136.0)
-        .padding(10.0)
-        .gap(4.0)
-        .radius(6.0)
-        .fill(k.c.layer_02)
-        .border(1.0, accent.border)
-        .child(
-            text(title)
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .truncate()
-                .shrink()
-                .min_w(0.0),
-        )
-        .child(
-            text(total)
-                .font(theme.ty_page_title)
-                .color(accent.fg)
-                .truncate()
-                .shrink()
-                .min_w(0.0),
-        )
-        .child(
-            text(detail)
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .wrap()
-                .w_full()
-                .min_w(0.0),
-        )
+fn health_glyph(health: HealthLevel) -> StatusGlyph {
+    match health {
+        HealthLevel::Healthy => StatusGlyph::CircleFilled,
+        HealthLevel::Error => StatusGlyph::Diamond,
+        HealthLevel::Warning | HealthLevel::Pending => StatusGlyph::Triangle,
+        HealthLevel::Unknown => StatusGlyph::CircleDashed,
+    }
 }
 
 fn format_everest_summary_md(report: &OpenEverestDashboardReport) -> String {
@@ -140,6 +105,7 @@ fn format_everest_summary_md(report: &OpenEverestDashboardReport) -> String {
 
 fn render_instance_row<S: GuiHost>(
     inst: &OpenEverestInstanceRow,
+    lang: Language,
     theme: &ClustivoTheme,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
@@ -174,7 +140,12 @@ fn render_instance_row<S: GuiHost>(
         .center_y()
         .flex_wrap()
         .shrink()
-        .child(status_pill(&inst.phase, sc, theme))
+        .child(status_pill(
+            &inst.phase,
+            classify_status_glyph(&inst.phase, inst.health),
+            sc,
+            theme,
+        ))
         .child(
             text(format!("{}/{}", inst.namespace, inst.name))
                 .font(k.ty.small_medium)
@@ -186,15 +157,25 @@ fn render_instance_row<S: GuiHost>(
         .child(chip_pill(if inst.is_v1 { "v1" } else { "v2" }, theme))
         .child(chip_pill(&inst.provider, theme));
     if inst.stalled {
-        header = header.child(status_pill("Stalled", theme.k8s.failed, theme));
+        header = header.child(status_pill(
+            tr(lang, "everest.stalled"),
+            StatusGlyph::Diamond,
+            theme.k8s.failed,
+            theme,
+        ));
     }
     if inst.pending_maintenance {
-        header = header.child(status_pill("Maintenance", theme.k8s.pending, theme));
+        header = header.child(status_pill(
+            tr(lang, "everest.maintenance"),
+            StatusGlyph::Triangle,
+            theme.k8s.pending,
+            theme,
+        ));
     }
     header = header
         .child(spacer())
         .child(
-            Button::new("Inspect")
+            Button::new(tr(lang, "table.inspect"))
                 .control_size(ControlSize::Small)
                 .variant(ButtonVariant::Ghost)
                 .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -245,7 +226,7 @@ fn render_instance_row<S: GuiHost>(
                 .build(k),
         )
         .child(
-            Button::new("Copy")
+            Button::new(tr(lang, "action.copy"))
                 .control_size(ControlSize::Small)
                 .variant(ButtonVariant::Ghost)
                 .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -253,7 +234,7 @@ fn render_instance_row<S: GuiHost>(
                         s,
                         tx,
                         GuiAction::CopyText {
-                            label: "OpenEverest Instance".to_owned(),
+                            label: tr(lang, "everest.instance_copy_label").to_owned(),
                             text: md.clone(),
                             sensitive: false,
                         },
@@ -267,7 +248,10 @@ fn render_instance_row<S: GuiHost>(
         chips.push(chip_pill(&format!("v{v}"), theme));
     }
     if let Some(t) = inst.topology.as_deref() {
-        chips.push(chip_pill(&format!("topology: {t}"), theme));
+        chips.push(chip_pill(
+            &tr_fmt(lang, "everest.topology_chip", &[("val", t)]),
+            theme,
+        ));
     }
     for comp in &inst.components {
         let rep = match (comp.ready_replicas, comp.replicas) {
@@ -277,7 +261,10 @@ fn render_instance_row<S: GuiHost>(
         };
         chips.push(chip_pill(&rep, theme));
         if let Some(sz) = comp.storage_size.as_deref() {
-            chips.push(chip_pill(&format!("disk: {sz}"), theme));
+            chips.push(chip_pill(
+                &tr_fmt(lang, "everest.disk_chip", &[("val", sz)]),
+                theme,
+            ));
         }
     }
 
@@ -319,6 +306,7 @@ fn render_instance_row<S: GuiHost>(
 
 fn render_provider_row<S: GuiHost>(
     p: &OpenEverestProviderRow,
+    lang: Language,
     theme: &ClustivoTheme,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
@@ -337,7 +325,7 @@ fn render_provider_row<S: GuiHost>(
         .radius(6.0)
         .fill(k.c.layer_02)
         .border(1.0, sc.border)
-        .child(status_pill(&p.status, sc, theme))
+        .child(status_pill(&p.status, health_glyph(p.health), sc, theme))
         .child(
             text(&p.name)
                 .font(k.ty.small_medium)
@@ -348,20 +336,33 @@ fn render_provider_row<S: GuiHost>(
         )
         .child(chip_pill(
             if p.is_v1 {
-                "DatabaseEngine (v1)"
+                tr(lang, "everest.provider_v1")
             } else {
-                "Provider (v2)"
+                tr(lang, "everest.provider_v2")
             },
             theme,
         ));
     if let Some(dv) = p.default_version.as_deref() {
-        r = r.child(chip_pill(&format!("default: {dv}"), theme));
+        r = r.child(chip_pill(
+            &tr_fmt(lang, "everest.default_ver_chip", &[("val", dv)]),
+            theme,
+        ));
     }
     if let Some(cv) = p.contract_version.as_deref() {
-        r = r.child(chip_pill(&format!("contract: {cv}"), theme));
+        r = r.child(chip_pill(
+            &tr_fmt(lang, "everest.contract_ver_chip", &[("val", cv)]),
+            theme,
+        ));
     }
     if p.versions_count > 0 {
-        r = r.child(chip_pill(&format!("{} versions", p.versions_count), theme));
+        r = r.child(chip_pill(
+            &tr_fmt(
+                lang,
+                "everest.versions_count",
+                &[("count", &p.versions_count.to_string())],
+            ),
+            theme,
+        ));
     }
     r.child(spacer()).child(
         Button::new("YAML")
@@ -383,6 +384,7 @@ fn render_provider_row<S: GuiHost>(
 
 fn render_backup_row<S: GuiHost>(
     b: &OpenEverestBackupRow,
+    lang: Language,
     theme: &ClustivoTheme,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
@@ -396,7 +398,7 @@ fn render_backup_row<S: GuiHost>(
         .center_y()
         .flex_wrap()
         .shrink()
-        .child(status_pill(&b.state, sc, theme))
+        .child(status_pill(&b.state, health_glyph(b.health), sc, theme))
         .child(
             text(format!("{}/{}", b.namespace, b.name))
                 .font(k.ty.small_medium)
@@ -405,9 +407,15 @@ fn render_backup_row<S: GuiHost>(
                 .shrink()
                 .min_w(0.0),
         )
-        .child(chip_pill(&format!("instance: {}", b.instance_name), theme));
+        .child(chip_pill(
+            &tr_fmt(lang, "everest.instance_chip", &[("name", &b.instance_name)]),
+            theme,
+        ));
     if let Some(st) = b.storage_name.as_deref() {
-        header = header.child(chip_pill(&format!("storage: {st}"), theme));
+        header = header.child(chip_pill(
+            &tr_fmt(lang, "everest.storage_chip", &[("name", st)]),
+            theme,
+        ));
     }
     if let Some(sz) = b.size.as_deref() {
         header = header.child(chip_pill(sz, theme));
@@ -457,6 +465,7 @@ fn render_backup_row<S: GuiHost>(
 
 fn render_restore_row<S: GuiHost>(
     r: &OpenEverestRestoreRow,
+    lang: Language,
     theme: &ClustivoTheme,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
@@ -479,7 +488,7 @@ fn render_restore_row<S: GuiHost>(
         .radius(6.0)
         .fill(k.c.layer_02)
         .border(1.0, sc.border)
-        .child(status_pill(&r.state, sc, theme))
+        .child(status_pill(&r.state, health_glyph(r.health), sc, theme))
         .child(
             text(format!("{}/{}", r.namespace, r.name))
                 .font(k.ty.small_medium)
@@ -488,7 +497,10 @@ fn render_restore_row<S: GuiHost>(
                 .shrink()
                 .min_w(0.0),
         )
-        .child(chip_pill(&format!("instance: {}", r.instance_name), theme))
+        .child(chip_pill(
+            &tr_fmt(lang, "everest.instance_chip", &[("name", &r.instance_name)]),
+            theme,
+        ))
         .child(spacer())
         .child(
             Button::new("YAML")
@@ -508,7 +520,7 @@ fn render_restore_row<S: GuiHost>(
         )
 }
 
-fn render_storage_row(st: &OpenEverestStorageRow, theme: &ClustivoTheme) -> El {
+fn render_storage_row(st: &OpenEverestStorageRow, lang: Language, theme: &ClustivoTheme) -> El {
     let k = &theme.kit;
     let sc = health_colors(st.health, theme);
     let mut r = row()
@@ -527,7 +539,7 @@ fn render_storage_row(st: &OpenEverestStorageRow, theme: &ClustivoTheme) -> El {
         .radius(6.0)
         .fill(k.c.layer_02)
         .border(1.0, sc.border)
-        .child(status_pill(&st.status, sc, theme))
+        .child(status_pill(&st.status, health_glyph(st.health), sc, theme))
         .child(chip_pill(&st.kind, theme))
         .child(
             text(match st.namespace.as_deref() {
@@ -541,10 +553,16 @@ fn render_storage_row(st: &OpenEverestStorageRow, theme: &ClustivoTheme) -> El {
             .min_w(0.0),
         );
     if let Some(b) = st.bucket.as_deref() {
-        r = r.child(chip_pill(&format!("bucket: {b}"), theme));
+        r = r.child(chip_pill(
+            &tr_fmt(lang, "everest.bucket_chip", &[("name", b)]),
+            theme,
+        ));
     }
     if let Some(rg) = st.region.as_deref() {
-        r = r.child(chip_pill(&format!("region: {rg}"), theme));
+        r = r.child(chip_pill(
+            &tr_fmt(lang, "everest.region_chip", &[("name", rg)]),
+            theme,
+        ));
     }
     r
 }
@@ -568,7 +586,12 @@ fn render_extension_row(ext: &OpenEverestExtensionRow, theme: &ClustivoTheme) ->
         .radius(6.0)
         .fill(k.c.layer_02)
         .border(1.0, sc.border)
-        .child(status_pill(&ext.status, sc, theme))
+        .child(status_pill(
+            &ext.status,
+            health_glyph(ext.health),
+            sc,
+            theme,
+        ))
         .child(chip_pill(&ext.kind, theme))
         .child(
             text(match ext.namespace.as_deref() {
@@ -597,7 +620,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     let active_tab = ctx.gui.openeverest_sub_tab;
 
     let mut header_row = row().gap(6.0).flex_wrap().shrink().min_w(0.0).child(
-        Button::new(tr(lang, "common.refresh"))
+        Button::new(tr(lang, "shell.refresh"))
             .control_size(ControlSize::Small)
             .variant(ButtonVariant::Ghost)
             .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -611,7 +634,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         let md_ai = md_copy.clone();
         header_row = header_row
             .child(
-                Button::new("Copy Summary")
+                Button::new(tr(lang, "cnpg.copy_summary"))
                     .control_size(ControlSize::Small)
                     .variant(ButtonVariant::Ghost)
                     .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -619,7 +642,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             s,
                             tx,
                             GuiAction::CopyText {
-                                label: "OpenEverest Summary".to_owned(),
+                                label: tr(lang, "everest.summary_copy_label").to_owned(),
                                 text: md_copy.clone(),
                                 sensitive: false,
                             },
@@ -629,7 +652,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     .key("oe-copy-summary-btn"),
             )
             .child(
-                Button::new("Ask AI")
+                Button::new(tr(lang, "inspector.ask_ai"))
                     .control_size(ControlSize::Small)
                     .variant(ButtonVariant::Submit)
                     .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -687,11 +710,9 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         }));
 
     let subtitle = match report {
-        Some(r) if r.is_v2 => {
-            "core.openeverest.io/v1alpha1 — Modular DBaaS instances, providers, backups & plugins"
-        }
-        Some(_) => "everest.percona.com/v1alpha1 (v1 compatibility mode)",
-        None => "OpenEverest v2 (*.openeverest.io) with v1 (everest.percona.com) fallback",
+        Some(r) if r.is_v2 => tr(lang, "everest.subtitle_v2"),
+        Some(_) => tr(lang, "everest.subtitle_v1"),
+        None => tr(lang, "everest.subtitle_fallback"),
     };
 
     let body = if let Some(r) = report {
@@ -699,72 +720,60 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         match active_tab {
             OpenEverestSubTab::Dashboard => {
                 let kpis = &r.kpis;
-                sections.push(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .flex_wrap()
-                        .shrink()
-                        .min_w(0.0)
-                        .child(kpi_card(
-                            "oe-kpi-instances",
-                            tr(lang, "everest.tab_instances"),
-                            format!("{}/{}", kpis.instances_ready, kpis.instances_total),
-                            format!("{} degraded", kpis.instances_degraded),
-                            if kpis.instances_degraded > 0 {
-                                theme.k8s.failed
-                            } else {
-                                theme.k8s.running
-                            },
-                            theme,
-                        ))
-                        .child(kpi_card(
-                            "oe-kpi-providers",
-                            tr(lang, "everest.tab_providers"),
-                            format!("{}/{}", kpis.providers_ready, kpis.providers_total),
-                            if r.is_v2 {
-                                "OpenEverest v2".to_owned()
-                            } else {
-                                "Legacy v1 engines".to_owned()
-                            },
-                            theme.k8s.neutral,
-                            theme,
-                        ))
-                        .child(kpi_card(
-                            "oe-kpi-backups",
-                            "Backups / Restores",
-                            format!("{}/{}", kpis.backups_succeeded, kpis.backups_total),
-                            format!(
-                                "{} failed · {} restores",
-                                kpis.backups_failed, kpis.restores_total
-                            ),
-                            if kpis.backups_failed > 0 || kpis.restores_failed > 0 {
-                                theme.k8s.failed
-                            } else {
-                                theme.k8s.running
-                            },
-                            theme,
-                        ))
-                        .child(kpi_card(
-                            "oe-kpi-ext",
-                            "Storages & Plugins",
-                            format!(
-                                "{} / {}",
-                                kpis.backup_storages_total,
-                                kpis.extensions_total + kpis.monitoring_bindings_total
-                            ),
-                            format!("{} monitoring bindings", kpis.monitoring_bindings_total),
-                            theme.k8s.neutral,
-                            theme,
-                        )),
+                let inst_val = format!("{}/{}", kpis.instances_ready, kpis.instances_total);
+                let prov_val = format!("{}/{}", kpis.providers_ready, kpis.providers_total);
+                let bkp_val = format!("{}/{}", kpis.backups_succeeded, kpis.backups_total);
+                let ext_val = format!(
+                    "{} / {}",
+                    kpis.backup_storages_total,
+                    kpis.extensions_total + kpis.monitoring_bindings_total
                 );
+                let items = [
+                    KpiItem {
+                        key: "oe-kpi-instances",
+                        label: tr(lang, "everest.tab_instances"),
+                        value: &inst_val,
+                        value_color: Some(if kpis.instances_degraded > 0 {
+                            theme.k8s.failed.fg
+                        } else {
+                            theme.k8s.running.fg
+                        }),
+                        active: false,
+                    },
+                    KpiItem {
+                        key: "oe-kpi-providers",
+                        label: tr(lang, "everest.tab_providers"),
+                        value: &prov_val,
+                        value_color: None,
+                        active: false,
+                    },
+                    KpiItem {
+                        key: "oe-kpi-backups",
+                        label: tr(lang, "everest.kpi_backups"),
+                        value: &bkp_val,
+                        value_color: Some(if kpis.backups_failed > 0 || kpis.restores_failed > 0 {
+                            theme.k8s.failed.fg
+                        } else {
+                            theme.k8s.running.fg
+                        }),
+                        active: false,
+                    },
+                    KpiItem {
+                        key: "oe-kpi-ext",
+                        label: tr(lang, "everest.kpi_storages"),
+                        value: &ext_val,
+                        value_color: None,
+                        active: false,
+                    },
+                ];
+                sections.push(kpi_strip(&items, theme));
                 if !r.instances.is_empty() {
                     sections.push(
                         card_shell(theme)
                             .key("oe-dash-instances")
                             .gap(8.0)
                             .child(
-                                text("Database Instances")
+                                text(tr(lang, "everest.dash_instances"))
                                     .font(theme.ty_section)
                                     .color(k.c.text_base),
                             )
@@ -772,55 +781,74 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                                 r.instances
                                     .iter()
                                     .take(12)
-                                    .map(|i| render_instance_row(i, theme, dispatch)),
+                                    .map(|i| render_instance_row(i, lang, theme, dispatch)),
                             ),
                     );
                 }
             }
             OpenEverestSubTab::Instances => {
                 if r.instances.is_empty() {
-                    sections.push(empty_state(
-                        "No OpenEverest Instances",
-                        "No Instance (v2) or DatabaseCluster (v1) resources found in this scope.",
+                    sections.push(empty_state_with_action(
+                        Some(&ICON_OPEN_EVEREST),
+                        tr(lang, "everest.no_instances_title"),
+                        tr(lang, "everest.no_instances_body"),
+                        Some(tr(lang, "shell.refresh")),
                         theme,
+                        Some(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::InspectOpenEverest);
+                        }),
                     ));
                 } else {
                     sections.extend(
                         r.instances
                             .iter()
-                            .map(|i| render_instance_row(i, theme, dispatch)),
+                            .map(|i| render_instance_row(i, lang, theme, dispatch)),
                     );
                 }
             }
             OpenEverestSubTab::Providers => {
                 if r.providers.is_empty() {
-                    sections.push(empty_state(
-                        "No OpenEverest Providers",
-                        "No Provider (v2) or DatabaseEngine (v1) resources found.",
+                    sections.push(empty_state_with_action(
+                        Some(&ICON_OPEN_EVEREST),
+                        tr(lang, "everest.no_providers_title"),
+                        tr(lang, "everest.no_providers_body"),
+                        Some(tr(lang, "shell.refresh")),
                         theme,
+                        Some(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::InspectOpenEverest);
+                        }),
                     ));
                 } else {
                     sections.extend(
                         r.providers
                             .iter()
-                            .map(|p| render_provider_row(p, theme, dispatch)),
+                            .map(|p| render_provider_row(p, lang, theme, dispatch)),
                     );
                 }
             }
             OpenEverestSubTab::Backups => {
                 if r.backups.is_empty() && r.restores.is_empty() && r.storages.is_empty() {
-                    sections.push(empty_state(
-                        "No OpenEverest Backups",
-                        "No Backup, Restore, or BackupStorage resources found in this scope.",
+                    sections.push(empty_state_with_action(
+                        Some(&ICON_OPEN_EVEREST),
+                        tr(lang, "everest.no_backups_title"),
+                        tr(lang, "everest.no_backups_body"),
+                        Some(tr(lang, "shell.refresh")),
                         theme,
+                        Some(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::InspectOpenEverest);
+                        }),
                     ));
                 } else {
                     if !r.backups.is_empty() {
-                        sections.push(text("Backups").font(theme.ty_section).color(k.c.text_base));
+                        sections.push(
+                            text(tr(lang, "everest.backups_title"))
+                                .font(theme.ty_section)
+                                .color(k.c.text_base),
+                        );
                         sections.extend(
                             r.backups
                                 .iter()
-                                .map(|b| render_backup_row(b, theme, dispatch)),
+                                .map(|b| render_backup_row(b, lang, theme, dispatch)),
                         );
                     }
                     if !r.restores.is_empty() {
@@ -832,7 +860,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         sections.extend(
                             r.restores
                                 .iter()
-                                .map(|res| render_restore_row(res, theme, dispatch)),
+                                .map(|res| render_restore_row(res, lang, theme, dispatch)),
                         );
                     }
                     if !r.storages.is_empty() {
@@ -841,16 +869,25 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                                 .font(theme.ty_section)
                                 .color(k.c.text_base),
                         );
-                        sections.extend(r.storages.iter().map(|st| render_storage_row(st, theme)));
+                        sections.extend(
+                            r.storages
+                                .iter()
+                                .map(|st| render_storage_row(st, lang, theme)),
+                        );
                     }
                 }
             }
             OpenEverestSubTab::Extensions => {
                 if r.extensions.is_empty() {
-                    sections.push(empty_state(
-                        "No Monitoring or Plugins",
-                        "No MonitoringBinding, MonitoringDestination, Plugin, or InstalledExtension resources found.",
+                    sections.push(empty_state_with_action(
+                        Some(&ICON_OPEN_EVEREST),
+                        tr(lang, "everest.no_extensions_title"),
+                        tr(lang, "everest.no_extensions_body"),
+                        Some(tr(lang, "shell.refresh")),
                         theme,
+                        Some(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::InspectOpenEverest);
+                        }),
                     ));
                 } else {
                     sections.extend(r.extensions.iter().map(|e| render_extension_row(e, theme)));
@@ -859,10 +896,15 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         }
         col().w_full().min_w(0.0).gap(10.0).children(sections)
     } else {
-        empty_state(
+        empty_state_with_action(
+            Some(&ICON_OPEN_EVEREST),
             tr(lang, "everest.not_installed_title"),
-            "Install OpenEverest v2 (*.openeverest.io) or v1 (everest.percona.com), or click Refresh to scan.",
+            tr(lang, "everest.not_installed_body"),
+            Some(tr(lang, "shell.refresh")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::InspectOpenEverest);
+            }),
         )
     };
 
@@ -872,11 +914,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
-        .padding(14.0)
-        .gap(10.0)
-        .child(view_header(
+        .padding(spacing::XL)
+        .gap(spacing::MD)
+        .child(workbench_header(
             tr(lang, "nav.openeverest"),
             subtitle,
+            Some(&ICON_OPEN_EVEREST),
             Some(header_row),
             theme,
         ))

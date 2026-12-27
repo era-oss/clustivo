@@ -7,12 +7,16 @@ use clustivo_types::{ClusterConnectionState, HealthLevel};
 use rune::{El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar};
 
-use crate::host::GuiHost;
-use crate::state::{ActiveView, GuiAction, strip_distro_version};
-use crate::views::{
-    ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, score_ring, status_pill,
-    view_header,
+use crate::components::skeleton::skeleton_card;
+use crate::components::status::{
+    SafetyPillKind, StatusGlyph, classify_status_glyph, safety_pill, status_pill,
 };
+use crate::components::workbench::{KpiItem, empty_state_with_action, kpi_strip, workbench_header};
+use crate::host::GuiHost;
+use crate::sidebar_icons::ICON_FLEET;
+use crate::state::{ActiveView, GuiAction, strip_distro_version};
+use crate::theme::{radius, spacing};
+use crate::views::{ViewRenderCtx, card_shell, chip_pill, h_divider, score_ring};
 
 pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> El {
     let gui = ctx.gui;
@@ -22,6 +26,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     let dispatch = ctx.dispatch;
 
     let total_clusters = gui.cluster_order.len();
+    let mut connected_clusters = 0usize;
     let mut healthy_clusters = 0usize;
     let mut total_nodes = 0usize;
     let mut total_pods = 0usize;
@@ -34,6 +39,9 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     for cid in &gui.cluster_order {
         if let Some(cs) = gui.clusters.get(cid) {
             let connected = matches!(cs.entry.connection_state, ClusterConnectionState::Connected);
+            if connected {
+                connected_clusters += 1;
+            }
             let pods = cs
                 .resources_by_kind
                 .get("/v1/Pod")
@@ -123,47 +131,61 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .key("fleet-refresh-btn"),
         );
 
-    let header = view_header(tr(lang, "nav.fleet"), &summary_text, Some(trailing), theme);
+    let header = workbench_header(
+        tr(lang, "nav.fleet"),
+        &summary_text,
+        Some(&ICON_FLEET),
+        Some(trailing),
+        theme,
+    );
 
     // Top KPI summary strip
-    let kpi_strip = row()
-        .w_full()
-        .min_w(0.0)
-        .gap(10.0)
-        .flex_wrap()
-        .shrink()
-        .child(fleet_kpi_tile(
-            tr(lang, "shell.hotbar"),
-            &format!("{healthy_clusters}/{total_clusters}"),
-            tr(lang, "cluster.connected"),
-            theme.k8s.running.fg,
-            theme,
-        ))
-        .child(fleet_kpi_tile(
-            "Nodes",
-            &total_nodes.to_string(),
-            "discovered across fleet",
-            k.c.text_accent,
-            theme,
-        ))
-        .child(fleet_kpi_tile(
-            tr(lang, "nav.pods"),
-            &total_pods.to_string(),
-            "watched across fleet",
-            k.c.text_base,
-            theme,
-        ))
-        .child(fleet_kpi_tile(
-            "Active Warnings",
-            &total_warnings.to_string(),
-            "pods, nodes, events & CP",
-            if total_warnings > 0 {
+    let connected_ratio = format!("{connected_clusters}/{total_clusters}");
+    let connected_color = if total_clusters > 0 && connected_clusters == total_clusters {
+        theme.k8s.running.fg
+    } else if connected_clusters > 0 {
+        theme.k8s.pending.fg
+    } else {
+        k.c.text_muted
+    };
+    let total_nodes_str = total_nodes.to_string();
+    let total_pods_str = total_pods.to_string();
+    let total_warnings_str = total_warnings.to_string();
+    let kpi_items = [
+        KpiItem {
+            key: "fleet-kpi-connected",
+            label: tr(lang, "cluster.connected"),
+            value: &connected_ratio,
+            value_color: Some(connected_color),
+            active: false,
+        },
+        KpiItem {
+            key: "fleet-kpi-nodes",
+            label: "NODES",
+            value: &total_nodes_str,
+            value_color: Some(k.c.text_accent),
+            active: false,
+        },
+        KpiItem {
+            key: "fleet-kpi-pods",
+            label: tr(lang, "nav.pods"),
+            value: &total_pods_str,
+            value_color: Some(k.c.text_base),
+            active: false,
+        },
+        KpiItem {
+            key: "fleet-kpi-warnings",
+            label: "ACTIVE WARNINGS",
+            value: &total_warnings_str,
+            value_color: Some(if total_warnings > 0 {
                 theme.k8s.failed.fg
             } else {
                 theme.k8s.running.fg
-            },
-            theme,
-        ));
+            }),
+            active: total_warnings > 0,
+        },
+    ];
+    let kpis = kpi_strip(&kpi_items, theme);
 
     // F-23.9 Multi-Cluster Federation summary strip
     let federation_strip = {
@@ -186,6 +208,11 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .center_y()
                 .child(status_pill(
                     tr(lang, "federation.nav"),
+                    if fed_members_total > 0 {
+                        StatusGlyph::CircleFilled
+                    } else {
+                        StatusGlyph::CircleDashed
+                    },
                     if fed_members_total > 0 {
                         theme.k8s.running
                     } else {
@@ -223,10 +250,15 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     let mut cards_grid = row().w_full().min_w(0.0).gap(12.0).flex_wrap().shrink();
 
     if gui.cluster_order.is_empty() {
-        cards_grid = cards_grid.child(empty_state(
+        cards_grid = cards_grid.child(empty_state_with_action(
+            Some(&ICON_FLEET),
             "No Clusters in Fleet",
             "Discover clusters via kubeconfig or launch in --demo mode to inspect Fleet Overview.",
+            Some(tr(lang, "shell.refresh")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::RefreshFleet);
+            }),
         ));
     } else {
         for cid in &gui.cluster_order {
@@ -339,25 +371,27 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .center_y()
                 .child(status_pill(
                     conn_label,
+                    classify_status_glyph(conn_label, conn_health),
                     theme.status_colors(conn_label, conn_health),
                     theme,
                 ))
                 .child(status_pill(
                     cp_label,
+                    classify_status_glyph(cp_label, cp_health),
                     theme.status_colors(cp_label, cp_health),
                     theme,
                 ))
                 .child(chip_pill(&ver_text, theme));
 
             if is_prod {
-                pills = pills.child(status_pill(
+                pills = pills.child(safety_pill(
+                    SafetyPillKind::ProdLocked,
                     tr(lang, "shell.prod_badge"),
-                    theme.k8s.prod_lock,
                     theme,
                 ));
             }
             if is_ro {
-                pills = pills.child(status_pill("RO", theme.k8s.read_only, theme));
+                pills = pills.child(safety_pill(SafetyPillKind::ClusterReadOnly, "RO", theme));
             }
             if let Some(dev) = local_dev {
                 pills = pills.child(chip_pill(&dev.badge_label, theme));
@@ -367,6 +401,55 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 1.0
             } else {
                 (ready_pods as f32 / pods.len() as f32).clamp(0.0, 1.0)
+            };
+
+            let is_connecting_empty = matches!(conn_state_copy, ClusterConnectionState::Connecting)
+                && nodes.is_empty()
+                && pods.is_empty();
+            let metrics_section = if is_connecting_empty {
+                skeleton_card(ctx.reduced_motion, theme, tr(lang, "cluster.connecting"))
+            } else {
+                col()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(spacing::MD)
+                    .child(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(10.0)
+                            .flex_wrap()
+                            .shrink()
+                            .child(chip_pill(
+                                &format!("Nodes {ready_nodes}/{}", nodes.len()),
+                                theme,
+                            ))
+                            .child(chip_pill(
+                                &format!("Pods {ready_pods}/{}", pods.len()),
+                                theme,
+                            ))
+                            .child(chip_pill(&format!("Warnings {cluster_warnings}"), theme)),
+                    )
+                    // Pod readiness mini-bar
+                    .child(
+                        row()
+                            .w_full()
+                            .h(5.0)
+                            .radius(radius::SM)
+                            .fill(k.c.layer_03)
+                            .child(
+                                el().grow(pod_ratio.max(0.01))
+                                    .h_full()
+                                    .radius(radius::SM)
+                                    .fill(if cluster_warnings > 0 {
+                                        theme.k8s.pending.fg
+                                    } else {
+                                        theme.k8s.running.fg
+                                    })
+                                    .a11y_hidden(),
+                            )
+                            .child(el().grow((1.0 - pod_ratio).max(0.0)).h_full().a11y_hidden()),
+                    )
             };
 
             let card = card_shell(theme)
@@ -421,43 +504,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         ),
                 )
                 .child(pills)
-                .child(
-                    row()
-                        .w_full()
-                        .min_w(0.0)
-                        .gap(10.0)
-                        .flex_wrap()
-                        .shrink()
-                        .child(chip_pill(
-                            &format!("Nodes {ready_nodes}/{}", nodes.len()),
-                            theme,
-                        ))
-                        .child(chip_pill(
-                            &format!("Pods {ready_pods}/{}", pods.len()),
-                            theme,
-                        ))
-                        .child(chip_pill(&format!("Warnings {cluster_warnings}"), theme)),
-                )
-                // Pod readiness mini-bar
-                .child(
-                    row()
-                        .w_full()
-                        .h(5.0)
-                        .radius(3.0)
-                        .fill(k.c.layer_03)
-                        .child(
-                            el().grow(pod_ratio.max(0.01))
-                                .h_full()
-                                .radius(3.0)
-                                .fill(if cluster_warnings > 0 {
-                                    theme.k8s.pending.fg
-                                } else {
-                                    theme.k8s.running.fg
-                                })
-                                .a11y_hidden(),
-                        )
-                        .child(el().grow((1.0 - pod_ratio).max(0.0)).h_full().a11y_hidden()),
-                )
+                .child(metrics_section)
                 .child({
                     let mut action_row = row()
                         .w_full()
@@ -574,10 +621,10 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .w_full()
         .min_w(0.0)
         .padding(14.0)
-        .gap(12.0)
+        .gap(spacing::LG)
         .child(header)
         .child(h_divider(k.c.border_weak))
-        .child(kpi_strip)
+        .child(kpis)
         .child(federation_strip)
         .child(cards_grid);
 
@@ -592,34 +639,4 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         })
         .child(body)
         .scroll_bar(k)
-}
-
-fn fleet_kpi_tile(
-    title: &str,
-    value: &str,
-    subtitle: &str,
-    accent: rune::Color,
-    theme: &crate::theme::ClustivoTheme,
-) -> El {
-    let k = &theme.kit;
-    card_shell(theme)
-        .grow(1.0)
-        .min_w(165.0)
-        .child(
-            text(title)
-                .font(theme.ty_overline)
-                .color(k.c.text_muted)
-                .truncate()
-                .w_full()
-                .min_w(0.0),
-        )
-        .child(text(value).font(theme.ty_kpi).color(accent))
-        .child(
-            text(subtitle)
-                .font(k.ty.small)
-                .color(k.c.text_faint)
-                .truncate()
-                .w_full()
-                .min_w(0.0),
-        )
 }

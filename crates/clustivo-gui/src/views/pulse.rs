@@ -67,26 +67,48 @@ fn cached_pulse_events_and_burst(
     })
 }
 
-use clustivo_i18n::{format_bytes, format_millicores, tr, tr_fmt};
+use clustivo_i18n::{
+    MsgKey, format_age, format_bytes, format_millicores, tr, tr_fmt, tr_key, tr_key_fmt,
+};
 use clustivo_types::{
-    ControlPlaneComponentStatus, ControlPlaneProbeState, HealthLevel, MetricUnit,
-    MetricsSourceKind, NamespaceScope, ObjectKey, ResourceCategory, ResourceKindRef,
-    ResourceRecord, ResourceUid,
+    ClusterConnectionState, ControlPlaneComponentStatus, ControlPlaneProbeState, HealthLevel,
+    MetricUnit, MetricsSourceKind, NamespaceScope, ObjectKey, RcaPlaybookKind, RcaPlaybookRequest,
+    ResourceCategory, ResourceKindRef, ResourceRecord, ResourceUid,
 };
 use rune::{
     Color, El, LineCap, Path, ScrollSpec, Shape, Tx, canvas_with, col, el, row, spacer, text,
 };
-use rune_kit::{BarChart, Button, ButtonVariant, ControlSize, LineChart, ScrollBar, StateColors};
+use rune_kit::{
+    BarChart, Button, ButtonVariant, CodeView, ControlSize, LineChart, ScrollBar, StateColors,
+};
 
+use crate::components::skeleton::skeleton_card;
+use crate::components::status::{
+    StatusGlyph, classify_status_glyph, rbac_not_visible_badge, status_pill as ds_status_pill,
+};
+use crate::components::workbench::{KpiItem, kpi_strip, workbench_header};
 use crate::host::GuiHost;
+use crate::sidebar_icons::ICON_PULSE;
 use crate::state::{
     ActiveView, ClusterRuntimeState, GuiAction, InspectorTab, effective_status_label,
 };
-use crate::theme::ClustivoTheme;
+use crate::theme::{ClustivoTheme, radius, spacing};
 use crate::views::{
     ViewRenderCtx, card_shell, chip_pill, empty_state, format_record_age, h_divider, score_ring,
-    status_pill, view_header,
 };
+
+fn status_pill(label: &str, colors: StateColors, theme: &ClustivoTheme) -> El {
+    ds_status_pill(
+        label,
+        classify_status_glyph(label, HealthLevel::Unknown),
+        colors,
+        theme,
+    )
+}
+
+fn pulse_pill(label: &str, glyph: StatusGlyph, colors: StateColors, theme: &ClustivoTheme) -> El {
+    ds_status_pill(label, glyph, colors, theme)
+}
 
 pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> El {
     let gui = ctx.gui;
@@ -98,7 +120,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     let Some(cs) = gui.active_cluster_state() else {
         return empty_state(
             tr(lang, "nav.cluster_overview"),
-            "Select or connect a cluster from the Hotbar to inspect Cluster Overview, resource allocation, and events.",
+            tr(lang, "overview.empty_select_cluster"),
             theme,
         );
     };
@@ -114,9 +136,9 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     let mut content = col()
         .w_full()
         .min_w(0.0)
-        .padding(16.0)
-        .gap(12.0)
-        .child(view_header(
+        .padding(spacing::XL)
+        .gap(spacing::LG)
+        .child(workbench_header(
             tr(lang, "nav.cluster_overview"),
             &format!(
                 "{}  •  {}  •  {}",
@@ -124,8 +146,11 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 cs.entry.server_version.as_deref().unwrap_or("K8s"),
                 cs.control_plane
                     .as_ref()
-                    .map_or("control plane pending", |cp| cp.api_server_url.as_str())
+                    .map_or(tr(lang, "overview.control_plane_pending"), |cp| cp
+                        .api_server_url
+                        .as_str(),)
             ),
+            Some(&ICON_PULSE),
             Some(refresh_btn),
             theme,
         ));
@@ -155,13 +180,384 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .is_some_and(|c| !c.trim().is_empty())
         })
         .count();
+    let pods_healthy = pods
+        .iter()
+        .filter(|p| p.health == HealthLevel::Healthy)
+        .count();
+    let pods_degraded = pods
+        .iter()
+        .filter(|p| matches!(p.health, HealthLevel::Warning | HealthLevel::Pending))
+        .count();
+    let pods_failed = pods
+        .iter()
+        .filter(|p| p.health == HealthLevel::Error)
+        .count();
+    let total_restarts: u64 = pods
+        .iter()
+        .map(|p| u64::from(p.restarts.unwrap_or(0)))
+        .sum();
+    let warnings_only = gui.pulse_events_warnings_only;
+    let (ev_burst, ev_feed_rows) =
+        cached_pulse_events_and_burst(cs, &gui.namespace_scope, warnings_only, ctx.now_ms, 12);
 
-    // 1. Control Plane & Nodes Health Strip (`BUG-P2-05`: neutral "N/A (RBAC)" on NotVisible)
+    // Triage-First KPI Strip: Unhealthy / Warnings / Restarts / Warning Events / Nodes Ready
+    let unhealthy_val = pods_failed.to_string();
+    let warnings_val = pods_degraded.to_string();
+    let restarts_val = total_restarts.to_string();
+    let warn_events_val = ev_burst.total_warning.to_string();
+    let nodes_val = format!("{nodes_ready}/{}", nodes.len());
+    let kpis = [
+        KpiItem {
+            key: "pulse-kpi-unhealthy",
+            label: tr(lang, "overview.kpi_unhealthy_pods"),
+            value: &unhealthy_val,
+            value_color: Some(if pods_failed > 0 {
+                theme.k8s.failed.fg
+            } else {
+                theme.k8s.running.fg
+            }),
+            active: pods_failed > 0,
+        },
+        KpiItem {
+            key: "pulse-kpi-warnings",
+            label: tr(lang, "overview.kpi_pending_warn"),
+            value: &warnings_val,
+            value_color: Some(if pods_degraded > 0 {
+                theme.k8s.pending.fg
+            } else {
+                k.c.text_base
+            }),
+            active: false,
+        },
+        KpiItem {
+            key: "pulse-kpi-restarts",
+            label: tr(lang, "overview.kpi_restarts"),
+            value: &restarts_val,
+            value_color: Some(if total_restarts > 0 {
+                theme.k8s.pending.fg
+            } else {
+                k.c.text_base
+            }),
+            active: false,
+        },
+        KpiItem {
+            key: "pulse-kpi-events",
+            label: tr(lang, "overview.kpi_warn_events_6m"),
+            value: &warn_events_val,
+            value_color: Some(if ev_burst.total_warning > 0 {
+                theme.k8s.failed.fg
+            } else {
+                k.c.text_base
+            }),
+            active: ev_burst.burst_detected,
+        },
+        KpiItem {
+            key: "pulse-kpi-nodes",
+            label: tr(lang, "overview.kpi_nodes_ready"),
+            value: &nodes_val,
+            value_color: Some(if !nodes.is_empty() && nodes_ready == nodes.len() {
+                theme.k8s.running.fg
+            } else if nodes.is_empty() {
+                k.c.text_muted
+            } else {
+                theme.k8s.pending.fg
+            }),
+            active: false,
+        },
+    ];
+    content = content.child(kpi_strip(&kpis, theme));
+
+    // PulseWidgetSlot: P0 quick-jump chips to :compare, :rca, :kueue when relevant
+    let has_multi_clusters = gui.clusters.len() >= 2;
+    let rca_urgent =
+        !cs.incidents.is_empty() || pods_failed > 0 || !cs.prometheus_alerts.is_empty();
+    let show_kueue = gui.detected_modules().show_kueue_section()
+        || gui
+            .kueue_report_by_cluster
+            .contains_key(&cs.entry.cluster_id);
+    let mut quick_jumps = row()
+        .key("pulse-widget-slot-quick-jumps")
+        .w_full()
+        .min_w(0.0)
+        .gap(spacing::SM)
+        .flex_wrap()
+        .shrink()
+        .center_y()
+        .child(
+            Button::new(format!("{} →", tr(lang, "nav.rca")))
+                .variant(if rca_urgent {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Rca));
+                })
+                .build(k)
+                .key("pulse-quick-jump-rca"),
+        );
+    if has_multi_clusters {
+        quick_jumps = quick_jumps.child(
+            Button::new(format!("{} →", tr(lang, "nav.compare")))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Compare));
+                })
+                .build(k)
+                .key("pulse-quick-jump-compare"),
+        );
+    }
+    if show_kueue {
+        quick_jumps = quick_jumps.child(
+            Button::new(format!("{} →", tr(lang, "nav.kueue")))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Kueue));
+                    dispatch(s, tx, GuiAction::InspectKueueAndJobSet);
+                })
+                .build(k)
+                .key("pulse-quick-jump-kueue"),
+        );
+    }
+    if !gui.is_active_cluster_replay() {
+        quick_jumps = quick_jumps.child(
+            Button::new(tr_key(lang, MsgKey::CaseReplayExportBtn))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::OpenCaseExportModal);
+                })
+                .build(k)
+                .key("pulse-quick-jump-export-case"),
+        );
+    }
+    quick_jumps = quick_jumps.child(
+        Button::new(tr_key(lang, MsgKey::CaseReplayOpenBtn))
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .on_press(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::OpenCaseOpenModal);
+            })
+            .build(k)
+            .key("pulse-quick-jump-open-case"),
+    );
+    content = content.child(quick_jumps);
+
+    // P2-3: Case Provenance & Redacted Logs Summary Card when viewing an Offline Case Replay
+    if let Some(summary) = gui.active_case_replay() {
+        let stripped_s = summary.redaction_report.stripped_secret_objects.to_string();
+        let captured_age = format_age(
+            lang,
+            summary.exported_at_epoch_ms,
+            ctx.now_ms.max(summary.exported_at_epoch_ms),
+        );
+        let captured_str = tr_fmt(lang, "enum.time.ago", &[("age", &captured_age)]);
+        let mut summary_card = card_shell(theme)
+            .key("pulse-case-replay-summary-card")
+            .gap(spacing::SM)
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(spacing::SM)
+                    .flex_wrap()
+                    .shrink()
+                    .center_y()
+                    .child(
+                        text(tr_key(lang, MsgKey::CaseReplaySummaryCardTitle))
+                            .font(theme.ty_section)
+                            .color(k.c.text_base)
+                            .truncate()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0),
+                    )
+                    .child(pulse_pill(
+                        tr_key(lang, MsgKey::CaseReplaySecretsExcludedBadge),
+                        StatusGlyph::CircleFilled,
+                        theme.k8s.running,
+                        theme,
+                    ))
+                    .child(pulse_pill(
+                        &tr_key_fmt(
+                            lang,
+                            MsgKey::CaseReplayStrippedSecretsFmt,
+                            &[("count", &stripped_s)],
+                        ),
+                        StatusGlyph::CircleFilled,
+                        k.c.info,
+                        theme,
+                    )),
+            )
+            .child(
+                text(summary.title.clone())
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_base)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            );
+        if !summary.notes.trim().is_empty() {
+            summary_card = summary_card.child(
+                text(summary.notes.clone())
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            );
+        }
+        summary_card = summary_card.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(chip_pill(
+                    &format!(
+                        "{}: {}",
+                        tr_key(lang, MsgKey::CaseReplaySourceCluster),
+                        summary.source_cluster_name
+                    ),
+                    theme,
+                ))
+                .child(chip_pill(
+                    &format!(
+                        "{}: {captured_str}",
+                        tr_key(lang, MsgKey::CaseReplayCapturedAt)
+                    ),
+                    theme,
+                ))
+                .child(chip_pill(
+                    &tr_key_fmt(
+                        lang,
+                        MsgKey::CaseReplaySummaryCounts,
+                        &[
+                            ("resources", &summary.resource_count.to_string()),
+                            ("events", &summary.event_count.to_string()),
+                            ("logs", &summary.log_excerpt_count.to_string()),
+                        ],
+                    ),
+                    theme,
+                )),
+        );
+        content = content.child(summary_card);
+
+        if let Some(excerpts) = gui.case_replay_logs.get(&cs.entry.cluster_id)
+            && !excerpts.is_empty()
+        {
+            let mut logs_card = card_shell(theme)
+                .key("pulse-case-replay-logs-card")
+                .gap(spacing::SM)
+                .child(
+                    text(tr_key(lang, MsgKey::CaseReplayLogsCardTitle))
+                        .font(theme.ty_section)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                );
+            for (idx, excerpt) in excerpts.iter().take(5).enumerate() {
+                let hdr = format!(
+                    "{}/{} · {}",
+                    excerpt.namespace, excerpt.pod_name, excerpt.container_name
+                );
+                let body = excerpt.lines.join("\n");
+                logs_card = logs_card.child(
+                    col()
+                        .key(format!("pulse-case-replay-log-{idx}"))
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(4.0)
+                        .child(chip_pill(&hdr, theme))
+                        .child(
+                            CodeView::new(&body)
+                                .language("log")
+                                .line_numbers(true)
+                                .build(k),
+                        ),
+                );
+            }
+            content = content.child(logs_card);
+        }
+    }
+
+    // Layout-stable skeleton loading cards while connecting with empty cache
+    let is_initial_loading = matches!(
+        cs.entry.connection_state,
+        ClusterConnectionState::Connecting
+    ) && pods.is_empty()
+        && nodes.is_empty();
+    if is_initial_loading {
+        let loading_lbl = tr(lang, "cluster.connecting");
+        content = content.child(
+            row()
+                .key("pulse-loading-skeleton-row")
+                .w_full()
+                .min_w(0.0)
+                .gap(spacing::LG)
+                .flex_wrap()
+                .shrink()
+                .child(col().grow(1.0).min_w(220.0).child(skeleton_card(
+                    ctx.reduced_motion,
+                    theme,
+                    loading_lbl,
+                )))
+                .child(col().grow(1.0).min_w(220.0).child(skeleton_card(
+                    ctx.reduced_motion,
+                    theme,
+                    loading_lbl,
+                )))
+                .child(col().grow(1.0).min_w(220.0).child(skeleton_card(
+                    ctx.reduced_motion,
+                    theme,
+                    loading_lbl,
+                ))),
+        );
+    }
+
+    // 1. Control Plane & Nodes Health Strip (`BUG-P2-05`: RBAC `NotVisible` neutral pill)
     if let Some(cp) = &cs.control_plane {
         let livez_state = cp.effective_livez_state();
         let readyz_state = cp.effective_readyz_state();
-        let (livez_label, livez_colors) = probe_pill_spec("/livez", livez_state, theme);
-        let (readyz_label, readyz_colors) = probe_pill_spec("/readyz", readyz_state, theme);
+        let (livez_label, livez_colors) =
+            probe_pill_spec_localized("/livez", livez_state, lang, theme);
+        let (readyz_label, readyz_colors) =
+            probe_pill_spec_localized("/readyz", readyz_state, lang, theme);
+
+        let livez_el = if livez_state == ControlPlaneProbeState::NotVisible {
+            rbac_not_visible_badge(&livez_label, tr(lang, "cluster.not_visible"), theme)
+        } else {
+            pulse_pill(
+                &livez_label,
+                if livez_state == ControlPlaneProbeState::Ok {
+                    StatusGlyph::CircleFilled
+                } else {
+                    StatusGlyph::Diamond
+                },
+                livez_colors,
+                theme,
+            )
+        };
+        let readyz_el = if readyz_state == ControlPlaneProbeState::NotVisible {
+            rbac_not_visible_badge(&readyz_label, tr(lang, "cluster.not_visible"), theme)
+        } else {
+            pulse_pill(
+                &readyz_label,
+                if readyz_state == ControlPlaneProbeState::Ok {
+                    StatusGlyph::CircleFilled
+                } else {
+                    StatusGlyph::Diamond
+                },
+                readyz_colors,
+                theme,
+            )
+        };
 
         let mut comp_row = row()
             .w_full()
@@ -170,29 +566,54 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             .flex_wrap()
             .shrink()
             .center_y()
-            .child(status_pill(&livez_label, livez_colors, theme))
-            .child(status_pill(&readyz_label, readyz_colors, theme));
+            .child(livez_el)
+            .child(readyz_el);
 
         for comp in &cp.components {
-            let (label, colors) = match comp.status {
-                ControlPlaneComponentStatus::Healthy => {
-                    (format!("{}: Healthy", comp.name), theme.k8s.running)
-                }
-                ControlPlaneComponentStatus::Degraded => {
-                    (format!("{}: Degraded", comp.name), theme.k8s.pending)
-                }
-                ControlPlaneComponentStatus::Unhealthy => {
-                    (format!("{}: Unhealthy", comp.name), theme.k8s.failed)
-                }
-                ControlPlaneComponentStatus::NotVisible => {
-                    (format!("{}: N/A (RBAC)", comp.name), theme.k8s.neutral)
-                }
+            let pill_el = match comp.status {
+                ControlPlaneComponentStatus::Healthy => pulse_pill(
+                    &tr_fmt(lang, "overview.comp_healthy", &[("name", &comp.name)]),
+                    StatusGlyph::CircleFilled,
+                    theme.k8s.running,
+                    theme,
+                ),
+                ControlPlaneComponentStatus::Degraded => pulse_pill(
+                    &tr_fmt(lang, "overview.comp_degraded", &[("name", &comp.name)]),
+                    StatusGlyph::Triangle,
+                    theme.k8s.pending,
+                    theme,
+                ),
+                ControlPlaneComponentStatus::Unhealthy => pulse_pill(
+                    &tr_fmt(lang, "overview.comp_unhealthy", &[("name", &comp.name)]),
+                    StatusGlyph::Diamond,
+                    theme.k8s.failed,
+                    theme,
+                ),
+                ControlPlaneComponentStatus::NotVisible => rbac_not_visible_badge(
+                    &tr_fmt(lang, "overview.comp_not_visible", &[("name", &comp.name)]),
+                    tr(lang, "cluster.not_visible"),
+                    theme,
+                ),
             };
-            comp_row = comp_row.child(status_pill(&label, colors, theme));
+            comp_row = comp_row.child(pill_el);
         }
 
-        comp_row = comp_row.child(status_pill(
-            &format!("Nodes: {nodes_ready}/{} Ready", nodes.len()),
+        comp_row = comp_row.child(pulse_pill(
+            &tr_fmt(
+                lang,
+                "overview.nodes_ready_pill",
+                &[
+                    ("ready", &nodes_ready.to_string()),
+                    ("total", &nodes.len().to_string()),
+                ],
+            ),
+            if nodes_ready == nodes.len() && !nodes.is_empty() {
+                StatusGlyph::CircleFilled
+            } else if nodes.is_empty() {
+                StatusGlyph::CircleDashed
+            } else {
+                StatusGlyph::Triangle
+            },
             if nodes_ready == nodes.len() && !nodes.is_empty() {
                 theme.k8s.running
             } else if nodes.is_empty() {
@@ -203,15 +624,25 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             theme,
         ));
         if nodes_unschedulable > 0 {
-            comp_row = comp_row.child(status_pill(
-                &format!("{nodes_unschedulable} Unschedulable"),
+            comp_row = comp_row.child(pulse_pill(
+                &tr_fmt(
+                    lang,
+                    "overview.nodes_unschedulable",
+                    &[("count", &nodes_unschedulable.to_string())],
+                ),
+                StatusGlyph::Triangle,
                 theme.k8s.pending,
                 theme,
             ));
         }
         if nodes_pressure > 0 {
-            comp_row = comp_row.child(status_pill(
-                &format!("{nodes_pressure} Pressure"),
+            comp_row = comp_row.child(pulse_pill(
+                &tr_fmt(
+                    lang,
+                    "overview.nodes_pressure",
+                    &[("count", &nodes_pressure.to_string())],
+                ),
+                StatusGlyph::Diamond,
                 theme.k8s.failed,
                 theme,
             ));
@@ -303,7 +734,11 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         .shrink()
                         .center_y()
                         .child(status_pill(
-                            if is_skew { "HA version skew" } else { cname },
+                            if is_skew {
+                                tr(lang, "overview.ha_version_skew")
+                            } else {
+                                cname
+                            },
                             c,
                             theme,
                         ))
@@ -331,12 +766,16 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     .fill(theme.k8s.failed.bg)
                     .border(1.0, theme.k8s.failed.border)
                     .child(
-                        text(format!("Failing probes: {}", cp.failing_checks.join(", ")))
-                            .font(k.ty.small)
-                            .color(theme.k8s.failed.fg)
-                            .wrap()
-                            .w_full()
-                            .min_w(0.0),
+                        text(tr_fmt(
+                            lang,
+                            "overview.failing_probes",
+                            &[("probes", &cp.failing_checks.join(", "))],
+                        ))
+                        .font(k.ty.small)
+                        .color(theme.k8s.failed.fg)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
                     ),
             );
         }
@@ -383,9 +822,10 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .shrink()
                 .center_y()
                 .child(
-                    text(format!(
-                        "Active Prometheus Alerts ({})",
-                        cs.prometheus_alerts.len()
+                    text(tr_fmt(
+                        lang,
+                        "overview.active_prom_alerts",
+                        &[("count", &cs.prometheus_alerts.len().to_string())],
                     ))
                     .font(theme.ty_section)
                     .color(k.c.text_base)
@@ -393,7 +833,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     .min_w(0.0),
                 )
                 .child(
-                    Button::new("Open PromQL")
+                    Button::new(tr(lang, "overview.open_promql_btn"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -438,7 +878,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .cloned()
             {
                 alert_chip = alert_chip.child(
-                    Button::new("Runbook ↗")
+                    Button::new(tr(lang, "overview.runbook_btn"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -477,7 +917,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
 
         let source_badge = cpu_series
             .or(mem_series)
-            .map_or("MetricsServer", |s| source_label(s.source))
+            .map_or("metrics.k8s.io", |s| source_label(lang, s.source))
             .to_owned();
 
         let cpu_can_pct =
@@ -488,7 +928,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
 
         let chart_el = if use_normalized_pct {
             let mut chart = LineChart::new("pulse-cpu-mem-chart")
-                .label("Cluster CPU and Memory utilization (% of allocatable)")
+                .label(tr(lang, "overview.chart_cpu_mem_label"))
                 .labels(labels)
                 .range(0.0, 100.0)
                 .height(168.0)
@@ -496,11 +936,19 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .format(|v| format!("{v:.0}%"));
             if let Some(s) = cpu_series {
                 let vals = normalize_series_against_allocatable(s, cpu_alloc_m);
-                chart = chart.series_colored("CPU %", vals, k.c.text_accent);
+                chart = chart.series_colored(
+                    tr(lang, "overview.series_cpu_pct"),
+                    vals,
+                    k.c.text_accent,
+                );
             }
             if let Some(s) = mem_series {
                 let vals = normalize_series_against_allocatable(s, mem_alloc_bytes);
-                chart = chart.series_colored("Memory %", vals, theme.k8s.running.fg);
+                chart = chart.series_colored(
+                    tr(lang, "overview.series_mem_pct"),
+                    vals,
+                    theme.k8s.running.fg,
+                );
             }
             chart.build(k)
         } else {
@@ -509,7 +957,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 let vals: Vec<f32> = s.points.iter().map(|p| p.value as f32).collect();
                 let is_pct = s.unit == MetricUnit::Percent;
                 let cpu_chart = LineChart::new("pulse-cpu-abs-chart")
-                    .label("Cluster CPU usage (absolute)")
+                    .label(tr(lang, "overview.chart_cpu_abs_label"))
                     .labels(labels.clone())
                     .height(if mem_series.is_some() { 112.0 } else { 168.0 })
                     .max_x_labels(6)
@@ -523,7 +971,11 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         }
                     })
                     .series_colored(
-                        if is_pct { "CPU %" } else { "CPU (m)" },
+                        if is_pct {
+                            tr(lang, "overview.series_cpu_pct")
+                        } else {
+                            tr(lang, "overview.series_cpu_abs")
+                        },
                         vals,
                         k.c.text_accent,
                     )
@@ -544,7 +996,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     })
                     .collect();
                 let mem_chart = LineChart::new("pulse-mem-abs-chart")
-                    .label("Cluster Memory usage (absolute)")
+                    .label(tr(lang, "overview.chart_mem_abs_label"))
                     .labels(labels)
                     .height(if cpu_series.is_some() { 112.0 } else { 168.0 })
                     .max_x_labels(6)
@@ -558,7 +1010,11 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         }
                     })
                     .series_colored(
-                        if is_pct { "Memory %" } else { "Memory (MiB)" },
+                        if is_pct {
+                            tr(lang, "overview.series_mem_pct")
+                        } else {
+                            tr(lang, "overview.series_mem_abs")
+                        },
                         vals,
                         theme.k8s.running.fg,
                     )
@@ -580,7 +1036,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     .shrink()
                     .center_y()
                     .child(
-                        text("CPU & Memory Utilization Trend")
+                        text(tr(lang, "overview.trend_title"))
                             .font(theme.ty_section)
                             .color(k.c.text_base)
                             .truncate()
@@ -590,56 +1046,174 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     .child(chip_pill(&source_badge, theme))
                     .child(chip_pill(
                         if use_normalized_pct {
-                            "% of alloc"
+                            tr(lang, "overview.pct_of_alloc")
                         } else {
-                            "absolute units"
+                            tr(lang, "overview.absolute_units")
                         },
                         theme,
                     ))
                     .child(
-                        Button::new(if gui.pulse_chart_table_view {
-                            "Chart"
-                        } else {
-                            "Table"
-                        })
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::TogglePulseChartTableView);
-                        })
-                        .build(k)
-                        .key("pulse-chart-table-toggle"),
+                        row()
+                            .shrink_by(0.0)
+                            .gap(2.0)
+                            .padding(2.0)
+                            .radius(radius::MD)
+                            .fill(k.c.bg_deep)
+                            .border(1.0, k.c.border_muted)
+                            .center_y()
+                            .child(
+                                Button::new(tr(lang, "pf.chart_btn"))
+                                    .variant(if !gui.pulse_chart_table_view {
+                                        ButtonVariant::Submit
+                                    } else {
+                                        ButtonVariant::Ghost
+                                    })
+                                    .control_size(ControlSize::Small)
+                                    .on_press(move |s: &mut S, tx: &mut Tx| {
+                                        if s.gui().pulse_chart_table_view {
+                                            dispatch(s, tx, GuiAction::TogglePulseChartTableView);
+                                        }
+                                    })
+                                    .build(k)
+                                    .key("pulse-chart-mode-btn"),
+                            )
+                            .child(
+                                Button::new(tr(lang, "catalog.view_table"))
+                                    .variant(if gui.pulse_chart_table_view {
+                                        ButtonVariant::Submit
+                                    } else {
+                                        ButtonVariant::Ghost
+                                    })
+                                    .control_size(ControlSize::Small)
+                                    .on_press(move |s: &mut S, tx: &mut Tx| {
+                                        if !s.gui().pulse_chart_table_view {
+                                            dispatch(s, tx, GuiAction::TogglePulseChartTableView);
+                                        }
+                                    })
+                                    .build(k)
+                                    .key("pulse-chart-table-toggle"),
+                            ),
                     ),
             )
             .child(if gui.pulse_chart_table_view {
-                let mut tbl = col().w_full().gap(4.0);
-                for (name, series_opt) in [("CPU", cpu_series), ("Memory", mem_series)] {
+                let mut tbl = col()
+                    .key("pulse-metrics-accessible-table")
+                    .role("table")
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(spacing::SM)
+                    .padding(spacing::MD)
+                    .radius(radius::MD)
+                    .fill(k.c.bg_base)
+                    .border(1.0, k.c.border_muted)
+                    .child(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(spacing::MD)
+                            .center_y()
+                            .child(
+                                text(tr(lang, "overview.col_series"))
+                                    .font(theme.ty_overline)
+                                    .color(k.c.text_faint)
+                                    .grow(1.0)
+                                    .min_w(0.0),
+                            )
+                            .child(
+                                text(tr(lang, "overview.col_points"))
+                                    .font(theme.ty_overline)
+                                    .color(k.c.text_faint)
+                                    .shrink_by(0.0),
+                            )
+                            .child(
+                                text(tr(lang, "overview.col_min_max"))
+                                    .font(theme.ty_overline)
+                                    .color(k.c.text_faint)
+                                    .shrink_by(0.0),
+                            )
+                            .child(
+                                text(tr(lang, "overview.col_latest"))
+                                    .font(theme.ty_overline)
+                                    .color(k.c.text_faint)
+                                    .shrink_by(0.0),
+                            ),
+                    )
+                    .child(h_divider(k.c.border_muted));
+                for (name, series_opt) in [
+                    (tr(lang, "overview.cpu"), cpu_series),
+                    (tr(lang, "overview.memory"), mem_series),
+                ] {
                     if let Some(s) = series_opt {
                         let last = s
                             .points
                             .last()
                             .map(|p| format_series_point(lang, s.unit, p.value))
                             .unwrap_or_else(|| "—".to_owned());
+                        let (min_v, max_v) = s
+                            .points
+                            .iter()
+                            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+                                (lo.min(p.value), hi.max(p.value))
+                            });
+                        let range_str = if s.points.is_empty() {
+                            "—".to_owned()
+                        } else {
+                            format!(
+                                "{} / {}",
+                                format_series_point(lang, s.unit, min_v),
+                                format_series_point(lang, s.unit, max_v)
+                            )
+                        };
                         tbl = tbl.child(
                             row()
                                 .w_full()
-                                .gap(8.0)
+                                .min_w(0.0)
+                                .gap(spacing::MD)
+                                .flex_wrap()
+                                .shrink()
                                 .center_y()
                                 .child(
                                     text(format!("{name} ({})", s.label))
                                         .font(theme.ty_mono_num)
                                         .color(k.c.text_base)
+                                        .truncate()
                                         .grow(1.0)
                                         .min_w(0.0),
                                 )
-                                .child(chip_pill(&format!("{} pts", s.points.len()), theme))
-                                .child(status_pill(&last, theme.k8s.running, theme)),
+                                .child(chip_pill(
+                                    &tr_fmt(
+                                        lang,
+                                        "overview.pts_count",
+                                        &[("count", &s.points.len().to_string())],
+                                    ),
+                                    theme,
+                                ))
+                                .child(
+                                    text(range_str)
+                                        .font(theme.ty_mono_num)
+                                        .color(k.c.text_muted)
+                                        .shrink_by(0.0),
+                                )
+                                .child(pulse_pill(
+                                    &last,
+                                    StatusGlyph::CircleFilled,
+                                    theme.k8s.running,
+                                    theme,
+                                )),
                         );
                     }
                 }
                 tbl
             } else {
-                chart_el
+                // Softened low-contrast chart container frame for readability in Dark/Light/AAA
+                col()
+                    .w_full()
+                    .min_w(0.0)
+                    .padding(spacing::MD)
+                    .radius(radius::MD)
+                    .fill(k.c.bg_base)
+                    .border(1.0, k.c.border_muted)
+                    .child(chart_el)
             })
     } else {
         card_shell(theme)
@@ -654,17 +1228,17 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     .shrink()
                     .center_y()
                     .child(
-                        text("CPU & Memory Utilization Trend")
+                        text(tr(lang, "overview.trend_title"))
                             .font(theme.ty_section)
                             .color(k.c.text_base)
                             .truncate()
                             .grow(1.0)
                             .min_w(0.0),
                     )
-                    .child(chip_pill("Requests/Limits fallback", theme)),
+                    .child(chip_pill(tr(lang, "overview.req_lim_fallback"), theme)),
             )
             .child(
-                text("Live time-series metrics (metrics.k8s.io / Prometheus) are not active on this cluster yet. Allocation cards above reflect live Requests, Limits, and Node Allocatable capacity.")
+                text(tr(lang, "overview.metrics_fallback_body"))
                     .font(k.ty.small)
                     .color(k.c.text_muted)
                     .wrap()
@@ -673,18 +1247,6 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             )
     };
 
-    let pods_healthy = pods
-        .iter()
-        .filter(|p| p.health == HealthLevel::Healthy)
-        .count();
-    let pods_degraded = pods
-        .iter()
-        .filter(|p| matches!(p.health, HealthLevel::Warning | HealthLevel::Pending))
-        .count();
-    let pods_failed = pods
-        .iter()
-        .filter(|p| p.health == HealthLevel::Error)
-        .count();
     let failing_pods: Vec<_> = pods
         .iter()
         .filter(|p| {
@@ -696,11 +1258,17 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .collect();
 
     let pod_bar_chart = BarChart::new("pulse-pod-health-bars")
-        .label("Pod health breakdown")
+        .label(tr(lang, "overview.pod_health_label"))
         .horizontal()
-        .bar("Healthy", pods_healthy as f32)
-        .bar("Degraded", pods_degraded as f32)
-        .bar("Failed", pods_failed as f32)
+        .bar(
+            tr(lang, "inspector.conditions.healthy"),
+            pods_healthy as f32,
+        )
+        .bar(
+            tr(lang, "autoscaling.status_degraded"),
+            pods_degraded as f32,
+        )
+        .bar(tr(lang, "helm.kpi_failed"), pods_failed as f32)
         .color(k.c.text_accent)
         .format(|v| format!("{v:.0}"))
         .build(k);
@@ -723,7 +1291,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 40.0,
                 sc.fg,
                 k.c.icon_muted,
-                "Cluster Sanitizer Score",
+                tr(lang, "overview.sanitizer_score_a11y"),
             ))
             .child(
                 col()
@@ -739,19 +1307,31 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                                     .font(theme.ty_section)
                                     .color(sc.fg),
                             )
-                            .child(status_pill(&format!("Grade {}", report.grade), sc, theme)),
+                            .child(status_pill(
+                                &tr_fmt(
+                                    lang,
+                                    "overview.sanitizer_grade",
+                                    &[("grade", &report.grade.to_string())],
+                                ),
+                                sc,
+                                theme,
+                            )),
                     )
                     .child(
-                        text(format!("{} findings reported", report.findings.len()))
-                            .font(k.ty.small)
-                            .color(k.c.text_muted)
-                            .truncate()
-                            .shrink()
-                            .min_w(0.0),
+                        text(tr_fmt(
+                            lang,
+                            "overview.sanitizer_findings",
+                            &[("count", &report.findings.len().to_string())],
+                        ))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
                     ),
             )
             .child(
-                Button::new("Open")
+                Button::new(tr(lang, "catalog.open"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -766,14 +1346,14 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             .gap(8.0)
             .center_y()
             .child(
-                text("Sanitizer not yet run")
+                text(tr(lang, "overview.sanitizer_not_run"))
                     .font(k.ty.small)
                     .color(k.c.text_muted)
                     .grow(1.0)
                     .min_w(0.0),
             )
             .child(
-                Button::new("Scan")
+                Button::new(tr(lang, "overview.sanitizer_scan_btn"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -787,7 +1367,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .grow(1.0)
         .min_w(260.0)
         .child(
-            text("Workload Health & Sanitizer")
+            text(tr(lang, "overview.workload_health_title"))
                 .font(theme.ty_section)
                 .color(k.c.text_base)
                 .truncate()
@@ -811,7 +1391,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             .gap(8.0)
             .center_y()
             .child(
-                text("Degraded Workloads Triage")
+                text(tr(lang, "overview.degraded_triage_title"))
                     .font(theme.ty_section)
                     .color(k.c.text_base)
                     .truncate()
@@ -822,7 +1402,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     );
     if failing_pods.is_empty() {
         problem_card = problem_card.child(
-            text("All observed pods are healthy.")
+            text(tr(lang, "overview.all_pods_healthy"))
                 .font(k.ty.small)
                 .color(theme.k8s.running.fg),
         );
@@ -849,7 +1429,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     )
                     .child(status_pill(&status, colors, theme))
                     .child(
-                        Button::new("Logs")
+                        Button::new(tr(lang, "nav.logs"))
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
                             .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -865,7 +1445,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             .build(k),
                     )
                     .child(
-                        Button::new("Inspect")
+                        Button::new(tr(lang, "table.inspect"))
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
                             .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -920,7 +1500,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         );
     if cs.incidents.is_empty() {
         incidents_card = incidents_card.child(
-            text("No correlated incidents detected. Click Refresh to correlate alerts, warning events, and topology.")
+            text(tr(lang, "overview.incidents_empty"))
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .wrap()
@@ -949,10 +1529,10 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .center_y()
                 .child(status_pill(
                     match inc.severity {
-                        HealthLevel::Error => "CRITICAL",
-                        HealthLevel::Warning => "WARNING",
-                        HealthLevel::Pending => "PENDING",
-                        HealthLevel::Healthy => "HEALTHY",
+                        HealthLevel::Error => tr(lang, "overview.severity_critical"),
+                        HealthLevel::Warning => tr(lang, "overview.severity_warning"),
+                        HealthLevel::Pending => tr(lang, "alerts.pending"),
+                        HealthLevel::Healthy => tr(lang, "inspector.conditions.healthy"),
                         HealthLevel::Unknown => "INFO",
                     },
                     sev_colors,
@@ -969,7 +1549,11 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .child(chip_pill(&alerts_label, theme))
                 .child(chip_pill(&events_label, theme))
                 .child(chip_pill(
-                    &format!("{} resources", inc.affected_resources.len()),
+                    &tr_fmt(
+                        lang,
+                        "overview.inc_resources_count",
+                        &[("count", &inc.affected_resources.len().to_string())],
+                    ),
                     theme,
                 ));
             if let Some(root_key) = &inc.root_candidate {
@@ -997,6 +1581,38 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         .key(format!("pulse-incident-root-{}", inc.id)),
                 );
             }
+            let rca_cluster_id = cs.entry.cluster_id.clone();
+            let rca_target = inc.root_candidate.clone();
+            let rca_alert = inc.alert_names.first().cloned();
+            let rca_incident_id = Some(inc.id.clone());
+            inc_hdr = inc_hdr.child(
+                Button::new(tr(lang, "nav.rca"))
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
+                        let req = RcaPlaybookRequest {
+                            cluster_id: rca_cluster_id.clone(),
+                            playbook: RcaPlaybookKind::AutoDetect,
+                            target: rca_target.clone(),
+                            namespace: rca_target.as_ref().and_then(|rk| rk.namespace.clone()),
+                            alert_name: rca_alert.clone(),
+                            incident_id: rca_incident_id.clone(),
+                            max_log_lines: 50,
+                        };
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::SetRcaTarget {
+                                target: rca_target.clone(),
+                                alert_name: rca_alert.clone(),
+                            },
+                        );
+                        dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Rca));
+                        dispatch(s, tx, GuiAction::RunRcaPlaybook(req));
+                    })
+                    .build(k)
+                    .key(format!("pulse-incident-rca-{}", inc.id)),
+            );
             let mut inc_box = col()
                 .w_full()
                 .min_w(0.0)
@@ -1026,8 +1642,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     // 6. Embedded Cluster Events Feed Card (`Warnings & Errors` vs `All Events`)
     // Placed below CPU & Memory Utilization Trend, Workload Health & Sanitizer,
     // Degraded Workloads Triage, and Correlated Incidents (`#109`).
-    let warnings_only = gui.pulse_events_warnings_only;
-    content = content.child(render_cluster_events_card(ctx, cs, warnings_only));
+    content = content.child(render_cluster_events_card(
+        ctx,
+        warnings_only,
+        ev_burst,
+        ev_feed_rows,
+    ));
 
     col()
         .key("pulse-view")
@@ -1044,6 +1664,33 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
 
 /// Maps `/livez` or `/readyz` [`ControlPlaneProbeState`] to an honest label + semantic colors (`BUG-P2-05`).
 #[must_use]
+fn probe_pill_spec_localized(
+    endpoint: &str,
+    state: ControlPlaneProbeState,
+    lang: clustivo_types::Language,
+    theme: &ClustivoTheme,
+) -> (String, StateColors) {
+    match state {
+        ControlPlaneProbeState::Ok => (
+            tr_fmt(lang, "overview.probe_ok", &[("endpoint", endpoint)]),
+            theme.k8s.running,
+        ),
+        ControlPlaneProbeState::Failing => (
+            tr_fmt(lang, "overview.probe_fail", &[("endpoint", endpoint)]),
+            theme.k8s.failed,
+        ),
+        ControlPlaneProbeState::NotVisible => (
+            tr_fmt(
+                lang,
+                "overview.probe_not_visible",
+                &[("endpoint", endpoint)],
+            ),
+            theme.k8s.neutral,
+        ),
+    }
+}
+
+#[cfg(test)]
 fn probe_pill_spec(
     endpoint: &str,
     state: ControlPlaneProbeState,
@@ -1787,14 +2434,19 @@ fn render_cpu_allocation_card(
         } else {
             "N/A".to_owned()
         },
-        if has_live { "USE" } else { "REQ" }.to_owned(),
+        if has_live {
+            tr(lang, "overview.gauge_use")
+        } else {
+            tr(lang, "overview.gauge_req")
+        }
+        .to_owned(),
         if denom > 0 {
             primary_ring_color
         } else {
             k.c.text_muted
         },
         k.c.icon_muted,
-        "CPU allocation dual-ring gauge",
+        tr(lang, "overview.cpu_gauge_a11y"),
         theme,
     );
 
@@ -1918,7 +2570,11 @@ fn render_cpu_allocation_card(
                 )
                 .child(spacer())
                 .child(status_pill(
-                    if has_live { "Live" } else { "Req/Alloc" },
+                    if has_live {
+                        tr(lang, "overview.badge_live")
+                    } else {
+                        tr(lang, "overview.badge_req_alloc")
+                    },
                     if has_live {
                         theme.k8s.running
                     } else {
@@ -2032,14 +2688,19 @@ fn render_memory_allocation_card(
         } else {
             "N/A".to_owned()
         },
-        if has_live { "USE" } else { "REQ" }.to_owned(),
+        if has_live {
+            tr(lang, "overview.gauge_use")
+        } else {
+            tr(lang, "overview.gauge_req")
+        }
+        .to_owned(),
         if denom > 0 {
             primary_ring_color
         } else {
             k.c.text_muted
         },
         k.c.icon_muted,
-        "Memory allocation dual-ring gauge",
+        tr(lang, "overview.mem_gauge_a11y"),
         theme,
     );
 
@@ -2163,7 +2824,11 @@ fn render_memory_allocation_card(
                 )
                 .child(spacer())
                 .child(status_pill(
-                    if has_live { "Live" } else { "Req/Alloc" },
+                    if has_live {
+                        tr(lang, "overview.badge_live")
+                    } else {
+                        tr(lang, "overview.badge_req_alloc")
+                    },
                     if has_live {
                         theme.k8s.running
                     } else {
@@ -2226,10 +2891,15 @@ fn render_pods_allocation_card<S: GuiHost>(
         } else {
             format!("{}", ov.pods_total)
         },
-        if cap > 0 { "PODS" } else { "TOTAL" }.to_owned(),
+        if cap > 0 {
+            tr(lang, "overview.pods")
+        } else {
+            tr(lang, "overview.gauge_total")
+        }
+        .to_owned(),
         accent,
         k.c.icon_muted,
-        "Pod phase breakdown donut gauge",
+        tr(lang, "overview.pods_gauge_a11y"),
         theme,
     );
 
@@ -2300,7 +2970,7 @@ fn render_pods_allocation_card<S: GuiHost>(
         let count_s = free_slots.to_string();
         tr_fmt(lang, "overview.pods_free_slots", &[("count", &count_s)])
     } else {
-        "Node pod capacity pending".to_owned()
+        tr(lang, "overview.pod_cap_pending").to_owned()
     };
 
     let mut card = card_shell(theme)
@@ -2329,7 +2999,11 @@ fn render_pods_allocation_card<S: GuiHost>(
                     &if cap > 0 {
                         format!("{} / {cap}", ov.pods_active)
                     } else {
-                        format!("{} total", ov.pods_total)
+                        tr_fmt(
+                            lang,
+                            "overview.pods_total_chip",
+                            &[("count", &ov.pods_total.to_string())],
+                        )
                     },
                     theme,
                 )),
@@ -2356,7 +3030,11 @@ fn render_pods_allocation_card<S: GuiHost>(
                                     &[("active", &active_s), ("cap", &cap_s)],
                                 )
                             } else {
-                                format!("{} total pods", ov.pods_total)
+                                tr_fmt(
+                                    lang,
+                                    "overview.pods_total_line",
+                                    &[("count", &ov.pods_total.to_string())],
+                                )
                             })
                             .font(theme.ty_mono_num)
                             .color(k.c.text_base)
@@ -2383,28 +3061,28 @@ fn render_pods_allocation_card<S: GuiHost>(
                 .gap(6.0)
                 .child(phase_row(
                     0,
-                    "Running",
+                    tr(lang, "daemon.status.running"),
                     ov.pods_running,
                     theme.k8s.running.fg,
                     false,
                 ))
                 .child(phase_row(
                     1,
-                    "Pending",
+                    tr(lang, "alerts.pending"),
                     ov.pods_pending,
                     theme.k8s.pending.fg,
                     true,
                 ))
                 .child(phase_row(
                     2,
-                    "Failed",
+                    tr(lang, "helm.kpi_failed"),
                     ov.pods_failed,
                     theme.k8s.failed.fg,
                     true,
                 ))
                 .child(phase_row(
                     3,
-                    "Succeeded",
+                    tr(lang, "overview.phase_succeeded"),
                     ov.pods_succeeded,
                     k.c.text_faint,
                     false,
@@ -2431,15 +3109,26 @@ fn render_pods_allocation_card<S: GuiHost>(
                 .shrink()
                 .child(chip_pill(
                     &if ov.gpu_total == 1 {
-                        "1 GPU".to_owned()
+                        tr(lang, "overview.gpu_one").to_owned()
                     } else if ov.gpu_total > 1 {
-                        format!("{} GPUs", ov.gpu_total)
+                        tr_fmt(
+                            lang,
+                            "overview.gpu_count",
+                            &[("count", &ov.gpu_total.to_string())],
+                        )
                     } else {
-                        "CPU Pool".to_owned()
+                        tr(lang, "overview.cpu_pool").to_owned()
                     },
                     theme,
                 ))
-                .child(chip_pill(&format!("{} DRA Slices", ov.dra_slices), theme)),
+                .child(chip_pill(
+                    &tr_fmt(
+                        lang,
+                        "overview.dra_slices",
+                        &[("count", &ov.dra_slices.to_string())],
+                    ),
+                    theme,
+                )),
         );
     }
     card
@@ -2473,17 +3162,15 @@ fn metric_breakdown_row(label: &str, value: &str, value_color: Color, theme: &Cl
 /// Interactive Cluster Events feed card mounted on Cluster Overview.
 fn render_cluster_events_card<S: GuiHost>(
     ctx: &ViewRenderCtx<'_, S>,
-    cs: &ClusterRuntimeState,
     warnings_only: bool,
+    hist: PulseEventBurst,
+    feed_rows: Vec<OverviewEventRow>,
 ) -> El {
     let gui = ctx.gui;
     let theme = ctx.theme;
     let k = &theme.kit;
     let lang = ctx.lang;
     let dispatch = ctx.dispatch;
-
-    let (hist, feed_rows) =
-        cached_pulse_events_and_burst(cs, &gui.namespace_scope, warnings_only, ctx.now_ms, 12);
 
     let mut events_card = card_shell(theme)
         .key("pulse-cluster-events-card")
@@ -2546,9 +3233,9 @@ fn render_cluster_events_card<S: GuiHost>(
                 )
                 .child(
                     Button::new(if gui.events_stream_paused {
-                        "Stream"
+                        tr(lang, "table.resume_stream")
                     } else {
-                        "Pause stream"
+                        tr(lang, "table.pause_stream")
                     })
                     .variant(if gui.events_stream_paused {
                         ButtonVariant::Outline
@@ -2557,9 +3244,9 @@ fn render_cluster_events_card<S: GuiHost>(
                     })
                     .control_size(ControlSize::Small)
                     .help(if gui.events_stream_paused {
-                        "Event stream paused — click to resume live updates and catch up"
+                        tr(lang, "overview.events_pause_help")
                     } else {
-                        "Streaming live Kubernetes Events — click to pause updates"
+                        tr(lang, "overview.events_live_help")
                     })
                     .on_press(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::ToggleEventsStreamPaused);
@@ -2579,7 +3266,7 @@ fn render_cluster_events_card<S: GuiHost>(
                         .key("pulse-open-events-table-btn"),
                 )
                 .child(
-                    Button::new("Timeline")
+                    Button::new(tr(lang, "overview.timeline_btn"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -2597,17 +3284,32 @@ fn render_cluster_events_card<S: GuiHost>(
         .shrink()
         .center_y()
         .child(chip_pill(
-            &format!(
-                "Last 6m: {} warn · {} normal",
-                hist.total_warning, hist.total_normal
+            &tr_fmt(
+                lang,
+                "overview.events_burst_meta",
+                &[
+                    ("warn", &hist.total_warning.to_string()),
+                    ("normal", &hist.total_normal.to_string()),
+                ],
             ),
             theme,
         ));
     if hist.burst_detected {
-        burst_meta = burst_meta.child(status_pill("Burst detected", theme.k8s.failed, theme));
+        burst_meta = burst_meta.child(status_pill(
+            tr(lang, "overview.burst_detected"),
+            theme.k8s.failed,
+            theme,
+        ));
     }
     if let Some((reason, cnt)) = &hist.top_reason {
-        burst_meta = burst_meta.child(chip_pill(&format!("top: {reason} ({cnt})"), theme));
+        burst_meta = burst_meta.child(chip_pill(
+            &tr_fmt(
+                lang,
+                "overview.burst_top_reason",
+                &[("reason", reason), ("count", &cnt.to_string())],
+            ),
+            theme,
+        ));
     }
     let burst_color = if warnings_only || hist.burst_detected {
         theme.k8s.failed.fg
@@ -2616,16 +3318,16 @@ fn render_cluster_events_card<S: GuiHost>(
     } else {
         k.c.text_accent
     };
-    let burst_chart = render_event_burst_histogram(&hist, burst_color, theme);
+    let burst_chart = render_event_burst_histogram(&hist, burst_color, lang, theme);
     events_card = events_card.child(burst_meta).child(burst_chart);
 
     // Collect live Kubernetes Event records (newest-first), falling back to timeline entries
     if feed_rows.is_empty() {
         events_card = events_card.child(
             text(if warnings_only {
-                "No warning or error events observed in the current scope. Switch to All Events to view normal cluster activity."
+                tr(lang, "overview.events_empty_warn")
             } else {
-                "Cluster events will stream here as watches receive updates."
+                tr(lang, "overview.events_empty_all")
             })
             .font(k.ty.small)
             .color(k.c.text_muted)
@@ -2636,10 +3338,17 @@ fn render_cluster_events_card<S: GuiHost>(
     } else {
         for (idx, ev) in feed_rows.into_iter().enumerate() {
             let ev_color = theme.status_colors(&ev.reason, ev.health);
+            let reason_label = match ev.reason.as_str() {
+                "Error" => tr(lang, "pf.state_error"),
+                "Warning" => tr(lang, "overview.ev_reason_warning"),
+                "Pending" => tr(lang, "alerts.pending"),
+                "Normal" => tr(lang, "overview.ev_reason_normal"),
+                other => other,
+            };
             let target_key = ev.involved_key.clone();
             let count_badge = ev.count.filter(|&c| c > 1).map(|c| format!("×{c}"));
             let age_text = format_record_age(lang, ev.timestamp_epoch_ms, ctx.now_ms);
-            let a11y_label = format!("{} {} {}", ev.reason, ev.involved_display, ev.message);
+            let a11y_label = format!("{reason_label} {} {}", ev.involved_display, ev.message);
 
             let mut top_row = row()
                 .w_full()
@@ -2648,7 +3357,7 @@ fn render_cluster_events_card<S: GuiHost>(
                 .flex_wrap()
                 .shrink()
                 .center_y()
-                .child(status_pill(&ev.reason, ev_color, theme))
+                .child(status_pill(reason_label, ev_color, theme))
                 .child(
                     text(ev.involved_display)
                         .font(theme.ty_mono_num)
@@ -2711,6 +3420,7 @@ fn render_cluster_events_card<S: GuiHost>(
 fn render_event_burst_histogram(
     hist: &PulseEventBurst,
     bar_color: Color,
+    lang: clustivo_types::Language,
     theme: &ClustivoTheme,
 ) -> El {
     let k = &theme.kit;
@@ -2776,7 +3486,7 @@ fn render_event_burst_histogram(
     col()
         .key("pulse-ev-burst-histogram")
         .role("group")
-        .label("Event burst histogram (recent 6m window)")
+        .label(tr(lang, "overview.burst_hist_a11y"))
         .w_full()
         .min_w(0.0)
         .px(8.0)
@@ -3111,13 +3821,13 @@ fn utilization_color(pct: f32, theme: &ClustivoTheme) -> Color {
     }
 }
 
-fn source_label(src: MetricsSourceKind) -> &'static str {
+fn source_label(lang: clustivo_types::Language, src: MetricsSourceKind) -> &'static str {
     match src {
-        MetricsSourceKind::PrometheusProxy => "Prometheus Proxy",
+        MetricsSourceKind::PrometheusProxy => tr(lang, "overview.src_prom_proxy"),
         MetricsSourceKind::PrometheusExternal => "Prometheus",
         MetricsSourceKind::MetricsServer => "metrics.k8s.io",
-        MetricsSourceKind::RequestsLimits => "Requests/Limits",
-        MetricsSourceKind::KubeletStats => "Kubelet Stats",
+        MetricsSourceKind::RequestsLimits => tr(lang, "overview.src_req_limits"),
+        MetricsSourceKind::KubeletStats => tr(lang, "overview.src_kubelet_stats"),
     }
 }
 

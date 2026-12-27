@@ -8,9 +8,10 @@ use std::sync::{Condvar, Mutex};
 use clustivo_types::{
     AppConfig, AppError, AppErrorLogEntry, AppErrorLogFilter, AppErrorLogOrigin,
     AppErrorSessionFilter, AppErrorSeverity, AppErrorSource, AppProject, AppProjectSelector,
-    ChangeTimelineEntry, ChangeTimelineKind, ClusterId, ConfigSnapshotMeta, CustomGvkViewConfig,
-    CustomThemeSpec, ErrorKind, FavoriteResourceRef, HealthLevel, KeymapEntry, PluginActionDef,
-    PolicyPack, PortForwardId, PortForwardSpec, PortForwardTarget, ResourceUid, SavedPromQlSnippet,
+    BillingImportSummary, BillingProviderKind, BillingReconciliationReport, ChangeTimelineEntry,
+    ChangeTimelineKind, ClusterId, ConfigSnapshotMeta, CustomGvkViewConfig, CustomThemeSpec,
+    ErrorKind, FavoriteResourceRef, HealthLevel, KeymapEntry, PluginActionDef, PolicyPack,
+    PortForwardId, PortForwardSpec, PortForwardTarget, ResourceUid, SavedPromQlSnippet,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::de::DeserializeOwned;
@@ -19,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::paths::{StandardPaths, enforce_private_file_permissions, ensure_private_dir};
 
 /// Monotonic SQLite schema version stored in `PRAGMA user_version`.
-pub const LATEST_SCHEMA_VERSION: u32 = 3;
+pub const LATEST_SCHEMA_VERSION: u32 = 4;
 
 /// Maximum number of persisted rows retained in `app_error_logs`.
 pub const MAX_STORED_APP_ERROR_LOGS: usize = 2_000;
@@ -110,6 +111,7 @@ pub struct AuditLogEntry {
     pub object_ref: String,
     pub diff_summary: String,
     pub created_at_epoch_ms: i64,
+    pub impersonated_as: Option<String>,
 }
 
 /// Recorded sanitizer rule suppression stored in SQLite (`sanitizer_suppressions` table).
@@ -425,6 +427,43 @@ impl LocalStore {
                 .map_err(|e| AppError::storage(format!("schema v3 commit failed: {e}")))?;
         }
 
+        if current_version < 4 {
+            let tx = conn
+                .transaction()
+                .map_err(|e| AppError::storage(format!("migration v4 tx start failed: {e}")))?;
+            let has_impersonated_as: bool = {
+                let mut stmt = tx
+                    .prepare("PRAGMA table_info(audit_log)")
+                    .map_err(|e| AppError::storage(format!("audit_log table_info failed: {e}")))?;
+                let cols = stmt
+                    .query_map([], |row| row.get::<_, String>(1))
+                    .map_err(|e| AppError::storage(format!("audit_log column scan failed: {e}")))?;
+                let mut found = false;
+                for col in cols {
+                    let name = col.map_err(|e| {
+                        AppError::storage(format!("audit_log column read failed: {e}"))
+                    })?;
+                    if name == "impersonated_as" {
+                        found = true;
+                        break;
+                    }
+                }
+                found
+            };
+            if !has_impersonated_as {
+                tx.execute_batch("ALTER TABLE audit_log ADD COLUMN impersonated_as TEXT;")
+                    .map_err(|e| {
+                        AppError::storage(format!(
+                            "schema v4 migration (audit_log.impersonated_as) failed: {e}"
+                        ))
+                    })?;
+            }
+            tx.execute_batch("PRAGMA user_version = 4;")
+                .map_err(|e| AppError::storage(format!("schema v4 version bump failed: {e}")))?;
+            tx.commit()
+                .map_err(|e| AppError::storage(format!("schema v4 commit failed: {e}")))?;
+        }
+
         // Additive idempotent table for object-level ★ Favorites watchlist (`FL-05`),
         // created without bumping `user_version` so existing v3 DBs & daemons remain compatible.
         // Also ensure composite index exists for namespace-filtered timeline queries.
@@ -450,9 +489,27 @@ impl LocalStore {
             );
             CREATE INDEX IF NOT EXISTS idx_favorite_resources_cluster
                 ON favorite_resources (cluster_id, pinned_at_epoch_ms DESC);
+            CREATE TABLE IF NOT EXISTS billing_imports (
+                import_id TEXT PRIMARY KEY,
+                label TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                source_filename TEXT NOT NULL,
+                currency TEXT NOT NULL DEFAULT 'USD',
+                period_start TEXT,
+                period_end TEXT,
+                total_rows_parsed INTEGER NOT NULL DEFAULT 0,
+                skipped_rows INTEGER NOT NULL DEFAULT 0,
+                total_billed_usd REAL NOT NULL DEFAULT 0.0,
+                tagged_billed_usd REAL NOT NULL DEFAULT 0.0,
+                untagged_or_orphan_usd REAL NOT NULL DEFAULT 0.0,
+                imported_at_epoch_ms INTEGER NOT NULL,
+                report_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_billing_imports_time
+                ON billing_imports (imported_at_epoch_ms DESC);
             ",
         )
-        .map_err(|e| AppError::storage(format!("favorite_resources table setup failed: {e}")))?;
+        .map_err(|e| AppError::storage(format!("additive table setup failed: {e}")))?;
 
         Ok(())
     }
@@ -578,19 +635,40 @@ impl LocalStore {
         diff_summary: &str,
         created_at_epoch_ms: i64,
     ) -> Result<i64, AppError> {
+        self.record_audit_with_impersonation(
+            cluster_id,
+            action,
+            object_ref,
+            diff_summary,
+            created_at_epoch_ms,
+            None,
+        )
+    }
+
+    /// Appends a mutation audit entry capturing an optional RBAC impersonation identity (`P0-1`).
+    pub fn record_audit_with_impersonation(
+        &self,
+        cluster_id: &ClusterId,
+        action: &str,
+        object_ref: &str,
+        diff_summary: &str,
+        created_at_epoch_ms: i64,
+        impersonated_as: Option<&str>,
+    ) -> Result<i64, AppError> {
         let conn = self
             .conn
             .lock()
             .map_err(|_| AppError::storage("sqlite connection mutex poisoned"))?;
         conn.execute(
-            "INSERT INTO audit_log (cluster_id, action, object_ref, diff_summary, created_at_epoch_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO audit_log (cluster_id, action, object_ref, diff_summary, created_at_epoch_ms, impersonated_as)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 cluster_id.as_str(),
                 action,
                 object_ref,
                 diff_summary,
-                created_at_epoch_ms
+                created_at_epoch_ms,
+                impersonated_as,
             ],
         )
         .map_err(|e| AppError::storage(format!("failed recording audit entry: {e}")))?;
@@ -609,7 +687,7 @@ impl LocalStore {
             if let Some(cid) = cluster_id {
                 let mut stmt = conn
                     .prepare_cached(
-                        "SELECT id, cluster_id, action, object_ref, diff_summary, created_at_epoch_ms
+                        "SELECT id, cluster_id, action, object_ref, diff_summary, created_at_epoch_ms, impersonated_as
                          FROM audit_log WHERE cluster_id = ?1
                          ORDER BY created_at_epoch_ms DESC, id DESC LIMIT ?2",
                     )
@@ -625,7 +703,7 @@ impl LocalStore {
             } else {
                 let mut stmt = conn
                     .prepare_cached(
-                        "SELECT id, cluster_id, action, object_ref, diff_summary, created_at_epoch_ms
+                        "SELECT id, cluster_id, action, object_ref, diff_summary, created_at_epoch_ms, impersonated_as
                          FROM audit_log ORDER BY created_at_epoch_ms DESC, id DESC LIMIT ?1",
                     )
                     .map_err(|e| AppError::storage(format!("audit query prepare failed: {e}")))?;
@@ -1605,6 +1683,153 @@ impl LocalStore {
             Ok(summary)
         })
     }
+
+    /// Persists a parsed [`BillingReconciliationReport`] into the additive `billing_imports` table
+    /// (keeping `LATEST_SCHEMA_VERSION = 4`).
+    ///
+    /// Raw billing CSV contents are intentionally NOT persisted in SQLite.
+    pub fn save_billing_import(
+        &self,
+        report: &BillingReconciliationReport,
+    ) -> Result<(), AppError> {
+        let s = &report.summary;
+        if s.import_id.trim().is_empty() {
+            return Err(AppError::validation("billing import_id must not be empty"));
+        }
+        let provider_str = serde_json::to_value(s.provider)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "auto_detect".to_owned());
+        let report_json = serde_json::to_string(report)
+            .map_err(|e| AppError::storage(format!("failed serializing billing report: {e}")))?;
+
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::storage("sqlite connection mutex poisoned"))?;
+        conn.execute(
+            "INSERT OR REPLACE INTO billing_imports (
+                import_id, label, provider, source_filename, currency,
+                period_start, period_end, total_rows_parsed, skipped_rows,
+                total_billed_usd, tagged_billed_usd, untagged_or_orphan_usd,
+                imported_at_epoch_ms, report_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                &s.import_id,
+                &s.label,
+                provider_str,
+                &s.source_filename,
+                &s.currency,
+                &s.period_start,
+                &s.period_end,
+                i64::try_from(s.total_rows_parsed).unwrap_or(i64::MAX),
+                i64::try_from(s.skipped_rows).unwrap_or(i64::MAX),
+                s.total_billed_usd,
+                s.tagged_billed_usd,
+                s.untagged_or_orphan_usd,
+                s.imported_at_epoch_ms,
+                report_json,
+            ],
+        )
+        .map_err(|e| AppError::storage(format!("save_billing_import failed: {e}")))?;
+        Ok(())
+    }
+
+    /// Lists all persisted local Cloud Billing CSV import summaries, newest-first (`P2-2`).
+    pub fn list_billing_imports(&self) -> Result<Vec<BillingImportSummary>, AppError> {
+        self.with_read_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT import_id, label, provider, source_filename, currency,
+                            period_start, period_end, total_rows_parsed, skipped_rows,
+                            total_billed_usd, tagged_billed_usd, untagged_or_orphan_usd,
+                            imported_at_epoch_ms
+                     FROM billing_imports
+                     ORDER BY imported_at_epoch_ms DESC, import_id ASC",
+                )
+                .map_err(|e| {
+                    AppError::storage(format!("list_billing_imports prepare failed: {e}"))
+                })?;
+            let rows = stmt
+                .query_map([], |row| {
+                    let provider_raw: String = row.get(2)?;
+                    let provider = serde_json::from_value::<BillingProviderKind>(
+                        serde_json::Value::String(provider_raw),
+                    )
+                    .unwrap_or_default();
+                    Ok(BillingImportSummary {
+                        import_id: row.get(0)?,
+                        label: row.get(1)?,
+                        provider,
+                        source_filename: row.get(3)?,
+                        currency: row.get(4)?,
+                        period_start: row.get(5)?,
+                        period_end: row.get(6)?,
+                        total_rows_parsed: row.get::<_, i64>(7)?.max(0) as u64,
+                        skipped_rows: row.get::<_, i64>(8)?.max(0) as u64,
+                        total_billed_usd: row.get(9)?,
+                        tagged_billed_usd: row.get(10)?,
+                        untagged_or_orphan_usd: row.get(11)?,
+                        imported_at_epoch_ms: row.get(12)?,
+                    })
+                })
+                .map_err(|e| {
+                    AppError::storage(format!("list_billing_imports query failed: {e}"))
+                })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| {
+                    AppError::storage(format!("list_billing_imports row decode failed: {e}"))
+                })?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Loads a full persisted [`BillingReconciliationReport`] by `import_id` (`P2-2`).
+    pub fn load_billing_import_report(
+        &self,
+        import_id: &str,
+    ) -> Result<Option<BillingReconciliationReport>, AppError> {
+        self.with_read_conn(|conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT report_json FROM billing_imports WHERE import_id = ?1",
+                    params![import_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| {
+                    AppError::storage(format!("load_billing_import_report query failed: {e}"))
+                })?;
+            match raw {
+                Some(json) => {
+                    let report = serde_json::from_str(&json).map_err(|e| {
+                        AppError::storage(format!(
+                            "load_billing_import_report JSON decode failed: {e}"
+                        ))
+                    })?;
+                    Ok(Some(report))
+                }
+                None => Ok(None),
+            }
+        })
+    }
+
+    /// Deletes a persisted billing import by `import_id`. Returns `true` if a row was removed.
+    pub fn delete_billing_import(&self, import_id: &str) -> Result<bool, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::storage("sqlite connection mutex poisoned"))?;
+        let deleted = conn
+            .execute(
+                "DELETE FROM billing_imports WHERE import_id = ?1",
+                params![import_id],
+            )
+            .map_err(|e| AppError::storage(format!("delete_billing_import failed: {e}")))?;
+        Ok(deleted > 0)
+    }
 }
 
 /// On-disk size and table row-count snapshot returned by [`LocalStore::storage_stats`].
@@ -1910,6 +2135,7 @@ fn map_audit_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AuditLogEntry> {
         object_ref: row.get(3)?,
         diff_summary: row.get(4)?,
         created_at_epoch_ms: row.get(5)?,
+        impersonated_as: row.get(6)?,
     })
 }
 
@@ -2511,6 +2737,24 @@ mod tests {
         let existing_audit = store.list_audit_entries(Some(&cid), 10).unwrap();
         assert_eq!(existing_audit.len(), 1);
         assert_eq!(existing_audit[0].object_ref, "default/api");
+        assert_eq!(existing_audit[0].impersonated_as, None);
+
+        store
+            .record_audit_with_impersonation(
+                &cid,
+                "impersonation_start",
+                "cluster/session",
+                "started impersonation",
+                1_700_000_001,
+                Some("alice@corp.com [devs]"),
+            )
+            .unwrap();
+        let updated_audit = store.list_audit_entries(Some(&cid), 10).unwrap();
+        assert_eq!(updated_audit.len(), 2);
+        assert_eq!(
+            updated_audit[0].impersonated_as.as_deref(),
+            Some("alice@corp.com [devs]")
+        );
 
         // Timeline events CRUD + prune
         let events = vec![
@@ -2951,7 +3195,7 @@ mod tests {
         }
 
         let store = LocalStore::open_path(&db_path).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 3);
+        assert_eq!(store.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
 
         // All v2 tables preserved
         let cid = ClusterId::from("prod-1");

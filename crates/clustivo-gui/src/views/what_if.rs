@@ -6,19 +6,20 @@
 //! RBAC/PSA/Compliance, Capacity/ResourceQuota, and Sanitizer Quality) BEFORE any write hits
 //! the cluster.
 
-use clustivo_i18n::tr;
+use clustivo_i18n::{tr, tr_fmt};
 use clustivo_types::{
-    ObjectKey, WhatIfAction, WhatIfDimensionDelta, WhatIfImpactReport, WhatIfVerdict,
+    Language, ObjectKey, WhatIfAction, WhatIfDimensionDelta, WhatIfImpactReport, WhatIfVerdict,
 };
 use rune::{El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, CodeEditor, ControlSize, Progress, ScrollBar, StateColors};
 
+use crate::components::status::{StatusGlyph, status_pill};
+use crate::components::workbench::{KpiItem, empty_state_with_action, kpi_strip, workbench_header};
 use crate::host::GuiHost;
+use crate::sidebar_icons::ICON_SECURITY;
 use crate::state::{GuiAction, InspectorTab, WhatIfActionMode};
-use crate::theme::ClustivoTheme;
-use crate::views::{
-    ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, status_pill, view_header,
-};
+use crate::theme::{ClustivoTheme, radius, spacing};
+use crate::views::{ViewRenderCtx, card_shell, chip_pill, h_divider};
 
 const SAFE_HARDENED_YAML: &str = r#"apiVersion: apps/v1
 kind: Deployment
@@ -69,6 +70,14 @@ fn verdict_colors(verdict: WhatIfVerdict, theme: &ClustivoTheme) -> StateColors 
     }
 }
 
+fn verdict_glyph(verdict: WhatIfVerdict) -> StatusGlyph {
+    match verdict {
+        WhatIfVerdict::Safe => StatusGlyph::CircleFilled,
+        WhatIfVerdict::Caution => StatusGlyph::Triangle,
+        WhatIfVerdict::HighRisk | WhatIfVerdict::Blocked => StatusGlyph::Diamond,
+    }
+}
+
 /// Reusable Pre-Flight "What-If" Impact Card component.
 ///
 /// Designed to render cleanly both as the primary body of `:what-if` AND embedded inside
@@ -87,25 +96,71 @@ pub fn render_what_if_card<S: GuiHost>(
         i32::from(report.sanitizer_score_after) - i32::from(report.sanitizer_score_before);
     let comp_delta = report.compliance_pct_after - report.compliance_pct_before;
 
+    let risk_str = format!("{}/100", report.risk_score);
+    let san_str = format!(
+        "{} -> {} ({:+})",
+        report.sanitizer_score_before, report.sanitizer_score_after, san_delta
+    );
+    let comp_str = format!(
+        "{:.0}% -> {:.0}% ({:+.0}%)",
+        report.compliance_pct_before, report.compliance_pct_after, comp_delta
+    );
+    let downstream_str = report.affected_downstream.len().to_string();
+    let kpis = [
+        KpiItem {
+            key: "what-if-kpi-risk",
+            label: tr(lang, "what_if.kpi_risk_score"),
+            value: &risk_str,
+            value_color: Some(v_colors.fg),
+            active: report.verdict != WhatIfVerdict::Safe,
+        },
+        KpiItem {
+            key: "what-if-kpi-sanitizer",
+            label: tr(lang, "what_if.kpi_sanitizer"),
+            value: &san_str,
+            value_color: None,
+            active: false,
+        },
+        KpiItem {
+            key: "what-if-kpi-compliance",
+            label: "NSA-CISA",
+            value: &comp_str,
+            value_color: None,
+            active: false,
+        },
+        KpiItem {
+            key: "what-if-kpi-downstream",
+            label: tr(lang, "what_if.kpi_downstream"),
+            value: &downstream_str,
+            value_color: (!report.affected_downstream.is_empty()).then_some(theme.k8s.pending.fg),
+            active: false,
+        },
+    ];
+
     // 1. Verdict Hero Banner + Risk Gauge
     let banner = col()
         .key("what-if-impact-card")
         .w_full()
         .min_w(0.0)
-        .padding(12.0)
-        .gap(8.0)
-        .radius(8.0)
+        .padding(spacing::LG)
+        .gap(spacing::MD)
+        .radius(radius::LG)
         .fill(v_colors.bg)
         .border(if theme.high_contrast { 2.0 } else { 1.5 }, v_colors.border)
         .child(
             row()
                 .w_full()
                 .min_w(0.0)
-                .gap(8.0)
+                .gap(spacing::MD)
                 .flex_wrap()
                 .shrink()
                 .center_y()
-                .child(status_pill(report.verdict.label(), v_colors, theme))
+                .child(status_pill(
+                    report.verdict.label(),
+                    verdict_glyph(report.verdict),
+                    v_colors,
+                    theme,
+                ))
                 .child(
                     text(report.target_summary.clone())
                         .font(theme.ty_section)
@@ -116,10 +171,14 @@ pub fn render_what_if_card<S: GuiHost>(
                 )
                 .child(spacer())
                 .child(
-                    text(format!("Risk Score: {}/100", report.risk_score))
-                        .font(theme.ty_page_title)
-                        .color(v_colors.fg)
-                        .shrink_by(0.0),
+                    text(tr_fmt(
+                        lang,
+                        "what_if.risk_score_line",
+                        &[("score", &risk_str)],
+                    ))
+                    .font(theme.ty_page_title)
+                    .color(v_colors.fg)
+                    .shrink_by(0.0),
                 ),
         )
         .child(
@@ -132,29 +191,24 @@ pub fn render_what_if_card<S: GuiHost>(
             row()
                 .w_full()
                 .min_w(0.0)
-                .gap(8.0)
+                .gap(spacing::MD)
                 .flex_wrap()
                 .shrink()
                 .center_y()
                 .child(chip_pill(
-                    &format!(
-                        "Sanitizer: {} -> {} ({:+})",
-                        report.sanitizer_score_before, report.sanitizer_score_after, san_delta
+                    &tr_fmt(lang, "what_if.sanitizer_chip", &[("val", &san_str)]),
+                    theme,
+                ))
+                .child(chip_pill(&format!("NSA-CISA: {comp_str}"), theme))
+                .child(chip_pill(
+                    &tr_fmt(
+                        lang,
+                        "what_if.downstream_affected",
+                        &[("count", &downstream_str)],
                     ),
                     theme,
                 ))
-                .child(chip_pill(
-                    &format!(
-                        "NSA-CISA: {:.0}% -> {:.0}% ({:+.0}%)",
-                        report.compliance_pct_before, report.compliance_pct_after, comp_delta
-                    ),
-                    theme,
-                ))
-                .child(chip_pill(
-                    &format!("{} downstream affected", report.affected_downstream.len()),
-                    theme,
-                ))
-                .child(chip_pill("Read-Only In-Memory Simulation", theme)),
+                .child(chip_pill(tr(lang, "what_if.readonly_sim_badge"), theme)),
         );
 
     // 2. 6-Dimension Breakdown Grid (wraps gracefully at 960x620)
@@ -162,17 +216,18 @@ pub fn render_what_if_card<S: GuiHost>(
         .key("what-if-dimensions-grid")
         .w_full()
         .min_w(0.0)
-        .gap(8.0)
+        .gap(spacing::MD)
         .flex_wrap()
         .shrink();
     for dim in &report.dimensions {
-        dim_grid = dim_grid.child(render_dimension_card(dim, theme));
+        dim_grid = dim_grid.child(render_dimension_card(dim, lang, theme));
     }
 
     let mut wrapper = col()
         .w_full()
         .min_w(0.0)
-        .gap(10.0)
+        .gap(spacing::LG)
+        .child(kpi_strip(&kpis, theme))
         .child(banner)
         .child(dim_grid);
 
@@ -184,7 +239,7 @@ pub fn render_what_if_card<S: GuiHost>(
     );
     if report.affected_downstream.is_empty() {
         affected_card = affected_card.child(
-            text("No downstream resources are negatively impacted by this simulated change.")
+            text(tr(lang, "what_if.no_downstream"))
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .wrap()
@@ -204,6 +259,7 @@ pub fn render_what_if_card<S: GuiHost>(
                     .center_y()
                     .child(status_pill(
                         &item.impact_kind,
+                        verdict_glyph(item.severity),
                         verdict_colors(item.severity, theme),
                         theme,
                     ))
@@ -228,7 +284,7 @@ pub fn render_what_if_card<S: GuiHost>(
                             .min_w(0.0),
                     )
                     .child(
-                        Button::new("Inspect")
+                        Button::new(tr(lang, "table.inspect"))
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
                             .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -292,7 +348,7 @@ pub fn render_what_if_card<S: GuiHost>(
     wrapper
 }
 
-fn render_dimension_card(dim: &WhatIfDimensionDelta, theme: &ClustivoTheme) -> El {
+fn render_dimension_card(dim: &WhatIfDimensionDelta, lang: Language, theme: &ClustivoTheme) -> El {
     let k = &theme.kit;
     let vc = verdict_colors(dim.verdict, theme);
 
@@ -323,7 +379,12 @@ fn render_dimension_card(dim: &WhatIfDimensionDelta, theme: &ClustivoTheme) -> E
                         .min_w(0.0),
                 )
                 .child(spacer())
-                .child(status_pill(dim.verdict.label(), vc, theme)),
+                .child(status_pill(
+                    dim.verdict.label(),
+                    verdict_glyph(dim.verdict),
+                    vc,
+                    theme,
+                )),
         )
         .child(
             row()
@@ -332,8 +393,14 @@ fn render_dimension_card(dim: &WhatIfDimensionDelta, theme: &ClustivoTheme) -> E
                 .gap(6.0)
                 .flex_wrap()
                 .shrink()
-                .child(chip_pill(&format!("Before: {}", dim.before_summary), theme))
-                .child(chip_pill(&format!("After: {}", dim.after_summary), theme)),
+                .child(chip_pill(
+                    &tr_fmt(lang, "what_if.before_chip", &[("val", &dim.before_summary)]),
+                    theme,
+                ))
+                .child(chip_pill(
+                    &tr_fmt(lang, "what_if.after_chip", &[("val", &dim.after_summary)]),
+                    theme,
+                )),
         );
 
     for f in dim.findings.iter().take(3) {
@@ -406,12 +473,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .shrink()
         .center_y()
         .child(
-            text("Quick Scenarios:")
+            text(tr(lang, "what_if.quick_scenarios"))
                 .font(k.ty.small_medium)
                 .color(k.c.text_muted),
         )
         .child(
-            Button::new("Risky Privileged + Ingress")
+            Button::new(tr(lang, "what_if.preset_risky"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -428,7 +495,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .key("what-if-preset-risky"),
         )
         .child(
-            Button::new("Safe Hardened Deploy")
+            Button::new(tr(lang, "what_if.preset_safe"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -452,25 +519,29 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .cloned()
     {
         presets_row = presets_row.child(
-            Button::new(format!("Scale {} -> 0", first_deploy.name))
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(
-                        s,
-                        tx,
-                        GuiAction::SetWhatIfActionMode(WhatIfActionMode::Scale),
-                    );
-                    dispatch(
-                        s,
-                        tx,
-                        GuiAction::SelectWhatIfTarget(Some(first_deploy.clone())),
-                    );
-                    dispatch(s, tx, GuiAction::SetWhatIfScaleReplicas(0));
-                    dispatch(s, tx, GuiAction::RunWhatIfSimulation);
-                })
-                .build(k)
-                .key("what-if-preset-scale0"),
+            Button::new(tr_fmt(
+                lang,
+                "what_if.preset_scale_zero",
+                &[("name", &first_deploy.name)],
+            ))
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .on_press(move |s: &mut S, tx: &mut Tx| {
+                dispatch(
+                    s,
+                    tx,
+                    GuiAction::SetWhatIfActionMode(WhatIfActionMode::Scale),
+                );
+                dispatch(
+                    s,
+                    tx,
+                    GuiAction::SelectWhatIfTarget(Some(first_deploy.clone())),
+                );
+                dispatch(s, tx, GuiAction::SetWhatIfScaleReplicas(0));
+                dispatch(s, tx, GuiAction::RunWhatIfSimulation);
+            })
+            .build(k)
+            .key("what-if-preset-scale0"),
         );
     }
     if let Some(first_np) = candidate_targets
@@ -479,20 +550,24 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .cloned()
     {
         presets_row = presets_row.child(
-            Button::new(format!("Delete NetPol {}", first_np.name))
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(
-                        s,
-                        tx,
-                        GuiAction::SetWhatIfActionMode(WhatIfActionMode::Delete),
-                    );
-                    dispatch(s, tx, GuiAction::SelectWhatIfTarget(Some(first_np.clone())));
-                    dispatch(s, tx, GuiAction::RunWhatIfSimulation);
-                })
-                .build(k)
-                .key("what-if-preset-del-np"),
+            Button::new(tr_fmt(
+                lang,
+                "what_if.preset_delete_netpol",
+                &[("name", &first_np.name)],
+            ))
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .on_press(move |s: &mut S, tx: &mut Tx| {
+                dispatch(
+                    s,
+                    tx,
+                    GuiAction::SetWhatIfActionMode(WhatIfActionMode::Delete),
+                );
+                dispatch(s, tx, GuiAction::SelectWhatIfTarget(Some(first_np.clone())));
+                dispatch(s, tx, GuiAction::RunWhatIfSimulation);
+            })
+            .build(k)
+            .key("what-if-preset-del-np"),
         );
     }
 
@@ -507,7 +582,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     .line_numbers(true)
                     .on_edit(|s: &mut S| &mut s.gui_mut().widgets.what_if_yaml_edit)
                     .build(k)
-                    .label("What-If YAML Manifest")
+                    .label(tr(lang, "what_if.yaml_manifest_label"))
                     .key("what-if-yaml-editor")
                     .w_full()
                     .h(148.0)
@@ -541,7 +616,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .key("what-if-input-card")
                 .child(presets_row)
                 .child(
-                    text("Target Cluster Resource:")
+                    text(tr(lang, "what_if.target_resource_label"))
                         .font(k.ty.small_medium)
                         .color(k.c.text_muted),
                 )
@@ -558,7 +633,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         .flex_wrap()
                         .shrink()
                         .child(
-                            text("Simulated Replicas:")
+                            text(tr(lang, "what_if.simulated_replicas_label"))
                                 .font(k.ty.small_medium)
                                 .color(k.c.text_base),
                         )
@@ -603,10 +678,15 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     {
         body = body.child(render_what_if_card(report, ctx));
     } else {
-        body = body.child(empty_state(
-            "Ready to simulate pre-flight impact",
-            "Paste a Kubernetes YAML manifest or choose a cluster resource above, then click Run Simulation.",
+        body = body.child(empty_state_with_action(
+            Some(&ICON_SECURITY),
+            tr(lang, "what_if.empty_title"),
+            tr(lang, "what_if.empty_detail"),
+            Some(tr(lang, "what_if.run")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::RunWhatIfSimulation);
+            }),
         ));
     }
 
@@ -627,11 +707,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
-        .padding(14.0)
-        .gap(10.0)
-        .child(view_header(
+        .padding(spacing::XL)
+        .gap(spacing::LG)
+        .child(workbench_header(
             tr(lang, "nav.what_if"),
             tr(lang, "what_if.subtitle"),
+            Some(&ICON_SECURITY),
             Some(action_toggle),
             theme,
         ))

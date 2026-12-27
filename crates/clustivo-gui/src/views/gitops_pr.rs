@@ -4,7 +4,7 @@
 //! diff preview, repo/branch/Draft PR form with Dry-Run Preview & Create PR actions, and
 //! protected-branch warning (`main`, `master`, `prod`, `production`, `release/*`).
 
-use clustivo_i18n::tr;
+use clustivo_i18n::{tr, tr_fmt};
 use clustivo_types::{
     ClusterId, GitForgeCliKind, GitOpsPrRequest, Language, OptimizationCategory,
     OptimizationProposal,
@@ -14,33 +14,28 @@ use rune_kit::{
     Button, ButtonVariant, CodeView, ControlSize, ScrollBar, StateColors, Switch, TextInput,
 };
 
+use crate::components::status::{StatusGlyph, status_pill};
+use crate::components::workbench::{KpiItem, empty_state_with_action, kpi_strip, workbench_header};
 use crate::host::GuiHost;
+use crate::sidebar_icons::ICON_FLEET;
 use crate::state::GuiAction;
-use crate::theme::ClustivoTheme;
-use crate::views::{
-    ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, status_pill, view_header,
-};
+use crate::theme::{ClustivoTheme, radius, spacing};
+use crate::views::{ViewRenderCtx, card_shell, chip_pill, h_divider};
 
 fn forge_label(forge: GitForgeCliKind, lang: Language) -> &'static str {
     match forge {
         GitForgeCliKind::GitHubGh => "GitHub (gh)",
         GitForgeCliKind::GitLabGlab => "GitLab (glab)",
-        GitForgeCliKind::GitLocalOnly => {
-            if lang == Language::Vi {
-                "Chỉ Git Cục Bộ"
-            } else {
-                "Local Git Only"
-            }
-        }
+        GitForgeCliKind::GitLocalOnly => tr(lang, "gitops_pr.forge_local_only"),
     }
 }
 
-fn category_label(cat: OptimizationCategory) -> &'static str {
+fn category_label(cat: OptimizationCategory, lang: Language) -> &'static str {
     match cat {
-        OptimizationCategory::Rightsizing => "Rightsizing",
-        OptimizationCategory::ReliabilityPdb => "Reliability / PDB",
-        OptimizationCategory::OrphanCleanup => "Orphan Cleanup",
-        OptimizationCategory::SecurityHardening => "Security Hardening",
+        OptimizationCategory::Rightsizing => tr(lang, "gitops_pr.cat_rightsizing"),
+        OptimizationCategory::ReliabilityPdb => tr(lang, "gitops_pr.cat_reliability_pdb"),
+        OptimizationCategory::OrphanCleanup => tr(lang, "gitops_pr.cat_orphan_cleanup"),
+        OptimizationCategory::SecurityHardening => tr(lang, "gitops_pr.cat_security_hardening"),
     }
 }
 
@@ -49,6 +44,14 @@ fn risk_colors(risk: &str, theme: &ClustivoTheme) -> StateColors {
         "low" => theme.k8s.running,
         "medium" => theme.k8s.pending,
         _ => theme.k8s.failed,
+    }
+}
+
+fn risk_glyph(risk: &str) -> StatusGlyph {
+    match risk.to_ascii_lowercase().as_str() {
+        "low" => StatusGlyph::CircleFilled,
+        "medium" => StatusGlyph::Triangle,
+        _ => StatusGlyph::Diamond,
     }
 }
 
@@ -153,11 +156,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
-        .padding(16.0)
-        .gap(12.0)
-        .child(view_header(
+        .padding(spacing::XL)
+        .gap(spacing::LG)
+        .child(workbench_header(
             tr(lang, "gitops_pr.title"),
             tr(lang, "gitops_pr.nav"),
+            Some(&ICON_FLEET),
             Some(gen_btn),
             theme,
         ));
@@ -235,13 +239,9 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .shrink()
         .center_y()
         .child(
-            text(if lang == Language::Vi {
-                "Nền tảng Git:"
-            } else {
-                "Forge CLI:"
-            })
-            .font(theme.ty_overline)
-            .color(k.c.text_muted),
+            text(tr(lang, "gitops_pr.forge_cli_label"))
+                .font(theme.ty_overline)
+                .color(k.c.text_muted),
         );
     for forge in [
         GitForgeCliKind::GitHubGh,
@@ -294,11 +294,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .child(
             TextInput::new(&gui.widgets.gitops_pr_base_branch_edit)
                 .placeholder("main")
-                .label(if lang == Language::Vi {
-                    "Nhánh Gốc (Base Branch)"
-                } else {
-                    "Base Branch"
-                })
+                .label(tr(lang, "gitops_pr.base_branch_label"))
                 .on_edit(|s: &mut S| &mut s.gui_mut().widgets.gitops_pr_base_branch_edit)
                 .build(k)
                 .key("gitops-pr-base-branch-input")
@@ -366,16 +362,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .min_w(0.0)
                 .gap(4.0)
                 .child(
-                    text(if lang == Language::Vi {
-                        "Xem trước lệnh sẽ chạy (Command Preview):"
-                    } else {
-                        "Command Preview (exact commands to execute):"
-                    })
-                    .font(theme.ty_overline)
-                    .color(k.c.text_muted)
-                    .truncate()
-                    .shrink()
-                    .min_w(0.0),
+                    text(tr(lang, "gitops_pr.command_preview_label"))
+                        .font(theme.ty_overline)
+                        .color(k.c.text_muted)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
                 )
                 .child(
                     CodeView::new(&live_cmd_preview)
@@ -415,7 +407,11 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         .key("gitops-pr-create-btn"),
                 )
                 .child(chip_pill(
-                    &format!("{} selected", proposal_ids.len()),
+                    &tr_fmt(
+                        lang,
+                        "gitops_pr.selected_count",
+                        &[("count", &proposal_ids.len().to_string())],
+                    ),
                     theme,
                 ))
                 .child(spacer()),
@@ -424,6 +420,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     if protected {
         form_card = form_card.child(status_pill(
             tr(lang, "gitops_pr.protected_branch_err"),
+            StatusGlyph::Diamond,
             theme.k8s.failed,
             theme,
         ));
@@ -438,7 +435,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             .shrink()
             .center_y()
             .child(status_pill(
-                if res.dry_run { "Dry-Run" } else { "PR Created" },
+                if res.dry_run {
+                    tr(lang, "gitops.sync_dry_run")
+                } else {
+                    tr(lang, "gitops_pr.created_badge")
+                },
+                StatusGlyph::CircleFilled,
                 theme.k8s.running,
                 theme,
             ))
@@ -453,20 +455,21 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             let url_open = url.to_owned();
             let url_copy = url.to_owned();
             res_header = res_header
-                .child(status_pill(url, theme.kit.c.info, theme))
+                .child(status_pill(
+                    url,
+                    StatusGlyph::CircleFilled,
+                    theme.kit.c.info,
+                    theme,
+                ))
                 .child(
-                    Button::new(if lang == Language::Vi {
-                        "Mở PR"
-                    } else {
-                        "Open PR"
-                    })
-                    .variant(ButtonVariant::Submit)
-                    .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::OpenExternalUrl(url_open.clone()));
-                    })
-                    .build(k)
-                    .key("gitops-pr-open-url-btn"),
+                    Button::new(tr(lang, "gitops_pr.open_pr"))
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::OpenExternalUrl(url_open.clone()));
+                        })
+                        .build(k)
+                        .key("gitops-pr-open-url-btn"),
                 )
                 .child(
                     Button::new(tr(lang, "action.copy"))
@@ -477,7 +480,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                                 s,
                                 tx,
                                 GuiAction::CopyText {
-                                    label: "PR URL".to_owned(),
+                                    label: tr(lang, "gitops_pr.url_label").to_owned(),
                                     text: url_copy.clone(),
                                     sensitive: false,
                                 },
@@ -526,45 +529,81 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     root = root.child(form_card);
 
     let Some(plan) = plan else {
-        return root.child(empty_state(
+        return root.child(empty_state_with_action(
+            Some(&ICON_FLEET),
             tr(lang, "gitops_pr.title"),
-            "Generate an optimization plan to inspect rightsizing, PDB, and hardening diffs.",
+            tr(lang, "gitops_pr.empty_detail"),
+            Some(tr(lang, "gitops_pr.generate_plan")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::BuildOptimizationPlan);
+            }),
         ));
     };
 
+    let savings_str = format!("${:.2}/mo", plan.total_estimated_monthly_savings_usd);
+    let total_proposals_str = plan.proposals.len().to_string();
+    let selected_str = proposal_ids.len().to_string();
+    let kpis = [
+        KpiItem {
+            key: "gitops-pr-kpi-savings",
+            label: tr(lang, "gitops_pr.monthly_savings"),
+            value: &savings_str,
+            value_color: Some(theme.k8s.running.fg),
+            active: false,
+        },
+        KpiItem {
+            key: "gitops-pr-kpi-proposals",
+            label: tr(lang, "gitops_pr.kpi_proposals"),
+            value: &total_proposals_str,
+            value_color: None,
+            active: false,
+        },
+        KpiItem {
+            key: "gitops-pr-kpi-selected",
+            label: tr(lang, "gitops_pr.kpi_selected"),
+            value: &selected_str,
+            value_color: (!proposal_ids.is_empty()).then_some(k.c.text_accent),
+            active: false,
+        },
+    ];
+
     // Savings summary strip
-    root = root.child(
-        card_shell(theme).key("gitops-pr-savings-strip").child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .gap(8.0)
-                .flex_wrap()
-                .shrink()
-                .center_y()
-                .child(status_pill(
-                    &format!(
-                        "{}: ${:.2}/mo",
-                        tr(lang, "gitops_pr.monthly_savings"),
-                        plan.total_estimated_monthly_savings_usd
+    root = root.child(kpi_strip(&kpis, theme)).child(
+        card_shell(theme)
+            .key("gitops-pr-savings-strip")
+            .radius(radius::LG)
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(spacing::MD)
+                    .flex_wrap()
+                    .shrink()
+                    .center_y()
+                    .child(status_pill(
+                        &format!("{}: {savings_str}", tr(lang, "gitops_pr.monthly_savings")),
+                        StatusGlyph::CircleFilled,
+                        theme.k8s.running,
+                        theme,
+                    ))
+                    .child(chip_pill(
+                        &tr_fmt(
+                            lang,
+                            "gitops_pr.proposals_chip",
+                            &[("count", &total_proposals_str)],
+                        ),
+                        theme,
+                    ))
+                    .child(
+                        text(plan.pr_title.clone())
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_base)
+                            .truncate()
+                            .shrink()
+                            .min_w(0.0),
                     ),
-                    theme.k8s.running,
-                    theme,
-                ))
-                .child(chip_pill(
-                    &format!("Proposals: {}", plan.proposals.len()),
-                    theme,
-                ))
-                .child(
-                    text(plan.pr_title.clone())
-                        .font(k.ty.small_medium)
-                        .color(k.c.text_base)
-                        .truncate()
-                        .shrink()
-                        .min_w(0.0),
-                ),
-        ),
+            ),
     );
 
     let mut list_col = col()
@@ -574,7 +613,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .gap(10.0);
     for (idx, prop) in plan.proposals.iter().enumerate() {
         let included = !opts.excluded_proposal_ids.contains(&prop.id);
-        list_col = list_col.child(render_proposal_card::<S>(prop, idx, included, theme));
+        list_col = list_col.child(render_proposal_card::<S>(prop, idx, included, lang, theme));
     }
 
     root.child(
@@ -595,6 +634,7 @@ fn render_proposal_card<S: GuiHost>(
     prop: &OptimizationProposal,
     idx: usize,
     included: bool,
+    lang: Language,
     theme: &ClustivoTheme,
 ) -> El {
     let k = &theme.kit;
@@ -607,26 +647,31 @@ fn render_proposal_card<S: GuiHost>(
         .shrink()
         .center_y()
         .child(
-            Button::new(if included { "✓ Included" } else { "Excluded" })
-                .variant(if included {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut S, _tx: &mut Tx| {
-                    s.gui_mut()
-                        .view_states
-                        .gitops_pr
-                        .toggle_proposal_excluded(&prop_id_toggle);
-                    s.gui_mut().bump_revision();
-                })
-                .build(k)
-                .key(format!("gitops-pr-proposal-toggle-{idx}")),
+            Button::new(if included {
+                tr(lang, "gitops_pr.included")
+            } else {
+                tr(lang, "gitops_pr.excluded")
+            })
+            .variant(if included {
+                ButtonVariant::Submit
+            } else {
+                ButtonVariant::Outline
+            })
+            .control_size(ControlSize::Small)
+            .on_press(move |s: &mut S, _tx: &mut Tx| {
+                s.gui_mut()
+                    .view_states
+                    .gitops_pr
+                    .toggle_proposal_excluded(&prop_id_toggle);
+                s.gui_mut().bump_revision();
+            })
+            .build(k)
+            .key(format!("gitops-pr-proposal-toggle-{idx}")),
         )
-        .child(chip_pill(category_label(prop.category), theme))
+        .child(chip_pill(category_label(prop.category, lang), theme))
         .child(status_pill(
-            &format!("risk: {}", prop.risk_level),
+            &tr_fmt(lang, "gitops_pr.risk_chip", &[("risk", &prop.risk_level)]),
+            risk_glyph(&prop.risk_level),
             risk_colors(&prop.risk_level, theme),
             theme,
         ))
@@ -634,7 +679,12 @@ fn render_proposal_card<S: GuiHost>(
 
     if let Some(savings) = prop.estimated_monthly_savings_usd {
         header = header.child(status_pill(
-            &format!("+${savings:.2}/mo"),
+            &tr_fmt(
+                lang,
+                "gitops_pr.savings_mo",
+                &[("amount", &format!("{savings:.2}"))],
+            ),
+            StatusGlyph::CircleFilled,
             theme.k8s.running,
             theme,
         ));

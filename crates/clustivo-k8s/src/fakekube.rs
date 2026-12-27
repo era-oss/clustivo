@@ -86,6 +86,12 @@ struct FakeKubeState {
     pod_resize_status_override: Option<(u16, Option<String>)>,
     /// Optional per-path HTTP status code overrides (e.g. `"/api/v1/namespaces"` -> `403`).
     path_status_overrides: HashMap<String, u16>,
+    /// Recorded `impersonate-*` HTTP header pairs across requests (preserves repeated headers).
+    recorded_impersonation_headers: Vec<(String, String)>,
+    /// Optional override specifically for `verb == "impersonate"` SSAR checks (`P0-1`).
+    impersonate_ssar_allowed: Option<bool>,
+    /// Optional `Impersonate-User` value that receives `403 Forbidden` on Secrets list/get (`P0-1`).
+    denied_secrets_impersonated_user: Option<String>,
     /// Monotonic resourceVersion counter.
     next_rv: u64,
 }
@@ -801,6 +807,37 @@ impl FakeKubeServer {
             .unwrap_or_default()
     }
 
+    /// Returns all recorded `impersonate-*` `(header_name, header_value)` pairs received on the wire (`P0-1`).
+    #[must_use]
+    pub fn recorded_impersonation_headers(&self) -> Vec<(String, String)> {
+        self.state
+            .read()
+            .map(|g| g.recorded_impersonation_headers.clone())
+            .unwrap_or_default()
+    }
+
+    /// Clears recorded `impersonate-*` headers so tests can assert subsequent requests are clean (`P0-1`).
+    pub fn clear_recorded_impersonation_headers(&self) {
+        if let Ok(mut guard) = self.state.write() {
+            guard.recorded_impersonation_headers.clear();
+        }
+    }
+
+    /// Overrides whether `verb == "impersonate"` SSAR checks return `allowed` (`P0-1`).
+    pub fn set_impersonate_ssar_allowed(&self, allowed: Option<bool>) {
+        if let Ok(mut guard) = self.state.write() {
+            guard.impersonate_ssar_allowed = allowed;
+        }
+    }
+
+    /// Configures an `Impersonate-User` identity that receives `403 Forbidden` when listing or
+    /// reading Secrets (`P0-1`).
+    pub fn set_denied_secrets_impersonated_user(&self, user: Option<String>) {
+        if let Ok(mut guard) = self.state.write() {
+            guard.denied_secrets_impersonated_user = user;
+        }
+    }
+
     pub fn shutdown(&self) {
         self.cancel.cancel();
     }
@@ -823,6 +860,7 @@ struct ParsedHttpRequest {
     path: String,
     query: String,
     headers: HashMap<String, String>,
+    raw_headers: Vec<(String, String)>,
     body: Vec<u8>,
 }
 
@@ -966,9 +1004,13 @@ async fn read_http_request(
     };
 
     let mut headers = HashMap::new();
+    let mut raw_headers = Vec::new();
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_owned();
+            raw_headers.push((key.clone(), val.clone()));
+            headers.insert(key, val);
         }
     }
 
@@ -999,6 +1041,7 @@ async fn read_http_request(
         path,
         query,
         headers,
+        raw_headers,
         body,
     }))
 }
@@ -1058,6 +1101,39 @@ fn route_http_request(
     ctx: &ServerContext,
 ) -> (u16, &'static str, Vec<u8>) {
     let path = req.path.as_str();
+
+    let imp_headers: Vec<(String, String)> = req
+        .raw_headers
+        .iter()
+        .filter(|(k, _)| k.starts_with("impersonate-"))
+        .cloned()
+        .collect();
+    if !imp_headers.is_empty()
+        && let Ok(mut guard) = ctx.state.write()
+    {
+        guard.recorded_impersonation_headers.extend(imp_headers);
+    }
+
+    if let Some(imp_user) = req.header("impersonate-user")
+        && (path == "/api/v1/secrets"
+            || path.starts_with("/api/v1/secrets/")
+            || (path.starts_with("/api/v1/namespaces/")
+                && (path.ends_with("/secrets") || path.contains("/secrets/"))))
+        && ctx
+            .state
+            .read()
+            .ok()
+            .is_some_and(|g| g.denied_secrets_impersonated_user.as_deref() == Some(imp_user))
+    {
+        return json_ok(
+            403,
+            &status_json(
+                403,
+                "Forbidden",
+                &format!("secrets forbidden for impersonated user {imp_user}"),
+            ),
+        );
+    }
 
     if let Some(code) = ctx
         .state
@@ -1287,31 +1363,42 @@ fn handle_ssar(req: &ParsedHttpRequest, ctx: &ServerContext) -> (u16, &'static s
         .and_then(Value::as_str)
         .unwrap_or_default();
 
-    let mode = ctx
+    let (mode, imp_override) = ctx
         .state
         .read()
         .ok()
-        .and_then(|g| g.rbac_mode.clone())
-        .unwrap_or(FakeRbacMode::ClusterAdmin);
+        .map(|g| {
+            (
+                g.rbac_mode.clone().unwrap_or(FakeRbacMode::ClusterAdmin),
+                g.impersonate_ssar_allowed,
+            )
+        })
+        .unwrap_or((FakeRbacMode::ClusterAdmin, None));
 
-    let allowed = match mode {
-        FakeRbacMode::ClusterAdmin => true,
-        FakeRbacMode::Restricted {
-            can_list_namespaces,
-            can_read_secrets,
-            can_exec_pods,
-            can_port_forward,
-            can_mutate_workloads,
-        } => match (verb, group, resource, subresource) {
-            ("*", "*", "*", _) => false,
-            ("list", "", "namespaces", _) => can_list_namespaces,
-            ("get", "", "secrets", _) => can_read_secrets,
-            ("create", "", "pods", "exec") => can_exec_pods,
-            ("create", "", "pods", "portforward") => can_port_forward,
-            ("patch" | "update", "apps", "deployments", _) => can_mutate_workloads,
-            ("get" | "list" | "watch", _, _, _) => true,
-            _ => false,
-        },
+    let allowed = if verb == "impersonate"
+        && let Some(override_allowed) = imp_override
+    {
+        override_allowed
+    } else {
+        match mode {
+            FakeRbacMode::ClusterAdmin => true,
+            FakeRbacMode::Restricted {
+                can_list_namespaces,
+                can_read_secrets,
+                can_exec_pods,
+                can_port_forward,
+                can_mutate_workloads,
+            } => match (verb, group, resource, subresource) {
+                ("*", "*", "*", _) => false,
+                ("list", "", "namespaces", _) => can_list_namespaces,
+                ("get", "", "secrets", _) => can_read_secrets,
+                ("create", "", "pods", "exec") => can_exec_pods,
+                ("create", "", "pods", "portforward") => can_port_forward,
+                ("patch" | "update", "apps", "deployments", _) => can_mutate_workloads,
+                ("get" | "list" | "watch", _, _, _) => true,
+                _ => false,
+            },
+        }
     };
 
     json_ok(

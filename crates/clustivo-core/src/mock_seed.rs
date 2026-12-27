@@ -3505,6 +3505,30 @@ fn build_staging_cluster(now: i64) -> MockClusterState {
             health: HealthLevel::Healthy,
             ready_ratio: Some((2, 2)),
             extra_columns: extra(&[("REPLICAS", "2/2")]),
+            summary_json: Some(std::sync::Arc::new(json!({
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": { "name": "checkout-api", "namespace": "payments", "uid": "stg-dep-co" },
+                "spec": {
+                    "replicas": 2,
+                    "selector": { "matchLabels": { "app": "checkout-api" } },
+                    "template": {
+                        "metadata": { "labels": { "app": "checkout-api" } },
+                        "spec": {
+                            "serviceAccountName": "checkout-api-sa",
+                            "containers": [{
+                                "name": "checkout-api",
+                                "image": "ghcr.io/clustivo/checkout-api:v4.20.0-rc2",
+                                "resources": {
+                                    "requests": { "cpu": "200m", "memory": "256Mi" },
+                                    "limits": { "cpu": "500m", "memory": "512Mi" }
+                                }
+                            }]
+                        }
+                    }
+                },
+                "status": { "readyReplicas": 2, "replicas": 2 }
+            }))),
             ..ResourceRecord::default()
         },
     );
@@ -4084,6 +4108,50 @@ fn build_dev_cluster(now: i64) -> MockClusterState {
             key: key_for(
                 &cid,
                 ResourceKindRef::deployment(),
+                Some("payments"),
+                "checkout-api",
+                "dev-dep-co",
+            ),
+            resource_version: "22".to_owned(),
+            created_at_epoch_ms: now - 2 * DAY,
+            labels: labels(&[("app", "checkout-api")]),
+            status_phase: "Running".to_owned(),
+            health: HealthLevel::Healthy,
+            ready_ratio: Some((1, 1)),
+            extra_columns: extra(&[("REPLICAS", "1/1")]),
+            summary_json: Some(std::sync::Arc::new(json!({
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": { "name": "checkout-api", "namespace": "payments", "uid": "dev-dep-co" },
+                "spec": {
+                    "replicas": 1,
+                    "selector": { "matchLabels": { "app": "checkout-api" } },
+                    "template": {
+                        "metadata": { "labels": { "app": "checkout-api" } },
+                        "spec": {
+                            "serviceAccountName": "checkout-api-sa",
+                            "containers": [{
+                                "name": "checkout-api",
+                                "image": "ghcr.io/clustivo/checkout-api:v4.20.0-dev",
+                                "resources": {
+                                    "requests": { "cpu": "100m", "memory": "128Mi" },
+                                    "limits": { "cpu": "250m", "memory": "256Mi" }
+                                }
+                            }]
+                        }
+                    }
+                },
+                "status": { "readyReplicas": 1, "replicas": 1 }
+            }))),
+            ..ResourceRecord::default()
+        },
+    );
+    push_rec(
+        &mut r,
+        ResourceRecord {
+            key: key_for(
+                &cid,
+                ResourceKindRef::deployment(),
                 Some("sandbox"),
                 "echo-svc",
                 "dev-dep-echo",
@@ -4189,6 +4257,54 @@ fn build_dev_cluster(now: i64) -> MockClusterState {
                 ("PORTS", "8080/TCP"),
                 ("ENDPOINTS", "2/2"),
             ]),
+            ..ResourceRecord::default()
+        },
+    );
+
+    let dev_stripe_uid = ResourceUid::from("dev-sec-stripe");
+    secret_raw_data.insert(
+        dev_stripe_uid.clone(),
+        BTreeMap::from([
+            (
+                "STRIPE_API_KEY".to_owned(),
+                b64_encode(b"sk_test_dev_local"),
+            ),
+            ("DEV_DEBUG_FLAG".to_owned(), b64_encode(b"true")),
+        ]),
+    );
+    push_rec(
+        &mut r,
+        ResourceRecord {
+            key: key_for(
+                &cid,
+                kind(
+                    "",
+                    "v1",
+                    "Secret",
+                    "secrets",
+                    true,
+                    &["sec"],
+                    ResourceCategory::Config,
+                ),
+                Some("payments"),
+                "stripe-credentials",
+                dev_stripe_uid.as_str(),
+            ),
+            resource_version: "33".to_owned(),
+            created_at_epoch_ms: now - 2 * DAY,
+            status_phase: "Opaque".to_owned(),
+            health: HealthLevel::Healthy,
+            extra_columns: extra(&[("TYPE", "Opaque"), ("KEYS", "2")]),
+            summary_json: Some(std::sync::Arc::new(json!({
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "type": "Opaque",
+                "metadata": { "name": "stripe-credentials", "namespace": "payments", "uid": "dev-sec-stripe" },
+                "data": {
+                    "DEV_DEBUG_FLAG": "[REDACTED]",
+                    "STRIPE_API_KEY": "[REDACTED]"
+                }
+            }))),
             ..ResourceRecord::default()
         },
     );
@@ -6558,7 +6674,7 @@ fn seed_lens_2026_ecosystem(
             "prod-dra-slice-0",
             now - 20 * DAY,
             "Active",
-            HealthLevel::Healthy,
+            HealthLevel::Warning,
             json!({
                 "apiVersion": "resource.k8s.io/v1",
                 "kind": "ResourceSlice",
@@ -6567,9 +6683,45 @@ fn seed_lens_2026_ecosystem(
                     "driver": "gpu.nvidia.com",
                     "nodeName": "ip-10-0-44-88.ec2.internal",
                     "pool": { "name": "h100-pool", "generation": 1, "resourceSliceCount": 1 },
+                    "sharedCounters": [
+                        {
+                            "name": "mig-slices",
+                            "counters": {
+                                "mig-1g.10gb": { "value": "4" },
+                                "mig-2g.20gb": { "value": "2" }
+                            }
+                        }
+                    ],
                     "devices": [
-                        { "name": "gpu-0", "basic": { "attributes": { "model": { "string": "H100" } } } },
-                        { "name": "gpu-1", "basic": { "attributes": { "model": { "string": "H100" } } } }
+                        {
+                            "name": "gpu-0",
+                            "basic": {
+                                "attributes": {
+                                    "model": { "string": "H100" },
+                                    "migProfile": { "string": "mig-2g.20gb" },
+                                    "resourceHealth": { "string": "Healthy" }
+                                },
+                                "consumesCounters": [
+                                    { "counterSet": "mig-slices", "counters": { "mig-2g.20gb": { "value": "1" } } }
+                                ]
+                            }
+                        },
+                        {
+                            "name": "gpu-1",
+                            "taints": [
+                                { "key": "nvidia.com/gpu-ecc-error", "value": "true", "effect": "NoSchedule" }
+                            ],
+                            "basic": {
+                                "attributes": {
+                                    "model": { "string": "H100" },
+                                    "migProfile": { "string": "mig-1g.10gb" },
+                                    "resourceHealth": { "string": "Unhealthy" }
+                                },
+                                "consumesCounters": [
+                                    { "counterSet": "mig-slices", "counters": { "mig-1g.10gb": { "value": "1" } } }
+                                ]
+                            }
+                        }
                     ]
                 }
             }),
@@ -7523,6 +7675,490 @@ fn seed_lens_2026_ecosystem(
                 "url": "https://tokens.internal.clustivo.example/issue",
                 "method": "POST",
                 "headers": { "Authorization": "[REDACTED]" }
+            }
+        }),
+    );
+
+    if full {
+        seed_p0_k8s136_fixtures(cid, r, discovered_kinds, now);
+    }
+}
+
+/// Seeds K8s 1.35–1.36 `PodCertificateRequest` and Kueue/JobSet fixtures (`P0-5`)
+/// on the primary mock production cluster.
+fn seed_p0_k8s136_fixtures(
+    cid: &ClusterId,
+    r: &mut BTreeMap<String, Vec<ResourceRecord>>,
+    discovered_kinds: &mut Vec<ResourceKindRef>,
+    now: i64,
+) {
+    let k_pcr = kind(
+        "certificates.k8s.io",
+        "v1beta1",
+        "PodCertificateRequest",
+        "podcertificaterequests",
+        true,
+        &["pcr"],
+        ResourceCategory::Rbac,
+    );
+    let k_cq = kind(
+        "kueue.x-k8s.io",
+        "v1beta1",
+        "ClusterQueue",
+        "clusterqueues",
+        false,
+        &["cq"],
+        ResourceCategory::Custom,
+    );
+    let k_lq = kind(
+        "kueue.x-k8s.io",
+        "v1beta1",
+        "LocalQueue",
+        "localqueues",
+        true,
+        &["lq"],
+        ResourceCategory::Custom,
+    );
+    let k_wl = kind(
+        "kueue.x-k8s.io",
+        "v1beta1",
+        "Workload",
+        "workloads",
+        true,
+        &["wl"],
+        ResourceCategory::Custom,
+    );
+    let k_rf = kind(
+        "kueue.x-k8s.io",
+        "v1beta1",
+        "ResourceFlavor",
+        "resourceflavors",
+        false,
+        &["rf"],
+        ResourceCategory::Custom,
+    );
+    let k_js = kind(
+        "jobset.x-k8s.io",
+        "v1alpha2",
+        "JobSet",
+        "jobsets",
+        true,
+        &["js"],
+        ResourceCategory::Custom,
+    );
+
+    for k in [&k_pcr, &k_cq, &k_lq, &k_wl, &k_rf, &k_js] {
+        if !discovered_kinds
+            .iter()
+            .any(|existing| existing.canonical_key() == k.canonical_key())
+        {
+            discovered_kinds.push(k.clone());
+        }
+    }
+
+    let ts = crate::real_helpers::format_rfc3339_utc;
+    let issued_healthy_before = ts(now - DAY);
+    let issued_healthy_after = ts(now + 14 * DAY);
+    let issued_expiring_before = ts(now - 5 * DAY);
+    let issued_expiring_after = ts(now + 2 * DAY);
+
+    // 1. PodCertificateRequests (healthy, expiring soon, pending, failed)
+    push_json_rec(
+        r,
+        cid,
+        k_pcr.clone(),
+        "prod-pcr-healthy",
+        now - DAY,
+        "Issued",
+        HealthLevel::Healthy,
+        json!({
+            "apiVersion": "certificates.k8s.io/v1beta1",
+            "kind": "PodCertificateRequest",
+            "metadata": { "name": "billing-worker-pcr", "namespace": "payments", "uid": "prod-pcr-healthy" },
+            "spec": {
+                "podName": "billing-worker-6a1f9c-x2",
+                "podUID": "pod-billing-2",
+                "nodeName": "ip-10-0-12-41.ec2.internal",
+                "serviceAccountName": "billing-worker-sa",
+                "signerName": "spiffe.clustivo.internal/workload-identity"
+            },
+            "status": {
+                "notBefore": issued_healthy_before,
+                "notAfter": issued_healthy_after,
+                "conditions": [{ "type": "Issued", "status": "True", "message": "Short-lived SPIFFE certificate issued" }]
+            }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_pcr.clone(),
+        "prod-pcr-expiring",
+        now - 5 * DAY,
+        "Issued",
+        HealthLevel::Warning,
+        json!({
+            "apiVersion": "certificates.k8s.io/v1alpha1",
+            "kind": "PodCertificateRequest",
+            "metadata": { "name": "checkout-api-pcr", "namespace": "payments", "uid": "prod-pcr-expiring" },
+            "spec": {
+                "podName": "checkout-api-7f9b8c-a1",
+                "podUID": "pod-checkout-1",
+                "nodeName": "ip-10-0-12-41.ec2.internal",
+                "serviceAccountName": "checkout-api-sa",
+                "signerName": "spiffe.clustivo.internal/workload-identity"
+            },
+            "status": {
+                "notBefore": issued_expiring_before,
+                "notAfter": issued_expiring_after,
+                "conditions": [{ "type": "Issued", "status": "True", "message": "Refresh window approaching (<72h remaining)" }]
+            }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_pcr.clone(),
+        "prod-pcr-pending",
+        now - 20 * MIN,
+        "Pending",
+        HealthLevel::Warning,
+        json!({
+            "apiVersion": "certificates.k8s.io/v1beta1",
+            "kind": "PodCertificateRequest",
+            "metadata": { "name": "llm-serving-pcr", "namespace": "ml-inference", "uid": "prod-pcr-pending" },
+            "spec": {
+                "podName": "llm-serving-0",
+                "podUID": "pod-llm-0",
+                "nodeName": "ip-10-0-44-88.ec2.internal",
+                "serviceAccountName": "llm-serving-sa",
+                "signerName": "spiffe.clustivo.internal/gpu-identity"
+            },
+            "status": {
+                "conditions": [{ "type": "Issued", "status": "False", "message": "Waiting for attestation signer approval" }]
+            }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_pcr,
+        "prod-pcr-failed",
+        now - HOUR,
+        "Failed",
+        HealthLevel::Error,
+        json!({
+            "apiVersion": "certificates.k8s.io/v1beta1",
+            "kind": "PodCertificateRequest",
+            "metadata": { "name": "ingress-gw-pcr", "namespace": "platform", "uid": "prod-pcr-failed" },
+            "spec": {
+                "podName": "ingress-gw-0",
+                "podUID": "pod-ing-0",
+                "nodeName": "ip-10-0-25-17.ec2.internal",
+                "serviceAccountName": "ingress-gw-sa",
+                "signerName": "spiffe.clustivo.internal/workload-identity"
+            },
+            "status": {
+                "conditions": [{ "type": "Failed", "status": "True", "message": "CSR key algorithm rejected: require ECDSA P-256" }]
+            }
+        }),
+    );
+
+    // 2. Kueue ResourceFlavor, ClusterQueues, LocalQueues, Workloads & JobSets
+    push_json_rec(
+        r,
+        cid,
+        k_rf,
+        "prod-kueue-rf-h100",
+        now - 30 * DAY,
+        "Active",
+        HealthLevel::Healthy,
+        json!({
+            "apiVersion": "kueue.x-k8s.io/v1beta1",
+            "kind": "ResourceFlavor",
+            "metadata": { "name": "h100-sxm", "uid": "prod-kueue-rf-h100" },
+            "spec": { "nodeLabels": { "nvidia.com/gpu.product": "H100-SXM5-80GB" } }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_cq.clone(),
+        "prod-kueue-cq-gpu",
+        now - 30 * DAY,
+        "Active",
+        HealthLevel::Warning,
+        json!({
+            "apiVersion": "kueue.x-k8s.io/v1beta1",
+            "kind": "ClusterQueue",
+            "metadata": { "name": "gpu-h100-cq", "uid": "prod-kueue-cq-gpu" },
+            "spec": {
+                "cohort": "ml-prod",
+                "resourceGroups": [{
+                    "coveredResources": ["nvidia.com/gpu", "cpu", "memory"],
+                    "flavors": [{
+                        "name": "h100-sxm",
+                        "resources": [
+                            { "name": "nvidia.com/gpu", "nominalQuota": "8", "borrowingLimit": "2" },
+                            { "name": "cpu", "nominalQuota": "64" },
+                            { "name": "memory", "nominalQuota": "512Gi" }
+                        ]
+                    }]
+                }]
+            },
+            "status": {
+                "admittedWorkloads": 2,
+                "pendingWorkloads": 1,
+                "reservingWorkloads": 0,
+                "conditions": [{ "type": "Active", "status": "True" }],
+                "flavorsUsage": [{
+                    "name": "h100-sxm",
+                    "resources": [
+                        { "name": "nvidia.com/gpu", "total": "8" },
+                        { "name": "cpu", "total": "48" },
+                        { "name": "memory", "total": "384Gi" }
+                    ]
+                }]
+            }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_cq,
+        "prod-kueue-cq-cpu",
+        now - 30 * DAY,
+        "Active",
+        HealthLevel::Healthy,
+        json!({
+            "apiVersion": "kueue.x-k8s.io/v1beta1",
+            "kind": "ClusterQueue",
+            "metadata": { "name": "cpu-batch-cq", "uid": "prod-kueue-cq-cpu" },
+            "spec": {
+                "cohort": "ml-prod",
+                "resourceGroups": [{
+                    "coveredResources": ["cpu", "memory"],
+                    "flavors": [{
+                        "name": "default-cpu",
+                        "resources": [
+                            { "name": "cpu", "nominalQuota": "32" },
+                            { "name": "memory", "nominalQuota": "128Gi" }
+                        ]
+                    }]
+                }]
+            },
+            "status": {
+                "admittedWorkloads": 1,
+                "pendingWorkloads": 0,
+                "conditions": [{ "type": "Active", "status": "True" }],
+                "flavorsUsage": [{
+                    "name": "default-cpu",
+                    "resources": [
+                        { "name": "cpu", "total": "12" },
+                        { "name": "memory", "total": "32Gi" }
+                    ]
+                }]
+            }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_lq.clone(),
+        "prod-kueue-lq-llm",
+        now - 25 * DAY,
+        "Active",
+        HealthLevel::Warning,
+        json!({
+            "apiVersion": "kueue.x-k8s.io/v1beta1",
+            "kind": "LocalQueue",
+            "metadata": { "name": "team-llm-lq", "namespace": "ml-inference", "uid": "prod-kueue-lq-llm" },
+            "spec": { "clusterQueue": "gpu-h100-cq" },
+            "status": {
+                "admittedWorkloads": 2,
+                "pendingWorkloads": 1,
+                "conditions": [{ "type": "Active", "status": "True" }]
+            }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_lq,
+        "prod-kueue-lq-eval",
+        now - 25 * DAY,
+        "Active",
+        HealthLevel::Healthy,
+        json!({
+            "apiVersion": "kueue.x-k8s.io/v1beta1",
+            "kind": "LocalQueue",
+            "metadata": { "name": "batch-eval-lq", "namespace": "ml-inference", "uid": "prod-kueue-lq-eval" },
+            "spec": { "clusterQueue": "cpu-batch-cq" },
+            "status": {
+                "admittedWorkloads": 1,
+                "pendingWorkloads": 0,
+                "conditions": [{ "type": "Active", "status": "True" }]
+            }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_wl.clone(),
+        "prod-kueue-wl-llm",
+        now - 6 * HOUR,
+        "Admitted",
+        HealthLevel::Healthy,
+        json!({
+            "apiVersion": "kueue.x-k8s.io/v1beta1",
+            "kind": "Workload",
+            "metadata": {
+                "name": "wl-llm-serve-7b",
+                "namespace": "ml-inference",
+                "uid": "prod-kueue-wl-llm",
+                "ownerReferences": [{ "kind": "JobSet", "name": "llm-pretrain-js" }]
+            },
+            "spec": {
+                "queueName": "team-llm-lq",
+                "priority": 100,
+                "podSets": [{
+                    "name": "workers",
+                    "count": 4,
+                    "template": { "spec": { "containers": [{ "resources": { "requests": { "nvidia.com/gpu": "1", "cpu": "4", "memory": "32Gi" } } }] } }
+                }]
+            },
+            "status": {
+                "admission": { "clusterQueue": "gpu-h100-cq" },
+                "conditions": [
+                    { "type": "QuotaReserved", "status": "True" },
+                    { "type": "Admitted", "status": "True", "message": "Workload admitted to gpu-h100-cq" }
+                ]
+            }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_wl.clone(),
+        "prod-kueue-wl-pending",
+        now - 30 * MIN,
+        "Pending",
+        HealthLevel::Warning,
+        json!({
+            "apiVersion": "kueue.x-k8s.io/v1beta1",
+            "kind": "Workload",
+            "metadata": {
+                "name": "wl-vision-eval",
+                "namespace": "ml-inference",
+                "uid": "prod-kueue-wl-pending",
+                "ownerReferences": [{ "kind": "Job", "name": "vision-eval-job" }]
+            },
+            "spec": {
+                "queueName": "team-llm-lq",
+                "priority": 50,
+                "podSets": [{
+                    "name": "eval",
+                    "count": 2,
+                    "template": { "spec": { "containers": [{ "resources": { "requests": { "nvidia.com/gpu": "1", "cpu": "2", "memory": "16Gi" } } }] } }
+                }]
+            },
+            "status": {
+                "conditions": [
+                    { "type": "QuotaReserved", "status": "False", "reason": "Pending", "message": "Insufficient nvidia.com/gpu quota in ClusterQueue gpu-h100-cq (8/8 allocated)" }
+                ]
+            }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_wl,
+        "prod-kueue-wl-preempted",
+        now - 2 * HOUR,
+        "Preempted",
+        HealthLevel::Error,
+        json!({
+            "apiVersion": "kueue.x-k8s.io/v1beta1",
+            "kind": "Workload",
+            "metadata": {
+                "name": "wl-preempted-sweep",
+                "namespace": "ml-inference",
+                "uid": "prod-kueue-wl-preempted",
+                "ownerReferences": [{ "kind": "Job", "name": "hparam-sweep-4" }]
+            },
+            "spec": {
+                "queueName": "team-llm-lq",
+                "priority": 10,
+                "podSets": [{
+                    "name": "sweep",
+                    "count": 4,
+                    "template": { "spec": { "containers": [{ "resources": { "requests": { "nvidia.com/gpu": "1", "cpu": "4", "memory": "16Gi" } } }] } }
+                }]
+            },
+            "status": {
+                "conditions": [
+                    { "type": "Evicted", "status": "True", "reason": "Preempted", "message": "Preempted by higher-priority workload ml-inference/wl-llm-serve-7b" }
+                ]
+            }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_js.clone(),
+        "prod-jobset-llm",
+        now - 6 * HOUR,
+        "Running",
+        HealthLevel::Healthy,
+        json!({
+            "apiVersion": "jobset.x-k8s.io/v1alpha2",
+            "kind": "JobSet",
+            "metadata": {
+                "name": "llm-pretrain-js",
+                "namespace": "ml-inference",
+                "uid": "prod-jobset-llm",
+                "labels": { "kueue.x-k8s.io/queue-name": "team-llm-lq" }
+            },
+            "spec": {
+                "replicatedJobs": [
+                    { "name": "leader", "replicas": 1 },
+                    { "name": "workers", "replicas": 4 }
+                ]
+            },
+            "status": {
+                "replicatedJobsStatus": [
+                    { "name": "leader", "ready": 1, "active": 1, "succeeded": 0, "failed": 0 },
+                    { "name": "workers", "ready": 3, "active": 4, "succeeded": 0, "failed": 0 }
+                ]
+            }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_js,
+        "prod-jobset-eval",
+        now - 2 * DAY,
+        "Completed",
+        HealthLevel::Healthy,
+        json!({
+            "apiVersion": "jobset.x-k8s.io/v1alpha2",
+            "kind": "JobSet",
+            "metadata": {
+                "name": "eval-benchmark-js",
+                "namespace": "ml-inference",
+                "uid": "prod-jobset-eval",
+                "labels": { "kueue.x-k8s.io/queue-name": "batch-eval-lq" }
+            },
+            "spec": {
+                "replicatedJobs": [
+                    { "name": "runners", "replicas": 2 }
+                ]
+            },
+            "status": {
+                "replicatedJobsStatus": [
+                    { "name": "runners", "ready": 0, "active": 0, "succeeded": 2, "failed": 0 }
+                ]
             }
         }),
     );

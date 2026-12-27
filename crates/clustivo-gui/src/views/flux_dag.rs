@@ -49,19 +49,26 @@ fn cached_flux_dag_layout(lineage: &FluxLineageGraph) -> Rc<FluxDagLayout> {
     })
 }
 
-use clustivo_i18n::{format_bytes, tr};
+use clustivo_i18n::{format_bytes, tr, tr_fmt};
 use clustivo_types::{
     FluxDashboardReport, FluxEventRow, FluxLineageGraph, FluxLineageNode, FluxLineageTier,
     HealthLevel, ObjectKey, ResourceKindRef, ResourceUid,
 };
-use rune::{Color, El, LineCap, Shape, Tx, canvas, col, el, row, spacer, text};
+use rune::{Color, El, Icon, LineCap, Shape, Tx, canvas, col, el, icon, row, spacer, text};
 use rune_kit::zoom_pan::Canvas;
 use rune_kit::{Button, ButtonVariant, ControlSize, StateColors};
 
+use crate::components::status::{StatusGlyph, classify_status_glyph, status_pill};
 use crate::host::GuiHost;
 use crate::state::{ActiveView, FluxStatusFilter, GuiAction, InspectorTab};
-use crate::theme::ClustivoTheme;
-use crate::views::{ViewRenderCtx, card_shell, chip_pill, status_pill};
+use crate::theme::{ClustivoTheme, radius};
+use crate::views::{ViewRenderCtx, card_shell, chip_pill};
+
+static ICON_ARROW_UP_RIGHT: Icon = Icon {
+    name: "clustivo-flux-dag-open",
+    view: 16.0,
+    body: r#"<path d="M5.2 10.8L10.8 5.2M6.2 5.2H10.8V9.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
 
 /// Computed bounding box for a single node on the Flux GitOps DAG canvas (`FL-04`).
 #[derive(Clone, Debug, PartialEq)]
@@ -309,6 +316,15 @@ pub fn flux_item_matches_search_and_status(
     true
 }
 
+fn lane_display_label(lang: clustivo_types::Language, tier: FluxLineageTier) -> &'static str {
+    match tier {
+        FluxLineageTier::Source => tr(lang, "flux.dag_lane_sources"),
+        FluxLineageTier::Reconciler => tr(lang, "flux.dag_lane_reconcilers"),
+        FluxLineageTier::Workload => tr(lang, "flux.dag_lane_workloads"),
+        FluxLineageTier::Pod => tr(lang, "flux.dag_lane_pods"),
+    }
+}
+
 /// Renders the `FL-01` Flux Controller Health & Distribution Strip (click opens controller logs!).
 pub fn render_controller_health_strip<S: GuiHost>(
     report: &FluxDashboardReport,
@@ -348,21 +364,31 @@ pub fn render_controller_health_strip<S: GuiHost>(
             String::new()
         };
         if !ver_badge.is_empty() {
-            header = header.child(status_pill(&ver_badge, theme.k8s.running, theme));
+            header = header.child(status_pill(
+                &ver_badge,
+                StatusGlyph::CircleFilled,
+                theme.k8s.running,
+                theme,
+            ));
         }
         if dist.total_artifact_bytes > 0 {
+            let size_str = format_bytes(lang, dist.total_artifact_bytes);
             header = header.child(chip_pill(
-                &format!(
-                    "Artifacts: {}",
-                    format_bytes(lang, dist.total_artifact_bytes)
-                ),
+                &tr_fmt(lang, "flux.artifacts_chip", &[("size", &size_str)]),
                 theme,
             ));
         }
         if let Some(sync_path) = &dist.sync_path {
-            let sync_st = dist.sync_status.as_deref().unwrap_or("Synced");
+            let sync_st = dist
+                .sync_status
+                .as_deref()
+                .unwrap_or(tr(lang, "compare.status_synced"));
             header = header.child(chip_pill(
-                &format!("Root Sync: {sync_path} ({sync_st})"),
+                &tr_fmt(
+                    lang,
+                    "flux.root_sync_chip",
+                    &[("path", sync_path), ("status", sync_st)],
+                ),
                 theme,
             ));
         }
@@ -416,10 +442,19 @@ pub fn render_controller_health_strip<S: GuiHost>(
         let pill = row()
             .key(format!("flux-ctrl-pill-{idx}-{}", ctrl.name))
             .role("button")
-            .label(format!("Open logs for {}", ctrl.name))
-            .help(format!(
-                "{} ({}) — {} · click to stream controller logs",
-                ctrl.name, ctrl.source, ctrl.status
+            .label(tr_fmt(
+                lang,
+                "flux.open_ctrl_logs_a11y",
+                &[("name", &ctrl.name)],
+            ))
+            .help(tr_fmt(
+                lang,
+                "flux.open_ctrl_logs_help",
+                &[
+                    ("name", &ctrl.name),
+                    ("source", &ctrl.source),
+                    ("status", &ctrl.status),
+                ],
             ))
             .px(8.0)
             .py(4.0)
@@ -473,12 +508,13 @@ pub fn render_flux_dag_canvas<S: GuiHost>(
     let gui = ctx.gui;
     let theme = ctx.theme;
     let k = &theme.kit;
+    let lang = ctx.lang;
     let dispatch = ctx.dispatch;
     let lineage = &report.lineage;
 
     if lineage.nodes.is_empty() {
         return card_shell(theme).key("flux-dag-empty").child(
-            text("No Source → Reconciler → Workload lineage discovered yet.")
+            text(tr(lang, "flux.dag_empty"))
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .wrap()
@@ -619,7 +655,7 @@ pub fn render_flux_dag_canvas<S: GuiHost>(
                 .gap(6.0)
                 .center_y()
                 .child(
-                    text(lane.label)
+                    text(lane_display_label(lang, lane.tier))
                         .font(theme.ty_overline)
                         .color(k.c.text_muted),
                 )
@@ -656,9 +692,23 @@ pub fn render_flux_dag_canvas<S: GuiHost>(
             .gap(4.0)
             .center_y()
             .child(chip_pill(&short_flux_kind(&node.kind), theme))
-            .child(status_pill(&node.status, colors, theme));
+            .child(status_pill(
+                &node.status,
+                if node.suspended {
+                    StatusGlyph::Square
+                } else {
+                    classify_status_glyph(&node.status, node.health)
+                },
+                colors,
+                theme,
+            ));
         if node.downstream_impacted && node.health != HealthLevel::Error {
-            top_row = top_row.child(status_pill("Impacted", theme.k8s.pending, theme));
+            top_row = top_row.child(status_pill(
+                tr(lang, "flux.impacted"),
+                StatusGlyph::Triangle,
+                theme.k8s.pending,
+                theme,
+            ));
         }
 
         let mut card = col()
@@ -737,10 +787,20 @@ pub fn render_flux_dag_canvas<S: GuiHost>(
                         .min_w(0.0),
                 )
                 .child(
-                    Button::new("↗")
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .help("Inspect resource")
+                    row()
+                        .key(format!("flux-dag-open-{}", sanitize_dag_key(&node.id)))
+                        .role("button")
+                        .label(tr_fmt(
+                            lang,
+                            "flux.inspect_named_a11y",
+                            &[("name", &node.name)],
+                        ))
+                        .help(tr(lang, "flux.inspect_resource_help"))
+                        .size(22.0, 22.0)
+                        .shrink_by(0.0)
+                        .center()
+                        .radius(radius::SM)
+                        .focus_ring(2.0, 1.0, k.c.border_focus)
                         .on_press(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
@@ -751,8 +811,11 @@ pub fn render_flux_dag_canvas<S: GuiHost>(
                                 },
                             );
                         })
-                        .build(k)
-                        .key(format!("flux-dag-open-{}", sanitize_dag_key(&node.id))),
+                        .child(
+                            icon(&ICON_ARROW_UP_RIGHT, 13.0)
+                                .color(k.c.text_muted)
+                                .a11y_hidden(),
+                        ),
                 ),
         );
 
@@ -771,7 +834,7 @@ pub fn render_flux_dag_canvas<S: GuiHost>(
         stage,
     )
     .key("flux-dag-zoom-pan")
-    .label("Flux Full-Stack GitOps DAG")
+    .label(tr(lang, "flux.dag_canvas_label"))
     .padding(16.0)
     .min_scale(0.25)
     .max_scale(2.2)
@@ -785,18 +848,40 @@ pub fn render_flux_dag_canvas<S: GuiHost>(
         .flex_wrap()
         .shrink()
         .center_y()
-        .child(chip_pill(&format!("{} nodes", lineage.nodes.len()), theme))
-        .child(chip_pill(&format!("{} edges", lineage.edges.len()), theme))
-        .child(legend_dot("Source/Manages", k.c.text_accent, theme))
+        .child(chip_pill(
+            &tr_fmt(
+                lang,
+                "flux.nodes_count",
+                &[("count", &lineage.nodes.len().to_string())],
+            ),
+            theme,
+        ))
+        .child(chip_pill(
+            &tr_fmt(
+                lang,
+                "flux.edges_count",
+                &[("count", &lineage.edges.len().to_string())],
+            ),
+            theme,
+        ))
         .child(legend_dot(
-            "dependsOn (dashed)",
+            tr(lang, "flux.legend_source_manages"),
+            k.c.text_accent,
+            theme,
+        ))
+        .child(legend_dot(
+            tr(lang, "flux.legend_depends_on"),
             theme.k8s.pending.fg,
             theme,
         ))
-        .child(legend_dot("Failed / Impacted", theme.k8s.failed.fg, theme))
+        .child(legend_dot(
+            tr(lang, "flux.legend_failed_impacted"),
+            theme.k8s.failed.fg,
+            theme,
+        ))
         .child(spacer())
         .child(
-            Button::new("Reset View")
+            Button::new(tr(lang, "flux.reset_view"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -806,7 +891,7 @@ pub fn render_flux_dag_canvas<S: GuiHost>(
                 .key("flux-dag-reset-btn"),
         )
         .child(
-            Button::new("Open Full Map")
+            Button::new(tr(lang, "flux.open_full_map"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut S, tx: &mut Tx| {

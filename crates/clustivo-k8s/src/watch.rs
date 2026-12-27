@@ -33,6 +33,29 @@ use crate::projection::project_dynamic_object;
 pub const INITIAL_CHUNK_SIZE: usize = 2_000;
 /// Maximum concurrent namespace-scoped `list` requests when cluster-wide list returns `403`.
 pub const MAX_CONCURRENT_NAMESPACE_LISTS: usize = 16;
+/// Page size used when paginating [`WatchManager::list_namespaces_fallback`] list calls.
+pub const NAMESPACE_FALLBACK_PAGE_LIMIT: u32 = 500;
+/// Safety ceiling preventing infinite loops if an apiserver repeatedly emits a continue token.
+const MAX_NAMESPACE_FALLBACK_PAGES: usize = 1_000;
+
+/// Returns Clustivo's default [`watcher::Config`] configured with `any_semantic()`
+/// (`resourceVersion=0`, `resourceVersionMatch=NotOlderThan`) and `page_size = None` so initial
+/// list requests actually send `resourceVersion=0` on the wire and can be served from the
+/// apiserver watch cache instead of forcing quorum etcd reads.
+///
+/// In `kube` 5.3.0, `watcher::Config::default()` sets `page_size = Some(500)`, and
+/// `kube-core`'s `ListParams::populate_qp` suppresses `resourceVersion=0` whenever `limit` is set,
+/// so clearing `page_size` is required for `any_semantic()` to take effect on `ListWatch` calls.
+///
+/// Note: `kube` 5.3.0 also exposes `.streaming_lists()` (`WatchList` / `sendInitialEvents=true`),
+/// which is intentionally not enabled unconditionally because Kubernetes < 1.33 clusters without
+/// `WatchList` enabled reject `sendInitialEvents=true`.
+#[must_use]
+pub fn default_watcher_config() -> watcher::Config {
+    let mut cfg = watcher::Config::default().any_semantic();
+    cfg.page_size = None;
+    cfg
+}
 
 /// Delta or reset batch emitted by a [`WatchManager`] subscription.
 #[derive(Clone, Debug)]
@@ -503,17 +526,48 @@ impl WatchManager {
                     .await
                     .map_err(|_| AppError::cancelled())?;
                 let api: Api<DynamicObject> = Api::namespaced_with(client, &ns, &ar);
-                match api.list(&ListParams::default()).await {
-                    Ok(list) => Ok(list
-                        .items
-                        .iter()
-                        .map(|obj| project_dynamic_object(&cluster_id, &kind_cloned, obj, &cols))
-                        .collect::<Vec<_>>()),
-                    Err(kube::Error::Api(status)) if status.code == 403 => {
-                        // Skip individually forbidden namespaces gracefully.
-                        Ok(Vec::new())
+                let mut items = Vec::new();
+                let mut continue_token: Option<String> = None;
+                let mut seen_tokens = std::collections::HashSet::<String>::new();
+                let mut pages = 0usize;
+                loop {
+                    let mut lp = ListParams::default().limit(NAMESPACE_FALLBACK_PAGE_LIMIT);
+                    if let Some(ref tok) = continue_token {
+                        lp = lp.continue_token(tok);
                     }
-                    Err(err) => Err(map_kube_error(&format!("list {ns}/{}", ar.plural), &err)),
+                    match api.list(&lp).await {
+                        Ok(list) => {
+                            items.extend(list.items.iter().map(|obj| {
+                                project_dynamic_object(&cluster_id, &kind_cloned, obj, &cols)
+                            }));
+                            match list.metadata.continue_.filter(|t| !t.is_empty()) {
+                                Some(next) if pages + 1 < MAX_NAMESPACE_FALLBACK_PAGES => {
+                                    if !seen_tokens.insert(next.clone()) {
+                                        return Err(AppError::internal(format!(
+                                            "list {ns}/{}: repeated pagination continue token",
+                                            ar.plural
+                                        )));
+                                    }
+                                    continue_token = Some(next);
+                                    pages += 1;
+                                }
+                                Some(_) => {
+                                    return Err(AppError::internal(format!(
+                                        "list {ns}/{}: exceeded maximum pagination limit ({MAX_NAMESPACE_FALLBACK_PAGES} pages)",
+                                        ar.plural
+                                    )));
+                                }
+                                None => return Ok(items),
+                            }
+                        }
+                        Err(kube::Error::Api(status)) if status.code == 403 => {
+                            // Skip individually forbidden namespaces gracefully.
+                            return Ok(Vec::new());
+                        }
+                        Err(err) => {
+                            return Err(map_kube_error(&format!("list {ns}/{}", ar.plural), &err));
+                        }
+                    }
                 }
             });
         }
@@ -602,7 +656,7 @@ async fn run_reflector_loop(
         _ => Api::all_with(client.clone(), &ar),
     };
 
-    let raw_stream = watcher::watcher(api, watcher::Config::default());
+    let raw_stream = watcher::watcher(api, default_watcher_config());
     #[cfg(any(test, feature = "test-support"))]
     let mut reflected = std::pin::pin!(reflector::reflector(writer, raw_stream));
     #[cfg(not(any(test, feature = "test-support")))]
@@ -971,7 +1025,7 @@ async fn run_multi_namespace_watch_loop(
 
         join_set.spawn(async move {
             let api: Api<DynamicObject> = Api::namespaced_with(client, &ns, &ar);
-            let mut stream = std::pin::pin!(watcher::watcher(api, watcher::Config::default()));
+            let mut stream = std::pin::pin!(watcher::watcher(api, default_watcher_config()));
             let mut init_buffer: Vec<ResourceRecord> = Vec::new();
             let mut known_rvs: HashMap<ResourceUid, String> = HashMap::new();
             let mut has_completed_initial_load = false;
@@ -1266,7 +1320,7 @@ async fn run_namespaced_fallback_loop(
     if namespaces.len() == 1 {
         let ns = &namespaces[0];
         let api: Api<DynamicObject> = Api::namespaced_with(client, ns, &ar);
-        let raw_stream = watcher::watcher(api, watcher::Config::default());
+        let raw_stream = watcher::watcher(api, default_watcher_config());
         let mut stream = std::pin::pin!(raw_stream);
         let mut init_buffer: Vec<ResourceRecord> = Vec::new();
         let mut known_rvs: HashMap<ResourceUid, String> = HashMap::new();

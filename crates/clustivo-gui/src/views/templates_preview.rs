@@ -4,7 +4,7 @@
 //! Live Drift comparison toggle, rendered YAML document browser, and static `TemplateDiagnostic`
 //! findings list.
 
-use clustivo_i18n::tr;
+use clustivo_i18n::{tr, tr_fmt};
 use clustivo_types::{
     Language, LocalDriftEntry, LocalDriftStatus, LocalManifestSourceKind, RenderedTemplateDoc,
     SanitizerSeverity, TemplateDiagnostic, TemplatePreviewRequest,
@@ -12,18 +12,19 @@ use clustivo_types::{
 use rune::{El, ScrollSpec, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, CodeView, ControlSize, ScrollBar, StateColors, TextInput};
 
+use crate::components::status::{StatusGlyph, status_pill};
+use crate::components::workbench::{KpiItem, empty_state_with_action, kpi_strip, workbench_header};
 use crate::host::GuiHost;
+use crate::sidebar_icons::ICON_CONFIG;
 use crate::state::GuiAction;
-use crate::theme::ClustivoTheme;
-use crate::views::{
-    ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, status_pill, view_header,
-};
+use crate::theme::{ClustivoTheme, radius, spacing};
+use crate::views::{ViewRenderCtx, card_shell, chip_pill, h_divider};
 
-fn source_kind_label(kind: LocalManifestSourceKind) -> &'static str {
+fn source_kind_label(kind: LocalManifestSourceKind, lang: Language) -> &'static str {
     match kind {
-        LocalManifestSourceKind::RawYaml => "Raw YAML",
-        LocalManifestSourceKind::Kustomize => "Kustomize",
-        LocalManifestSourceKind::HelmChart => "Helm Chart",
+        LocalManifestSourceKind::RawYaml => tr(lang, "templates_preview.src_raw_yaml"),
+        LocalManifestSourceKind::Kustomize => tr(lang, "templates_preview.src_kustomize"),
+        LocalManifestSourceKind::HelmChart => tr(lang, "templates_preview.src_helm_chart"),
     }
 }
 
@@ -35,11 +36,19 @@ fn diag_colors(sev: SanitizerSeverity, theme: &ClustivoTheme) -> StateColors {
     }
 }
 
-fn diag_label(sev: SanitizerSeverity) -> &'static str {
+fn diag_glyph(sev: SanitizerSeverity) -> StatusGlyph {
     match sev {
-        SanitizerSeverity::Error => "Error",
-        SanitizerSeverity::Warn => "Warn",
-        SanitizerSeverity::Info => "Info",
+        SanitizerSeverity::Error => StatusGlyph::Diamond,
+        SanitizerSeverity::Warn => StatusGlyph::Triangle,
+        SanitizerSeverity::Info => StatusGlyph::CircleFilled,
+    }
+}
+
+fn diag_label(sev: SanitizerSeverity, lang: Language) -> &'static str {
+    match sev {
+        SanitizerSeverity::Error => tr(lang, "templates_preview.diag_error"),
+        SanitizerSeverity::Warn => tr(lang, "templates_preview.diag_warn"),
+        SanitizerSeverity::Info => tr(lang, "templates_preview.diag_info"),
     }
 }
 
@@ -97,6 +106,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         ..render_req.clone()
     };
 
+    let render_req_empty = render_req.clone();
     let render_btn = Button::new(tr(lang, "templates_preview.render_btn"))
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Small)
@@ -112,11 +122,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
-        .padding(16.0)
-        .gap(12.0)
-        .child(view_header(
+        .padding(spacing::XL)
+        .gap(spacing::LG)
+        .child(workbench_header(
             tr(lang, "templates_preview.title"),
             tr(lang, "templates_preview.nav"),
+            Some(&ICON_CONFIG),
             Some(render_btn),
             theme,
         ));
@@ -135,7 +146,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .center_y()
                 .child(
                     TextInput::new(&gui.widgets.templates_preview_path_edit)
-                        .placeholder("./charts/app or ./k8s/overlays/prod")
+                        .placeholder(tr(lang, "templates_preview.path_placeholder"))
                         .label(tr(lang, "templates_preview.source_path"))
                         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.templates_preview_path_edit)
                         .build(k)
@@ -145,7 +156,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 )
                 .child(
                     TextInput::new(&gui.widgets.templates_preview_values_file_edit)
-                        .placeholder("./values-prod.yaml or C:\\charts\\values.yaml")
+                        .placeholder(tr(lang, "templates_preview.values_placeholder"))
                         .label(tr(lang, "templates_preview.values_file"))
                         .on_edit(|s: &mut S| {
                             &mut s.gui_mut().widgets.templates_preview_values_file_edit
@@ -187,57 +198,107 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .and_then(|cs| cs.template_preview.as_ref())
         .or(gui.last_template_preview.as_ref())
     else {
-        return root.child(empty_state(
+        return root.child(empty_state_with_action(
+            Some(&ICON_CONFIG),
             tr(lang, "templates_preview.title"),
-            "Provide a local Helm chart or Kustomize directory and click Render Preview.",
+            tr(lang, "templates_preview.empty_detail"),
+            Some(tr(lang, "templates_preview.render_btn")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(
+                    s,
+                    tx,
+                    GuiAction::RenderTemplatePreview(render_req_empty.clone()),
+                );
+            }),
         ));
     };
 
-    let mut body = col().w_full().min_w(0.0).gap(12.0);
+    let mut body = col().w_full().min_w(0.0).gap(spacing::LG);
+
+    let docs_str = report.documents.len().to_string();
+    let drift_str = report.drift_entries.len().to_string();
+    let diag_str = report.diagnostics.len().to_string();
+    let has_diag_err = report
+        .diagnostics
+        .iter()
+        .any(|d| d.severity == SanitizerSeverity::Error);
+    let kpis = [
+        KpiItem {
+            key: "templates-preview-kpi-docs",
+            label: tr(lang, "templates_preview.kpi_docs"),
+            value: &docs_str,
+            value_color: None,
+            active: false,
+        },
+        KpiItem {
+            key: "templates-preview-kpi-drift",
+            label: tr(lang, "templates_preview.kpi_drift"),
+            value: &drift_str,
+            value_color: (!report.drift_entries.is_empty()).then_some(theme.k8s.pending.fg),
+            active: false,
+        },
+        KpiItem {
+            key: "templates-preview-kpi-diags",
+            label: tr(lang, "templates_preview.diagnostics"),
+            value: &diag_str,
+            value_color: Some(if has_diag_err {
+                theme.k8s.failed.fg
+            } else if !report.diagnostics.is_empty() {
+                theme.k8s.pending.fg
+            } else {
+                theme.k8s.running.fg
+            }),
+            active: false,
+        },
+    ];
+    body = body.child(kpi_strip(&kpis, theme));
 
     // Summary bar
     let mut summary_row = row()
         .key("templates-preview-summary-strip")
         .w_full()
         .min_w(0.0)
-        .gap(6.0)
+        .gap(spacing::SM)
         .flex_wrap()
         .shrink()
         .center_y()
-        .child(chip_pill(source_kind_label(report.source_kind), theme))
+        .child(chip_pill(
+            source_kind_label(report.source_kind, lang),
+            theme,
+        ))
         .child(chip_pill(&report.source_path, theme));
     if offline_mode {
         summary_row = summary_row.child(status_pill(
-            if lang == Language::Vi {
-                "Xem Trước Ngoại Tuyến"
-            } else {
-                "Offline Preview"
-            },
+            tr(lang, "templates_preview.offline_preview"),
+            StatusGlyph::CirclePartial,
             theme.kit.c.info,
             theme,
         ));
     }
     summary_row = summary_row
         .child(chip_pill(
-            &format!("Docs: {}", report.documents.len()),
+            &tr_fmt(lang, "templates_preview.docs_chip", &[("count", &docs_str)]),
             theme,
         ))
         .child(chip_pill(
-            &format!("Drift: {}", report.drift_entries.len()),
+            &tr_fmt(
+                lang,
+                "templates_preview.drift_chip",
+                &[("count", &drift_str)],
+            ),
             theme,
         ))
         .child(status_pill(
-            &format!(
-                "{}: {}",
-                tr(lang, "templates_preview.diagnostics"),
-                report.diagnostics.len()
-            ),
-            if report
-                .diagnostics
-                .iter()
-                .any(|d| d.severity == SanitizerSeverity::Error)
-            {
+            &format!("{}: {diag_str}", tr(lang, "templates_preview.diagnostics")),
+            if has_diag_err {
+                StatusGlyph::Diamond
+            } else if !report.diagnostics.is_empty() {
+                StatusGlyph::Triangle
+            } else {
+                StatusGlyph::CircleFilled
+            },
+            if has_diag_err {
                 theme.k8s.failed
             } else if !report.diagnostics.is_empty() {
                 theme.k8s.pending
@@ -246,7 +307,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             },
             theme,
         ));
-    body = body.child(card_shell(theme).child(summary_row));
+    body = body.child(card_shell(theme).radius(radius::LG).child(summary_row));
 
     // CLI warnings (if any)
     for warn in &report.cli_warnings {
@@ -276,7 +337,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         );
     if report.diagnostics.is_empty() {
         diag_card = diag_card.child(
-            text("Zero static diagnostic findings.")
+            text(tr(lang, "templates_preview.zero_findings"))
                 .font(k.ty.small)
                 .color(theme.k8s.running.fg)
                 .wrap()
@@ -285,7 +346,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         );
     } else {
         for (idx, d) in report.diagnostics.iter().enumerate() {
-            diag_card = diag_card.child(render_diagnostic_row(d, idx, theme));
+            diag_card = diag_card.child(render_diagnostic_row(d, idx, lang, theme));
         }
     }
     body = body.child(diag_card);
@@ -308,7 +369,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .min_w(0.0),
             );
         for (idx, entry) in report.drift_entries.iter().enumerate() {
-            drift_card = drift_card.child(render_drift_entry_card(entry, idx, theme));
+            drift_card = drift_card.child(render_drift_entry_card(entry, idx, lang, theme));
         }
         body = body.child(drift_card);
     }
@@ -320,7 +381,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .min_w(0.0)
         .gap(8.0);
     for (idx, doc) in report.documents.iter().enumerate() {
-        docs_col = docs_col.child(render_doc_card(doc, idx, theme));
+        docs_col = docs_col.child(render_doc_card(doc, idx, lang, theme));
     }
     body = body.child(docs_col);
 
@@ -338,7 +399,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     )
 }
 
-fn render_diagnostic_row(d: &TemplateDiagnostic, idx: usize, theme: &ClustivoTheme) -> El {
+fn render_diagnostic_row(
+    d: &TemplateDiagnostic,
+    idx: usize,
+    lang: Language,
+    theme: &ClustivoTheme,
+) -> El {
     let k = &theme.kit;
     let loc = match d.line_no {
         Some(line) => format!("{}:{line}", d.file_path),
@@ -363,7 +429,8 @@ fn render_diagnostic_row(d: &TemplateDiagnostic, idx: usize, theme: &ClustivoThe
                 .shrink()
                 .center_y()
                 .child(status_pill(
-                    diag_label(d.severity),
+                    diag_label(d.severity, lang),
+                    diag_glyph(d.severity),
                     diag_colors(d.severity, theme),
                     theme,
                 ))
@@ -388,16 +455,44 @@ fn render_diagnostic_row(d: &TemplateDiagnostic, idx: usize, theme: &ClustivoThe
         )
 }
 
-fn render_drift_entry_card(entry: &LocalDriftEntry, idx: usize, theme: &ClustivoTheme) -> El {
+fn render_drift_entry_card(
+    entry: &LocalDriftEntry,
+    idx: usize,
+    lang: Language,
+    theme: &ClustivoTheme,
+) -> El {
     let k = &theme.kit;
-    let (status_label, status_colors) = match entry.status {
-        LocalDriftStatus::InSync => ("In Sync", theme.k8s.running),
-        LocalDriftStatus::Drifted => ("Drifted", theme.k8s.pending),
-        LocalDriftStatus::LocalOnly => ("Local Only", theme.k8s.pending),
-        LocalDriftStatus::ClusterOnly => ("Cluster Only", theme.k8s.neutral),
-        LocalDriftStatus::ParseError => ("Parse Error", theme.k8s.failed),
+    let (status_label, status_glyph, status_colors) = match entry.status {
+        LocalDriftStatus::InSync => (
+            tr(lang, "drift.in_sync"),
+            StatusGlyph::CircleFilled,
+            theme.k8s.running,
+        ),
+        LocalDriftStatus::Drifted => (
+            tr(lang, "drift.drifted"),
+            StatusGlyph::Triangle,
+            theme.k8s.pending,
+        ),
+        LocalDriftStatus::LocalOnly => (
+            tr(lang, "templates_preview.local_only"),
+            StatusGlyph::Triangle,
+            theme.k8s.pending,
+        ),
+        LocalDriftStatus::ClusterOnly => (
+            tr(lang, "templates_preview.cluster_only"),
+            StatusGlyph::CircleDashed,
+            theme.k8s.neutral,
+        ),
+        LocalDriftStatus::ParseError => (
+            tr(lang, "templates_preview.parse_error"),
+            StatusGlyph::Diamond,
+            theme.k8s.failed,
+        ),
     };
-    let ns = entry.namespace.as_deref().unwrap_or("cluster-scoped");
+    let ns = entry
+        .namespace
+        .as_deref()
+        .unwrap_or(tr(lang, "templates_preview.cluster_scoped"));
     let mut card = col()
         .key(format!("template-drift-{idx}"))
         .w_full()
@@ -415,7 +510,12 @@ fn render_drift_entry_card(entry: &LocalDriftEntry, idx: usize, theme: &Clustivo
                 .flex_wrap()
                 .shrink()
                 .center_y()
-                .child(status_pill(status_label, status_colors, theme))
+                .child(status_pill(
+                    status_label,
+                    status_glyph,
+                    status_colors,
+                    theme,
+                ))
                 .child(chip_pill(&entry.kind, theme))
                 .child(
                     text(format!("{ns}/{}", entry.name))
@@ -468,9 +568,22 @@ fn render_drift_entry_card(entry: &LocalDriftEntry, idx: usize, theme: &Clustivo
                     .flex_wrap()
                     .shrink()
                     .center_y()
-                    .child(status_pill(&format!("+{added}"), theme.k8s.running, theme))
-                    .child(status_pill(&format!("-{removed}"), theme.k8s.failed, theme))
-                    .child(chip_pill("live → local unified diff", theme)),
+                    .child(status_pill(
+                        &format!("+{added}"),
+                        StatusGlyph::CircleFilled,
+                        theme.k8s.running,
+                        theme,
+                    ))
+                    .child(status_pill(
+                        &format!("-{removed}"),
+                        StatusGlyph::Diamond,
+                        theme.k8s.failed,
+                        theme,
+                    ))
+                    .child(chip_pill(
+                        tr(lang, "templates_preview.unified_diff_chip"),
+                        theme,
+                    )),
             );
         for line in diff_lines.iter().take(120) {
             let (fg, bg) = if line.starts_with("+++") || line.starts_with("---") {
@@ -499,12 +612,16 @@ fn render_drift_entry_card(entry: &LocalDriftEntry, idx: usize, theme: &Clustivo
         }
         if diff_lines.len() > 120 {
             diff_box = diff_box.child(
-                text(format!("… {} more diff lines", diff_lines.len() - 120))
-                    .font(k.ty.small)
-                    .color(k.c.text_muted)
-                    .wrap()
-                    .w_full()
-                    .min_w(0.0),
+                text(tr_fmt(
+                    lang,
+                    "templates_preview.more_diff_lines",
+                    &[("count", &(diff_lines.len() - 120).to_string())],
+                ))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
             );
         }
         card = card.child(diff_box);
@@ -616,9 +733,17 @@ fn compute_unified_drift_diff(path: &str, live_yaml: &str, local_yaml: &str) -> 
     out
 }
 
-fn render_doc_card(doc: &RenderedTemplateDoc, idx: usize, theme: &ClustivoTheme) -> El {
+fn render_doc_card(
+    doc: &RenderedTemplateDoc,
+    idx: usize,
+    lang: Language,
+    theme: &ClustivoTheme,
+) -> El {
     let k = &theme.kit;
-    let ns = doc.namespace.as_deref().unwrap_or("cluster-scoped");
+    let ns = doc
+        .namespace
+        .as_deref()
+        .unwrap_or(tr(lang, "templates_preview.cluster_scoped"));
 
     card_shell(theme)
         .key(format!("template-doc-{idx}"))

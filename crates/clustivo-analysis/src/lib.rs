@@ -44,12 +44,15 @@
 //! - [`runtime_security`]: Falco & Tetragon runtime security stream parser & deduplicator (`F-23.8`)
 //! - [`federation`]: Karmada, OCM & Rancher Fleet multi-cluster federation inspector (`F-23.9`)
 //! - [`template_lint`]: Offline Helm/Kustomize static template & rendered manifest linter (`F-23.10`)
+//! - [`openapi_form`]: Pure in-memory client-side CRD OpenAPI v3 form schema builder & validator (`P1-2`)
+//! - [`billing_csv`]: Pure in-memory local Cloud Billing CSV importer, reconciliation & formula-safe exporter (`P2-2`)
 
 pub mod ai_bundle;
 pub mod ai_gpu;
 pub mod attack_paths;
 pub mod autofix;
 pub mod autoscaling;
+pub mod billing_csv;
 pub mod blame;
 pub mod capacity;
 pub mod capi;
@@ -59,6 +62,7 @@ pub mod compliance;
 pub mod crossplane;
 pub mod device_resources;
 pub mod dns_probe;
+pub mod env_compare;
 pub mod eso;
 pub mod federation;
 pub mod gitops_trace;
@@ -67,8 +71,11 @@ mod helpers;
 pub mod hubble_flows;
 pub mod images;
 pub mod incidents;
+pub mod kueue;
 pub mod local_dev;
 pub mod node_topology;
+pub mod oci_layers;
+pub mod openapi_form;
 pub mod openeverest;
 pub mod operators;
 pub mod optimizer;
@@ -77,6 +84,7 @@ pub mod pipelines;
 pub mod policy;
 pub mod policy_reports;
 pub mod rbac;
+pub mod rca;
 pub mod reachability;
 pub mod rightsizing;
 pub mod runtime_security;
@@ -110,6 +118,12 @@ pub use attack_paths::{
 };
 pub use autofix::{SUPPORTED_AUTOFIX_RULES, generate_autofix_patch};
 pub use autoscaling::{analyze_autoscaling, analyze_autoscaling_raw};
+pub use billing_csv::{
+    MAX_BILLING_CSV_BYTES, MAX_BILLING_CSV_ROWS, MAX_BILLING_RECONCILIATION_ROWS,
+    MAX_CSV_RECORD_BYTES, detect_billing_provider, neutralize_csv_formula_cell,
+    parse_and_reconcile_billing_csv, reconcile_billing_report_with_snapshot,
+    render_billing_reconciliation_csv,
+};
 pub use blame::compute_yaml_blame;
 pub use capacity::{
     LocalPricingConfig, RightsizingKind, RightsizingRecommendation, compute_capacity_matrix,
@@ -123,6 +137,9 @@ pub use crossplane::{CrossplaneAnalysisInput, analyze_crossplane_raw};
 pub use device_resources::{analyze_device_resources, analyze_device_resources_raw};
 pub use dns_probe::{
     analyze_dns_and_connectivity, attach_active_probe_result, parse_active_dns_probe_output,
+};
+pub use env_compare::{
+    build_environment_compare_matrix, render_compare_matrix_csv, render_compare_matrix_markdown,
 };
 pub use eso::{analyze_external_secrets, analyze_external_secrets_raw};
 pub use federation::inspect_federation;
@@ -139,12 +156,22 @@ pub use hubble_flows::{
 };
 pub use images::build_image_inventory;
 pub use incidents::{INCIDENT_CORRELATION_WINDOW_MS, build_correlated_incidents};
+pub use kueue::{KueueJobSetRawInput, analyze_kueue_and_jobset, analyze_kueue_from_snapshot};
 pub use local_dev::{
     detect_local_dev_cluster, detect_local_dev_clusters, detect_local_dev_from_signals,
 };
 pub use node_topology::{
     NodePodSummary, NodeTopology, NodeTopologyCard, RegionTopologyGroup, ResourceRatio,
     ZoneTopologyGroup, build_node_topology,
+};
+pub use oci_layers::{
+    MAX_DUPLICATE_GROUPS, MAX_LAYER_DIFF_ENTRIES, MAX_PATH_DEPTH, MAX_TREE_NODES, MAX_VFS_ENTRIES,
+    analyze_oci_image_layers,
+};
+pub use openapi_form::{
+    MAX_FORM_DEPTH, MAX_FORM_FIELDS, build_openapi_form_schema, build_openapi_form_schema_from_doc,
+    get_json_value_at_path, is_excluded_form_kind, set_json_value_at_path,
+    validate_openapi_form_values,
 };
 pub use openeverest::analyze_openeverest_raw;
 pub use operators::{detect_cluster_ecosystem_modules, detect_operators, extract_operator_summary};
@@ -161,6 +188,9 @@ pub use policy_reports::{
 pub use rbac::{
     RbacPermissionMatch, RbacRiskFinding, build_rbac_subject_tree, detect_rbac_escalation_risks,
     who_can,
+};
+pub use rca::{
+    RcaAnalysisInput, render_rca_dossier_json, render_rca_dossier_markdown, run_rca_playbook,
 };
 pub use reachability::compute_reachability;
 pub use rightsizing::{
@@ -194,7 +224,8 @@ pub use timeline::{
     CorrelatedTimelineItem, build_change_timeline, compact_timeline_entries, correlate_timeline,
 };
 pub use tls::{
-    DEFAULT_TLS_EXPIRY_WARN_DAYS, ParsedX509Certificate, inspect_tls_certs, parse_x509_certificate,
+    DEFAULT_TLS_EXPIRY_WARN_DAYS, ParsedX509Certificate, analyze_pod_certificate_requests,
+    inspect_tls_certs, parse_x509_certificate,
 };
 pub use topology::{
     FORCE_LAYOUT_MAX_NODES, MAX_TOPOLOGY_NODES, TopologyOptions, build_topology,
@@ -215,8 +246,9 @@ pub use upgrade::{
 };
 pub use vcluster_lineage::analyze_vcluster_lineage;
 pub use webhooks::{
-    DEFAULT_WEBHOOK_TIMEOUT_WARN_SECS, analyze_webhook_objects, analyze_webhooks,
-    summarize_webhooks_by_config,
+    DEFAULT_CRITICAL_NAMESPACES, DEFAULT_WEBHOOK_TIMEOUT_WARN_SECS, analyze_webhook_objects,
+    analyze_webhook_objects_with_context, analyze_webhooks, analyze_webhooks_with_context,
+    resolve_effective_critical_namespaces, summarize_webhooks_by_config,
 };
 pub use what_if::simulate_what_if;
 pub use xray::build_xray_tree;

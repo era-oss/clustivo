@@ -1,16 +1,19 @@
 //! Offline Kubernetes Upgrade Readiness & API-Deprecation Scanner (`F-13.4`).
 
-use clustivo_i18n::tr;
+use clustivo_i18n::{tr, tr_fmt};
 use clustivo_types::{HealthLevel, UpgradeSeverity};
 use rune::{El, ScrollSpec, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar};
 
+use crate::components::status::{StatusGlyph, status_pill};
+use crate::components::workbench::{KpiItem, empty_state_with_action, kpi_strip, workbench_header};
 use crate::correlation::resolve_node_key;
 use crate::host::GuiHost;
+use crate::sidebar_icons::ICON_UPDATES;
 use crate::state::{GuiAction, InspectorTab};
+use crate::theme::{radius, spacing};
 use crate::views::{
-    ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, resource_ego_map_button,
-    resource_jump_chip, status_pill, view_header,
+    ViewRenderCtx, card_shell, chip_pill, h_divider, resource_ego_map_button, resource_jump_chip,
 };
 
 const TARGET_VERSIONS: [&str; 5] = ["1.32", "1.33", "1.34", "1.35", "1.36"];
@@ -34,9 +37,10 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         })
         .build(k);
 
-    let header = view_header(
+    let header = workbench_header(
         tr(lang, "upgrade.title"),
-        "Offline API deprecation matrix, kubelet version skew & PDB/single-replica drain blockers",
+        tr(lang, "upgrade.subtitle"),
+        Some(&ICON_UPDATES),
         Some(trailing),
         theme,
     );
@@ -87,53 +91,138 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             .filter(|f| f.severity == UpgradeSeverity::DrainBlocker)
             .count();
 
-        let mut list = col().w_full().min_w(0.0).gap(10.0).child(
-            card_shell(theme).child(
-                row()
-                    .w_full()
-                    .min_w(0.0)
-                    .gap(8.0)
-                    .flex_wrap()
-                    .shrink()
-                    .center_y()
-                    .child(status_pill(
-                        if rep.ready {
-                            tr(lang, "upgrade.ready")
-                        } else {
-                            tr(lang, "upgrade.blocked")
-                        },
-                        if rep.ready {
-                            theme.k8s.running
-                        } else {
-                            theme.k8s.failed
-                        },
-                        theme,
-                    ))
-                    .child(chip_pill(
-                        &format!("{} -> {}", rep.current_version, rep.target_version),
-                        theme,
-                    ))
-                    .child(status_pill(
-                        &format!("{}: {removed_count}", tr(lang, "upgrade.api_removed")),
-                        theme.k8s.failed,
-                        theme,
-                    ))
-                    .child(status_pill(
-                        &format!("{}: {deprecated_count}", tr(lang, "upgrade.api_deprecated")),
-                        theme.k8s.pending,
-                        theme,
-                    ))
-                    .child(status_pill(
-                        &format!("Drain Blockers {drain_blockers}"),
-                        if drain_blockers > 0 {
-                            theme.k8s.failed
-                        } else {
-                            theme.k8s.running
-                        },
-                        theme,
-                    )),
-            ),
-        );
+        let removed_str = removed_count.to_string();
+        let deprecated_str = deprecated_count.to_string();
+        let drain_str = drain_blockers.to_string();
+        let readiness_val = if rep.ready {
+            tr(lang, "upgrade.ready")
+        } else {
+            tr(lang, "upgrade.blocked")
+        };
+        let target_pair = format!("{} -> {}", rep.current_version, rep.target_version);
+        let kpis = [
+            KpiItem {
+                key: "upgrade-kpi-status",
+                label: tr(lang, "upgrade.kpi_readiness"),
+                value: readiness_val,
+                value_color: Some(if rep.ready {
+                    theme.k8s.running.fg
+                } else {
+                    theme.k8s.failed.fg
+                }),
+                active: !rep.ready,
+            },
+            KpiItem {
+                key: "upgrade-kpi-version",
+                label: tr(lang, "upgrade.kpi_version_path"),
+                value: &target_pair,
+                value_color: None,
+                active: false,
+            },
+            KpiItem {
+                key: "upgrade-kpi-removed",
+                label: tr(lang, "upgrade.api_removed"),
+                value: &removed_str,
+                value_color: (removed_count > 0).then_some(theme.k8s.failed.fg),
+                active: false,
+            },
+            KpiItem {
+                key: "upgrade-kpi-deprecated",
+                label: tr(lang, "upgrade.api_deprecated"),
+                value: &deprecated_str,
+                value_color: (deprecated_count > 0).then_some(theme.k8s.pending.fg),
+                active: false,
+            },
+            KpiItem {
+                key: "upgrade-kpi-drain",
+                label: tr(lang, "upgrade.kpi_drain_blockers"),
+                value: &drain_str,
+                value_color: Some(if drain_blockers > 0 {
+                    theme.k8s.failed.fg
+                } else {
+                    theme.k8s.running.fg
+                }),
+                active: false,
+            },
+        ];
+
+        let mut list = col()
+            .w_full()
+            .min_w(0.0)
+            .gap(spacing::LG)
+            .child(kpi_strip(&kpis, theme))
+            .child(
+                card_shell(theme).radius(radius::LG).child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(spacing::MD)
+                        .flex_wrap()
+                        .shrink()
+                        .center_y()
+                        .child(status_pill(
+                            readiness_val,
+                            if rep.ready {
+                                StatusGlyph::CircleFilled
+                            } else {
+                                StatusGlyph::Diamond
+                            },
+                            if rep.ready {
+                                theme.k8s.running
+                            } else {
+                                theme.k8s.failed
+                            },
+                            theme,
+                        ))
+                        .child(chip_pill(&target_pair, theme))
+                        .child(status_pill(
+                            &format!("{}: {removed_count}", tr(lang, "upgrade.api_removed")),
+                            if removed_count > 0 {
+                                StatusGlyph::Diamond
+                            } else {
+                                StatusGlyph::CircleFilled
+                            },
+                            if removed_count > 0 {
+                                theme.k8s.failed
+                            } else {
+                                theme.k8s.running
+                            },
+                            theme,
+                        ))
+                        .child(status_pill(
+                            &format!("{}: {deprecated_count}", tr(lang, "upgrade.api_deprecated")),
+                            if deprecated_count > 0 {
+                                StatusGlyph::Triangle
+                            } else {
+                                StatusGlyph::CircleFilled
+                            },
+                            if deprecated_count > 0 {
+                                theme.k8s.pending
+                            } else {
+                                theme.k8s.running
+                            },
+                            theme,
+                        ))
+                        .child(status_pill(
+                            &tr_fmt(
+                                lang,
+                                "upgrade.drain_blockers_chip",
+                                &[("count", &drain_str)],
+                            ),
+                            if drain_blockers > 0 {
+                                StatusGlyph::Diamond
+                            } else {
+                                StatusGlyph::CircleFilled
+                            },
+                            if drain_blockers > 0 {
+                                theme.k8s.failed
+                            } else {
+                                theme.k8s.running
+                            },
+                            theme,
+                        )),
+                ),
+            );
 
         if !rep.kubelet_skew_nodes.is_empty() {
             let mut skew_pills = row().w_full().min_w(0.0).gap(6.0).flex_wrap().shrink();
@@ -160,15 +249,19 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         }
 
         for (f_idx, f) in rep.findings.iter().enumerate() {
-            let health = match f.severity {
-                UpgradeSeverity::Removed | UpgradeSeverity::DrainBlocker => HealthLevel::Error,
-                UpgradeSeverity::Deprecated | UpgradeSeverity::SkewWarning => HealthLevel::Warning,
+            let (health, glyph) = match f.severity {
+                UpgradeSeverity::Removed | UpgradeSeverity::DrainBlocker => {
+                    (HealthLevel::Error, StatusGlyph::Diamond)
+                }
+                UpgradeSeverity::Deprecated | UpgradeSeverity::SkewWarning => {
+                    (HealthLevel::Warning, StatusGlyph::Triangle)
+                }
             };
             let sev_label = match f.severity {
-                UpgradeSeverity::Removed => "REMOVED",
-                UpgradeSeverity::Deprecated => "DEPRECATED",
-                UpgradeSeverity::SkewWarning => "SKEW",
-                UpgradeSeverity::DrainBlocker => "DRAIN BLOCKER",
+                UpgradeSeverity::Removed => tr(lang, "upgrade.sev_removed"),
+                UpgradeSeverity::Deprecated => tr(lang, "upgrade.sev_deprecated"),
+                UpgradeSeverity::SkewWarning => tr(lang, "upgrade.sev_skew"),
+                UpgradeSeverity::DrainBlocker => tr(lang, "upgrade.sev_drain_blocker"),
             };
             let mut finding_header = row()
                 .w_full()
@@ -179,14 +272,18 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .center_y()
                 .child(status_pill(
                     sev_label,
+                    glyph,
                     theme.status_colors(sev_label, health),
                     theme,
                 ))
                 .child(chip_pill(&f.api_version, theme))
                 .child(if let Some(repl) = &f.replacement_api {
-                    chip_pill(&format!("use {repl}"), theme)
+                    chip_pill(
+                        &tr_fmt(lang, "upgrade.use_replacement", &[("replacement", repl)]),
+                        theme,
+                    )
                 } else {
-                    chip_pill("no replacement", theme)
+                    chip_pill(tr(lang, "upgrade.no_replacement"), theme)
                 })
                 .child(
                     text(f.message.clone())
@@ -235,18 +332,24 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         }
         list
     } else {
-        empty_state(
-            "No Upgrade Scan Run Yet",
-            "Choose a target Kubernetes version above and click Scan Cluster.",
+        let scan_ver = gui.upgrade_target_version.clone();
+        empty_state_with_action(
+            Some(&ICON_UPDATES),
+            tr(lang, "upgrade.empty_title"),
+            tr(lang, "upgrade.empty_detail"),
+            Some(tr(lang, "upgrade.run_scan")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::RunUpgradeScan(scan_ver.clone()));
+            }),
         )
     };
 
     let body = col()
         .w_full()
         .min_w(0.0)
-        .padding(14.0)
-        .gap(12.0)
+        .padding(spacing::XL)
+        .gap(spacing::LG)
         .child(header)
         .child(ver_bar)
         .child(h_divider(k.c.border_weak))

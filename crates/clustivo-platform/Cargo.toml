@@ -12,6 +12,7 @@ description = "Layer 0.5 OS paths, keychain backend, bundled SQLite WAL + atomic
 workspace = true
 
 [dependencies]
+age = { workspace = true }
 clustivo-types = { workspace = true }
 directories = { workspace = true }
 ed25519-dalek = { workspace = true }
@@ -19,6 +20,7 @@ flate2 = { workspace = true }
 keyring = { workspace = true }
 lzma-rust2 = { workspace = true }
 rusqlite = { workspace = true }
+ruzstd = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tar = { workspace = true }

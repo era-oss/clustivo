@@ -2,17 +2,42 @@
 //! grid (`Allowed` green / `Denied` red / `Isolated` amber / L4/L7 port details) with
 //! clickable matched NetworkPolicy / Cilium policy explanation drawer.
 
-use clustivo_i18n::tr;
+use clustivo_i18n::{tr, tr_fmt};
 use clustivo_types::{
-    ObjectKey, ReachabilityVerdict, ResourceCategory, ResourceKindRef, ResourceUid,
+    ClusterConnectionState, ObjectKey, ReachabilityVerdict, ResourceCategory, ResourceKindRef,
+    ResourceUid,
 };
-use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
+use rune::{El, Icon, ScrollSpec, Tx, col, icon, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar};
 
+use crate::components::skeleton::skeleton_card;
+use crate::components::status::{StatusGlyph, status_pill as ds_status_pill};
+use crate::components::workbench::{KpiItem, empty_state_with_action, kpi_strip, workbench_header};
 use crate::host::GuiHost;
+use crate::sidebar_icons::ICON_GLOBE;
 use crate::state::{ClusterRuntimeState, GuiAction, InspectorTab};
-use crate::views::{
-    ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, status_pill, view_header,
+use crate::theme::chrome;
+use crate::views::{ViewRenderCtx, card_shell, chip_pill, h_divider};
+
+static GLYPH_ALLOW: Icon = Icon {
+    name: "clustivo-reach-allow",
+    view: 10.0,
+    body: r#"<path d="M2 5.2L4.2 7.4L8.2 2.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+static GLYPH_PARTIAL: Icon = Icon {
+    name: "clustivo-reach-partial",
+    view: 10.0,
+    body: r#"<path d="M5 1.4L8.8 8.3H1.2L5 1.4Z" fill="currentColor"/>"#,
+};
+static GLYPH_DENY: Icon = Icon {
+    name: "clustivo-reach-deny",
+    view: 10.0,
+    body: r#"<path d="M2.2 2.2L7.8 7.8M7.8 2.2L2.2 7.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" fill="none"/>"#,
+};
+static GLYPH_UNKNOWN: Icon = Icon {
+    name: "clustivo-reach-unknown",
+    view: 10.0,
+    body: r#"<circle cx="5" cy="5" r="3.4" stroke="currentColor" stroke-width="1.2" stroke-dasharray="2 1.8" fill="none"/>"#,
 };
 
 fn resolve_policy_object_key(
@@ -75,25 +100,46 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .min_w(0.0)
         .padding(16.0)
         .gap(12.0)
-        .child(view_header(
+        .child(workbench_header(
             tr(lang, "nav.reachability"),
-            "Zero-agent static evaluation of NetworkPolicy & CiliumNetworkPolicy rules",
+            tr(lang, "reachability.subtitle"),
+            Some(&ICON_GLOBE),
             Some(refresh_btn),
             theme,
         ));
 
     let Some(cs) = gui.active_cluster_state() else {
-        return content.child(empty_state(
-            "Reachability Matrix Not Evaluated",
-            "Click Refresh or press `:net` to compute source → destination workload verdicts.",
+        return content.child(empty_state_with_action(
+            Some(&ICON_GLOBE),
+            tr(lang, "reachability.empty_title"),
+            tr(lang, "reachability.empty_detail"),
+            Some(tr(lang, "shell.refresh")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::RefreshReachability);
+            }),
         ));
     };
     let Some(matrix) = cs.reachability.as_ref() else {
-        return content.child(empty_state(
-            "Reachability Matrix Not Evaluated",
-            "Click Refresh or press `:net` to compute source → destination workload verdicts.",
+        if matches!(
+            cs.entry.connection_state,
+            ClusterConnectionState::Connecting
+        ) {
+            return content.child(skeleton_card(
+                ctx.reduced_motion,
+                theme,
+                tr(lang, "reachability.evaluating"),
+            ));
+        }
+        return content.child(empty_state_with_action(
+            Some(&ICON_GLOBE),
+            tr(lang, "reachability.empty_title"),
+            tr(lang, "reachability.empty_detail"),
+            Some(tr(lang, "shell.refresh")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::RefreshReachability);
+            }),
         ));
     };
 
@@ -113,30 +159,51 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .filter(|c| c.verdict == ReachabilityVerdict::Deny)
         .count();
 
+    let allow_s = allow_n.to_string();
+    let partial_s = partial_n.to_string();
+    let deny_s = deny_n.to_string();
     content = content.child(
-        row()
-            .w_full()
-            .min_w(0.0)
-            .gap(8.0)
-            .flex_wrap()
-            .shrink()
-            .child(chip_pill(&format!("ns: {}", matrix.namespace), theme))
-            .child(status_pill(
-                &format!("{allow_n} Allowed"),
-                theme.k8s.running,
-                theme,
-            ))
-            .child(status_pill(
-                &format!("{partial_n} Isolated/Partial"),
-                theme.k8s.pending,
-                theme,
-            ))
-            .child(status_pill(
-                &format!("{deny_n} Denied"),
-                theme.k8s.failed,
-                theme,
-            )),
+        kpi_strip(
+            &[
+                KpiItem {
+                    key: "reach-kpi-ns",
+                    label: tr(lang, "reachability.kpi_namespace"),
+                    value: &matrix.namespace,
+                    value_color: Some(k.c.info.fg),
+                    active: false,
+                },
+                KpiItem {
+                    key: "reach-kpi-allow",
+                    label: tr(lang, "reachability.kpi_allowed"),
+                    value: &allow_s,
+                    value_color: Some(theme.k8s.running.fg),
+                    active: false,
+                },
+                KpiItem {
+                    key: "reach-kpi-partial",
+                    label: tr(lang, "reachability.kpi_isolated"),
+                    value: &partial_s,
+                    value_color: Some(theme.k8s.pending.fg),
+                    active: false,
+                },
+                KpiItem {
+                    key: "reach-kpi-deny",
+                    label: tr(lang, "reachability.kpi_denied"),
+                    value: &deny_s,
+                    value_color: Some(theme.k8s.failed.fg),
+                    active: false,
+                },
+            ],
+            theme,
+        )
+        .key("reachability-kpi-strip"),
     );
+
+    let cell_h = if theme.dense {
+        chrome::TABLE_ROW_H_DENSE.max(30.0)
+    } else {
+        chrome::TABLE_ROW_H.max(34.0)
+    };
 
     // Interactive Source × Destination Matrix Grid wrapped in horizontal + vertical scroll (`GUI-14`)
     let n = matrix.workloads.len();
@@ -144,7 +211,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
 
     // Column Header Row
     let mut hdr = row().gap(4.0).center_y().child(
-        text("SRC ↓  \\  DST →")
+        text(tr(lang, "reachability.axis_header"))
             .w(132.0)
             .shrink_by(0.0)
             .font(theme.ty_overline)
@@ -180,11 +247,15 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     col()
                         .w(88.0)
                         .shrink_by(0.0)
-                        .h(34.0)
+                        .h(cell_h)
                         .center()
                         .radius(5.0)
                         .fill(k.c.layer_02)
-                        .child(text("self").font(theme.ty_overline).color(k.c.text_faint)),
+                        .child(
+                            text(tr(lang, "reachability.self"))
+                                .font(theme.ty_overline)
+                                .color(k.c.text_faint),
+                        ),
                 );
                 continue;
             }
@@ -193,21 +264,33 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .cells
                 .iter()
                 .find(|c| c.src_idx == src_idx && c.dst_idx == dst_idx);
-            let (label, colors, ports_hint) = match cell {
+            let (label, glyph_svg, colors, ports_hint) = match cell {
                 Some(c) => {
-                    let (lbl, col) = match c.verdict {
-                        ReachabilityVerdict::Allow => ("ALLOW", theme.k8s.running),
-                        ReachabilityVerdict::Partial => ("ISOLATED", theme.k8s.pending),
-                        ReachabilityVerdict::Deny => ("DENY", theme.k8s.failed),
+                    let (lbl, g, col) = match c.verdict {
+                        ReachabilityVerdict::Allow => (
+                            tr(lang, "reachability.cell_allow"),
+                            &GLYPH_ALLOW,
+                            theme.k8s.running,
+                        ),
+                        ReachabilityVerdict::Partial => (
+                            tr(lang, "reachability.cell_isolated"),
+                            &GLYPH_PARTIAL,
+                            theme.k8s.pending,
+                        ),
+                        ReachabilityVerdict::Deny => (
+                            tr(lang, "reachability.cell_deny"),
+                            &GLYPH_DENY,
+                            theme.k8s.failed,
+                        ),
                     };
                     let hint = if c.ports.is_empty() {
                         "—".to_owned()
                     } else {
                         c.ports.join(",")
                     };
-                    (lbl, col, hint)
+                    (lbl, g, col, hint)
                 }
-                None => ("?", theme.k8s.neutral, "—".to_owned()),
+                None => ("N/A", &GLYPH_UNKNOWN, theme.k8s.neutral, "—".to_owned()),
             };
             let selected = gui.reachability_selected_cell == Some((src_idx, dst_idx));
             let cell_a11y = format!(
@@ -221,7 +304,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     .label(cell_a11y)
                     .w(88.0)
                     .shrink_by(0.0)
-                    .h(34.0)
+                    .h(cell_h)
                     .center()
                     .radius(5.0)
                     .fill(colors.bg)
@@ -241,10 +324,16 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         );
                     })
                     .child(
-                        text(label)
-                            .font(theme.ty_overline)
-                            .color(colors.fg)
-                            .truncate(),
+                        row()
+                            .gap(3.0)
+                            .center_y()
+                            .child(icon(glyph_svg, 9.0).color(colors.fg).a11y_hidden())
+                            .child(
+                                text(label)
+                                    .font(theme.ty_overline)
+                                    .color(colors.fg)
+                                    .truncate(),
+                            ),
                     )
                     .child(
                         text(ports_hint)
@@ -281,10 +370,22 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     {
         let src = matrix.workloads.get(si).map_or("?", String::as_str);
         let dst = matrix.workloads.get(di).map_or("?", String::as_str);
-        let (lbl, colors) = match cell.verdict {
-            ReachabilityVerdict::Allow => ("ALLOWED", theme.k8s.running),
-            ReachabilityVerdict::Partial => ("ISOLATED / PARTIAL", theme.k8s.pending),
-            ReachabilityVerdict::Deny => ("DENIED", theme.k8s.failed),
+        let (lbl, glyph, colors) = match cell.verdict {
+            ReachabilityVerdict::Allow => (
+                tr(lang, "reachability.kpi_allowed"),
+                StatusGlyph::CircleFilled,
+                theme.k8s.running,
+            ),
+            ReachabilityVerdict::Partial => (
+                tr(lang, "reachability.kpi_isolated"),
+                StatusGlyph::Triangle,
+                theme.k8s.pending,
+            ),
+            ReachabilityVerdict::Deny => (
+                tr(lang, "reachability.kpi_denied"),
+                StatusGlyph::Diamond,
+                theme.k8s.failed,
+            ),
         };
         content = content.child(
             card_shell(theme)
@@ -299,11 +400,15 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         .shrink()
                         .center_y()
                         .child(
-                            text(format!("Policy Explanation: {src}  →  {dst}"))
-                                .font(theme.ty_section)
-                                .color(k.c.text_base),
+                            text(tr_fmt(
+                                lang,
+                                "reachability.explanation_title",
+                                &[("src", src), ("dst", dst)],
+                            ))
+                            .font(theme.ty_section)
+                            .color(k.c.text_base),
                         )
-                        .child(status_pill(lbl, colors, theme))
+                        .child(ds_status_pill(lbl, glyph, colors, theme))
                         .child(spacer()),
                 )
                 .child(h_divider(k.c.border_muted))
@@ -315,30 +420,38 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         .flex_wrap()
                         .shrink()
                         .child(chip_pill(
-                            &format!(
-                                "L4 Ports: {}",
-                                if cell.ports.is_empty() {
-                                    "any / none".to_owned()
-                                } else {
-                                    cell.ports.join(", ")
-                                }
+                            &tr_fmt(
+                                lang,
+                                "reachability.l4_ports",
+                                &[(
+                                    "ports",
+                                    &if cell.ports.is_empty() {
+                                        tr(lang, "reachability.any_none").to_owned()
+                                    } else {
+                                        cell.ports.join(", ")
+                                    },
+                                )],
                             ),
                             theme,
                         ))
                         .child(chip_pill(
-                            &format!(
-                                "L7 HTTP: {}",
-                                if cell.http_rules.is_empty() {
-                                    "none".to_owned()
-                                } else {
-                                    cell.http_rules.join(", ")
-                                }
+                            &tr_fmt(
+                                lang,
+                                "reachability.l7_http",
+                                &[(
+                                    "rules",
+                                    &if cell.http_rules.is_empty() {
+                                        tr(lang, "reachability.any_none").to_owned()
+                                    } else {
+                                        cell.http_rules.join(", ")
+                                    },
+                                )],
                             ),
                             theme,
                         )),
                 )
                 .child(if cell.policies.is_empty() {
-                    text("Matched Policies: default allow (no NetworkPolicy selects this workload pair).")
+                    text(tr(lang, "reachability.default_allow"))
                         .font(k.ty.small)
                         .color(k.c.text_muted)
                         .wrap()
@@ -353,28 +466,32 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         .shrink()
                         .center_y()
                         .child(
-                            text("Matched Policies:")
+                            text(tr(lang, "reachability.matched_policies"))
                                 .font(k.ty.small)
                                 .color(k.c.text_muted),
                         );
                     for pol_name in &cell.policies {
                         let pol_key = resolve_policy_object_key(cs, matrix, pol_name);
                         pol_row = pol_row.child(
-                            Button::new(format!("YAML: {pol_name}"))
-                                .variant(ButtonVariant::Outline)
-                                .control_size(ControlSize::Small)
-                                .on_press(move |s: &mut S, tx: &mut Tx| {
-                                    dispatch(
-                                        s,
-                                        tx,
-                                        GuiAction::OpenInspector {
-                                            key: pol_key.clone(),
-                                            tab: InspectorTab::Yaml,
-                                        },
-                                    );
-                                })
-                                .build(k)
-                                .key(format!("reach-pol-{pol_name}")),
+                            Button::new(tr_fmt(
+                                lang,
+                                "reachability.yaml_btn",
+                                &[("name", pol_name)],
+                            ))
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::OpenInspector {
+                                        key: pol_key.clone(),
+                                        tab: InspectorTab::Yaml,
+                                    },
+                                );
+                            })
+                            .build(k)
+                            .key(format!("reach-pol-{pol_name}")),
                         );
                     }
                     pol_row

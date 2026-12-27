@@ -251,11 +251,13 @@ impl MockCoreBackend {
         backup_name: &str,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
-        SafetyGuard::check_command_with_break_glass(
+        SafetyGuard::check_command_full(
             cmd,
             &self.config(),
             &self.break_glass,
+            &self.impersonation,
             current_epoch_ms(),
+            &[],
         )?;
         let summary = format!("Triggered mock Velero backup {namespace}/{backup_name}");
         self.audit(cmd, &summary);
@@ -277,11 +279,13 @@ impl MockCoreBackend {
         action: ProgressiveDeliveryAction,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
-        SafetyGuard::check_command_with_break_glass(
+        SafetyGuard::check_command_full(
             cmd,
             &self.config(),
             &self.break_glass,
+            &self.impersonation,
             current_epoch_ms(),
+            &[],
         )?;
         let summary = format!(
             "Mock Flagger canary {:?} on {}",
@@ -397,11 +401,13 @@ impl MockCoreBackend {
         content_base64: &str,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
-        SafetyGuard::check_command_with_break_glass(
+        SafetyGuard::check_command_full(
             cmd,
             &self.config(),
             &self.break_glass,
+            &self.impersonation,
             current_epoch_ms(),
+            &[],
         )?;
         clustivo_k8s::sanitize_container_path(remote_path)?;
         let decoded_len = clustivo_k8s::codec::base64_decode(content_base64)?.len();

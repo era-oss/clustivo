@@ -34,6 +34,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
+use crate::k8s_ro_proxy::{percent_decode_strict, redact_k8s_json_for_ro_proxy};
 use crate::safety::SafetyGuard;
 
 const MAX_MCP_REQUEST_BYTES: usize = 512 * 1024;
@@ -739,7 +740,9 @@ async fn handle_connection(
                 "tools/list",
                 "tools/call",
                 "resources/list",
-                "resources/read"
+                "resources/read",
+                "prompts/list",
+                "prompts/get"
             ]
         })
         .to_string();
@@ -824,7 +827,9 @@ pub fn dispatch_jsonrpc_message(
                         "version": env!("CARGO_PKG_VERSION")
                     },
                     "capabilities": {
-                        "tools": { "listChanged": false }
+                        "tools": { "listChanged": false },
+                        "resources": { "subscribe": false, "listChanged": false },
+                        "prompts": { "listChanged": false }
                     }
                 }
             })
@@ -849,7 +854,8 @@ pub fn dispatch_jsonrpc_message(
                 .unwrap_or_else(|| json!({}));
             match handle_tool_call(tool_name, &args, data_source, config) {
                 Ok(payload) => {
-                    let safe_payload = SafetyGuard::redact_json_secrets(&payload);
+                    let (ro_redacted, _) = redact_k8s_json_for_ro_proxy(&payload);
+                    let safe_payload = SafetyGuard::redact_json_secrets(&ro_redacted);
                     let text = SafetyGuard::redact_text_secrets(&safe_payload.to_string());
                     json!({
                         "jsonrpc": "2.0",
@@ -862,6 +868,77 @@ pub fn dispatch_jsonrpc_message(
                                 }
                             ],
                             "isError": false
+                        }
+                    })
+                }
+                Err((code, msg)) => jsonrpc_error(id, code, &msg),
+            }
+        }
+        "resources/list" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "resources": mcp_read_only_resources_list(data_source, config)
+            }
+        }),
+        "resources/read" => {
+            let uri = params
+                .get("uri")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            match handle_resource_read(uri, data_source, config) {
+                Ok(payload) => {
+                    let (ro_redacted, _) = redact_k8s_json_for_ro_proxy(&payload);
+                    let safe_payload = SafetyGuard::redact_json_secrets(&ro_redacted);
+                    let text = SafetyGuard::redact_text_secrets(&safe_payload.to_string());
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "contents": [
+                                {
+                                    "uri": uri,
+                                    "mimeType": "application/json",
+                                    "text": text
+                                }
+                            ]
+                        }
+                    })
+                }
+                Err((code, msg)) => jsonrpc_error(id, code, &msg),
+            }
+        }
+        "prompts/list" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "prompts": mcp_read_only_prompts_list()
+            }
+        }),
+        "prompts/get" => {
+            let prompt_name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            match handle_prompt_get(prompt_name, &args, data_source, config) {
+                Ok((description, text)) => {
+                    let safe_text = SafetyGuard::redact_text_secrets(&text);
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "description": description,
+                            "messages": [
+                                {
+                                    "role": "user",
+                                    "content": {
+                                        "type": "text",
+                                        "text": safe_text
+                                    }
+                                }
+                            ]
                         }
                     })
                 }
@@ -2461,6 +2538,593 @@ where
             .map_err(|e| AppError::internal(format!("MCP stdio write failed: {e}")))?;
     }
     Ok(())
+}
+
+fn mcp_read_only_resources_list(data_source: &dyn McpDataSource, config: &McpConfig) -> Value {
+    let mut resources = vec![json!({
+        "uri": "clustivo://clusters",
+        "name": "Allowed Clusters",
+        "description": "Catalog of Kubernetes clusters permitted by this MCP configuration (read-only)",
+        "mimeType": "application/json"
+    })];
+    for cid in data_source.list_cluster_ids() {
+        if !cluster_allowed(&cid, config) {
+            continue;
+        }
+        resources.push(json!({
+            "uri": format!("clustivo://cluster/{}/snapshot", cid.0),
+            "name": format!("{} snapshot", cid.0),
+            "description": "Scoped namespace list, resource kinds, and control-plane health (read-only)",
+            "mimeType": "application/json"
+        }));
+        resources.push(json!({
+            "uri": format!("clustivo://cluster/{}/sanitizer", cid.0),
+            "name": format!("{} sanitizer", cid.0),
+            "description": "Popeye-style sanitizer score and findings (read-only, scoped)",
+            "mimeType": "application/json"
+        }));
+        resources.push(json!({
+            "uri": format!("clustivo://cluster/{}/helm", cid.0),
+            "name": format!("{} Helm releases", cid.0),
+            "description": "Scoped Helm release summaries (read-only, secrets redacted)",
+            "mimeType": "application/json"
+        }));
+        if let Some(snap) = data_source.get_snapshot(&cid) {
+            let scoped = scope_snapshot_to_allowed_namespaces(snap, config);
+            for ns in scoped.namespaces.into_iter().take(16) {
+                if !namespace_allowed(&ns, config) {
+                    continue;
+                }
+                resources.push(json!({
+                    "uri": format!("clustivo://cluster/{}/namespaces/{}/workloads", cid.0, ns),
+                    "name": format!("{} / {} workloads", cid.0, ns),
+                    "description": "Redacted workload summaries in allowed namespace",
+                    "mimeType": "application/json"
+                }));
+                resources.push(json!({
+                    "uri": format!("clustivo://cluster/{}/namespaces/{}/events", cid.0, ns),
+                    "name": format!("{} / {} events", cid.0, ns),
+                    "description": "Redacted Kubernetes warning events in allowed namespace",
+                    "mimeType": "application/json"
+                }));
+            }
+        }
+    }
+    Value::Array(resources)
+}
+
+fn validate_and_parse_resource_uri(raw_uri: &str) -> Result<Vec<String>, (i32, String)> {
+    let trimmed = raw_uri.trim();
+    if trimmed.is_empty() {
+        return Err((-32602, "missing required parameter `uri`".to_owned()));
+    }
+    let Some(after_scheme) = trimmed.strip_prefix("clustivo://") else {
+        return Err((
+            -32602,
+            "unsupported MCP resource URI scheme; expected `clustivo://`".to_owned(),
+        ));
+    };
+    if after_scheme.contains('?') || after_scheme.contains('#') {
+        return Err((
+            -32602,
+            "query strings and fragments are forbidden in MCP resource URIs".to_owned(),
+        ));
+    }
+    let decoded = percent_decode_strict(after_scheme).map_err(|e| (-32602, e))?;
+    if decoded.contains('\0')
+        || decoded.contains('\\')
+        || decoded.chars().any(char::is_control)
+        || decoded.contains('?')
+        || decoded.contains('#')
+    {
+        return Err((
+            -32602,
+            "illegal control, backslash, or query/fragment character in MCP resource URI"
+                .to_owned(),
+        ));
+    }
+
+    let segments: Vec<String> = decoded
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if segments.is_empty() {
+        return Err((-32602, "empty MCP resource URI path".to_owned()));
+    }
+
+    let lower: Vec<String> = segments.iter().map(|s| s.to_ascii_lowercase()).collect();
+    if lower.iter().any(|s| s == ".." || s == ".") {
+        return Err((
+            -32602,
+            "path traversal segment is forbidden in MCP resource URI".to_owned(),
+        ));
+    }
+    for seg in &lower {
+        if matches!(
+            seg.as_str(),
+            "secrets" | "podcertificaterequests" | "tokenreviews" | "certificatesigningrequests"
+        ) {
+            return Err((
+                -32602,
+                format!("MCP resource segment `/{seg}` is forbidden"),
+            ));
+        }
+    }
+    for win in lower.windows(3) {
+        if win[0] == "serviceaccounts" && win[2] == "token" {
+            return Err((
+                -32602,
+                "serviceaccount token resources are forbidden in MCP".to_owned(),
+            ));
+        }
+    }
+    Ok(segments)
+}
+
+fn require_allowed_cluster_id(raw: &str, config: &McpConfig) -> Result<ClusterId, (i32, String)> {
+    if raw.trim().is_empty() {
+        return Err((-32602, "missing required cluster_id".to_owned()));
+    }
+    let cid = ClusterId::from(raw);
+    if !cluster_allowed(&cid, config) {
+        return Err((
+            -32602,
+            format!("cluster `{cid}` is not permitted by MCP allowed_clusters"),
+        ));
+    }
+    Ok(cid)
+}
+
+fn collect_helm_releases_json(
+    cid: &ClusterId,
+    ns: Option<&str>,
+    data_source: &dyn McpDataSource,
+    config: &McpConfig,
+) -> Value {
+    let live_releases: Vec<HelmReleaseSummary> = data_source
+        .list_helm_releases(cid, ns)
+        .into_iter()
+        .filter(|r| namespace_allowed(&r.namespace, config))
+        .collect();
+    if !live_releases.is_empty() {
+        return json!({
+            "cluster_id": cid.0,
+            "source": "helm_storage",
+            "count": live_releases.len(),
+            "releases": live_releases,
+        });
+    }
+    let mut inferred: BTreeMap<(String, String), Option<String>> = BTreeMap::new();
+    if let Some(raw_snap) = data_source.get_snapshot(cid) {
+        let scoped_snap = scope_snapshot_to_allowed_namespaces(raw_snap, config);
+        for rec in scoped_snap
+            .resources_by_kind
+            .values()
+            .flat_map(|v| v.iter())
+        {
+            let Some(rec_ns) = rec.key.namespace.as_deref() else {
+                continue;
+            };
+            if let Some(ns_f) = ns
+                && rec_ns != ns_f
+            {
+                continue;
+            }
+            let Some(rel_name) = rec.annotations.get("meta.helm.sh/release-name") else {
+                continue;
+            };
+            let chart = rec.labels.get("helm.sh/chart").cloned();
+            inferred
+                .entry((rec_ns.to_owned(), rel_name.clone()))
+                .or_insert(chart);
+        }
+    }
+    let releases: Vec<Value> = inferred
+        .into_iter()
+        .map(|((namespace, name), chart)| {
+            json!({
+                "namespace": namespace,
+                "name": name,
+                "chart": chart,
+            })
+        })
+        .collect();
+    json!({
+        "cluster_id": cid.0,
+        "source": "snapshot_annotations",
+        "count": releases.len(),
+        "releases": releases,
+    })
+}
+
+fn handle_resource_read(
+    raw_uri: &str,
+    data_source: &dyn McpDataSource,
+    config: &McpConfig,
+) -> Result<Value, (i32, String)> {
+    let segs = validate_and_parse_resource_uri(raw_uri)?;
+    let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+    match refs.as_slice() {
+        ["clusters"] => {
+            let clusters: Vec<String> = data_source
+                .list_cluster_ids()
+                .into_iter()
+                .filter(|cid| cluster_allowed(cid, config))
+                .map(|cid| cid.0)
+                .collect();
+            Ok(json!({ "clusters": clusters }))
+        }
+        ["cluster", cid_raw, "snapshot"] => {
+            let cid = require_allowed_cluster_id(cid_raw, config)?;
+            let snap = data_source
+                .get_snapshot(&cid)
+                .ok_or_else(|| (-32602, format!("snapshot not available for `{cid}`")))?;
+            let scoped = scope_snapshot_to_allowed_namespaces(snap, config);
+            let kind_counts: BTreeMap<String, usize> = scoped
+                .resources_by_kind
+                .iter()
+                .map(|(k, v)| (k.clone(), v.len()))
+                .collect();
+            Ok(json!({
+                "cluster_id": cid.0,
+                "cluster_name": scoped.cluster_name,
+                "connection_state": scoped.connection_state,
+                "read_only": scoped.read_only,
+                "namespaces": scoped.namespaces,
+                "discovered_kinds": scoped.discovered_kinds,
+                "resource_counts": kind_counts,
+                "control_plane": scoped.control_plane,
+            }))
+        }
+        ["cluster", cid_raw, "sanitizer"] => {
+            let cid = require_allowed_cluster_id(cid_raw, config)?;
+            let snap = data_source
+                .get_snapshot(&cid)
+                .ok_or_else(|| (-32602, format!("snapshot not available for `{cid}`")))?;
+            let scoped = scope_snapshot_to_allowed_namespaces(snap, config);
+            let report = run_sanitizer(&scoped, crate::real_helpers::current_epoch_ms());
+            Ok(json!({
+                "cluster_id": cid.0,
+                "report": report,
+            }))
+        }
+        ["cluster", cid_raw, "helm"] => {
+            let cid = require_allowed_cluster_id(cid_raw, config)?;
+            Ok(collect_helm_releases_json(&cid, None, data_source, config))
+        }
+        ["cluster", cid_raw, "namespaces", ns, "workloads"] => {
+            let cid = require_allowed_cluster_id(cid_raw, config)?;
+            if !namespace_allowed(ns, config) {
+                return Err((
+                    -32602,
+                    format!("namespace `{ns}` is not in MCP allowed_namespaces"),
+                ));
+            }
+            let snap = data_source
+                .get_snapshot(&cid)
+                .ok_or_else(|| (-32602, format!("snapshot not available for `{cid}`")))?;
+            let scoped = scope_snapshot_to_allowed_namespaces(snap, config);
+            let workloads: Vec<Value> = scoped
+                .resources_by_kind
+                .values()
+                .flat_map(|v| v.iter())
+                .filter(|rec| rec.key.namespace.as_deref() == Some(*ns))
+                .filter(|rec| record_allowed(rec, config))
+                .filter(|rec| {
+                    matches!(
+                        rec.key.kind.kind.to_ascii_lowercase().as_str(),
+                        "pod"
+                            | "deployment"
+                            | "statefulset"
+                            | "daemonset"
+                            | "replicaset"
+                            | "job"
+                            | "cronjob"
+                    )
+                })
+                .map(|rec| {
+                    json!({
+                        "kind": rec.key.kind.kind,
+                        "name": rec.key.name,
+                        "namespace": rec.key.namespace,
+                        "status_phase": rec.status_phase,
+                        "health": rec.health,
+                        "labels": rec.labels,
+                        "annotations": rec.annotations,
+                        "summary_json": rec.summary_json,
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "cluster_id": cid.0,
+                "namespace": ns,
+                "count": workloads.len(),
+                "workloads": workloads,
+            }))
+        }
+        ["cluster", cid_raw, "namespaces", ns, "events"] => {
+            let cid = require_allowed_cluster_id(cid_raw, config)?;
+            if !namespace_allowed(ns, config) {
+                return Err((
+                    -32602,
+                    format!("namespace `{ns}` is not in MCP allowed_namespaces"),
+                ));
+            }
+            let snap = data_source
+                .get_snapshot(&cid)
+                .ok_or_else(|| (-32602, format!("snapshot not available for `{cid}`")))?;
+            let scoped = scope_snapshot_to_allowed_namespaces(snap, config);
+            let events: Vec<Value> = scoped
+                .resources_by_kind
+                .values()
+                .flat_map(|v| v.iter())
+                .filter(|rec| rec.key.kind.kind.eq_ignore_ascii_case("Event"))
+                .filter(|rec| rec.key.namespace.as_deref() == Some(*ns))
+                .filter(|rec| record_allowed(rec, config))
+                .map(|rec| {
+                    json!({
+                        "name": rec.key.name,
+                        "namespace": rec.key.namespace,
+                        "status_phase": rec.status_phase,
+                        "health": rec.health,
+                        "annotations": rec.annotations,
+                        "summary_json": rec.summary_json,
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "cluster_id": cid.0,
+                "namespace": ns,
+                "count": events.len(),
+                "events": events,
+            }))
+        }
+        _ => Err((-32602, format!("unsupported MCP resource URI: `{raw_uri}`"))),
+    }
+}
+
+fn mcp_read_only_prompts_list() -> Value {
+    json!([
+        {
+            "name": "triage-pod",
+            "description": "Triage a failing Pod using redacted status, events, and recent logs (read-only)",
+            "arguments": [
+                { "name": "cluster_id", "description": "Target cluster ID", "required": true },
+                { "name": "namespace", "description": "Pod namespace", "required": true },
+                { "name": "pod", "description": "Pod name", "required": true }
+            ]
+        },
+        {
+            "name": "explain-rollout-failure",
+            "description": "Explain a stalled or failing workload rollout from ReplicaSets and events (read-only)",
+            "arguments": [
+                { "name": "cluster_id", "description": "Target cluster ID", "required": true },
+                { "name": "namespace", "description": "Workload namespace", "required": true },
+                { "name": "workload", "description": "Deployment/StatefulSet/DaemonSet name", "required": true }
+            ]
+        },
+        {
+            "name": "audit-namespace",
+            "description": "Summarize sanitizer findings, warning events, and resource counts for a namespace (read-only)",
+            "arguments": [
+                { "name": "cluster_id", "description": "Target cluster ID", "required": true },
+                { "name": "namespace", "description": "Target namespace", "required": false }
+            ]
+        },
+        {
+            "name": "review-network-policy",
+            "description": "Review NetworkPolicy reachability and exposed services in a namespace (read-only)",
+            "arguments": [
+                { "name": "cluster_id", "description": "Target cluster ID", "required": true },
+                { "name": "namespace", "description": "Target namespace", "required": false }
+            ]
+        }
+    ])
+}
+
+fn require_prompt_namespace(
+    args: &Value,
+    config: &McpConfig,
+    required: bool,
+) -> Result<Option<String>, (i32, String)> {
+    let raw_ns = args
+        .get("namespace")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match raw_ns {
+        Some(ns) => {
+            if !namespace_allowed(ns, config) {
+                return Err((
+                    -32602,
+                    format!("namespace `{ns}` is not in MCP allowed_namespaces"),
+                ));
+            }
+            Ok(Some(ns.to_owned()))
+        }
+        None if required => Err((-32602, "missing required argument `namespace`".to_owned())),
+        None => {
+            if !config.allow_cluster_scoped {
+                return Err((
+                    -32602,
+                    "cluster-scoped prompts are forbidden unless allow_cluster_scoped=true; provide `namespace`"
+                        .to_owned(),
+                ));
+            }
+            Ok(None)
+        }
+    }
+}
+
+fn handle_prompt_get(
+    name: &str,
+    args: &Value,
+    data_source: &dyn McpDataSource,
+    config: &McpConfig,
+) -> Result<(String, String), (i32, String)> {
+    let cid = require_allowed_cluster(args, config)?;
+    let scoped_snap = data_source
+        .get_snapshot(&cid)
+        .map(|s| scope_snapshot_to_allowed_namespaces(s, config));
+    match name {
+        "triage-pod" => {
+            let ns = require_prompt_namespace(args, config, true)?.unwrap_or_default();
+            let pod = args
+                .get("pod")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| (-32602, "missing required argument `pod`".to_owned()))?;
+            let logs: Vec<String> = data_source
+                .get_recent_logs(&cid, &ns, pod)
+                .into_iter()
+                .rev()
+                .take(40)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .map(|l| SafetyGuard::redact_text_secrets(&l))
+                .collect();
+            let triage = scoped_snap.as_ref().and_then(|snap| {
+                let events: Vec<&ResourceRecord> = snap
+                    .resources_by_kind
+                    .values()
+                    .flat_map(|v| v.iter())
+                    .filter(|r| {
+                        r.key.kind.kind.eq_ignore_ascii_case("Event")
+                            && r.key.namespace.as_deref() == Some(ns.as_str())
+                    })
+                    .collect();
+                snap.resources_by_kind
+                    .values()
+                    .flat_map(|v| v.iter())
+                    .find(|r| {
+                        r.key.kind.kind.eq_ignore_ascii_case("Pod")
+                            && r.key.namespace.as_deref() == Some(ns.as_str())
+                            && r.key.name == pod
+                    })
+                    .map(|rec| triage_pod_with_events(rec, &events))
+            });
+            let context = redact_k8s_json_for_ro_proxy(&json!({
+                "cluster_id": cid.0,
+                "namespace": ns,
+                "pod": pod,
+                "triage": triage,
+                "recent_logs": logs,
+            }))
+            .0;
+            Ok((
+                format!("Triage Pod {ns}/{pod} on {}", cid.0),
+                format!(
+                    "Analyze why Pod `{ns}/{pod}` in cluster `{}` may be unhealthy. Propose read-only verification steps and minimal safe remediation (do not assume write access).\n\nRedacted context:\n{}",
+                    cid.0, context
+                ),
+            ))
+        }
+        "explain-rollout-failure" => {
+            let ns = require_prompt_namespace(args, config, true)?.unwrap_or_default();
+            let workload = args
+                .get("workload")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| (-32602, "missing required argument `workload`".to_owned()))?;
+            let related: Vec<Value> = scoped_snap
+                .as_ref()
+                .map(|snap| {
+                    snap.resources_by_kind
+                        .values()
+                        .flat_map(|v| v.iter())
+                        .filter(|r| r.key.namespace.as_deref() == Some(ns.as_str()))
+                        .filter(|r| r.key.name.starts_with(workload))
+                        .take(12)
+                        .map(|r| {
+                            json!({
+                                "kind": r.key.kind.kind,
+                                "name": r.key.name,
+                                "status_phase": r.status_phase,
+                                "health": r.health,
+                                "summary_json": r.summary_json,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let context = redact_k8s_json_for_ro_proxy(&json!({
+                "cluster_id": cid.0,
+                "namespace": ns,
+                "workload": workload,
+                "related_objects": related,
+            }))
+            .0;
+            Ok((
+                format!("Explain rollout failure for {ns}/{workload} on {}", cid.0),
+                format!(
+                    "Explain why rollout of `{ns}/{workload}` in cluster `{}` stalled or failed based on the redacted objects below.\n\nRedacted context:\n{}",
+                    cid.0, context
+                ),
+            ))
+        }
+        "audit-namespace" => {
+            let ns = require_prompt_namespace(args, config, false)?;
+            let sanitizer = scoped_snap.as_ref().map(|snap| {
+                let mut filtered = snap.clone();
+                if let Some(ref target_ns) = ns {
+                    filtered.namespaces.retain(|n| n == target_ns);
+                    for recs in filtered.resources_by_kind.values_mut() {
+                        Arc::make_mut(recs)
+                            .retain(|r| r.key.namespace.as_deref() == Some(target_ns.as_str()));
+                    }
+                }
+                run_sanitizer(&filtered, crate::real_helpers::current_epoch_ms())
+            });
+            let scope_label = ns.as_deref().unwrap_or("<cluster-scoped>");
+            let context = redact_k8s_json_for_ro_proxy(&json!({
+                "cluster_id": cid.0,
+                "scope": scope_label,
+                "sanitizer": sanitizer,
+            }))
+            .0;
+            Ok((
+                format!("Audit {scope_label} on {}", cid.0),
+                format!(
+                    "Summarize key reliability, security, and hygiene risks for `{scope_label}` in cluster `{}`.\n\nRedacted context:\n{}",
+                    cid.0, context
+                ),
+            ))
+        }
+        "review-network-policy" => {
+            let ns = require_prompt_namespace(args, config, false)?;
+            let reachability = scoped_snap.as_ref().map(|snap| match ns.as_deref() {
+                Some(target_ns) => json!(compute_reachability(snap, target_ns)),
+                None => {
+                    let per_ns: BTreeMap<String, Value> = snap
+                        .namespaces
+                        .iter()
+                        .take(16)
+                        .map(|n| (n.clone(), json!(compute_reachability(snap, n))))
+                        .collect();
+                    json!(per_ns)
+                }
+            });
+            let scope_label = ns.as_deref().unwrap_or("<cluster-scoped>");
+            let context = redact_k8s_json_for_ro_proxy(&json!({
+                "cluster_id": cid.0,
+                "scope": scope_label,
+                "reachability": reachability,
+            }))
+            .0;
+            Ok((
+                format!("Review NetworkPolicies for {scope_label} on {}", cid.0),
+                format!(
+                    "Review NetworkPolicy posture and overly permissive ingress/egress paths for `{scope_label}` in cluster `{}`.\n\nRedacted context:\n{}",
+                    cid.0, context
+                ),
+            ))
+        }
+        other => Err((-32602, format!("Unknown MCP prompt: {other}"))),
+    }
 }
 
 fn require_allowed_cluster(args: &Value, config: &McpConfig) -> Result<ClusterId, (i32, String)> {

@@ -2780,3 +2780,414 @@ async fn fetch_kubelet_node_stats_403_falls_back_gracefully_to_ephemeral_storage
 
     server.shutdown();
 }
+
+#[tokio::test]
+async fn real_backend_inspect_webhooks_probes_context_and_handles_403() {
+    use clustivo_types::{WebhookObjectProbeStatus, WebhookRiskLevel, WebhookScopeClass};
+
+    let server = FakeKubeServer::start().await.unwrap();
+
+    // Seed kube-system with custom labels, kube-node-lease, and an extra critical namespace.
+    server.upsert_object(
+        "/api/v1/namespaces",
+        json!({
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": {
+                "name": "kube-system",
+                "labels": {
+                    "kubernetes.io/metadata.name": "kube-system",
+                    "env": "system"
+                }
+            }
+        }),
+    );
+    server.upsert_object(
+        "/api/v1/namespaces",
+        json!({
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": {
+                "name": "kube-node-lease",
+                "labels": { "kubernetes.io/metadata.name": "kube-node-lease" }
+            }
+        }),
+    );
+    server.upsert_object(
+        "/api/v1/namespaces",
+        json!({
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": {
+                "name": "platform-critical",
+                "labels": { "kubernetes.io/metadata.name": "platform-critical" }
+            }
+        }),
+    );
+
+    // Seed CRDs: VMServiceScrape (Namespaced), KEDA mixed CRDs, and an RBAC-denied CRD.
+    server.upsert_object(
+        "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+        json!({
+            "apiVersion": "apiextensions.k8s.io/v1",
+            "kind": "CustomResourceDefinition",
+            "metadata": { "name": "vmservicescrapes.operator.victoriametrics.com" },
+            "spec": {
+                "group": "operator.victoriametrics.com",
+                "scope": "Namespaced",
+                "names": { "kind": "VMServiceScrape", "plural": "vmservicescrapes" },
+                "versions": [{ "name": "v1beta1", "served": true, "storage": true }]
+            }
+        }),
+    );
+    server.upsert_object(
+        "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+        json!({
+            "apiVersion": "apiextensions.k8s.io/v1",
+            "kind": "CustomResourceDefinition",
+            "metadata": { "name": "scaledobjects.keda.sh" },
+            "spec": {
+                "group": "keda.sh",
+                "scope": "Namespaced",
+                "names": { "kind": "ScaledObject", "plural": "scaledobjects" },
+                "versions": [{ "name": "v1alpha1", "served": true, "storage": true }]
+            }
+        }),
+    );
+    server.upsert_object(
+        "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+        json!({
+            "apiVersion": "apiextensions.k8s.io/v1",
+            "kind": "CustomResourceDefinition",
+            "metadata": { "name": "clustertriggerauthentications.keda.sh" },
+            "spec": {
+                "group": "keda.sh",
+                "scope": "Cluster",
+                "names": {
+                    "kind": "ClusterTriggerAuthentication",
+                    "plural": "clustertriggerauthentications"
+                },
+                "versions": [{ "name": "v1alpha1", "served": true, "storage": true }]
+            }
+        }),
+    );
+    server.upsert_object(
+        "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+        json!({
+            "apiVersion": "apiextensions.k8s.io/v1",
+            "kind": "CustomResourceDefinition",
+            "metadata": { "name": "widgets.rbac-denied.example.com" },
+            "spec": {
+                "group": "rbac-denied.example.com",
+                "scope": "Namespaced",
+                "names": { "kind": "Widget", "plural": "widgets" },
+                "versions": [{ "name": "v1", "served": true, "storage": true }]
+            }
+        }),
+    );
+
+    // Seed 5 VMServiceScrape resources inside kube-system.
+    for i in 1..=5 {
+        server.upsert_object(
+            "/apis/operator.victoriametrics.com/v1beta1/vmservicescrapes",
+            json!({
+                "apiVersion": "operator.victoriametrics.com/v1beta1",
+                "kind": "VMServiceScrape",
+                "metadata": {
+                    "name": format!("kube-scrape-{i}"),
+                    "namespace": "kube-system"
+                }
+            }),
+        );
+    }
+
+    // Deny listing widgets in kube-system with RBAC 403.
+    server.set_path_status_override(
+        "/apis/rbac-denied.example.com/v1/namespaces/kube-system/widgets",
+        Some(403),
+    );
+
+    // Seed Services & EndpointSlices backing each webhook.
+    for (ns, name, addrs) in [
+        ("monitoring", "vm-svc", vec!["10.244.1.10", "10.244.1.11"]),
+        ("keda-system", "keda-svc", vec!["10.244.2.10"]),
+        ("default", "denied-svc", vec!["10.244.3.10", "10.244.3.11"]),
+        ("default", "core-svc", vec!["10.244.4.10", "10.244.4.11"]),
+    ] {
+        server.upsert_object(
+            "/api/v1/services",
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": { "name": name, "namespace": ns },
+                "spec": { "clusterIP": "10.96.50.1", "ports": [{ "port": 443 }] }
+            }),
+        );
+        let endpoints: Vec<_> = addrs
+            .into_iter()
+            .map(|ip| json!({ "addresses": [ip], "conditions": { "ready": true } }))
+            .collect();
+        server.upsert_object(
+            "/apis/discovery.k8s.io/v1/endpointslices",
+            json!({
+                "apiVersion": "discovery.k8s.io/v1",
+                "kind": "EndpointSlice",
+                "metadata": {
+                    "name": format!("{name}-slice"),
+                    "namespace": ns,
+                    "labels": { "kubernetes.io/service-name": name }
+                },
+                "addressType": "IPv4",
+                "endpoints": endpoints
+            }),
+        );
+    }
+
+    // 1. Ignore + VMServiceScrape (5 existing objects in kube-system) + scope: "*".
+    server.upsert_object(
+        "/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations",
+        json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingWebhookConfiguration",
+            "metadata": { "name": "vm-operator-webhook" },
+            "webhooks": [{
+                "name": "vmservicescrape.kb.io",
+                "failurePolicy": "Ignore",
+                "timeoutSeconds": 10,
+                "namespaceSelector": {},
+                "clientConfig": {
+                    "service": { "namespace": "monitoring", "name": "vm-svc", "port": 443 }
+                },
+                "rules": [{
+                    "apiGroups": ["operator.victoriametrics.com"],
+                    "apiVersions": ["v1beta1"],
+                    "operations": ["CREATE", "UPDATE"],
+                    "resources": ["vmservicescrapes"],
+                    "scope": "*"
+                }]
+            }]
+        }),
+    );
+
+    // 2. Ignore + KEDA mixed Namespaced & Cluster CRDs (0 objects in kube-system).
+    server.upsert_object(
+        "/apis/admissionregistration.k8s.io/v1/mutatingwebhookconfigurations",
+        json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "MutatingWebhookConfiguration",
+            "metadata": { "name": "keda-admission" },
+            "webhooks": [{
+                "name": "keda.sh",
+                "failurePolicy": "Ignore",
+                "timeoutSeconds": 10,
+                "namespaceSelector": {},
+                "clientConfig": {
+                    "service": { "namespace": "keda-system", "name": "keda-svc", "port": 443 }
+                },
+                "rules": [{
+                    "apiGroups": ["keda.sh"],
+                    "apiVersions": ["v1alpha1"],
+                    "operations": ["CREATE", "UPDATE"],
+                    "resources": ["scaledobjects", "clustertriggerauthentications"],
+                    "scope": "*"
+                }]
+            }]
+        }),
+    );
+
+    // 3. Fail + CRD-only where listing kube-system returns RBAC 403 -> SkippedNoPermission.
+    server.upsert_object(
+        "/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations",
+        json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingWebhookConfiguration",
+            "metadata": { "name": "denied-crd-webhook" },
+            "webhooks": [{
+                "name": "widgets.rbac-denied.example.com",
+                "failurePolicy": "Fail",
+                "timeoutSeconds": 5,
+                "namespaceSelector": {},
+                "clientConfig": {
+                    "service": { "namespace": "default", "name": "denied-svc", "port": 443 }
+                },
+                "rules": [{
+                    "apiGroups": ["rbac-denied.example.com"],
+                    "apiVersions": ["v1"],
+                    "operations": ["CREATE"],
+                    "resources": ["widgets"]
+                }]
+            }]
+        }),
+    );
+
+    // 4. Fail + core pods excluding kube-system & kube-node-lease, but missing configured
+    //    AppConfig.webhook_critical_namespaces entry ("platform-critical").
+    server.upsert_object(
+        "/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations",
+        json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingWebhookConfiguration",
+            "metadata": { "name": "core-custom-ns-webhook" },
+            "webhooks": [{
+                "name": "pods.platform.io",
+                "failurePolicy": "Fail",
+                "timeoutSeconds": 5,
+                "namespaceSelector": {
+                    "matchExpressions": [{
+                        "key": "kubernetes.io/metadata.name",
+                        "operator": "NotIn",
+                        "values": ["kube-system", "kube-node-lease"]
+                    }]
+                },
+                "clientConfig": {
+                    "service": { "namespace": "default", "name": "core-svc", "port": 443 }
+                },
+                "rules": [{
+                    "apiGroups": [""],
+                    "apiVersions": ["v1"],
+                    "operations": ["CREATE"],
+                    "resources": ["pods"]
+                }]
+            }]
+        }),
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = StandardPaths::for_home(tmp.path().join("home"));
+    let kc = tmp.path().join("webhook-ctx.yaml");
+    server.write_kubeconfig(&kc, "webhook-ctx-e2e").unwrap();
+
+    let mut cfg = AppConfig::default();
+    cfg.kubeconfig_paths.push(kc.to_string_lossy().into_owned());
+    cfg.webhook_critical_namespaces = vec!["platform-critical".to_owned()];
+    save_config_atomic(&paths, &cfg).unwrap();
+
+    let backend = Arc::new(
+        RealCoreBackend::new_with_paths(paths, Arc::new(MockKeychainBackend::new())).unwrap(),
+    );
+
+    let (tx, mut rx) = mpsc::channel(32);
+    backend
+        .execute(CoreCommand::ReloadKubeconfigs, tx, CancellationToken::new())
+        .await
+        .unwrap();
+    let Some(CoreEvent::CatalogUpdated(entries)) = rx.recv().await else {
+        panic!("expected CatalogUpdated");
+    };
+    let cid = entries[0].cluster_id.clone();
+
+    let (tx, _rx) = mpsc::channel(32);
+    backend
+        .execute(
+            CoreCommand::ConnectCluster {
+                cluster_id: cid.clone(),
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let (tx, mut rx) = mpsc::channel(8);
+    let res = backend
+        .execute(
+            CoreCommand::InspectWebhooks { cluster_id: cid },
+            tx,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(
+        res.is_ok(),
+        "InspectWebhooks must succeed even when CRD list returns 403: {res:?}"
+    );
+    let Some(CoreEvent::WebhooksReady { report, .. }) = rx.recv().await else {
+        panic!("expected WebhooksReady");
+    };
+
+    assert_eq!(report.info_count, 2);
+    assert_eq!(report.warning_count, 1);
+    assert_eq!(report.critical_count, 1);
+    assert_eq!(report.fail_policy_count, 2);
+    assert_eq!(report.ignore_policy_count, 2);
+    let summary = report.summary_line();
+    assert!(
+        summary.contains("CRITICAL: 1"),
+        "unexpected summary: {summary}"
+    );
+    assert!(
+        summary.contains("WARNING: 1"),
+        "unexpected summary: {summary}"
+    );
+    assert!(summary.contains("INFO: 2"), "unexpected summary: {summary}");
+
+    // VMServiceScrape: CRD-only Namespaced + 5 existing objects -> Do NOT exclude kube-system!
+    let vm = report
+        .entries
+        .iter()
+        .find(|e| e.config_name == "vm-operator-webhook")
+        .expect("vm-operator-webhook entry");
+    assert_eq!(vm.risk, WebhookRiskLevel::Info);
+    assert_eq!(vm.scope_class, WebhookScopeClass::CrdOnlyNamespaced);
+    let vm_probe = vm
+        .existing_objects_in_kube_system
+        .as_ref()
+        .expect("vm existing objects probe");
+    assert_eq!(vm_probe.status, WebhookObjectProbeStatus::Counted);
+    assert_eq!(vm_probe.total_count, 5);
+    assert!(
+        vm.remediation.contains("Do NOT exclude `kube-system`") && vm.remediation.contains('5'),
+        "expected Do NOT exclude warning, got {:?}",
+        vm.remediation
+    );
+
+    // KEDA: CRD-only Mixed + cluster_scoped_note populated + 0 objects in kube-system.
+    let keda = report
+        .entries
+        .iter()
+        .find(|e| e.config_name == "keda-admission")
+        .expect("keda-admission entry");
+    assert_eq!(keda.risk, WebhookRiskLevel::Info);
+    assert_eq!(keda.scope_class, WebhookScopeClass::CrdOnlyMixed);
+    assert!(keda.cluster_scoped_note.is_some());
+    let keda_probe = keda
+        .existing_objects_in_kube_system
+        .as_ref()
+        .expect("keda existing objects probe");
+    assert_eq!(keda_probe.status, WebhookObjectProbeStatus::Counted);
+    assert_eq!(keda_probe.total_count, 0);
+
+    // Denied CRD: RBAC 403 mapped gracefully to SkippedNoPermission.
+    let denied = report
+        .entries
+        .iter()
+        .find(|e| e.config_name == "denied-crd-webhook")
+        .expect("denied-crd-webhook entry");
+    assert_eq!(denied.risk, WebhookRiskLevel::Warning);
+    assert_eq!(denied.scope_class, WebhookScopeClass::CrdOnlyNamespaced);
+    let denied_probe = denied
+        .existing_objects_in_kube_system
+        .as_ref()
+        .expect("denied existing objects probe");
+    assert_eq!(
+        denied_probe.status,
+        WebhookObjectProbeStatus::SkippedNoPermission
+    );
+    assert_eq!(denied_probe.display_summary(), "skipped/no-permission");
+
+    // Core webhook: extra configured critical namespace "platform-critical" was wired from config.
+    let core_entry = report
+        .entries
+        .iter()
+        .find(|e| e.config_name == "core-custom-ns-webhook")
+        .expect("core-custom-ns-webhook entry");
+    assert_eq!(core_entry.risk, WebhookRiskLevel::Critical);
+    assert!(
+        core_entry.finding.contains("platform-critical")
+            || core_entry.remediation.contains("platform-critical"),
+        "expected platform-critical in core webhook finding: {:?} / {:?}",
+        core_entry.finding,
+        core_entry.remediation
+    );
+
+    server.shutdown();
+}

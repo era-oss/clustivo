@@ -2,13 +2,21 @@
 //!
 //! Produces deterministic, minimal strategic-merge YAML patches with unified diff previews
 //! (via [`crate::optimizer::render_minimal_unified_diff`]) for Sanitizer and Compliance findings.
-//! Zero I/O, zero `tokio`, zero external crates beyond `clustivo-types` and `serde_json`.
+//! Zero I/O, zero `tokio`, zero external crates beyond `clustivo-types`, `serde_json`, and
+//! `serde-saphyr`.
+
+use std::borrow::Cow;
 
 use clustivo_types::{AutoFixPatchProposal, ResourceRecord};
 use serde_json::{Map, Value, json};
 
 use crate::optimizer::render_minimal_unified_diff;
 use crate::snapshot_diff::render_canonical_yaml;
+
+/// Hard input byte-size cap for `_rawYaml` manifests before YAML parsing.
+const MAX_RAW_YAML_BYTES: usize = 16 * 1024 * 1024;
+/// Hard nesting-depth cap enforced via `serde-saphyr`'s [`serde_saphyr::Budget`].
+const MAX_RAW_YAML_DEPTH: usize = 64;
 
 /// Canonical auto-fix rule identifiers supported by [`generate_autofix_patch`].
 pub const SUPPORTED_AUTOFIX_RULES: &[&str] = &[
@@ -26,6 +34,10 @@ pub const SUPPORTED_AUTOFIX_RULES: &[&str] = &[
 /// Generates a deterministic, minimal strategic-merge YAML patch proposal for a supported
 /// `rule_id` against `rec` and its `raw_json` manifest. Returns `None` if the rule is
 /// unsupported or does not apply to the resource kind.
+///
+/// When `raw_json` lacks structured resource fields (e.g., thin-projected snapshots) and carries
+/// a `"_rawYaml"` manifest string, it is parsed purely in-memory into a JSON object before patch
+/// generation. Malformed or non-mapping `_rawYaml` values return `None` without panicking.
 #[must_use]
 pub fn generate_autofix_patch(
     rec: &ResourceRecord,
@@ -33,6 +45,8 @@ pub fn generate_autofix_patch(
     rule_id: &str,
 ) -> Option<AutoFixPatchProposal> {
     let normalized_rule = normalize_rule_id(rule_id)?;
+    let effective_raw = resolve_raw_manifest(raw_json)?;
+    let raw_json = effective_raw.as_ref();
     let kind = rec.key.kind.kind.as_str();
     let api_version = rec.key.kind.api_version();
     let name = rec.key.name.as_str();
@@ -346,6 +360,70 @@ pub fn generate_autofix_patch(
     })
 }
 
+fn resolve_raw_manifest(raw_json: &Value) -> Option<Cow<'_, Value>> {
+    let has_structured_fields = raw_json.get("spec").is_some_and(|v| !v.is_null())
+        || raw_json
+            .get("automountServiceAccountToken")
+            .is_some_and(|v| !v.is_null());
+
+    if has_structured_fields {
+        return Some(Cow::Borrowed(raw_json));
+    }
+
+    let Some(raw_yaml_val) = raw_json.get("_rawYaml") else {
+        return Some(Cow::Borrowed(raw_json));
+    };
+
+    let raw_yaml = raw_yaml_val.as_str()?;
+    let parsed = parse_raw_yaml_to_json(raw_yaml)?;
+    let Value::Object(mut parsed_map) = parsed else {
+        return None;
+    };
+    if let Value::Object(wrapper) = raw_json {
+        for key in ["apiVersion", "kind", "metadata"] {
+            if !parsed_map.contains_key(key)
+                && let Some(val) = wrapper.get(key)
+            {
+                parsed_map.insert(key.to_owned(), val.clone());
+            }
+        }
+    }
+    Some(Cow::Owned(Value::Object(parsed_map)))
+}
+
+fn parse_raw_yaml_to_json(yaml: &str) -> Option<Value> {
+    if yaml.len() > MAX_RAW_YAML_BYTES {
+        return None;
+    }
+    let trimmed = yaml.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && let Ok(val) = serde_json::from_str::<Value>(trimmed)
+    {
+        return matches!(val, Value::Object(_)).then_some(val);
+    }
+
+    let options = serde_saphyr::options! {
+        budget: serde_saphyr::budget! {
+            max_depth: MAX_RAW_YAML_DEPTH,
+            max_documents: 16,
+            max_events: 250_000,
+            max_nodes: 100_000,
+            max_aliases: 10_000,
+            max_anchors: 10_000,
+            max_merge_keys: 2_000,
+        },
+        merge_keys: serde_saphyr::MergeKeyPolicy::Merge,
+        with_snippet: false,
+    };
+
+    let docs: Vec<Value> = serde_saphyr::from_str_multiple_with_options(trimmed, options).ok()?;
+    let first = docs.into_iter().find(|doc| !doc.is_null())?;
+    matches!(first, Value::Object(_)).then_some(first)
+}
+
 fn normalize_rule_id(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "allow-privilege-escalation" | "clv-305" => Some("allow-privilege-escalation"),
@@ -368,18 +446,20 @@ fn normalize_rule_id(raw: &str) -> Option<&'static str> {
 }
 
 fn target_containers<'a>(raw_json: &'a Value, kind: &str) -> Option<&'a [Value]> {
-    let pod_spec = match kind {
-        "Pod" => raw_json.get("spec"),
-        "CronJob" => raw_json
+    let pod_spec = if kind.eq_ignore_ascii_case("Pod") {
+        raw_json.get("spec")
+    } else if kind == "CronJob" {
+        raw_json
             .get("spec")
             .and_then(|s| s.get("jobTemplate"))
             .and_then(|jt| jt.get("spec"))
             .and_then(|s| s.get("template"))
-            .and_then(|t| t.get("spec")),
-        _ => raw_json
+            .and_then(|t| t.get("spec"))
+    } else {
+        raw_json
             .get("spec")
             .and_then(|s| s.get("template"))
-            .and_then(|t| t.get("spec")),
+            .and_then(|t| t.get("spec"))
     }?;
     pod_spec
         .get("containers")
@@ -392,9 +472,10 @@ fn wrap_container_patch(kind: &str, containers: Value) -> Value {
 }
 
 fn wrap_pod_spec_patch(kind: &str, pod_spec: Value) -> Value {
-    match kind {
-        "Pod" => json!({ "spec": pod_spec }),
-        "CronJob" => json!({
+    if kind.eq_ignore_ascii_case("Pod") {
+        json!({ "spec": pod_spec })
+    } else if kind == "CronJob" {
+        json!({
             "spec": {
                 "jobTemplate": {
                     "spec": {
@@ -404,14 +485,15 @@ fn wrap_pod_spec_patch(kind: &str, pod_spec: Value) -> Value {
                     }
                 }
             }
-        }),
-        _ => json!({
+        })
+    } else {
+        json!({
             "spec": {
                 "template": {
                     "spec": pod_spec
                 }
             }
-        }),
+        })
     }
 }
 
@@ -490,5 +572,36 @@ mod tests {
         let probes = generate_autofix_patch(&rec, &raw, "readiness-liveness-probes").unwrap();
         assert!(probes.patch_yaml.contains("readinessProbe"));
         assert!(probes.patch_yaml.contains("3000"));
+    }
+
+    #[test]
+    fn autofix_matches_pod_kind_case_insensitively() {
+        let rec = ResourceRecord {
+            key: ObjectKey {
+                cluster_id: ClusterId::new("c1"),
+                kind: ResourceKindRef {
+                    group: String::new(),
+                    version: "v1".to_owned(),
+                    kind: "pod".to_owned(),
+                    plural: "pods".to_owned(),
+                    namespaced: true,
+                    category: ResourceCategory::Workloads,
+                    short_names: Vec::new(),
+                },
+                namespace: Some("default".to_owned()),
+                name: "demo".to_owned(),
+                uid: ResourceUid::new("pod-demo"),
+            },
+            ..ResourceRecord::default()
+        };
+        let raw = json!({
+            "apiVersion": "v1",
+            "kind": "pod",
+            "metadata": { "name": "demo", "namespace": "default" },
+            "spec": { "containers": [{ "name": "app", "image": "nginx:1" }] }
+        });
+        let patch = generate_autofix_patch(&rec, &raw, "allow-privilege-escalation").unwrap();
+        assert!(patch.patch_yaml.contains("allowPrivilegeEscalation: false"));
+        assert!(!patch.patch_yaml.contains("template:"));
     }
 }

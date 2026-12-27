@@ -212,7 +212,7 @@ fn shard_2_error_logs_detail_modal_and_raw_detail_en_and_vi_wide_and_narrow() {
                     &rt,
                     viewport,
                     &[
-                        "error-log-detail-modal-dialog",
+                        "error-log-detail-modal",
                         "error-log-detail-summary",
                         "error-log-detail-message-card",
                         "error-log-detail-footer",

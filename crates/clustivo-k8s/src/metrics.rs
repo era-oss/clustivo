@@ -9,11 +9,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use clustivo_types::{
-    AppError, ClusterId, CpuMillicores, ErrorKind, ExternalPrometheusConfig, HubbleL7Protocol,
+    AppError, ClusterId, ErrorKind, ExternalPrometheusConfig, HubbleL7Protocol,
     HubbleServiceLatencySummary, KubeletNodeStats, KubeletVolumeStat, MemoryBytes, MetricPoint,
     MetricUnit, MetricsSeries, MetricsSourceKind, NetworkProfile, PromQlQueryKind,
     PromQlQueryResult, PromQlQuerySpec, PrometheusAlert, PrometheusAlertState, PrometheusAuthKind,
-    PrometheusConfig, TrafficEdgeMetric, TrafficOverlaySource,
+    PrometheusConfig, Quantity, TrafficEdgeMetric, TrafficOverlaySource,
 };
 use http::{HeaderName, HeaderValue, Request, Uri};
 use k8s_metrics::v1beta1::{NodeMetrics, PodMetrics};
@@ -217,7 +217,14 @@ impl MetricsClient {
                     }
                 }
             }
-            Err(kube::Error::Api(status)) if matches!(status.code, 403 | 404 | 503) => {}
+            Err(kube::Error::Api(status)) if matches!(status.code, 403 | 404 | 503) => {
+                tracing::debug!(
+                    code = status.code,
+                    reason = %status.reason,
+                    message = %status.message,
+                    "metrics-server NodeMetrics unavailable"
+                );
+            }
             Err(err) => {
                 tracing::debug!(error = %err, "metrics-server NodeMetrics list failed; continuing to PodMetrics");
                 node_err = Some(map_kube_error("list NodeMetrics", &err));
@@ -278,7 +285,14 @@ impl MetricsClient {
                     }
                 }
             }
-            Err(kube::Error::Api(status)) if matches!(status.code, 403 | 404 | 503) => {}
+            Err(kube::Error::Api(status)) if matches!(status.code, 403 | 404 | 503) => {
+                tracing::debug!(
+                    code = status.code,
+                    reason = %status.reason,
+                    message = %status.message,
+                    "metrics-server PodMetrics unavailable"
+                );
+            }
             Err(err) => {
                 pod_failed = true;
                 let pod_err = map_kube_error("list PodMetrics", &err);
@@ -3006,9 +3020,11 @@ fn parse_usage_cpu_millicores(raw: &str, k8s_metrics_cores: Option<f64>) -> Opti
     if let Some(cores) = k8s_metrics_cores.filter(|v| v.is_finite() && *v >= 0.0) {
         return Some(cores * 1000.0);
     }
-    CpuMillicores::parse_k8s(raw.trim())
+    Quantity::parse(raw.trim())
         .ok()
-        .map(|m| m.as_millicores() as f64)
+        .map(Quantity::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|cores| cores * 1000.0)
 }
 
 fn parse_usage_memory_bytes(raw: &str, k8s_metrics_bytes: Option<i64>) -> Option<u64> {

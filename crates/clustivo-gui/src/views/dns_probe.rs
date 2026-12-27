@@ -6,18 +6,22 @@
 //! - **Optional Active In-Cluster Probe**: strictly gated behind `SafetyGuard` + explicit user
 //!   confirmation toggle (plus typed host confirmation on Production clusters) with clean teardown.
 
-use clustivo_i18n::tr;
-use clustivo_types::{DnsProbeSeverity, Language};
+use clustivo_i18n::{tr, tr_fmt};
+use clustivo_types::{ClusterConnectionState, DnsProbeSeverity, Language};
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, StateColors, TextInput};
 
+use crate::components::skeleton::skeleton_card;
+use crate::components::status::{StatusGlyph, status_pill as ds_status_pill};
+use crate::components::workbench::{
+    KpiItem, empty_state_with_action, kpi_strip as ds_kpi_strip, workbench_header,
+};
 use crate::host::GuiHost;
+use crate::sidebar_icons::ICON_GLOBE;
 use crate::state::GuiAction;
 use crate::state_models::DnsProbeSubTab;
-use crate::theme::ClustivoTheme;
-use crate::views::{
-    ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, kv_row, status_pill, view_header,
-};
+use crate::theme::{ClustivoTheme, chrome};
+use crate::views::{ViewRenderCtx, card_shell, chip_pill, h_divider, kv_row};
 
 fn sev_colors(sev: DnsProbeSeverity, theme: &ClustivoTheme) -> StateColors {
     match sev {
@@ -27,11 +31,19 @@ fn sev_colors(sev: DnsProbeSeverity, theme: &ClustivoTheme) -> StateColors {
     }
 }
 
-fn sev_label(sev: DnsProbeSeverity) -> &'static str {
+fn sev_glyph(sev: DnsProbeSeverity) -> StatusGlyph {
     match sev {
-        DnsProbeSeverity::Healthy => "Healthy",
-        DnsProbeSeverity::Warning => "Warning",
-        DnsProbeSeverity::Critical => "Critical",
+        DnsProbeSeverity::Healthy => StatusGlyph::CircleFilled,
+        DnsProbeSeverity::Warning => StatusGlyph::Triangle,
+        DnsProbeSeverity::Critical => StatusGlyph::Diamond,
+    }
+}
+
+fn sev_label(lang: Language, sev: DnsProbeSeverity) -> &'static str {
+    match sev {
+        DnsProbeSeverity::Healthy => tr(lang, "autoscaling.status_healthy"),
+        DnsProbeSeverity::Warning => tr(lang, "overview.ev_reason_warning"),
+        DnsProbeSeverity::Critical => tr(lang, "rca.step_critical"),
     }
 }
 
@@ -60,21 +72,40 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .min_h(0.0)
         .padding(16.0)
         .gap(10.0)
-        .child(view_header(
+        .child(workbench_header(
             tr(lang, "dns_probe.title"),
             tr(lang, "dns_probe.subtitle"),
+            Some(&ICON_GLOBE),
             Some(refresh_btn),
             theme,
         ));
 
+    let is_connecting = gui.active_cluster_state().is_some_and(|cs| {
+        matches!(
+            cs.entry.connection_state,
+            ClusterConnectionState::Connecting
+        )
+    });
     let Some(report) = gui
         .active_cluster_state()
         .and_then(|cs| cs.dns_probe.as_ref())
     else {
-        return root.child(empty_state(
+        if is_connecting {
+            return root.child(skeleton_card(
+                ctx.reduced_motion,
+                theme,
+                tr(lang, "dns_probe.loading"),
+            ));
+        }
+        return root.child(empty_state_with_action(
+            Some(&ICON_GLOBE),
             tr(lang, "dns_probe.empty_title"),
             tr(lang, "dns_probe.empty_detail"),
+            Some(tr(lang, "shell.refresh")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::RunDnsProbeStatic);
+            }),
         ));
     };
 
@@ -94,35 +125,56 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .shrink()
                 .center_y()
                 .child(
-                    text(format!("Cluster DNS ({})", coredns.provider))
-                        .font(theme.ty_section)
-                        .color(k.c.text_base)
-                        .truncate()
-                        .shrink()
-                        .min_w(0.0),
+                    text(tr_fmt(
+                        lang,
+                        "dns_probe.cluster_dns_title",
+                        &[("provider", &coredns.provider)],
+                    ))
+                    .font(theme.ty_section)
+                    .color(k.c.text_base)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
                 )
-                .child(status_pill(
-                    sev_label(coredns.status),
+                .child(ds_status_pill(
+                    sev_label(lang, coredns.status),
+                    sev_glyph(coredns.status),
                     sev_colors(coredns.status, theme),
                     theme,
                 ))
                 .child(chip_pill(
-                    &format!("Pods {}/{} Ready", coredns.ready_pods, coredns.total_pods),
-                    theme,
-                ))
-                .child(chip_pill(
-                    &format!("Restarts: {}", coredns.total_restarts),
-                    theme,
-                ))
-                .child(chip_pill(
-                    &format!(
-                        "ClusterIP: {}",
-                        coredns.service_cluster_ip.as_deref().unwrap_or("—")
+                    &tr_fmt(
+                        lang,
+                        "dns_probe.pods_ready_chip",
+                        &[
+                            ("ready", &coredns.ready_pods.to_string()),
+                            ("total", &coredns.total_pods.to_string()),
+                        ],
                     ),
                     theme,
                 ))
                 .child(chip_pill(
-                    &format!("Endpoints: {}", coredns.service_endpoints_ready),
+                    &tr_fmt(
+                        lang,
+                        "dns_probe.restarts_chip",
+                        &[("count", &coredns.total_restarts.to_string())],
+                    ),
+                    theme,
+                ))
+                .child(chip_pill(
+                    &tr_fmt(
+                        lang,
+                        "dns_probe.cluster_ip_chip",
+                        &[("ip", coredns.service_cluster_ip.as_deref().unwrap_or("—"))],
+                    ),
+                    theme,
+                ))
+                .child(chip_pill(
+                    &tr_fmt(
+                        lang,
+                        "dns_probe.endpoints_chip",
+                        &[("count", &coredns.service_endpoints_ready.to_string())],
+                    ),
                     theme,
                 )),
         );
@@ -136,11 +188,17 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .center_y();
     let mut has_ha_badge = false;
     if coredns.total_pods >= 2 && coredns.ready_pods == coredns.total_pods {
-        ha_row = ha_row.child(status_pill("HA Ready (2+ pods)", theme.k8s.running, theme));
+        ha_row = ha_row.child(ds_status_pill(
+            tr(lang, "dns_probe.ha_ready"),
+            StatusGlyph::CircleFilled,
+            theme.k8s.running,
+            theme,
+        ));
         has_ha_badge = true;
     } else if coredns.total_pods == 1 {
-        ha_row = ha_row.child(status_pill(
-            "Single replica (no HA)",
+        ha_row = ha_row.child(ds_status_pill(
+            tr(lang, "dns_probe.single_replica"),
+            StatusGlyph::Triangle,
             theme.k8s.pending,
             theme,
         ));
@@ -165,19 +223,30 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             || d.contains("anti-affinity")
     });
     if has_external_name {
-        ha_row = ha_row.child(status_pill(
-            "ExternalName advisory",
+        ha_row = ha_row.child(ds_status_pill(
+            tr(lang, "dns_probe.external_name_adv"),
+            StatusGlyph::Triangle,
             theme.k8s.pending,
             theme,
         ));
         has_ha_badge = true;
     }
     if has_headless {
-        ha_row = ha_row.child(status_pill("Headless advisory", k.c.info, theme));
+        ha_row = ha_row.child(ds_status_pill(
+            tr(lang, "dns_probe.headless_adv"),
+            StatusGlyph::CirclePartial,
+            k.c.info,
+            theme,
+        ));
         has_ha_badge = true;
     }
     if has_pdb_or_aa {
-        ha_row = ha_row.child(status_pill("HA policy advisory", theme.k8s.pending, theme));
+        ha_row = ha_row.child(ds_status_pill(
+            tr(lang, "dns_probe.ha_policy_adv"),
+            StatusGlyph::Triangle,
+            theme.k8s.pending,
+            theme,
+        ));
         has_ha_badge = true;
     }
     if has_ha_badge {
@@ -197,41 +266,60 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     body = body.child(coredns_card);
 
     // 2. KPI Summary Strip
-    let kpi_strip = row()
-        .key("dns-probe-kpi-strip")
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .flex_wrap()
-        .shrink()
-        .child(status_pill(
-            &format!("{} Healthy", report.services_healthy),
-            theme.k8s.running,
-            theme,
-        ))
-        .child(status_pill(
-            &format!("{} Degraded", report.services_degraded),
-            theme.k8s.pending,
-            theme,
-        ))
-        .child(status_pill(
-            &format!("{} Broken", report.services_broken),
-            theme.k8s.failed,
-            theme,
-        ))
-        .child(chip_pill(
-            &format!("{} Findings", report.findings.len()),
-            theme,
-        ))
-        .child(chip_pill(
-            &format!("{} ndots Checked", report.ndots_diagnostics.len()),
-            theme,
-        ))
-        .child(status_pill(
-            "Static: 100% Read-Only",
-            theme.k8s.neutral,
-            theme,
-        ));
+    let healthy_s = report.services_healthy.to_string();
+    let degraded_s = report.services_degraded.to_string();
+    let broken_s = report.services_broken.to_string();
+    let findings_s = report.findings.len().to_string();
+    let ndots_s = report.ndots_diagnostics.len().to_string();
+    let kpi_strip = ds_kpi_strip(
+        &[
+            KpiItem {
+                key: "dns-kpi-healthy",
+                label: tr(lang, "common.kpi_healthy"),
+                value: &healthy_s,
+                value_color: Some(theme.k8s.running.fg),
+                active: ui.severity_filter == Some(DnsProbeSeverity::Healthy),
+            },
+            KpiItem {
+                key: "dns-kpi-degraded",
+                label: tr(lang, "dns_probe.kpi_degraded"),
+                value: &degraded_s,
+                value_color: Some(if report.services_degraded > 0 {
+                    theme.k8s.pending.fg
+                } else {
+                    k.c.text_muted
+                }),
+                active: ui.severity_filter == Some(DnsProbeSeverity::Warning),
+            },
+            KpiItem {
+                key: "dns-kpi-broken",
+                label: tr(lang, "dns_probe.kpi_broken"),
+                value: &broken_s,
+                value_color: Some(if report.services_broken > 0 {
+                    theme.k8s.failed.fg
+                } else {
+                    k.c.text_muted
+                }),
+                active: ui.severity_filter == Some(DnsProbeSeverity::Critical),
+            },
+            KpiItem {
+                key: "dns-kpi-findings",
+                label: tr(lang, "common.kpi_findings"),
+                value: &findings_s,
+                value_color: Some(k.c.text_base),
+                active: ui.sub_tab == DnsProbeSubTab::Findings,
+            },
+            KpiItem {
+                key: "dns-kpi-ndots",
+                label: tr(lang, "dns_probe.kpi_ndots"),
+                value: &ndots_s,
+                value_color: Some(k.c.info.fg),
+                active: ui.sub_tab == DnsProbeSubTab::Ndots,
+            },
+        ],
+        theme,
+    )
+    .key("dns-probe-kpi-strip");
     body = body.child(kpi_strip);
 
     // 3. Sub-Tab & Filter Bar
@@ -266,11 +354,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         ))
         .child(
             TextInput::new(&gui.widgets.dns_probe_search_edit)
-                .placeholder(if lang == Language::Vi {
-                    "Lọc service, namespace, FQDN..."
-                } else {
-                    "Filter service, namespace, FQDN..."
-                })
+                .placeholder(tr(lang, "dns_probe.search_placeholder"))
                 .on_edit(|s: &mut S| &mut s.gui_mut().widgets.dns_probe_search_edit)
                 .build(k)
                 .key("dns-probe-search-input")
@@ -278,10 +362,19 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         );
 
     for (label, sev_opt) in [
-        ("All", None),
-        ("Critical", Some(DnsProbeSeverity::Critical)),
-        ("Warning", Some(DnsProbeSeverity::Warning)),
-        ("Healthy", Some(DnsProbeSeverity::Healthy)),
+        (tr(lang, "timeline.filter_all"), None),
+        (
+            tr(lang, "rca.step_critical"),
+            Some(DnsProbeSeverity::Critical),
+        ),
+        (
+            tr(lang, "overview.ev_reason_warning"),
+            Some(DnsProbeSeverity::Warning),
+        ),
+        (
+            tr(lang, "autoscaling.status_healthy"),
+            Some(DnsProbeSeverity::Healthy),
+        ),
     ] {
         let active = ui.severity_filter == sev_opt;
         tab_filter_bar = tab_filter_bar.child(
@@ -333,9 +426,10 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .key("dns-probe-matrix-card")
                 .gap(6.0)
                 .child(
-                    text(format!(
-                        "Service → Endpoints → NetworkPolicy → Pod Matrix ({})",
-                        filtered.len()
+                    text(tr_fmt(
+                        lang,
+                        "dns_probe.matrix_title",
+                        &[("count", &filtered.len().to_string())],
                     ))
                     .font(theme.ty_section)
                     .color(k.c.text_base)
@@ -346,7 +440,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
 
             if filtered.is_empty() {
                 matrix_card = matrix_card.child(
-                    text("No Services match the current filter.")
+                    text(tr(lang, "dns_probe.no_services"))
                         .font(k.ty.small)
                         .color(k.c.text_muted)
                         .wrap()
@@ -366,6 +460,11 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     })
                     .unwrap_or(filtered[0]);
 
+                let row_h = if theme.dense {
+                    chrome::TABLE_ROW_H_DENSE
+                } else {
+                    chrome::TABLE_ROW_H
+                };
                 for (idx, r) in filtered.iter().take(40).enumerate() {
                     let row_key = format!("{}/{}", r.namespace, r.service_name);
                     let is_sel =
@@ -378,6 +477,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         .role("button")
                         .w_full()
                         .min_w(0.0)
+                        .min_h(row_h)
                         .px(8.0)
                         .py(6.0)
                         .gap(8.0)
@@ -401,8 +501,9 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                                 GuiAction::SelectDnsProbeService(Some(row_key_owned.clone())),
                             );
                         })
-                        .child(status_pill(
-                            sev_label(r.severity),
+                        .child(ds_status_pill(
+                            sev_label(lang, r.severity),
+                            sev_glyph(r.severity),
                             sev_colors(r.severity, theme),
                             theme,
                         ))
@@ -432,18 +533,33 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                                 ),
                         )
                         .child(chip_pill(
-                            &format!("Pods {}/{}", r.matching_pods_ready, r.matching_pods_total),
+                            &tr_fmt(
+                                lang,
+                                "dns_probe.pods_ratio",
+                                &[
+                                    ("ready", &r.matching_pods_ready.to_string()),
+                                    ("total", &r.matching_pods_total.to_string()),
+                                ],
+                            ),
                             theme,
                         ))
                         .child(chip_pill(
-                            &format!("EP {} R / {} NR", r.endpoints_ready, r.endpoints_not_ready),
+                            &tr_fmt(
+                                lang,
+                                "dns_probe.ep_ratio",
+                                &[
+                                    ("ready", &r.endpoints_ready.to_string()),
+                                    ("not_ready", &r.endpoints_not_ready.to_string()),
+                                ],
+                            ),
                             theme,
                         ))
                         .child(chip_pill(&r.network_policy_verdict, theme));
 
                     if r.selector_mismatch {
-                        svc_row = svc_row.child(status_pill(
-                            "Selector Mismatch",
+                        svc_row = svc_row.child(ds_status_pill(
+                            tr(lang, "dns_probe.selector_mismatch"),
+                            StatusGlyph::Diamond,
                             theme.k8s.failed,
                             theme,
                         ));
@@ -466,9 +582,13 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     .key("dns-probe-detail-card")
                     .gap(6.0)
                     .child(
-                        text(format!(
-                            "Diagnosis: {}/{}",
-                            selected_row.namespace, selected_row.service_name
+                        text(tr_fmt(
+                            lang,
+                            "dns_probe.diagnosis_title",
+                            &[
+                                ("ns", &selected_row.namespace),
+                                ("name", &selected_row.service_name),
+                            ],
                         ))
                         .font(theme.ty_section)
                         .color(k.c.text_base)
@@ -480,7 +600,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     .child(kv_row("FQDN", &selected_row.fqdn, theme))
                     .child(kv_row("Selector", &sel_selector, theme))
                     .child(kv_row(
-                        "Ports",
+                        tr(lang, "dns_probe.field_ports"),
                         &if selected_row.ports.is_empty() {
                             "—".to_owned()
                         } else {
@@ -493,9 +613,17 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         &selected_row.network_policy_verdict,
                         theme,
                     ))
-                    .child(kv_row("Diagnosis", &selected_row.diagnosis, theme));
+                    .child(kv_row(
+                        tr(lang, "dns_probe.field_diagnosis"),
+                        &selected_row.diagnosis,
+                        theme,
+                    ));
                 if let Some(ref rem) = selected_row.remediation {
-                    diag_card = diag_card.child(kv_row("Remediation", rem, theme));
+                    diag_card = diag_card.child(kv_row(
+                        tr(lang, "dns_probe.field_remediation"),
+                        rem,
+                        theme,
+                    ));
                 }
                 body = body.child(matrix_card).child(diag_card);
             }
@@ -505,9 +633,10 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .key("dns-probe-ndots-card")
                 .gap(6.0)
                 .child(
-                    text(format!(
-                        "Pod ndots & Search Domain Diagnostics ({})",
-                        report.ndots_diagnostics.len()
+                    text(tr_fmt(
+                        lang,
+                        "dns_probe.ndots_title",
+                        &[("count", &report.ndots_diagnostics.len().to_string())],
                     ))
                     .font(theme.ty_section)
                     .color(k.c.text_base)
@@ -533,8 +662,9 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                                 .flex_wrap()
                                 .shrink()
                                 .center_y()
-                                .child(status_pill(
-                                    sev_label(d.severity),
+                                .child(ds_status_pill(
+                                    sev_label(lang, d.severity),
+                                    sev_glyph(d.severity),
                                     sev_colors(d.severity, theme),
                                     theme,
                                 ))
@@ -578,9 +708,10 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .key("dns-probe-findings-card")
                 .gap(6.0)
                 .child(
-                    text(format!(
-                        "DNS & Connectivity Findings ({})",
-                        report.findings.len()
+                    text(tr_fmt(
+                        lang,
+                        "dns_probe.findings_title",
+                        &[("count", &report.findings.len().to_string())],
                     ))
                     .font(theme.ty_section)
                     .color(k.c.text_base)
@@ -590,7 +721,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 );
             if report.findings.is_empty() {
                 findings_card = findings_card.child(
-                    text("No DNS or connectivity issues detected.")
+                    text(tr(lang, "dns_probe.no_findings"))
                         .font(k.ty.small)
                         .color(theme.k8s.running.fg)
                         .wrap()
@@ -616,8 +747,9 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                                     .flex_wrap()
                                     .shrink()
                                     .center_y()
-                                    .child(status_pill(
-                                        sev_label(f.severity),
+                                    .child(ds_status_pill(
+                                        sev_label(lang, f.severity),
+                                        sev_glyph(f.severity),
                                         sev_colors(f.severity, theme),
                                         theme,
                                     ))
@@ -640,12 +772,16 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                                     .min_w(0.0),
                             )
                             .child(
-                                text(format!("Remediation: {}", f.remediation))
-                                    .font(theme.ty_mono_num)
-                                    .color(k.c.text_base)
-                                    .wrap()
-                                    .w_full()
-                                    .min_w(0.0),
+                                text(tr_fmt(
+                                    lang,
+                                    "common.remediation_line",
+                                    &[("text", &f.remediation)],
+                                ))
+                                .font(theme.ty_mono_num)
+                                .color(k.c.text_base)
+                                .wrap()
+                                .w_full()
+                                .min_w(0.0),
                             ),
                     );
                 }
@@ -683,11 +819,16 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         .shrink()
                         .min_w(0.0),
                 )
-                .child(status_pill(
+                .child(ds_status_pill(
                     if is_read_only {
-                        "Blocked by Read-Only Lock"
+                        tr(lang, "dns_probe.blocked_read_only")
                     } else {
-                        "SafetyGuard Gated"
+                        tr(lang, "dns_probe.safety_gated")
+                    },
+                    if is_read_only {
+                        StatusGlyph::Diamond
+                    } else {
+                        StatusGlyph::Triangle
                     },
                     if is_read_only {
                         theme.k8s.failed
@@ -708,7 +849,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .child(
                     TextInput::new(&gui.widgets.dns_probe_host_edit)
                         .placeholder("payments.default.svc.cluster.local")
-                        .label("Target Host / FQDN")
+                        .label(tr(lang, "dns_probe.target_host_label"))
                         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.dns_probe_host_edit)
                         .build(k)
                         .key("dns-probe-host-input")
@@ -717,8 +858,8 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 )
                 .child(
                     TextInput::new(&gui.widgets.dns_probe_port_edit)
-                        .placeholder("8080 (optional)")
-                        .label("TCP Port")
+                        .placeholder(tr(lang, "dns_probe.tcp_port_placeholder"))
+                        .label(tr(lang, "dns_probe.tcp_port_label"))
                         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.dns_probe_port_edit)
                         .build(k)
                         .key("dns-probe-port-input")
@@ -727,7 +868,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .child(
                     TextInput::new(&gui.widgets.dns_probe_image_edit)
                         .placeholder("busybox:1.36")
-                        .label("Debug Image")
+                        .label(tr(lang, "dns_probe.debug_image_label"))
                         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.dns_probe_image_edit)
                         .build(k)
                         .key("dns-probe-image-input")
@@ -738,8 +879,8 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     if is_prod {
         active_card = active_card.child(
             TextInput::new(&gui.widgets.dns_probe_confirm_edit)
-                .placeholder("Type exact Target Host to confirm Production ephemeral probe")
-                .label("Production SafetyGuard Confirmation")
+                .placeholder(tr(lang, "dns_probe.prod_confirm_placeholder"))
+                .label(tr(lang, "dns_probe.prod_confirm_label"))
                 .on_edit(|s: &mut S| &mut s.gui_mut().widgets.dns_probe_confirm_edit)
                 .build(k)
                 .key("dns-probe-prod-confirm-input")
@@ -758,9 +899,9 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             .center_y()
             .child(
                 Button::new(if confirmed {
-                    "[x] Confirmed: Spawn & Auto-Delete Ephemeral Debug Pod"
+                    tr(lang, "dns_probe.confirm_checked")
                 } else {
-                    "[ ] Confirm: Spawn & Auto-Delete Ephemeral Debug Pod"
+                    tr(lang, "dns_probe.confirm_unchecked")
                 })
                 .variant(if confirmed {
                     ButtonVariant::Submit
@@ -799,11 +940,16 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     .flex_wrap()
                     .shrink()
                     .center_y()
-                    .child(status_pill(
+                    .child(ds_status_pill(
                         if res.dns_resolved {
-                            "DNS Resolved"
+                            tr(lang, "dns_probe.dns_resolved")
                         } else {
-                            "DNS Failed"
+                            tr(lang, "dns_probe.dns_failed")
+                        },
+                        if res.dns_resolved {
+                            StatusGlyph::CircleFilled
+                        } else {
+                            StatusGlyph::Diamond
                         },
                         if res.dns_resolved {
                             theme.k8s.running
@@ -827,18 +973,23 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         &format!(
                             "TCP: {}",
                             match res.tcp_reachable {
-                                Some(true) => "Reachable",
-                                Some(false) => "Failed",
-                                None => "Not Tested",
+                                Some(true) => tr(lang, "dns_probe.tcp_reachable"),
+                                Some(false) => tr(lang, "pcr.state_failed"),
+                                None => tr(lang, "dns_probe.tcp_not_tested"),
                             }
                         ),
                         theme,
                     ))
-                    .child(status_pill(
+                    .child(ds_status_pill(
                         if res.cleaned_up {
-                            "Ephemeral Pod Cleaned Up"
+                            tr(lang, "dns_probe.cleaned_up")
                         } else {
-                            "Cleanup Pending"
+                            tr(lang, "dns_probe.cleanup_pending")
+                        },
+                        if res.cleaned_up {
+                            StatusGlyph::CircleFilled
+                        } else {
+                            StatusGlyph::Triangle
                         },
                         if res.cleaned_up {
                             theme.k8s.running
@@ -848,7 +999,11 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         theme,
                     )),
             )
-            .child(kv_row("Probe Pod", &res.ephemeral_pod_name, theme));
+            .child(kv_row(
+                tr(lang, "dns_probe.field_probe_pod"),
+                &res.ephemeral_pod_name,
+                theme,
+            ));
         if !res.raw_output.trim().is_empty() {
             active_card = active_card.child(
                 text(res.raw_output.clone())

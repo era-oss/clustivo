@@ -3,15 +3,22 @@
 //! - Secret-redacted context badge + collapsible tool call notices.
 //! - Explicit Pending Action Diff Preview with `Approve` / `Deny` SafetyGuard gate!
 
-use clustivo_i18n::tr;
-use clustivo_types::{AiActionProposal, Language};
-use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
+use clustivo_i18n::{MsgKey, tr, tr_fmt, tr_key, tr_key_fmt};
+use clustivo_types::AiActionProposal;
+use rune::{El, Icon, ScrollSpec, Tx, col, icon, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, CodeView, ControlSize, ScrollBar, TextInput};
 
+use crate::components::status::{SafetyPillKind, StatusGlyph, safety_pill, status_pill};
+use crate::components::workbench::{empty_state_with_action, workbench_header};
 use crate::host::GuiHost;
-use crate::state::{ActiveView, GuiAction, SettingsSubTab};
-use crate::views::{
-    ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, status_pill, view_header,
+use crate::sidebar_icons::ICON_AI;
+use crate::state::{ActiveView, GuiAction, SettingsSubTab, format_utc_hms};
+use crate::views::{ViewRenderCtx, card_shell, chip_pill, h_divider};
+
+static ICON_SHIELD: Icon = Icon {
+    name: "clustivo-ai-shield",
+    view: 16.0,
+    body: r#"<path d="M8 1.9L13 3.9V7.8C13 10.9 10.9 13.1 8 14.2C5.1 13.1 3 10.9 3 7.8V3.9L8 1.9Z" stroke="currentColor" stroke-width="1.35" fill="none"/><path d="M5.7 8.1L7.3 9.7L10.5 6.3" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
 
 /// Extracts the target Kubernetes resource name from an [`AiActionProposal`] so Production
@@ -94,26 +101,20 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .center_y()
         .child(status_pill(
             if ai_enabled {
-                "AI Enabled"
+                tr(lang, "ai.enabled_pill")
             } else {
-                "AI Disabled (Opt-In)"
+                tr(lang, "ai.disabled_pill")
+            },
+            if ai_enabled {
+                StatusGlyph::CircleFilled
+            } else {
+                StatusGlyph::CircleDashed
             },
             if ai_enabled {
                 theme.k8s.running
             } else {
                 theme.k8s.neutral
             },
-            theme,
-        ))
-        .child(status_pill("Secrets Redacted", theme.k8s.running, theme))
-        .child(status_pill(
-            tr(lang, "ai.ro_proxy_badge"),
-            theme.k8s.running,
-            theme,
-        ))
-        .child(status_pill(
-            tr(lang, "ai.ask_first_badge"),
-            theme.k8s.pending,
             theme,
         ))
         .child(
@@ -152,13 +153,14 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .key("ai-open-settings-btn"),
         );
 
-    let header = view_header(
+    let header = workbench_header(
         tr(lang, "ai.title"),
         if ai_enabled {
-            "Opt-in troubleshooting with automatic secret redaction and explicit human Approve/Deny."
+            tr(lang, "ai.enabled_subtitle")
         } else {
             tr(lang, "ai.disabled_notice")
         },
+        Some(&ICON_AI),
         Some(trailing),
         theme,
     );
@@ -176,7 +178,8 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     .shrink()
                     .center_y()
                     .child(status_pill(
-                        "AI Disabled (Opt-In)",
+                        tr(lang, "ai.disabled_pill"),
+                        StatusGlyph::CircleDashed,
                         theme.k8s.neutral,
                         theme,
                     ))
@@ -199,7 +202,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     .min_w(0.0),
             )
             .child(
-                text("Clustivo keeps AI off by default for local-first privacy. When enabled, secrets are automatically redacted before prompts leave the app and every proposed cluster mutation requires explicit human Approve/Deny through SafetyGuard.")
+                text(tr(lang, "ai.opt_in_body"))
                     .font(k.ty.small)
                     .color(k.c.text_muted)
                     .wrap()
@@ -215,7 +218,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     .shrink()
                     .center_y()
                     .child(
-                        Button::new("Enable AI Agent Panel")
+                        Button::new(tr(lang, "ai.enable_panel_btn"))
                             .variant(ButtonVariant::Submit)
                             .control_size(ControlSize::Small)
                             .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -236,7 +239,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             .key("ai-enable-opt-in-btn"),
                     )
                     .child(
-                        Button::new("Configure in Settings")
+                        Button::new(tr(lang, "ai.configure_in_settings_btn"))
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Small)
                             .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -273,22 +276,43 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             .scroll_bar(k);
     }
 
+    // Consolidated Trust Strip (§5.9): merges Secrets Redacted + RO Proxy + Ask First.
+    let trust_summary = tr_fmt(
+        lang,
+        "ai.trust_summary",
+        &[
+            ("ro_badge", tr(lang, "ai.ro_proxy_badge")),
+            ("ask_badge", tr(lang, "ai.ask_first_badge")),
+        ],
+    );
     let safety_note = row()
         .key("ai-panel-safety-context-note")
         .w_full()
         .min_w(0.0)
         .px(10.0)
-        .py(5.0)
-        .gap(6.0)
+        .py(6.0)
+        .gap(8.0)
         .flex_wrap()
         .shrink()
         .center_y()
         .radius(6.0)
         .fill(k.c.bg_deep)
         .border(1.0, k.c.border_weak)
-        .child(status_pill("RO Proxy", theme.k8s.running, theme))
         .child(
-            text("Read-only K8s proxy enforced · Embedded context redacted · Prompts >16 KiB staged via 0o600 CLUSTIVO_AI_CONTEXT_FILE and deleted on exit.")
+            icon(&ICON_SHIELD, 14.0)
+                .color(theme.k8s.running.fg)
+                .a11y_hidden(),
+        )
+        .child(
+            text(trust_summary)
+                .font(k.ty.small_medium)
+                .color(theme.k8s.running.fg)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(
+            text(tr(lang, "ai.context_file_note"))
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .wrap()
@@ -304,7 +328,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .shrink()
         .center_y()
         .child(
-            Button::new("Discover Agents")
+            Button::new(tr(lang, "ai.discover_agents_btn"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -319,7 +343,11 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             Button::new(format!(
                 "{}{}",
                 ag.name,
-                if ag.available { "" } else { " (missing)" }
+                if ag.available {
+                    ""
+                } else {
+                    tr(lang, "ai.agent_missing_suffix")
+                }
             ))
             .variant(if selected {
                 ButtonVariant::Submit
@@ -336,7 +364,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
 
     let prompt_input = TextInput::new(&gui.widgets.ai_prompt_edit)
         .placeholder(tr(lang, "ai.prompt_placeholder"))
-        .label("AI Prompt")
+        .label(tr(lang, "ai.prompt_label"))
         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.ai_prompt_edit)
         .on_submit(move |s: &mut S, tx: &mut Tx| {
             let p = s.gui().widgets.ai_prompt_edit.text.clone();
@@ -406,6 +434,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     .center_y()
                     .child(status_pill(
                         tr(lang, "ai.redacted_diff_title"),
+                        StatusGlyph::Triangle,
                         theme.k8s.pending,
                         theme,
                     ))
@@ -444,7 +473,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                                 row()
                                     .w_full()
                                     .min_w(0.0)
-                                    .child(chip_pill("Before (redacted)", theme)),
+                                    .child(chip_pill(tr(lang, "ai.diff_before_redacted"), theme)),
                             )
                             .child(
                                 CodeView::new(&prop.redacted_diff_before)
@@ -462,7 +491,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                                 row()
                                     .w_full()
                                     .min_w(0.0)
-                                    .child(chip_pill("After (proposed)", theme)),
+                                    .child(chip_pill(tr(lang, "ai.diff_after_proposed"), theme)),
                             )
                             .child(
                                 CodeView::new(&prop.redacted_diff_after)
@@ -474,25 +503,19 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             );
 
         if proposal_cluster_is_prod {
-            let prompt_msg = if lang == Language::Vi {
-                format!(
-                    "Xác nhận Sản xuất{} — nhập tên tài nguyên `{target_resource_name}` để mở khóa Chấp Thuận:",
-                    if is_destructive {
-                        " (Thao tác phá hủy)"
-                    } else {
-                        ""
-                    }
-                )
+            let destructive_str = if is_destructive {
+                tr(lang, "ai.prod_confirm_destructive")
             } else {
-                format!(
-                    "Production confirmation{} — type resource name `{target_resource_name}` to enable Approve:",
-                    if is_destructive {
-                        " (Destructive action)"
-                    } else {
-                        ""
-                    }
-                )
+                ""
             };
+            let prompt_msg = tr_fmt(
+                lang,
+                "ai.prod_confirm_prompt",
+                &[
+                    ("destructive", destructive_str),
+                    ("name", &target_resource_name),
+                ],
+            );
             proposal_card = proposal_card.child(
                 row()
                     .w_full()
@@ -501,9 +524,9 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     .flex_wrap()
                     .shrink()
                     .center_y()
-                    .child(status_pill(
+                    .child(safety_pill(
+                        SafetyPillKind::ProdLocked,
                         tr(lang, "shell.prod_badge"),
-                        theme.k8s.prod_lock,
                         theme,
                     ))
                     .child(
@@ -521,11 +544,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     .child(
                         TextInput::new(&gui.widgets.confirm_input_edit)
                             .placeholder(target_resource_name.clone())
-                            .label(if lang == Language::Vi {
-                                "Xác nhận tên tài nguyên Sản xuất"
-                            } else {
-                                "Production resource confirmation"
-                            })
+                            .label(tr(lang, "ai.prod_confirm_label"))
                             .on_edit(|s: &mut S| &mut s.gui_mut().widgets.confirm_input_edit)
                             .build(k)
                             .key(format!("ai-prod-confirm-input-{}", prop.proposal_id))
@@ -590,10 +609,15 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     }
 
     let transcript = if gui.ai_messages.is_empty() && gui.ai_pending_proposals.is_empty() {
-        empty_state(
-            "Ask First Troubleshooting",
-            "Secrets are redacted automatically. Every proposed mutation requires explicit human Approve/Deny.",
+        empty_state_with_action(
+            Some(&ICON_AI),
+            tr(lang, "ai.empty_title"),
+            tr(lang, "ai.empty_detail"),
+            Some(tr(lang, "ai.discover_agents_btn")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ListAiAgents);
+            }),
         )
     } else {
         let mut msgs = col().w_full().min_w(0.0).gap(8.0);
@@ -635,7 +659,11 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .shrink()
         .center_y()
         .child(chip_pill(
-            &format!("Model ({active_agent_id}): {remembered_model}"),
+            &tr_fmt(
+                lang,
+                "ai.model_chip",
+                &[("agent", &active_agent_id), ("model", &remembered_model)],
+            ),
             theme,
         ));
     for preset in [
@@ -674,8 +702,8 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     model_bar = model_bar
         .child(
             TextInput::new(&gui.widgets.ai_model_edit)
-                .placeholder("custom model id")
-                .label("Custom Model")
+                .placeholder(tr(lang, "ai.custom_model_placeholder"))
+                .label(tr(lang, "ai.custom_model_label"))
                 .on_edit(|s: &mut S| &mut s.gui_mut().widgets.ai_model_edit)
                 .on_submit(move |s: &mut S, tx: &mut Tx| {
                     let model = s.gui().widgets.ai_model_edit.text.clone();
@@ -692,7 +720,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .w(150.0),
         )
         .child(
-            Button::new("Save Model")
+            Button::new(tr(lang, "ai.save_model_btn"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -710,13 +738,25 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .key("ai-save-model-btn"),
         );
 
+    let pinned_top = col()
+        .w_full()
+        .min_w(0.0)
+        .px(14.0)
+        .pt(14.0)
+        .pb(8.0)
+        .gap(8.0)
+        .shrink()
+        .child(header)
+        .child(safety_note)
+        .child(render_ro_proxy_audit_strip(ctx));
+
     let body = col()
         .w_full()
         .min_w(0.0)
-        .padding(14.0)
+        .px(14.0)
+        .pb(14.0)
+        .pt(8.0)
         .gap(12.0)
-        .child(header)
-        .child(safety_note)
         .child(agent_bar)
         .child(model_bar)
         .child(h_divider(k.c.border_weak))
@@ -731,9 +771,266 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
-        .scroll(ScrollSpec { stick_bottom: true })
-        .child(body)
-        .scroll_bar(k)
+        .child(pinned_top)
+        .child(h_divider(k.c.border_weak))
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec { stick_bottom: true })
+                .child(body)
+                .scroll_bar(k),
+        )
+}
+
+/// Compact, expandable Read-Only Proxy Audit Strip (`UPG-3`) — zero secrets, zero query strings.
+fn render_ro_proxy_audit_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let lang = ctx.lang;
+    let dispatch = ctx.dispatch;
+
+    let (total_reads, blocked_403, blocked_406, redacted_fields, entries) =
+        if let Some(audit) = &gui.ro_proxy_audit {
+            (
+                audit.total_requests,
+                audit.blocked_403_count,
+                audit.blocked_406_count,
+                audit.total_redacted_fields,
+                audit.recent_entries.as_slice(),
+            )
+        } else {
+            (0, 0, 0, 0, &[][..])
+        };
+
+    let expanded = gui.ro_proxy_audit_expanded;
+    let reads_label = tr_key_fmt(
+        lang,
+        MsgKey::AiRoProxyAuditReadsPill,
+        &[("count", &total_reads.to_string())],
+    );
+    let b403_label = tr_key_fmt(
+        lang,
+        MsgKey::AiRoProxyAuditBlocked403Pill,
+        &[("count", &blocked_403.to_string())],
+    );
+    let b406_label = tr_key_fmt(
+        lang,
+        MsgKey::AiRoProxyAuditBlocked406Pill,
+        &[("count", &blocked_406.to_string())],
+    );
+    let redacted_label = tr_fmt(
+        lang,
+        "ai.ro_proxy_audit.redacted_count",
+        &[("count", &redacted_fields.to_string())],
+    );
+
+    let header_row = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .flex_wrap()
+        .shrink()
+        .center_y()
+        .child(
+            icon(&ICON_SHIELD, 13.0)
+                .color(k.c.text_muted)
+                .shrink_by(0.0)
+                .a11y_hidden(),
+        )
+        .child(
+            text(tr(lang, "ai.ro_proxy_audit.strip_title"))
+                .font(k.ty.small_medium)
+                .color(k.c.text_base)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(status_pill(
+            &reads_label,
+            StatusGlyph::CircleFilled,
+            if total_reads > 0 {
+                k.c.info
+            } else {
+                theme.k8s.neutral
+            },
+            theme,
+        ))
+        .child(status_pill(
+            &b403_label,
+            if blocked_403 > 0 {
+                StatusGlyph::Diamond
+            } else {
+                StatusGlyph::CircleDashed
+            },
+            if blocked_403 > 0 {
+                theme.k8s.failed
+            } else {
+                theme.k8s.neutral
+            },
+            theme,
+        ))
+        .child(status_pill(
+            &b406_label,
+            if blocked_406 > 0 {
+                StatusGlyph::Triangle
+            } else {
+                StatusGlyph::CircleDashed
+            },
+            if blocked_406 > 0 {
+                theme.k8s.pending
+            } else {
+                theme.k8s.neutral
+            },
+            theme,
+        ))
+        .child(status_pill(
+            &redacted_label,
+            StatusGlyph::CircleFilled,
+            if redacted_fields > 0 {
+                theme.k8s.running
+            } else {
+                theme.k8s.neutral
+            },
+            theme,
+        ))
+        .child(spacer())
+        .child(
+            Button::new(tr(lang, "ai.ro_proxy_audit.refresh_audit"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::GetAiRoProxyAudit);
+                })
+                .build(k)
+                .key("ai-ro-proxy-audit-refresh-btn"),
+        )
+        .child(
+            Button::new(if expanded {
+                tr_key(lang, MsgKey::AiRoProxyAuditHideEntries)
+            } else {
+                tr(lang, "ai.ro_proxy_audit.toggle_expand")
+            })
+            .variant(if expanded {
+                ButtonVariant::Submit
+            } else {
+                ButtonVariant::Outline
+            })
+            .control_size(ControlSize::Small)
+            .on_press(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ToggleRoProxyAuditExpanded);
+            })
+            .build(k)
+            .key("ai-ro-proxy-audit-toggle-btn"),
+        );
+
+    let mut strip = col()
+        .key("ai-ro-proxy-audit-strip")
+        .w_full()
+        .min_w(0.0)
+        .px(10.0)
+        .py(6.0)
+        .gap(6.0)
+        .radius(6.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_weak)
+        .child(header_row);
+
+    if expanded {
+        strip = strip.child(h_divider(k.c.border_muted));
+        if entries.is_empty() {
+            strip = strip.child(
+                text(tr(lang, "ai.ro_proxy_audit.empty_audit"))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            );
+        } else {
+            let mut list = col().w_full().min_w(0.0).gap(4.0);
+            for (idx, entry) in entries.iter().rev().take(20).enumerate() {
+                let ts = format_utc_hms(entry.timestamp_epoch_ms);
+                let code_label = entry
+                    .status_code
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| if entry.allowed { "OK" } else { "BLK" }.to_owned());
+                let (glyph, colors) = match entry.status_code {
+                    Some(403) => (StatusGlyph::Diamond, theme.k8s.failed),
+                    Some(406) => (StatusGlyph::Triangle, theme.k8s.pending),
+                    Some(c) if (200..300).contains(&c) => {
+                        (StatusGlyph::CircleFilled, theme.k8s.running)
+                    }
+                    _ if entry.allowed => (StatusGlyph::CircleFilled, theme.k8s.running),
+                    _ => (StatusGlyph::Diamond, theme.k8s.failed),
+                };
+                // Defense-in-depth: strip any query string/fragment before rendering.
+                let safe_path = entry.path.split(['?', '#']).next().unwrap_or(&entry.path);
+                let mut item_row = row()
+                    .key(format!("ai-ro-proxy-audit-row-{idx}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .flex_wrap()
+                    .shrink()
+                    .center_y()
+                    .child(
+                        text(ts)
+                            .font(theme.ty_mono_num)
+                            .color(k.c.text_muted)
+                            .shrink_by(0.0),
+                    )
+                    .child(chip_pill(&entry.method, theme))
+                    .child(status_pill(&code_label, glyph, colors, theme))
+                    .child(
+                        text(safe_path.to_owned())
+                            .font(theme.ty_mono_code)
+                            .color(k.c.text_base)
+                            .truncate()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(80.0),
+                    );
+                if entry.redacted_count > 0 {
+                    item_row = item_row.child(chip_pill(
+                        &tr_fmt(
+                            lang,
+                            "ai.ro_proxy_audit.redacted_count",
+                            &[("count", &entry.redacted_count.to_string())],
+                        ),
+                        theme,
+                    ));
+                }
+                if !entry.status_or_reason.trim().is_empty() {
+                    item_row = item_row.child(
+                        text(entry.status_or_reason.clone())
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .truncate()
+                            .shrink()
+                            .min_w(0.0),
+                    );
+                }
+                list = list.child(item_row);
+            }
+            strip = strip.child(
+                col()
+                    .w_full()
+                    .min_w(0.0)
+                    .max_h(160.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(list)
+                    .scroll_bar(k),
+            );
+        }
+    }
+
+    strip
 }
 
 #[cfg(test)]

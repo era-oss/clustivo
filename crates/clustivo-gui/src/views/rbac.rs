@@ -4,21 +4,31 @@
 //!   `resource/*` subresource wildcards, `RoleBinding` namespace scoping, and `resourceNames`)
 //! - Escalation risk pills (`RBAC-ADMIN`, `RBAC-WILDCARD`, `RBAC-ESCALATE`, `RBAC-EXEC`)
 
-use clustivo_i18n::tr;
+use clustivo_i18n::{tr, tr_fmt};
 use clustivo_types::{
-    NamespaceScope, RbacRuleEntry, RbacSubjectKind, RbacSubjectNode, ResourceKindRef,
+    ClusterConnectionState, NamespaceScope, RbacRuleEntry, RbacSubjectKind, RbacSubjectNode,
+    ResourceKindRef,
 };
-use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
+use rune::{El, Icon, ScrollSpec, Tx, col, icon, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, TextInput};
 
+use crate::components::skeleton::skeleton_table_rows;
+use crate::components::status::{StatusGlyph, status_pill as ds_status_pill};
+use crate::components::workbench::{KpiItem, empty_state_with_action, kpi_strip, workbench_header};
 use crate::correlation::{
     build_sa_pod_filter, resolve_rbac_binding_key, resolve_rbac_role_key,
     resolve_service_account_key,
 };
 use crate::host::GuiHost;
+use crate::sidebar_icons::ICON_RBAC;
 use crate::state::{ActiveView, GuiAction, InspectorTab};
-use crate::views::{
-    ViewRenderCtx, card_shell, chip_pill, empty_state, resource_jump_chip, status_pill, view_header,
+use crate::theme::chrome;
+use crate::views::{ViewRenderCtx, card_shell, chip_pill, resource_jump_chip};
+
+static ICON_RBAC_BRANCH: Icon = Icon {
+    name: "clustivo-rbac-branch",
+    view: 16.0,
+    body: r#"<path d="M4.5 2.5V10.5H12.2M9.5 7.8L12.2 10.5L9.5 13.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
 
 pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> El {
@@ -41,28 +51,45 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .min_w(0.0)
         .padding(16.0)
         .gap(12.0)
-        .child(view_header(
+        .child(workbench_header(
             tr(lang, "nav.rbac"),
-            "Subjects (Users / Groups / ServiceAccounts) → Bindings → Roles → Rules",
+            tr(lang, "rbac.subtitle"),
+            Some(&ICON_RBAC),
             Some(refresh_btn),
             theme,
         ));
 
+    let is_connecting = gui
+        .active_cluster_state()
+        .is_some_and(|c| matches!(c.entry.connection_state, ClusterConnectionState::Connecting));
     let Some(tree) = gui
         .active_cluster_state()
         .and_then(|c| c.rbac_tree.as_ref())
     else {
-        return content.child(empty_state(
-            "RBAC Subject Tree Not Loaded",
-            "Click Refresh or press `:rbac` to evaluate effective permissions.",
+        if is_connecting {
+            return content.child(skeleton_table_rows(
+                6,
+                ctx.reduced_motion,
+                theme,
+                tr(lang, "rbac.loading"),
+            ));
+        }
+        return content.child(empty_state_with_action(
+            Some(&ICON_RBAC),
+            tr(lang, "rbac.empty_title"),
+            tr(lang, "rbac.empty_detail"),
+            Some(tr(lang, "shell.refresh")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::RefreshRbac);
+            }),
         ));
     };
 
     // Who Can reverse query bar + Wildcards/Escalation risk toggle
     let query_input = TextInput::new(&gui.widgets.rbac_query_edit)
-        .placeholder("Who can… e.g. delete pods, get secrets, create pods/exec")
-        .label("Who Can query")
+        .placeholder(tr(lang, "rbac.who_can_placeholder"))
+        .label(tr(lang, "rbac.who_can_label"))
         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.rbac_query_edit)
         .on_change(move |s: &mut S, tx: &mut Tx| {
             let val = s.gui().widgets.rbac_query_edit.text.clone();
@@ -81,21 +108,17 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .center_y()
         .child(query_input)
         .child(
-            Button::new(if gui.rbac_wildcards_only {
-                "High-Risk / Wildcard Only ●"
-            } else {
-                "High-Risk / Wildcard Only"
-            })
-            .variant(if gui.rbac_wildcards_only {
-                ButtonVariant::Danger
-            } else {
-                ButtonVariant::Outline
-            })
-            .control_size(ControlSize::Small)
-            .on_press(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::ToggleRbacWildcardsOnly);
-            })
-            .build(k),
+            Button::new(tr(lang, "rbac.high_risk_only"))
+                .variant(if gui.rbac_wildcards_only {
+                    ButtonVariant::Danger
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleRbacWildcardsOnly);
+                })
+                .build(k),
         );
     content = content.child(filter_bar);
 
@@ -134,59 +157,94 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         })
         .collect();
 
+    let subj_s = matching.len().to_string();
+    let admin_s = admin_count.to_string();
+    let wildcard_s = wildcard_count.to_string();
+    let escalate_s = escalate_count.to_string();
+    let exec_s = exec_count.to_string();
     content = content.child(
-        row()
-            .w_full()
-            .min_w(0.0)
-            .gap(8.0)
-            .flex_wrap()
-            .shrink()
-            .child(chip_pill(&format!("{} subjects", matching.len()), theme))
-            .child(status_pill(
-                &format!("{admin_count} cluster-admin"),
-                if admin_count > 0 {
-                    theme.k8s.failed
-                } else {
-                    theme.k8s.running
+        kpi_strip(
+            &[
+                KpiItem {
+                    key: "rbac-kpi-subjects",
+                    label: tr(lang, "rbac.kpi_subjects"),
+                    value: &subj_s,
+                    value_color: Some(k.c.text_base),
+                    active: false,
                 },
-                theme,
-            ))
-            .child(status_pill(
-                &format!("{wildcard_count} wildcard *"),
-                if wildcard_count > 0 {
-                    theme.k8s.pending
-                } else {
-                    theme.k8s.running
+                KpiItem {
+                    key: "rbac-kpi-admin",
+                    label: tr(lang, "rbac.kpi_cluster_admin"),
+                    value: &admin_s,
+                    value_color: Some(if admin_count > 0 {
+                        theme.k8s.failed.fg
+                    } else {
+                        theme.k8s.running.fg
+                    }),
+                    active: false,
                 },
-                theme,
-            ))
-            .child(status_pill(
-                &format!("{escalate_count} RBAC-ESCALATE"),
-                if escalate_count > 0 {
-                    theme.k8s.failed
-                } else {
-                    theme.k8s.running
+                KpiItem {
+                    key: "rbac-kpi-wildcard",
+                    label: tr(lang, "rbac.kpi_wildcard"),
+                    value: &wildcard_s,
+                    value_color: Some(if wildcard_count > 0 {
+                        theme.k8s.pending.fg
+                    } else {
+                        theme.k8s.running.fg
+                    }),
+                    active: false,
                 },
-                theme,
-            ))
-            .child(status_pill(
-                &format!("{exec_count} RBAC-EXEC"),
-                if exec_count > 0 {
-                    theme.k8s.pending
-                } else {
-                    theme.k8s.running
+                KpiItem {
+                    key: "rbac-kpi-escalate",
+                    label: tr(lang, "rbac.kpi_escalate"),
+                    value: &escalate_s,
+                    value_color: Some(if escalate_count > 0 {
+                        theme.k8s.failed.fg
+                    } else {
+                        theme.k8s.running.fg
+                    }),
+                    active: false,
                 },
-                theme,
-            )),
+                KpiItem {
+                    key: "rbac-kpi-exec",
+                    label: tr(lang, "rbac.kpi_exec"),
+                    value: &exec_s,
+                    value_color: Some(if exec_count > 0 {
+                        theme.k8s.pending.fg
+                    } else {
+                        theme.k8s.running.fg
+                    }),
+                    active: false,
+                },
+            ],
+            theme,
+        )
+        .key("rbac-kpi-strip"),
     );
 
     if matching.is_empty() {
-        return content.child(empty_state(
-            "No Matching RBAC Subjects",
-            "Try clearing the Who Can query or disabling the High-Risk-only filter.",
+        let reset_wildcards = gui.rbac_wildcards_only;
+        return content.child(empty_state_with_action(
+            Some(&ICON_RBAC),
+            tr(lang, "rbac.empty_filter_title"),
+            tr(lang, "rbac.empty_filter_detail"),
+            Some(tr(lang, "shell.ns_clear_filter")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                s.gui_mut().widgets.rbac_query_edit = rune::TextEdit::new("");
+                dispatch(s, tx, GuiAction::SetRbacWhoCanQuery(String::new()));
+                if reset_wildcards {
+                    dispatch(s, tx, GuiAction::ToggleRbacWildcardsOnly);
+                }
+            }),
         ));
     }
+
+    let row_h = if theme.dense {
+        chrome::TABLE_ROW_H_DENSE
+    } else {
+        chrome::TABLE_ROW_H
+    };
 
     for (subj_idx, (subj, risks)) in matching.into_iter().enumerate() {
         let subj_id = format!("{:?}:{:?}:{}", subj.kind, subj.namespace, subj.name);
@@ -194,8 +252,8 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         let is_expanded = gui.rbac_selected_subject.as_deref() == Some(subj_id.as_str());
 
         let kind_label = match subj.kind {
-            RbacSubjectKind::User => "User",
-            RbacSubjectKind::Group => "Group",
+            RbacSubjectKind::User => tr(lang, "helm.values_mode_user"),
+            RbacSubjectKind::Group => tr(lang, "rbac.group"),
             RbacSubjectKind::ServiceAccount => "ServiceAccount",
         };
         let display_name = match &subj.namespace {
@@ -213,6 +271,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             .label(subj_a11y)
             .w_full()
             .min_w(0.0)
+            .min_h(row_h)
             .gap(8.0)
             .flex_wrap()
             .shrink()
@@ -237,23 +296,82 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             .child(spacer());
 
         if risks.admin {
-            hdr_row = hdr_row.child(status_pill("cluster-admin", theme.k8s.failed, theme));
-        }
-        if risks.escalate {
-            hdr_row = hdr_row.child(status_pill("RBAC-ESCALATE", theme.k8s.failed, theme));
-        }
-        if risks.exec {
-            hdr_row = hdr_row.child(status_pill("RBAC-EXEC", theme.k8s.pending, theme));
-        }
-        if !risks.admin && risks.wildcard {
-            hdr_row = hdr_row.child(status_pill("wildcard *", theme.k8s.pending, theme));
-        }
-        if !risks.any_risk() {
-            hdr_row = hdr_row.child(chip_pill(
-                &format!("{} bindings", subj.bindings.len()),
+            hdr_row = hdr_row.child(ds_status_pill(
+                "cluster-admin",
+                StatusGlyph::Diamond,
+                theme.k8s.failed,
                 theme,
             ));
         }
+        if risks.escalate {
+            hdr_row = hdr_row.child(ds_status_pill(
+                tr(lang, "rbac.kpi_escalate"),
+                StatusGlyph::Diamond,
+                theme.k8s.failed,
+                theme,
+            ));
+        }
+        if risks.exec {
+            hdr_row = hdr_row.child(ds_status_pill(
+                tr(lang, "rbac.kpi_exec"),
+                StatusGlyph::Triangle,
+                theme.k8s.pending,
+                theme,
+            ));
+        }
+        if !risks.admin && risks.wildcard {
+            hdr_row = hdr_row.child(ds_status_pill(
+                tr(lang, "rbac.wildcard_badge"),
+                StatusGlyph::Triangle,
+                theme.k8s.pending,
+                theme,
+            ));
+        }
+        if !risks.any_risk() {
+            hdr_row = hdr_row.child(chip_pill(
+                &tr_fmt(
+                    lang,
+                    "rbac.bindings_count",
+                    &[("count", &subj.bindings.len().to_string())],
+                ),
+                theme,
+            ));
+        }
+
+        // P0-1: Launch ephemeral RBAC impersonation pre-filled with this subject
+        let (prefill_user, prefill_groups) = match subj.kind {
+            RbacSubjectKind::ServiceAccount => {
+                let ns = subj.namespace.as_deref().unwrap_or("default");
+                (
+                    Some(format!("system:serviceaccount:{ns}:{}", subj.name)),
+                    Some(format!(
+                        "system:serviceaccounts, system:serviceaccounts:{ns}, system:authenticated"
+                    )),
+                )
+            }
+            RbacSubjectKind::User => (
+                Some(subj.name.clone()),
+                Some("system:authenticated".to_owned()),
+            ),
+            RbacSubjectKind::Group => (None, Some(subj.name.clone())),
+        };
+        hdr_row = hdr_row.child(
+            Button::new(tr(lang, "impersonation.view_as_sa"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::OpenImpersonationModal {
+                            prefill_user: prefill_user.clone(),
+                            prefill_groups: prefill_groups.clone(),
+                        },
+                    );
+                })
+                .build(k)
+                .key(format!("rbac-view-as-{subj_idx}")),
+        );
 
         // U-01: Cross-view correlation actions for ServiceAccount subjects
         if subj.kind == RbacSubjectKind::ServiceAccount {
@@ -268,14 +386,14 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             let sa_key_kubeconfig = sa_key.clone();
             hdr_row = hdr_row
                 .child(resource_jump_chip(
-                    "Inspect SA",
+                    tr(lang, "rbac.inspect_sa"),
                     sa_key,
                     InspectorTab::Overview,
                     format!("rbac-sa-inspect-{subj_idx}"),
                     ctx,
                 ))
                 .child(
-                    Button::new("Pods")
+                    Button::new(tr(lang, "nav.pods"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -296,7 +414,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         .key(format!("rbac-sa-pods-{subj_idx}")),
                 )
                 .child(
-                    Button::new("Attack Paths")
+                    Button::new(tr(lang, "nav.attack_paths"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -307,7 +425,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         .key(format!("rbac-sa-attack-paths-{subj_idx}")),
                 )
                 .child(
-                    Button::new("Export Kubeconfig")
+                    Button::new(tr(lang, "rbac.export_kubeconfig"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -332,7 +450,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             for (b_idx, binding) in subj.bindings.iter().enumerate() {
                 let scope_note = match &binding.binding_namespace {
                     Some(ns) => format!("ns:{ns}"),
-                    None => "cluster-wide".to_owned(),
+                    None => tr(lang, "rbac.cluster_wide").to_owned(),
                 };
                 let binding_key = resolve_rbac_binding_key(
                     gui,
@@ -363,7 +481,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             .flex_wrap()
                             .shrink()
                             .center_y()
-                            .child(text("↳").font(k.ty.small_medium).color(k.c.text_muted))
+                            .child(
+                                icon(&ICON_RBAC_BRANCH, 13.0)
+                                    .color(k.c.text_muted)
+                                    .shrink_by(0.0)
+                                    .a11y_hidden(),
+                            )
                             .child(resource_jump_chip(
                                 &binding.binding_name,
                                 binding_key,
@@ -402,15 +525,28 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         .shrink()
                         .center_y();
                     if rule_has_escalation(rule) {
-                        rule_row =
-                            rule_row.child(status_pill("RBAC-ESCALATE", theme.k8s.failed, theme));
+                        rule_row = rule_row.child(ds_status_pill(
+                            tr(lang, "rbac.kpi_escalate"),
+                            StatusGlyph::Diamond,
+                            theme.k8s.failed,
+                            theme,
+                        ));
                     } else if rule_has_exec(rule) {
-                        rule_row =
-                            rule_row.child(status_pill("RBAC-EXEC", theme.k8s.pending, theme));
+                        rule_row = rule_row.child(ds_status_pill(
+                            tr(lang, "rbac.kpi_exec"),
+                            StatusGlyph::Triangle,
+                            theme.k8s.pending,
+                            theme,
+                        ));
                     } else if rule.is_wildcard {
-                        rule_row = rule_row.child(status_pill("RISK *", theme.k8s.failed, theme));
+                        rule_row = rule_row.child(ds_status_pill(
+                            tr(lang, "rbac.risk_wildcard"),
+                            StatusGlyph::Diamond,
+                            theme.k8s.failed,
+                            theme,
+                        ));
                     } else {
-                        rule_row = rule_row.child(chip_pill("rule", theme));
+                        rule_row = rule_row.child(chip_pill(tr(lang, "rbac.rule_label"), theme));
                     }
                     rule_row = rule_row.child(
                         text(rule_str)

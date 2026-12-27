@@ -422,6 +422,7 @@ fn safety_guard_exhaustive_mutation_invariant_and_apply_yaml_prompt() {
             concurrency: 1,
             total_requests: 1,
             timeout_ms: 1000,
+            ..HttpBenchmarkSpec::default()
         }),
         CoreCommand::BuildChangeTimeline {
             cluster_id: dev.clone(),
@@ -1745,7 +1746,7 @@ async fn mock_core_backend_executes_all_f20_and_f23_commands_offline() {
     assert!(res.is_ok());
     assert!(
         ev.iter()
-            .any(|e| matches!(e, CoreEvent::LocalClusterProvidersReady(p) if p.len() == 4))
+            .any(|e| matches!(e, CoreEvent::LocalClusterProvidersReady(p) if p.len() == 5))
     );
 
     let (res, ev) = run_cmd(

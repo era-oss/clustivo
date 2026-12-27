@@ -590,6 +590,21 @@ pub fn syntax_hint_for_input(raw: &str, is_k9s_mode: bool) -> Option<&'static st
         "auth-health" | "auth_health" | "authhealth" => Some(
             "Syntax: :auth-health  (Offline kubeconfig X.509 cert expiry, exec PATH & TLS hygiene)",
         ),
+        "compare" | "env-compare" | "env-diff" | "env_compare" => Some(
+            "Syntax: :compare  (Multi-cluster Dev/Staging/Prod compare matrix — Secret keys only)",
+        ),
+        "rca" | "playbook" | "playbooks" | "diagnose" => {
+            Some("Syntax: :rca  (100% offline deterministic incident RCA playbooks & dossier)")
+        }
+        "kueue" | "jobset" | "jobsets" => {
+            Some("Syntax: :kueue  (Kueue GPU queues, admission explanations & JobSets)")
+        }
+        "as" | "impersonate" | "view-as" => Some(
+            "Syntax: :as [user | system:serviceaccount:ns:name | clear]  (Session-only RBAC impersonation)",
+        ),
+        "layers" | "oci-layers" => {
+            Some("Syntax: :layers  (Open Dive-style OCI image layer inspector in Inspector)")
+        }
         _ => None,
     }
 }

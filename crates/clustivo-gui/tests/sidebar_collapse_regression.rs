@@ -325,3 +325,41 @@ fn active_default_collapsed_domain_collapses_on_first_click() {
         assert!(keys.contains("nav-view-Topology"));
     });
 }
+
+#[test]
+fn nav_registry_drives_sidebar_and_icon_rail_parity_across_personas_and_addons() {
+    run_on_large_stack(|| {
+        // Operator persona with all mock ecosystem add-ons loaded in collapsed Icon Rail.
+        let mut op_state = build_mock_preview_state("workloads");
+        let cid = op_state.active_cluster.clone().expect("active cluster");
+        load_mock_modules(&mut op_state, &cid);
+        op_state.config.persona = clustivo_types::SidebarPersona::Operator;
+        op_state.sidebar_icon_rail = true;
+        let mut rt_op = Runtime::new(op_state, view_gui, (960.0, 620.0), Env::new(true, 1.0));
+        let op_keys = settle_keys(&mut rt_op);
+        assert!(op_keys.contains("clustivo-icon-rail"));
+        assert!(op_keys.contains("icon-rail-addons-flyout-btn"));
+        assert!(op_keys.contains("icon-rail-domain-security"));
+
+        // Developer persona hides Security domain in Icon Rail to match full Sidebar.
+        let mut dev_state = build_mock_preview_state("workloads");
+        let cid = dev_state.active_cluster.clone().expect("active cluster");
+        load_mock_modules(&mut dev_state, &cid);
+        dev_state.config.persona = clustivo_types::SidebarPersona::Developer;
+        dev_state.sidebar_icon_rail = true;
+        let mut rt_dev = Runtime::new(dev_state, view_gui, (960.0, 620.0), Env::new(true, 1.0));
+        let dev_keys = settle_keys(&mut rt_dev);
+        assert!(dev_keys.contains("icon-rail-addons-flyout-btn"));
+        assert!(!dev_keys.contains("icon-rail-domain-security"));
+
+        // Global scope renders Global Fleet & Tool rail items from NavRegistry.
+        let mut global_state = build_mock_preview_state("workloads");
+        global_state.active_view = ActiveView::Catalog;
+        global_state.sidebar_icon_rail = true;
+        let mut rt_global =
+            Runtime::new(global_state, view_gui, (960.0, 620.0), Env::new(true, 1.0));
+        let global_keys = settle_keys(&mut rt_global);
+        assert!(global_keys.contains("icon-rail-global-Catalog"));
+        assert!(global_keys.contains("icon-rail-global-Settings"));
+    });
+}

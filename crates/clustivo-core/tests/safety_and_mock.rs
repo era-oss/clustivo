@@ -1452,6 +1452,7 @@ async fn mock_backend_all_round_1_commands_and_sqlite_v2_persistence_body() {
             concurrency: 4,
             timeout_ms: 2000,
             headers: BTreeMap::new(),
+            ..clustivo_types::HttpBenchmarkSpec::default()
         }),
     )
     .await;

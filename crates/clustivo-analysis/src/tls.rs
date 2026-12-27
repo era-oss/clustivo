@@ -8,7 +8,10 @@
 use std::collections::{BTreeMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use clustivo_types::{ClusterSnapshot, ObjectKey, ResourceRecord, TlsCertInfo, TlsCertStatus};
+use clustivo_types::{
+    ClusterId, ClusterSnapshot, ObjectKey, PodCertRequestState, PodCertificateRequestInfo,
+    ResourceCategory, ResourceKindRef, ResourceRecord, ResourceUid, TlsCertInfo, TlsCertStatus,
+};
 use serde_json::Value;
 
 use crate::helpers::{
@@ -945,6 +948,183 @@ const fn status_rank(s: TlsCertStatus) -> u8 {
         TlsCertStatus::ParseError => 1,
         TlsCertStatus::ExpiringSoon => 2,
         TlsCertStatus::Valid => 3,
+    }
+}
+
+/// Analyzes K8s 1.35–1.36 `certificates.k8s.io` `PodCertificateRequest` objects (`P0-5`).
+///
+/// Extracts workload binding (`podName`, `podUID`, `nodeName`, `serviceAccountName`, `signerName`),
+/// lifecycle state (`Pending`, `Issued`, `Denied`, `Failed`, `Expired`), optional PEM certificate
+/// validity / SPIFFE URI SAN via [`parse_x509_certificate`], and sorts failures/expiring requests first.
+#[must_use]
+pub fn analyze_pod_certificate_requests(
+    cluster_id: &ClusterId,
+    raw_items: &[Value],
+    now_epoch_ms: i64,
+) -> Vec<PodCertificateRequestInfo> {
+    let mut out = Vec::with_capacity(raw_items.len());
+
+    for obj in raw_items {
+        let name = json_str(obj, &["metadata", "name"])
+            .unwrap_or("unknown")
+            .to_owned();
+        let ns = json_str(obj, &["metadata", "namespace"])
+            .unwrap_or("default")
+            .to_owned();
+        let uid = json_str(obj, &["metadata", "uid"]).unwrap_or("");
+        let version = json_str(obj, &["apiVersion"])
+            .and_then(|av| av.split_once('/').map(|(_, v)| v))
+            .filter(|v| !v.is_empty())
+            .unwrap_or("v1beta1");
+
+        let pod_name = json_str(obj, &["spec", "podName"]).unwrap_or("").to_owned();
+        let pod_uid = json_str(obj, &["spec", "podUID"])
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let node_name = json_str(obj, &["spec", "nodeName"])
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let service_account_name = json_str(obj, &["spec", "serviceAccountName"])
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let signer_name = json_str(obj, &["spec", "signerName"])
+            .unwrap_or("")
+            .to_owned();
+
+        let mut spiffe_id: Option<String> = None;
+        let mut not_before_epoch_ms: Option<i64> =
+            json_str(obj, &["status", "notBefore"]).and_then(parse_rfc3339_epoch_ms);
+        let mut not_after_epoch_ms: Option<i64> =
+            json_str(obj, &["status", "notAfter"]).and_then(parse_rfc3339_epoch_ms);
+
+        let cert_chain =
+            json_str(obj, &["status", "certificateChain"]).filter(|s| !s.trim().is_empty());
+        if let Some(chain_pem) = cert_chain
+            && let Ok(parsed) = parse_x509_certificate(chain_pem.as_bytes())
+        {
+            spiffe_id = parsed
+                .uri_sans
+                .iter()
+                .find(|u| u.starts_with("spiffe://"))
+                .cloned();
+            if not_before_epoch_ms.is_none() {
+                not_before_epoch_ms = Some(parsed.not_before_epoch_ms);
+            }
+            if not_after_epoch_ms.is_none() {
+                not_after_epoch_ms = Some(parsed.not_after_epoch_ms);
+            }
+        }
+
+        let days_remaining =
+            not_after_epoch_ms.map(|na| na.saturating_sub(now_epoch_ms) / MS_PER_DAY);
+
+        let (state, condition_message) =
+            classify_pcr_state(obj, cert_chain.is_some(), not_after_epoch_ms, now_epoch_ms);
+
+        out.push(PodCertificateRequestInfo {
+            key: ObjectKey {
+                cluster_id: cluster_id.clone(),
+                kind: ResourceKindRef {
+                    group: "certificates.k8s.io".to_owned(),
+                    version: version.to_owned(),
+                    kind: "PodCertificateRequest".to_owned(),
+                    plural: "podcertificaterequests".to_owned(),
+                    namespaced: true,
+                    short_names: vec!["pcr".to_owned()],
+                    category: ResourceCategory::Rbac,
+                },
+                namespace: Some(ns),
+                name,
+                uid: ResourceUid::from(uid),
+            },
+            pod_name,
+            pod_uid,
+            node_name,
+            service_account_name,
+            signer_name,
+            spiffe_id,
+            state,
+            not_before_epoch_ms,
+            not_after_epoch_ms,
+            days_remaining,
+            condition_message,
+        });
+    }
+
+    out.sort_by(|a, b| {
+        pcr_state_rank(a.state)
+            .cmp(&pcr_state_rank(b.state))
+            .then_with(|| {
+                a.days_remaining
+                    .unwrap_or(i64::MAX)
+                    .cmp(&b.days_remaining.unwrap_or(i64::MAX))
+            })
+            .then_with(|| a.key.display_qualified().cmp(&b.key.display_qualified()))
+    });
+
+    out
+}
+
+fn classify_pcr_state(
+    obj: &Value,
+    has_cert_chain: bool,
+    not_after_epoch_ms: Option<i64>,
+    now_epoch_ms: i64,
+) -> (PodCertRequestState, Option<String>) {
+    let mut denied_msg: Option<String> = None;
+    let mut failed_msg: Option<String> = None;
+    let mut issued_cond = false;
+    let mut fallback_msg: Option<String> = None;
+
+    if let Some(conds) = json_at(obj, &["status", "conditions"]).and_then(Value::as_array) {
+        for c in conds {
+            let ctype = c.get("type").and_then(Value::as_str).unwrap_or("");
+            let status = c.get("status").and_then(Value::as_str).unwrap_or("");
+            let msg = c
+                .get("message")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if fallback_msg.is_none() {
+                fallback_msg.clone_from(&msg);
+            }
+            if ctype.eq_ignore_ascii_case("Denied") && status.eq_ignore_ascii_case("True") {
+                denied_msg = msg.or_else(|| Some("PodCertificateRequest denied".to_owned()));
+            } else if ctype.eq_ignore_ascii_case("Failed") && status.eq_ignore_ascii_case("True") {
+                failed_msg = msg.or_else(|| Some("PodCertificateRequest failed".to_owned()));
+            } else if ctype.eq_ignore_ascii_case("Issued") && status.eq_ignore_ascii_case("True") {
+                issued_cond = true;
+            }
+        }
+    }
+
+    if let Some(msg) = failed_msg {
+        return (PodCertRequestState::Failed, Some(msg));
+    }
+    if let Some(msg) = denied_msg {
+        return (PodCertRequestState::Denied, Some(msg));
+    }
+    if let Some(na) = not_after_epoch_ms
+        && na <= now_epoch_ms
+    {
+        return (
+            PodCertRequestState::Expired,
+            fallback_msg.or_else(|| Some("Issued certificate has expired".to_owned())),
+        );
+    }
+    if issued_cond || has_cert_chain {
+        return (PodCertRequestState::Issued, fallback_msg);
+    }
+    (PodCertRequestState::Pending, fallback_msg)
+}
+
+const fn pcr_state_rank(s: PodCertRequestState) -> u8 {
+    match s {
+        PodCertRequestState::Failed => 0,
+        PodCertRequestState::Denied => 1,
+        PodCertRequestState::Expired => 2,
+        PodCertRequestState::Pending => 3,
+        PodCertRequestState::Issued => 4,
     }
 }
 

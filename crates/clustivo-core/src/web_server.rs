@@ -1688,6 +1688,27 @@ fn map_connect_error_status(err: &AppError) -> (&'static str, Value) {
     )
 }
 
+async fn cluster_effective_read_only(
+    ctx: &WebRequestContext,
+    cid: &ClusterId,
+    app_cfg: &clustivo_types::AppConfig,
+    cancel: &CancellationToken,
+) -> bool {
+    if ctx.config.read_only || SafetyGuard::is_replay_cluster_id(cid) || app_cfg.global_read_only {
+        return true;
+    }
+    if let Ok(events) =
+        run_backend_collect_events(&ctx.backend, CoreCommand::ReloadKubeconfigs, cancel).await
+        && let Some(entry) = events.into_iter().find_map(|ev| match ev {
+            CoreEvent::CatalogUpdated(list) => list.into_iter().find(|e| &e.cluster_id == cid),
+            _ => None,
+        })
+    {
+        return entry.read_only;
+    }
+    SafetyGuard::is_effective_read_only(cid, app_cfg)
+}
+
 async fn route_api_json(
     req: &ParsedHttpRequest,
     segments: &[String],
@@ -1726,6 +1747,7 @@ async fn route_api_json(
             .filter(|e| cluster_allowed(&e.cluster_id, &ctx.config))
             .map(|e| {
                 let effective_ro = ctx.config.read_only
+                    || e.read_only
                     || SafetyGuard::is_effective_read_only(&e.cluster_id, &app_cfg);
                 let is_prod = SafetyGuard::is_effective_production(&e.cluster_id, &app_cfg);
                 json!({
@@ -2086,8 +2108,7 @@ async fn route_api_json(
                 });
             }
         }
-        let effective_ro =
-            ctx.config.read_only || SafetyGuard::is_effective_read_only(&cid, &app_cfg);
+        let effective_ro = cluster_effective_read_only(ctx, &cid, &app_cfg, cancel).await;
 
         return (
             "200 OK",
@@ -2118,8 +2139,7 @@ async fn route_api_json(
                 json!({ "error": "cluster is not permitted by allowed_clusters" }),
             );
         }
-        let effective_ro =
-            ctx.config.read_only || SafetyGuard::is_effective_read_only(&cid, &app_cfg);
+        let effective_ro = cluster_effective_read_only(ctx, &cid, &app_cfg, cancel).await;
         if effective_ro {
             return (
                 "403 Forbidden",
@@ -2210,10 +2230,18 @@ async fn route_api_json(
                 "200 OK",
                 json!({ "ok": true, "action": action, "target": format!("{ns}/{name}") }),
             ),
-            Err(err) => (
-                "400 Bad Request",
-                json!({ "error": SafetyGuard::redact_text_secrets(&err.message) }),
-            ),
+            Err(err) => {
+                let status =
+                    if matches!(err.kind, ErrorKind::ReadOnlyBlocked | ErrorKind::Forbidden) {
+                        "403 Forbidden"
+                    } else {
+                        "400 Bad Request"
+                    };
+                (
+                    status,
+                    json!({ "error": SafetyGuard::redact_text_secrets(&err.message) }),
+                )
+            }
         };
     }
 

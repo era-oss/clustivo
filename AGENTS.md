@@ -15,6 +15,7 @@ Read `docs/ARCHITECTURE.md` and `docs/FEATURES.md` before changing crate boundar
   - Layer 3: `clustivo-gui` (Rune + `rune-kit` desktop app; optional `rune-ui` default feature; sole binary crate enabling `k8s-openapi/v1_34` and installing `rustls::crypto::aws_lc_rs::default_provider()`).
 - **Zero-Telemetry, Local-First Posture**: Never add mandatory login, telemetry/analytics calls, required in-cluster agents, or silent kubeconfig mutations.
 - **SafetyGuard**: Never bypass read-only locks (`global_read_only` or per-cluster `read_only`) or production confirmation gates.
+- **Dependency Approval**: Always ask the user for explicit confirmation before adding any new external crate/library to `Cargo.toml` or `Cargo.lock` (state the crate name, purpose, alternatives already in the workspace, and trade-offs such as compile time, binary size, TLS/C-toolchain impact, and supply-chain surface).
 
 ## Verification Gates
 

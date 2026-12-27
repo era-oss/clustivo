@@ -2492,16 +2492,25 @@ async fn list_container_files_with_timeout(
         async move {
             tokio::time::timeout(timeout, async {
                 let mut session = exec_pod(client, &opts).await?;
-                let stdout_bytes = match session.take_stdout() {
-                    Some(mut reader) => {
-                        read_stream_bounded(&mut reader, MAX_CONTAINER_LIST_OUTPUT_BYTES).await
+                let stdout_opt = session.take_stdout();
+                let stderr_opt = session.take_stderr();
+                let (stdout_bytes, stderr_bytes) = tokio::join!(
+                    async move {
+                        match stdout_opt {
+                            Some(mut reader) => {
+                                read_stream_bounded(&mut reader, MAX_CONTAINER_LIST_OUTPUT_BYTES)
+                                    .await
+                            }
+                            None => Vec::new(),
+                        }
+                    },
+                    async move {
+                        match stderr_opt {
+                            Some(mut reader) => read_stream_draining(&mut reader, 16 * 1024).await,
+                            None => Vec::new(),
+                        }
                     }
-                    None => Vec::new(),
-                };
-                let stderr_bytes = match session.take_stderr() {
-                    Some(mut reader) => read_stream_bounded(&mut reader, 16 * 1024).await,
-                    None => Vec::new(),
-                };
+                );
                 drop(session.join().await);
                 Ok::<(Vec<u8>, Vec<u8>), AppError>((stdout_bytes, stderr_bytes))
             })
@@ -2604,14 +2613,36 @@ async fn read_container_file_with_timeout(
 
     let (raw, stderr_bytes, truncated) = tokio::time::timeout(timeout, async {
         let mut session = exec_pod(client, &opts).await?;
-        let mut raw = match session.take_stdout() {
-            Some(mut reader) => read_stream_bounded(&mut reader, limit + 1).await,
-            None => Vec::new(),
-        };
-        let stderr_bytes = match session.take_stderr() {
-            Some(mut reader) => read_stream_bounded(&mut reader, 16 * 1024).await,
-            None => Vec::new(),
-        };
+        let stdout_opt = session.take_stdout();
+        let stderr_opt = session.take_stderr();
+        let stdout_truncated = tokio_util::sync::CancellationToken::new();
+        let stderr_cancel = stdout_truncated.clone();
+        let (mut raw, stderr_bytes) = tokio::join!(
+            async move {
+                match stdout_opt {
+                    Some(mut reader) => {
+                        let bytes = read_stream_bounded(&mut reader, limit + 1).await;
+                        if bytes.len() > limit {
+                            stdout_truncated.cancel();
+                        }
+                        bytes
+                    }
+                    None => Vec::new(),
+                }
+            },
+            async move {
+                match stderr_opt {
+                    Some(mut reader) => {
+                        tokio::select! {
+                            biased;
+                            () = stderr_cancel.cancelled() => Vec::new(),
+                            out = read_stream_draining(&mut reader, 16 * 1024) => out,
+                        }
+                    }
+                    None => Vec::new(),
+                }
+            }
+        );
 
         let truncated = raw.len() > limit;
         if truncated {
@@ -2915,6 +2946,148 @@ pub async fn tail_container_file_lines(
     Ok(())
 }
 
+fn exec_status_failure_error(
+    op_label: &str,
+    status: &k8s_openapi::apimachinery::pkg::apis::meta::v1::Status,
+    stderr_bytes: &[u8],
+) -> Option<AppError> {
+    let exit_code = status
+        .details
+        .as_ref()
+        .and_then(|d| d.causes.as_ref())
+        .and_then(|causes| {
+            causes.iter().find(|c| {
+                c.reason
+                    .as_deref()
+                    .is_some_and(|r| r.eq_ignore_ascii_case("ExitCode"))
+            })
+        })
+        .and_then(|c| c.message.as_deref());
+    let is_failure = status
+        .status
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("Failure"))
+        || status
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case("NonZeroExitCode"))
+        || exit_code.is_some_and(|code| code != "0");
+    if !is_failure {
+        return None;
+    }
+
+    let stderr_msg = String::from_utf8_lossy(stderr_bytes).trim().to_owned();
+    let status_msg = status
+        .message
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let detail = match (exit_code, status_msg, stderr_msg.as_str()) {
+        (Some(code), Some(msg), err) if !err.is_empty() => {
+            format!("exit code {code}: {msg}; stderr: {err}")
+        }
+        (Some(code), None, err) if !err.is_empty() => format!("exit code {code}: {err}"),
+        (Some(code), Some(msg), _) => format!("exit code {code}: {msg}"),
+        (Some(code), None, _) => format!("exit code {code}"),
+        (None, Some(msg), err) if !err.is_empty() => format!("{msg}; stderr: {err}"),
+        (None, Some(msg), _) => msg.to_owned(),
+        (None, None, err) if !err.is_empty() => err.to_owned(),
+        (None, None, _) => "remote exec reported failure status".to_owned(),
+    };
+    Some(AppError::new(
+        ErrorKind::Internal,
+        format!("{op_label} failed ({detail})"),
+    ))
+}
+
+async fn exec_pod_attached(
+    client: &Client,
+    opts: &PodExecOptions,
+) -> Result<kube::api::AttachedProcess, AppError> {
+    if opts.command.is_empty() {
+        return Err(AppError::validation(
+            "exec command must contain at least one argument",
+        ));
+    }
+    let pods: Api<Pod> = Api::namespaced(client.clone(), &opts.namespace);
+    let ap = kube::api::AttachParams {
+        container: opts.container.clone().filter(|c| !c.is_empty()),
+        stdin: opts.stdin,
+        stdout: opts.stdout,
+        stderr: if opts.tty { false } else { opts.stderr },
+        tty: opts.tty,
+        ..kube::api::AttachParams::default()
+    };
+    pods.exec(&opts.pod, opts.command.clone(), &ap)
+        .await
+        .map_err(|err| map_kube_error(&format!("exec {}/{}", opts.namespace, opts.pod), &err))
+}
+
+/// Validates, deduplicates, and builds the `tar cf - ...` argv for one or more container paths.
+///
+/// Returns `(tar_argv, sanitized_paths)`.
+/// - Single path uses `tar cf - -C <parent> -- <name>`.
+/// - Multiple paths use `tar cf - -C <parent1> <safe_name1> -C <parent2> <safe_name2> ...`
+///   (prefixing names that start with `-` with `./`) so `--` never disables subsequent `-C`
+///   switches in GNU or BusyBox `tar`.
+pub fn build_container_tar_args(paths: &[String]) -> Result<(Vec<String>, Vec<String>), AppError> {
+    let mut sanitized_paths = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in paths {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let sanitized = sanitize_container_path(raw)?;
+        if seen.insert(sanitized.clone()) {
+            sanitized_paths.push(sanitized);
+        }
+    }
+    if sanitized_paths.is_empty() {
+        return Err(AppError::validation(
+            "download_container_tar_archive requires at least one path",
+        ));
+    }
+
+    let mut targets = Vec::with_capacity(sanitized_paths.len());
+    for sanitized in &sanitized_paths {
+        let (parent_dir, target_name) = if sanitized == "/" {
+            ("/".to_owned(), ".".to_owned())
+        } else if let Some(idx) = sanitized.rfind('/') {
+            let p = if idx == 0 { "/" } else { &sanitized[..idx] };
+            (p.to_owned(), sanitized[idx + 1..].to_owned())
+        } else {
+            ("/".to_owned(), sanitized.clone())
+        };
+        if target_name.is_empty() || target_name == ".." {
+            return Err(AppError::validation(format!(
+                "invalid container tar target `{sanitized}`"
+            )));
+        }
+        targets.push((parent_dir, target_name));
+    }
+
+    let mut argv = vec!["tar".to_owned(), "cf".to_owned(), "-".to_owned()];
+    if targets.len() == 1 {
+        let (parent_dir, target_name) = targets.remove(0);
+        argv.push("-C".to_owned());
+        argv.push(parent_dir);
+        argv.push("--".to_owned());
+        argv.push(target_name);
+    } else {
+        for (parent_dir, target_name) in targets {
+            let safe_name = if target_name.starts_with('-') {
+                format!("./{target_name}")
+            } else {
+                target_name
+            };
+            argv.push("-C".to_owned());
+            argv.push(parent_dir);
+            argv.push(safe_name);
+        }
+    }
+    Ok((argv, sanitized_paths))
+}
+
 /// Downloads a bounded tar archive (`tar cf - -C <parent> -- <name>`) up to 64 MiB from a
 /// running Pod container over strictly sanitized paths (`F-21.6`).
 pub async fn download_container_tar_archive(
@@ -2922,6 +3095,20 @@ pub async fn download_container_tar_archive(
     key: &ObjectKey,
     container: &str,
     path: &str,
+) -> Result<Vec<u8>, AppError> {
+    download_container_tar_archive_multi(client, key, container, &[path.to_owned()]).await
+}
+
+/// Downloads a bounded tar archive containing one or more strictly sanitized container paths
+/// (capped at 64 MiB) from a running Pod container (`F-21.6`, `BUG-04`, `BUG-06`).
+///
+/// Checks the remote exec join result and Kubernetes `Status` exit code; any non-zero exit
+/// status or mid-stream exec error discards partial stdout and returns `Err`.
+pub async fn download_container_tar_archive_multi(
+    client: &Client,
+    key: &ObjectKey,
+    container: &str,
+    paths: &[String],
 ) -> Result<Vec<u8>, AppError> {
     if key.kind.kind != "Pod" {
         return Err(AppError::validation(format!(
@@ -2936,20 +3123,8 @@ pub async fn download_container_tar_archive(
         .ok_or_else(|| {
             AppError::validation("download_container_tar_archive requires a namespace")
         })?;
-    let sanitized = sanitize_container_path(path)?;
-    let (parent_dir, target_name) = if sanitized == "/" {
-        ("/".to_owned(), ".".to_owned())
-    } else if let Some(idx) = sanitized.rfind('/') {
-        let p = if idx == 0 { "/" } else { &sanitized[..idx] };
-        (p.to_owned(), sanitized[idx + 1..].to_owned())
-    } else {
-        ("/".to_owned(), sanitized.clone())
-    };
-    if target_name.is_empty() || target_name == ".." {
-        return Err(AppError::validation(format!(
-            "invalid container tar target `{sanitized}`"
-        )));
-    }
+    let (command, sanitized_paths) = build_container_tar_args(paths)?;
+    let label_paths = sanitized_paths.join(", ");
 
     let opts = PodExecOptions {
         namespace: ns.to_owned(),
@@ -2959,60 +3134,97 @@ pub async fn download_container_tar_archive(
         } else {
             Some(container.to_owned())
         },
-        command: vec![
-            "tar".to_owned(),
-            "cf".to_owned(),
-            "-".to_owned(),
-            "-C".to_owned(),
-            parent_dir,
-            "--".to_owned(),
-            target_name,
-        ],
+        command,
         tty: false,
         stdin: false,
         stdout: true,
         stderr: true,
     };
 
-    let (raw, stderr_bytes, exceeded) = tokio::time::timeout(Duration::from_secs(60), async {
-        let mut session = exec_pod(client, &opts).await?;
-        let raw = match session.take_stdout() {
-            Some(mut reader) => {
-                read_stream_bounded(&mut reader, MAX_CONTAINER_TAR_DOWNLOAD_BYTES + 1).await
+    let (raw, stderr_bytes, exceeded, join_err, status) =
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let mut attached = exec_pod_attached(client, &opts).await?;
+            let stdout_opt = attached.stdout();
+            let stderr_opt = attached.stderr();
+            let stdout_exceeded = tokio_util::sync::CancellationToken::new();
+            let stderr_cancel = stdout_exceeded.clone();
+            let (raw, stderr_bytes) = tokio::join!(
+                async move {
+                    match stdout_opt {
+                        Some(mut reader) => {
+                            let bytes = read_stream_bounded(
+                                &mut reader,
+                                MAX_CONTAINER_TAR_DOWNLOAD_BYTES + 1,
+                            )
+                            .await;
+                            if bytes.len() > MAX_CONTAINER_TAR_DOWNLOAD_BYTES {
+                                stdout_exceeded.cancel();
+                            }
+                            bytes
+                        }
+                        None => Vec::new(),
+                    }
+                },
+                async move {
+                    match stderr_opt {
+                        Some(mut reader) => {
+                            tokio::select! {
+                                biased;
+                                () = stderr_cancel.cancelled() => Vec::new(),
+                                out = read_stream_draining(&mut reader, 16 * 1024) => out,
+                            }
+                        }
+                        None => Vec::new(),
+                    }
+                }
+            );
+            let exceeded = raw.len() > MAX_CONTAINER_TAR_DOWNLOAD_BYTES;
+            if exceeded {
+                attached.abort();
+                return Ok((raw, stderr_bytes, true, None, None));
             }
-            None => Vec::new(),
-        };
-        let stderr_bytes = match session.take_stderr() {
-            Some(mut reader) => read_stream_bounded(&mut reader, 16 * 1024).await,
-            None => Vec::new(),
-        };
-        let exceeded = raw.len() > MAX_CONTAINER_TAR_DOWNLOAD_BYTES;
-        if exceeded {
-            session.abort();
-        } else {
-            drop(session.join().await);
-        }
-        Ok::<(Vec<u8>, Vec<u8>, bool), AppError>((raw, stderr_bytes, exceeded))
-    })
-    .await
-    .map_err(|_| {
-        AppError::new(
-            ErrorKind::Network,
-            format!("container tar download timed out for `{sanitized}`"),
-        )
-    })??;
+            let status_fut = attached.take_status();
+            let join_err = attached.join().await.err().map(|e| e.to_string());
+            let status = match status_fut {
+                Some(fut) => fut.await,
+                None => None,
+            };
+            Ok::<_, AppError>((raw, stderr_bytes, false, join_err, status))
+        })
+        .await
+        .map_err(|_| {
+            AppError::new(
+                ErrorKind::Network,
+                format!("container tar download timed out for `{label_paths}`"),
+            )
+        })??;
 
     if exceeded {
         return Err(AppError::validation(format!(
-            "container tar archive for `{sanitized}` exceeded 64 MiB limit"
+            "container tar archive for `{label_paths}` exceeded 64 MiB limit"
         )));
+    }
+    let op_label = format!("container tar download for `{label_paths}`");
+    if let Some(err) = join_err {
+        let stderr_msg = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
+        let msg = if stderr_msg.is_empty() {
+            format!("{op_label} failed: {err}")
+        } else {
+            format!("{op_label} failed: {err}; stderr: {stderr_msg}")
+        };
+        return Err(AppError::new(ErrorKind::Internal, msg));
+    }
+    if let Some(st) = status.as_ref()
+        && let Some(err) = exec_status_failure_error(&op_label, st, &stderr_bytes)
+    {
+        return Err(err);
     }
     if raw.is_empty() && !stderr_bytes.is_empty() {
         let err_msg = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
         if !err_msg.is_empty() {
             return Err(AppError::new(
                 ErrorKind::Internal,
-                format!("container tar download failed for `{sanitized}`: {err_msg}"),
+                format!("{op_label} failed: {err_msg}"),
             ));
         }
     }
@@ -3020,7 +3232,9 @@ pub async fn download_container_tar_archive(
 }
 
 /// Uploads a base64-encoded file into a running Pod container (capped at 16 MiB) using a
-/// strictly sanitized destination path (`F-21.6`).
+/// strictly sanitized destination path (`F-21.6`, `BUG-06`).
+///
+/// Checks the remote exec join result and Kubernetes `Status` exit code before reporting success.
 pub async fn upload_container_file(
     client: &Client,
     key: &ObjectKey,
@@ -3075,48 +3289,114 @@ pub async fn upload_container_file(
     };
 
     let bytes_len = decoded.len() as u64;
-    let stderr_bytes = tokio::time::timeout(Duration::from_secs(60), async {
-        use tokio::io::AsyncWriteExt;
-        let mut session = exec_pod(client, &opts).await?;
-        if let Some(mut stdin) = session.take_stdin() {
-            stdin.write_all(&decoded).await.map_err(|err| {
-                AppError::new(
-                    ErrorKind::Network,
-                    format!("failed writing upload payload to `{sanitized}`: {err}"),
-                )
-            })?;
-            stdin.shutdown().await.map_err(|err| {
-                AppError::new(
-                    ErrorKind::Network,
-                    format!("failed closing upload stdin for `{sanitized}`: {err}"),
-                )
-            })?;
-        }
-        let stderr_bytes = match session.take_stderr() {
-            Some(mut reader) => read_stream_bounded(&mut reader, 16 * 1024).await,
-            None => Vec::new(),
-        };
-        drop(session.join().await);
-        Ok::<Vec<u8>, AppError>(stderr_bytes)
-    })
-    .await
-    .map_err(|_| {
-        AppError::new(
-            ErrorKind::Network,
-            format!("container file upload timed out for `{sanitized}`"),
-        )
-    })??;
+    let (stdin_err, stderr_bytes, join_err, status) =
+        tokio::time::timeout(Duration::from_secs(60), async {
+            use tokio::io::AsyncWriteExt;
+            let mut attached = exec_pod_attached(client, &opts).await?;
+            let stdin_opt = attached.stdin();
+            let stderr_opt = attached.stderr();
+            let status_fut = attached.take_status();
+            let remote_done = tokio_util::sync::CancellationToken::new();
+            let remote_done_writer = remote_done.clone();
+            let sanitized_for_write = sanitized.clone();
+            // `kube-client`'s `SimplexStream` stdin writer does NOT wake with `BrokenPipe` when
+            // `start_message_loop` exits on remote `Status` / EOF; it blocks forever once its
+            // 1 KiB buffer fills. Cancel the stdin write when the stderr pipe closes (which
+            // `OutputPipes::drop` guarantees on every exit path of `start_message_loop`).
+            let (stdin_err, stderr_bytes) = tokio::join!(
+                async move {
+                    let mut stdin = stdin_opt?;
+                    tokio::select! {
+                        biased;
+                        res = async {
+                            if let Err(err) = stdin.write_all(&decoded).await {
+                                return Some(format!(
+                                    "failed writing upload payload to `{sanitized_for_write}`: {err}"
+                                ));
+                            }
+                            if let Err(err) = stdin.shutdown().await {
+                                return Some(format!(
+                                    "failed closing upload stdin for `{sanitized_for_write}`: {err}"
+                                ));
+                            }
+                            None
+                        } => res,
+                        () = remote_done_writer.cancelled() => Some(format!(
+                            "remote exec closed before upload completed for `{sanitized_for_write}`"
+                        )),
+                    }
+                },
+                async move {
+                    match stderr_opt {
+                        Some(mut reader) => {
+                            let out = read_stream_draining(&mut reader, 16 * 1024).await;
+                            remote_done.cancel();
+                            out
+                        }
+                        None => Vec::new(),
+                    }
+                }
+            );
+            let join_err = attached.join().await.err().map(|e| e.to_string());
+            let status = match status_fut {
+                Some(fut) => fut.await,
+                None => None,
+            };
+            Ok::<_, AppError>((stdin_err, stderr_bytes, join_err, status))
+        })
+        .await
+        .map_err(|_| {
+            AppError::new(
+                ErrorKind::Network,
+                format!("container file upload timed out for `{sanitized}`"),
+            )
+        })??;
 
+    let op_label = format!("container file upload for `{sanitized}`");
+    if let Some(st) = status.as_ref()
+        && let Some(err) = exec_status_failure_error(&op_label, st, &stderr_bytes)
+    {
+        return Err(err);
+    }
     if !stderr_bytes.is_empty() {
         let err_msg = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
         if !err_msg.is_empty() {
             return Err(AppError::new(
                 ErrorKind::Internal,
-                format!("container file upload failed for `{sanitized}`: {err_msg}"),
+                format!("{op_label} failed: {err_msg}"),
             ));
         }
     }
+    if let Some(err) = join_err {
+        return Err(AppError::new(
+            ErrorKind::Internal,
+            format!("{op_label} failed: {err}"),
+        ));
+    }
+    if let Some(err) = stdin_err {
+        return Err(AppError::new(ErrorKind::Network, err));
+    }
     Ok(bytes_len)
+}
+
+async fn read_stream_draining<R>(reader: &mut R, retain_limit: usize) -> Vec<u8>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let rem = retain_limit.saturating_sub(out.len());
+                if rem > 0 {
+                    out.extend_from_slice(&buf[..n.min(rem)]);
+                }
+            }
+        }
+    }
+    out
 }
 
 async fn read_stream_bounded<R>(reader: &mut R, limit: usize) -> Vec<u8>

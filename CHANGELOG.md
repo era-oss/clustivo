@@ -5,6 +5,38 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-28
+
+Major feature, UI redesign, localization, security, and reliability release covering the full desktop redesign, P0–P2 roadmap capabilities, upgraded Admission Webhook auditing, Pod/Node metrics stability, and three independent review passes plus P0–P2 screenshot QA.
+
+### Added
+
+- **Full UI Redesign (`clustivo-gui`, `clustivo-i18n`)**: Introduced **Obsidian Slate Dark**, **Precision Paper Light**, and **HighContrast AAA** themes; extracted reusable widgets into `src/components/`; added 7 Extension Slots, a Quick Prefs popover, an auto-hide Tab Strip, and a 440px Slide-Over Inspector on narrow viewports (`< 1080px`).
+- **P0 Features & Air-Gapped Mode (`P0-1..P0-5`)**:
+  - **RBAC Impersonation**: Impersonate users, groups, and service accounts directly in cluster context.
+  - **Dive-Style OCI Layer Inspector**: Inspect container image layers offline with pure-Rust `ruzstd` decompression.
+  - **Multi-Cluster `:compare`**: Side-by-side resource comparison across clusters with Secret key-only diffs.
+  - **Alert-Driven Offline `:rca`**: Offline root-cause analysis correlated from cluster alerts, events, and signals.
+  - **Kubernetes 1.35–1.36 Support**: Added `PodCertificateRequest`, DRA `resourceHealth` & MIG awareness, plus `:kueue` and `JobSet` views.
+  - **Air-Gapped Mode**: Added `AppConfig::air_gapped` to keep all workflows strictly offline.
+- **Upgrade Pack (`UPG-1..3`)**: Added Helm Live Drift Detection, Logs ↔ Traces correlation with an Error Density Minimap, and an AI RO Proxy Audit Strip alongside MCP Resources/Prompts.
+- **P1 Features (`P1-1..P1-4`)**: Added universal **Copy as kubectl**, a client-side CRD OpenAPI Form Builder, a loopback HTTP/TLS Diagnostic Bench, and a vCluster Sleep/WakeUp & DevPod Bridge.
+- **Local Kubeconfig Permission Warning (`SEC-KC`)**: Warns when local kubeconfig files are looser than `0600` without silently running `chmod`.
+- **P2 Features (`P2-1..P2-3`)**: Added a signed WASM Catalog, a local Cloud Billing CSV Importer (using `csv`), and encrypted offline `.clustivo-case` Replay (using `age`).
+
+### Changed
+
+- **Admission Webhook Audit Upgrade (`clustivo-analysis`, `clustivo-core`)**: Added scope classification separating CRD-only `failurePolicy: Ignore` webhooks from critical/core/wildcard webhooks, fixed `scope: "*"` matching, added cluster-scoped CRD awareness, live `kube-system` safety checks, Helm `postRenderers`/Kustomize notes, and 14 unit tests.
+- **100% EN/VI Localization (`clustivo-i18n`, `clustivo-gui`)**: Reached `3,007` `MsgKey` entries with 0 inline `Language::Vi` branches across GUI views.
+- **Multi-Cluster Periodic Metrics Polling (`clustivo-core`, `clustivo-gui`)**: Enabled periodic metrics polling for connected non-replay clusters in `selected_clusters`.
+- **Settings & Layer Inspector Labels (`clustivo-i18n`)**: Aligned `SettingsPricingMultLabel` to `GPU ($/GPU-hr)` and updated `LayersZstdSkippedNotice` for bundled `ruzstd`.
+
+### Fixed
+
+- **Pod/Node CPU & Memory Missing / Flip-Flop Root Cause (`clustivo-k8s`, `clustivo-core`, `clustivo-types`)**: Raised `MAX_METRICS_SERIES_PER_CLUSTER` from `512` to `16_384`, added tier-aware `node:*` protection, pair-atomic `{cpu, memory}` updates, canonical-ID tie-breaking, cluster-wide stale pruning, `hydrate_metrics_onto_snapshot` parity, `tracing::warn!`/`debug!` observability, and a `Quantity::parse` CPU fallback.
+- **Phase 0 Bugs (`BUG-01..09`, `BUG-UI-01..07`)**: Resolved baseline functional and GUI regressions tracked for `v0.4.0`.
+- **3-Pass Independent Review & P0–P2 Screenshot QA Fixes**: Hardened `effective_client()` and `check_command_full`; enforced MCP `tools/call` redaction and RCA/AI-bundle single-line PEM & JWT redaction; added `OciSsrfSafeResolver`, OWASP CSV formula neutralization, and OS root cert validation for the TLS diagnostic bench; drained stdout/stderr concurrently in `mutations.rs`; fixed per-pod `initContainer` GPU accounting and node-scoped DRA health in `device_resources.rs`; made `billing_csv.rs` idempotent; added WASM rollback; fixed `Progress` fills, `replay:*` Break-Glass clamping, modal/toast z-order, 0-height scroll viewports, singular/plural UI polish, and `helm_live_drift_target` scoping.
+
 ## [0.3.7] - 2026-12-26
 
 Bugfix release eliminating two global false positives in the Admission Webhooks audit engine across live clusters.

@@ -211,17 +211,21 @@ impl RealCoreBackend {
         let cfg = self.config();
         let aliases = self.accepted_cluster_aliases(&spec.cluster_id);
         let alias_refs: Vec<&str> = aliases.iter().map(String::as_str).collect();
-        SafetyGuard::check_command_with_break_glass_and_aliases(
+        if let Err(err) = SafetyGuard::check_command_full(
             cmd,
             &cfg,
             self.break_glass(),
+            self.impersonation(),
             current_epoch_ms(),
             &alias_refs,
-        )?;
+        ) {
+            drop(self.audit_mutation(cmd, &format!("BLOCKED: {}", err.message)));
+            return Err(err);
+        }
 
         let session = self.pool.session(&spec.cluster_id)?;
         let (pod_name, raw_output, cleaned_up, probe_err) =
-            run_ephemeral_dns_probe(session.client.clone(), spec, cancel).await?;
+            run_ephemeral_dns_probe(session.effective_client(), spec, cancel).await?;
         let scrubbed_output = SafetyGuard::redact_text_secrets(&raw_output);
         let (dns_resolved, resolved_ips, dns_latency_ms, tcp_reachable, tcp_latency_ms) =
             parse_active_dns_probe_output(&scrubbed_output);
@@ -378,11 +382,13 @@ impl MockCoreBackend {
                 }
                 ref cmd_ref @ CoreCommand::RunDnsProbeActive(ref spec) => {
                     let cfg = self.config();
-                    SafetyGuard::check_command_with_break_glass(
+                    SafetyGuard::check_command_full(
                         cmd_ref,
                         &cfg,
                         &self.break_glass,
+                        &self.impersonation,
                         mock_now_ms(),
+                        &[],
                     )?;
                     let host = validate_dns_probe_host(&spec.target_host)?;
                     let _image = validate_dns_probe_image(&spec.debug_image)?;
@@ -851,6 +857,7 @@ pub fn seed_mock_auth_health_report(now_epoch_ms: i64) -> KubeconfigAuthHealthRe
         insecure_tls_count: 1,
         duplicate_contexts_count: 0,
         contexts,
+        permission_findings: Vec::new(),
         scanned_at_epoch_ms: now_epoch_ms,
     }
 }

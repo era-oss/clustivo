@@ -68,7 +68,11 @@ async fn kubeconfig_load_connect_discovery_and_legacy_fallback() {
 
     // Verify legacy discovery fallback when aggregated discovery is disabled.
     server.set_disable_aggregated_discovery(true);
-    let legacy_kinds = session.discovery.refresh(&session.client).await.unwrap();
+    let legacy_kinds = session
+        .discovery
+        .refresh(session.base_client())
+        .await
+        .unwrap();
     assert!(!session.discovery.used_aggregated());
     assert!(legacy_kinds.iter().any(|k| k.kind == "Pod"));
     assert!(legacy_kinds.iter().any(|k| k.kind == "Deployment"));
@@ -1447,7 +1451,12 @@ async fn observability_kubelet_external_prom_alerts_openapi_v3_v2_sweep_all_and_
     let prom_svc = pool.discover_prometheus(&cid).await.unwrap().unwrap();
     let cfs_oom = session
         .metrics
-        .query_cfs_throttling_and_oom(&session.client, &prom_svc, Some("default"), Some("web-0"))
+        .query_cfs_throttling_and_oom(
+            session.base_client(),
+            &prom_svc,
+            Some("default"),
+            Some("web-0"),
+        )
         .await
         .unwrap();
     assert_eq!(cfs_oom.cfs_throttling.len(), 1);
@@ -1607,6 +1616,7 @@ async fn observability_kubelet_external_prom_alerts_openapi_v3_v2_sweep_all_and_
         concurrency: 6,
         timeout_ms: 2_000,
         headers: BTreeMap::new(),
+        ..HttpBenchmarkSpec::default()
     };
     let bench_res = clustivo_k8s::run_http_benchmark_for_endpoint(
         "127.0.0.1",

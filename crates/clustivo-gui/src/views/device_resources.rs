@@ -3,18 +3,23 @@
 //! Provides a unified pane of glass across extended-resource GPUs (NVIDIA, AMD, Intel, Gaudi,
 //! Neuron, TPU, MIG) and Dynamic Resource Allocation claims, templates, classes, and slices.
 
-use clustivo_i18n::tr;
+use clustivo_i18n::{tr, tr_fmt};
 use clustivo_types::{
-    DeviceResourcesReport, DraClaimState, DraClaimSummary, DraClaimTemplateSummary,
-    DraClassSummary, DraSliceSummary, HealthLevel, NodeAcceleratorRow,
+    ClusterConnectionState, DeviceResourcesReport, DraClaimState, DraClaimSummary,
+    DraClaimTemplateSummary, DraClassSummary, DraDeviceEntry, DraDeviceHealth,
+    DraMigPartitionSummary, DraSliceSummary, HealthLevel, Language, NodeAcceleratorRow,
 };
 use rune::{El, ScrollSpec, Tx, col, el, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Progress, ScrollBar, StateColors};
+use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, StateColors};
 
+use crate::components::skeleton::skeleton_card;
+use crate::components::status::{StatusGlyph, status_pill as ds_status_pill};
+use crate::components::workbench::{KpiItem, empty_state_with_action, kpi_strip, workbench_header};
 use crate::host::GuiHost;
+use crate::sidebar_icons::ICON_DRA;
 use crate::state::{ActiveView, DeviceResourcesSubTab, GuiAction, InspectorTab};
-use crate::theme::ClustivoTheme;
-use crate::views::{ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, status_pill};
+use crate::theme::{ClustivoTheme, chrome};
+use crate::views::{ViewRenderCtx, card_shell, chip_pill, h_divider};
 
 fn is_report_empty(report: &DeviceResourcesReport) -> bool {
     report.nodes.is_empty()
@@ -24,23 +29,207 @@ fn is_report_empty(report: &DeviceResourcesReport) -> bool {
         && report.slices.is_empty()
 }
 
-fn health_meta(health: HealthLevel, theme: &ClustivoTheme) -> (&'static str, StateColors) {
+fn health_meta(
+    lang: Language,
+    health: HealthLevel,
+    theme: &ClustivoTheme,
+) -> (&'static str, StatusGlyph, StateColors) {
     match health {
-        HealthLevel::Healthy => ("Healthy", theme.k8s.running),
-        HealthLevel::Warning => ("Warning", theme.k8s.pending),
-        HealthLevel::Pending => ("Pending", theme.k8s.pending),
-        HealthLevel::Error => ("Error", theme.k8s.failed),
-        HealthLevel::Unknown => ("Unknown", theme.k8s.neutral),
+        HealthLevel::Healthy => (
+            tr(lang, "autoscaling.status_healthy"),
+            StatusGlyph::CircleFilled,
+            theme.k8s.running,
+        ),
+        HealthLevel::Warning => (
+            tr(lang, "overview.ev_reason_warning"),
+            StatusGlyph::Triangle,
+            theme.k8s.pending,
+        ),
+        HealthLevel::Pending => (
+            tr(lang, "alerts.pending"),
+            StatusGlyph::Triangle,
+            theme.k8s.pending,
+        ),
+        HealthLevel::Error => (
+            tr(lang, "pf.state_error"),
+            StatusGlyph::Diamond,
+            theme.k8s.failed,
+        ),
+        HealthLevel::Unknown => (
+            tr(lang, "inspector.conditions.state_unknown"),
+            StatusGlyph::CircleDashed,
+            theme.k8s.neutral,
+        ),
     }
 }
 
-fn claim_state_meta(state: DraClaimState, theme: &ClustivoTheme) -> (&'static str, StateColors) {
+fn claim_state_meta(
+    lang: Language,
+    state: DraClaimState,
+    theme: &ClustivoTheme,
+) -> (&'static str, StatusGlyph, StateColors) {
     match state {
-        DraClaimState::Pending => ("Pending", theme.k8s.pending),
-        DraClaimState::Allocated => ("Allocated", theme.kit.c.info),
-        DraClaimState::AllocatedInUse => ("In Use", theme.k8s.running),
-        DraClaimState::Orphaned => ("Orphaned", theme.k8s.failed),
+        DraClaimState::Pending => (
+            tr(lang, "alerts.pending"),
+            StatusGlyph::Triangle,
+            theme.k8s.pending,
+        ),
+        DraClaimState::Allocated => (
+            tr(lang, "dra.state_allocated"),
+            StatusGlyph::CirclePartial,
+            theme.kit.c.info,
+        ),
+        DraClaimState::AllocatedInUse => (
+            tr(lang, "dra.state_in_use"),
+            StatusGlyph::CircleFilled,
+            theme.k8s.running,
+        ),
+        DraClaimState::Orphaned => (
+            tr(lang, "dra.state_orphaned"),
+            StatusGlyph::Diamond,
+            theme.k8s.failed,
+        ),
     }
+}
+
+fn device_health_meta(
+    health: DraDeviceHealth,
+    lang: Language,
+    theme: &ClustivoTheme,
+) -> (&'static str, StatusGlyph, StateColors) {
+    match health {
+        DraDeviceHealth::Healthy => (
+            tr(lang, "dra.health_healthy"),
+            StatusGlyph::CircleFilled,
+            theme.k8s.running,
+        ),
+        DraDeviceHealth::Unhealthy => (
+            tr(lang, "dra.health_unhealthy"),
+            StatusGlyph::Diamond,
+            theme.k8s.failed,
+        ),
+        DraDeviceHealth::Unknown => (
+            tr(lang, "dra.health_unknown"),
+            StatusGlyph::CircleDashed,
+            theme.k8s.neutral,
+        ),
+    }
+}
+
+fn device_has_p0_details(dev: &DraDeviceEntry) -> bool {
+    dev.health != DraDeviceHealth::Unknown
+        || dev
+            .health_message
+            .as_deref()
+            .is_some_and(|m| !m.trim().is_empty())
+        || !dev.taints.is_empty()
+        || dev
+            .mig_profile
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty())
+}
+
+fn render_alloc_progress_bar(
+    ratio: f32,
+    a11y_label: String,
+    track_w: f32,
+    theme: &ClustivoTheme,
+) -> El {
+    let k = &theme.kit;
+    let clamped = ratio.clamp(0.0, 1.0);
+    let fill_w = if clamped <= 0.0 {
+        0.0
+    } else {
+        (track_w * clamped).max(3.0)
+    };
+    let fill_color = if clamped >= 1.0 {
+        theme.k8s.failed.fg
+    } else if clamped >= 0.75 {
+        theme.k8s.pending.fg
+    } else {
+        k.c.info.fg
+    };
+    let mut track = row()
+        .role("progressbar")
+        .label(a11y_label)
+        .w(track_w)
+        .h(6.0)
+        .shrink_by(0.0)
+        .radius(3.0)
+        .fill(k.c.layer_03)
+        .border(0.5, k.c.border_weak);
+    if fill_w > 0.0 {
+        track = track.child(
+            el().w(fill_w)
+                .h_full()
+                .shrink_by(0.0)
+                .radius(3.0)
+                .fill(fill_color)
+                .a11y_hidden(),
+        );
+    }
+    track
+}
+
+fn render_mig_partition_row(
+    mig: &DraMigPartitionSummary,
+    idx: usize,
+    lang: Language,
+    theme: &ClustivoTheme,
+) -> El {
+    let k = &theme.kit;
+    let ratio = if mig.total_count > 0 {
+        (mig.allocated_count as f32 / mig.total_count as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let alloc_label = tr_fmt(
+        lang,
+        "dra.mig_allocated_of_total",
+        &[
+            ("allocated", &mig.allocated_count.to_string()),
+            ("total", &mig.total_count.to_string()),
+        ],
+    );
+    let mut r = row()
+        .key(format!("dra-mig-row-{idx}"))
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .flex_wrap()
+        .shrink()
+        .center_y()
+        .child(ds_status_pill(
+            &mig.profile,
+            StatusGlyph::CirclePartial,
+            theme.kit.c.info,
+            theme,
+        ))
+        .child(chip_pill(&mig.counter_set_name, theme));
+    if let Some(node) = &mig.node_name {
+        r = r.child(chip_pill(node, theme));
+    }
+    r.child(spacer()).child(
+        row()
+            .shrink()
+            .min_w(0.0)
+            .gap(6.0)
+            .center_y()
+            .child(render_alloc_progress_bar(
+                ratio,
+                format!("{} {alloc_label}", mig.profile),
+                72.0,
+                theme,
+            ))
+            .child(
+                text(alloc_label)
+                    .font(theme.ty_mono_num)
+                    .color(k.c.text_base)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
+            ),
+    )
 }
 
 pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> El {
@@ -64,36 +253,13 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .build(k)
         .key("dra-refresh-btn");
 
-    let header = row()
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .flex_wrap()
-        .shrink()
-        .center_y()
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(180.0)
-                .gap(2.0)
-                .child(
-                    text(tr(lang, "dra.title"))
-                        .font(theme.ty_page_title)
-                        .color(k.c.text_base)
-                        .truncate()
-                        .shrink()
-                        .min_w(0.0),
-                )
-                .child(
-                    text("resource.k8s.io · NVIDIA / AMD / Intel / Gaudi / Neuron / TPU")
-                        .font(k.ty.small)
-                        .color(k.c.text_muted)
-                        .truncate()
-                        .shrink()
-                        .min_w(0.0),
-                ),
-        )
-        .child(refresh_btn);
+    let header = workbench_header(
+        tr(lang, "dra.title"),
+        tr(lang, "dra.subtitle"),
+        Some(&ICON_DRA),
+        Some(refresh_btn),
+        theme,
+    );
 
     let root = col()
         .key("view-device-resources")
@@ -106,10 +272,13 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .child(header);
 
     if gui.active_cluster.is_none() {
-        return root.child(empty_state(
+        return root.child(empty_state_with_action(
+            Some(&ICON_DRA),
             tr(lang, "dra.title"),
-            "Select a cluster to inspect extended GPUs and Kubernetes DRA resources.",
+            tr(lang, "dra.connect_hint"),
+            None,
             theme,
+            None::<fn(&mut S, &mut Tx)>,
         ));
     }
 
@@ -171,30 +340,36 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     let tabs_bar = render_sub_tab_bar(active_tab, report_opt, ctx);
     let root = root.child(tabs_bar);
 
+    let is_connecting = gui.active_cluster_state().is_some_and(|cs| {
+        matches!(
+            cs.entry.connection_state,
+            ClusterConnectionState::Connecting
+        )
+    });
     let Some(report) = report_opt else {
-        let empty_cta = Button::new(tr(lang, "shell.refresh"))
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Small)
-            .on_press(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::InspectDeviceResources);
-            })
-            .build(k)
-            .key("dra-empty-refresh-btn");
-        return root.child(
-            col()
-                .w_full()
-                .grow(1.0)
-                .min_w(0.0)
-                .min_h(0.0)
-                .center()
-                .gap(12.0)
-                .child(empty_state(
-                    tr(lang, "dra.title"),
-                    "No Device Resources snapshot collected yet. Click Refresh to scan accelerators and DRA objects.",
+        if is_connecting {
+            return root
+                .child(skeleton_card(
+                    ctx.reduced_motion,
                     theme,
+                    tr(lang, "dra.loading"),
                 ))
-                .child(empty_cta),
-        );
+                .child(skeleton_card(
+                    ctx.reduced_motion,
+                    theme,
+                    tr(lang, "dra.loading"),
+                ));
+        }
+        return root.child(empty_state_with_action(
+            Some(&ICON_DRA),
+            tr(lang, "dra.title"),
+            tr(lang, "dra.empty"),
+            Some(tr(lang, "shell.refresh")),
+            theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::InspectDeviceResources);
+            }),
+        ));
     };
 
     let body = match active_tab {
@@ -312,22 +487,38 @@ fn render_overview<S: GuiHost>(report: &DeviceResourcesReport, ctx: &ViewRenderC
         .shrink()
         .center_y();
     if let Some(ver) = &report.dra_api_version {
-        meta_strip = meta_strip.child(status_pill(
-            &format!("DRA API: {ver}"),
+        meta_strip = meta_strip.child(ds_status_pill(
+            &tr_fmt(lang, "dra.api_ver", &[("ver", ver)]),
+            StatusGlyph::CirclePartial,
             theme.kit.c.info,
             theme,
         ));
     } else {
-        meta_strip = meta_strip.child(chip_pill("DRA API: not detected", theme));
+        meta_strip = meta_strip.child(chip_pill(tr(lang, "dra.api_not_detected"), theme));
     }
     meta_strip = meta_strip
-        .child(chip_pill(&format!("Nodes: {}", report.nodes.len()), theme))
         .child(chip_pill(
-            &format!("Slices: {}", report.slices.len()),
+            &tr_fmt(
+                lang,
+                "dra.nodes_chip",
+                &[("count", &report.nodes.len().to_string())],
+            ),
             theme,
         ))
         .child(chip_pill(
-            &format!("Classes: {}", report.classes.len()),
+            &tr_fmt(
+                lang,
+                "dra.slices_chip",
+                &[("count", &report.slices.len().to_string())],
+            ),
+            theme,
+        ))
+        .child(chip_pill(
+            &tr_fmt(
+                lang,
+                "dra.classes_chip",
+                &[("count", &report.classes.len().to_string())],
+            ),
             theme,
         ));
     if let Some(ns) = &report.namespace {
@@ -335,85 +526,102 @@ fn render_overview<S: GuiHost>(report: &DeviceResourcesReport, ctx: &ViewRenderC
     }
     col_root = col_root.child(card_shell(theme).child(meta_strip));
 
-    // 4 KPI cards
-    let gpu_pct = if report.total_gpu_allocatable > 0 {
-        format!(
-            "{:.0}% requested",
-            (report.total_gpu_requested as f64 / report.total_gpu_allocatable as f64) * 100.0
-        )
-    } else {
-        "No extended GPUs".to_owned()
-    };
-    let dra_pct = if report.total_dra_devices > 0 {
-        format!(
-            "{:.0}% allocated",
-            (report.total_dra_allocated as f64 / report.total_dra_devices as f64) * 100.0
-        )
-    } else {
-        "No DRA devices".to_owned()
-    };
-
-    let kpis = row()
-        .key("dra-kpi-strip")
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .flex_wrap()
-        .shrink()
-        .child(render_kpi_card(
-            "dra-kpi-gpus",
-            tr(lang, "dra.kpi_gpus"),
-            &format!(
-                "{} / {}",
-                report.total_gpu_requested, report.total_gpu_allocatable
-            ),
-            &gpu_pct,
-            if report.total_gpu_allocatable > 0 {
-                theme.k8s.running.fg
-            } else {
-                k.c.text_muted
+    let gpu_s = format!(
+        "{} / {}",
+        report.total_gpu_requested, report.total_gpu_allocatable
+    );
+    let dra_s = format!(
+        "{} / {}",
+        report.total_dra_allocated, report.total_dra_devices
+    );
+    let pending_s = report.pending_claims_count.to_string();
+    let orphaned_s = report.orphaned_claims_count.to_string();
+    let unhealthy_s = report.unhealthy_devices_count.to_string();
+    let tainted_s = report.tainted_devices_count.to_string();
+    let mig_s = report.mig_partition_count.to_string();
+    let kpis = kpi_strip(
+        &[
+            KpiItem {
+                key: "dra-kpi-gpus",
+                label: tr(lang, "dra.kpi_gpus"),
+                value: &gpu_s,
+                value_color: Some(if report.total_gpu_allocatable > 0 {
+                    theme.k8s.running.fg
+                } else {
+                    k.c.text_muted
+                }),
+                active: false,
             },
-            theme,
-        ))
-        .child(render_kpi_card(
-            "dra-kpi-devices",
-            tr(lang, "dra.kpi_devices"),
-            &format!(
-                "{} / {}",
-                report.total_dra_allocated, report.total_dra_devices
-            ),
-            &dra_pct,
-            if report.total_dra_devices > 0 {
-                theme.kit.c.info.fg
-            } else {
-                k.c.text_muted
+            KpiItem {
+                key: "dra-kpi-devices",
+                label: tr(lang, "dra.kpi_devices"),
+                value: &dra_s,
+                value_color: Some(if report.total_dra_devices > 0 {
+                    theme.kit.c.info.fg
+                } else {
+                    k.c.text_muted
+                }),
+                active: false,
             },
-            theme,
-        ))
-        .child(render_kpi_card(
-            "dra-kpi-pending",
-            tr(lang, "dra.kpi_pending_claims"),
-            &report.pending_claims_count.to_string(),
-            "awaiting allocation",
-            if report.pending_claims_count > 0 {
-                theme.k8s.pending.fg
-            } else {
-                theme.k8s.running.fg
+            KpiItem {
+                key: "dra-kpi-pending",
+                label: tr(lang, "dra.kpi_pending_claims"),
+                value: &pending_s,
+                value_color: Some(if report.pending_claims_count > 0 {
+                    theme.k8s.pending.fg
+                } else {
+                    theme.k8s.running.fg
+                }),
+                active: false,
             },
-            theme,
-        ))
-        .child(render_kpi_card(
-            "dra-kpi-orphaned",
-            tr(lang, "dra.kpi_orphaned_claims"),
-            &report.orphaned_claims_count.to_string(),
-            "allocated, no reservedFor",
-            if report.orphaned_claims_count > 0 {
-                theme.k8s.failed.fg
-            } else {
-                theme.k8s.running.fg
+            KpiItem {
+                key: "dra-kpi-orphaned",
+                label: tr(lang, "dra.kpi_orphaned_claims"),
+                value: &orphaned_s,
+                value_color: Some(if report.orphaned_claims_count > 0 {
+                    theme.k8s.failed.fg
+                } else {
+                    theme.k8s.running.fg
+                }),
+                active: false,
             },
-            theme,
-        ));
+            KpiItem {
+                key: "dra-kpi-unhealthy",
+                label: tr(lang, "dra.unhealthy_devices"),
+                value: &unhealthy_s,
+                value_color: Some(if report.unhealthy_devices_count > 0 {
+                    theme.k8s.failed.fg
+                } else {
+                    theme.k8s.running.fg
+                }),
+                active: report.unhealthy_devices_count > 0,
+            },
+            KpiItem {
+                key: "dra-kpi-tainted",
+                label: tr(lang, "dra.tainted_devices"),
+                value: &tainted_s,
+                value_color: Some(if report.tainted_devices_count > 0 {
+                    theme.k8s.pending.fg
+                } else {
+                    theme.k8s.running.fg
+                }),
+                active: report.tainted_devices_count > 0,
+            },
+            KpiItem {
+                key: "dra-kpi-mig",
+                label: tr(lang, "dra.mig_partitions"),
+                value: &mig_s,
+                value_color: Some(if report.mig_partition_count > 0 {
+                    theme.kit.c.info.fg
+                } else {
+                    k.c.text_muted
+                }),
+                active: false,
+            },
+        ],
+        theme,
+    )
+    .key("dra-kpi-strip");
     col_root = col_root.child(kpis);
 
     // Unified Node Accelerator & DRA Matrix
@@ -429,7 +637,7 @@ fn render_overview<S: GuiHost>(report: &DeviceResourcesReport, ctx: &ViewRenderC
                 .shrink()
                 .center_y()
                 .child(
-                    text("Node Accelerator & DRA Matrix")
+                    text(tr(lang, "dra.matrix_title"))
                         .font(theme.ty_section)
                         .color(k.c.text_base)
                         .truncate()
@@ -441,7 +649,7 @@ fn render_overview<S: GuiHost>(report: &DeviceResourcesReport, ctx: &ViewRenderC
 
     if report.nodes.is_empty() {
         matrix = matrix.child(
-            text("No nodes with extended accelerators or DRA slices detected.")
+            text(tr(lang, "dra.no_accel_nodes"))
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .wrap()
@@ -452,7 +660,7 @@ fn render_overview<S: GuiHost>(report: &DeviceResourcesReport, ctx: &ViewRenderC
         for (idx, node) in report.nodes.iter().enumerate() {
             matrix = matrix
                 .child(h_divider(k.c.border_weak))
-                .child(render_node_row(node, idx, theme, dispatch));
+                .child(render_node_row(node, idx, lang, theme, dispatch));
         }
     }
 
@@ -462,11 +670,12 @@ fn render_overview<S: GuiHost>(report: &DeviceResourcesReport, ctx: &ViewRenderC
 fn render_node_row<S: GuiHost>(
     node: &NodeAcceleratorRow,
     idx: usize,
+    lang: Language,
     theme: &ClustivoTheme,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
-    let (h_label, h_colors) = health_meta(node.health, theme);
+    let (h_label, h_glyph, h_colors) = health_meta(lang, node.health, theme);
 
     let name_el = if let Some(key) = node.node_key.clone() {
         Button::new(node.node_name.clone())
@@ -503,27 +712,39 @@ fn render_node_row<S: GuiHost>(
 
     for acc in &node.accelerators {
         chips = chips.child(chip_pill(
-            &format!(
-                "{}: {}/{} (cap {})",
-                acc.resource_name, acc.requested, acc.allocatable, acc.capacity
+            &tr_fmt(
+                lang,
+                "dra.accel_chip",
+                &[
+                    ("name", &acc.resource_name),
+                    ("req", &acc.requested.to_string()),
+                    ("alloc", &acc.allocatable.to_string()),
+                    ("cap", &acc.capacity.to_string()),
+                ],
             ),
             theme,
         ));
     }
 
     if node.dra_devices_total > 0 || node.dra_slice_count > 0 {
-        chips = chips.child(status_pill(
-            &format!(
-                "DRA {}/{} · {} slice(s)",
-                node.dra_devices_allocated, node.dra_devices_total, node.dra_slice_count
+        chips = chips.child(ds_status_pill(
+            &tr_fmt(
+                lang,
+                "dra.slice_count_chip",
+                &[
+                    ("alloc", &node.dra_devices_allocated.to_string()),
+                    ("total", &node.dra_devices_total.to_string()),
+                    ("slices", &node.dra_slice_count.to_string()),
+                ],
             ),
+            StatusGlyph::CirclePartial,
             theme.kit.c.info,
             theme,
         ));
     }
 
     if node.accelerators.is_empty() && node.dra_devices_total == 0 && node.dra_slice_count == 0 {
-        chips = chips.child(chip_pill("No accelerators", theme));
+        chips = chips.child(chip_pill(tr(lang, "dra.no_accelerators"), theme));
     }
 
     col()
@@ -541,7 +762,7 @@ fn render_node_row<S: GuiHost>(
                 .shrink()
                 .center_y()
                 .child(name_el)
-                .child(status_pill(h_label, h_colors, theme)),
+                .child(ds_status_pill(h_label, h_glyph, h_colors, theme)),
         )
         .child(chips)
 }
@@ -551,10 +772,13 @@ fn render_claims<S: GuiHost>(report: &DeviceResourcesReport, ctx: &ViewRenderCtx
     let k = &theme.kit;
 
     if report.claims.is_empty() {
-        return empty_state(
+        return empty_state_with_action(
+            Some(&ICON_DRA),
             tr(ctx.lang, "dra.tab_claims"),
-            "No resource.k8s.io ResourceClaim objects found in the selected scope.",
+            tr(ctx.lang, "dra.no_claims"),
+            None,
             theme,
+            None::<fn(&mut S, &mut Tx)>,
         );
     }
 
@@ -575,19 +799,26 @@ fn render_claim_row<S: GuiHost>(
 ) -> El {
     let theme = ctx.theme;
     let k = &theme.kit;
+    let lang = ctx.lang;
     let dispatch = ctx.dispatch;
 
-    let (st_label, st_colors) = claim_state_meta(claim.state, theme);
+    let (st_label, st_glyph, st_colors) = claim_state_meta(lang, claim.state, theme);
     let claim_key = claim.key.clone();
+    let row_h = if theme.dense {
+        chrome::TABLE_ROW_H_DENSE
+    } else {
+        chrome::TABLE_ROW_H
+    };
 
     let mut meta = row()
         .w_full()
         .min_w(0.0)
+        .min_h(row_h)
         .gap(6.0)
         .flex_wrap()
         .shrink()
         .center_y()
-        .child(status_pill(st_label, st_colors, theme))
+        .child(ds_status_pill(st_label, st_glyph, st_colors, theme))
         .child(
             Button::new(claim.name.clone())
                 .variant(ButtonVariant::Ghost)
@@ -606,16 +837,32 @@ fn render_claim_row<S: GuiHost>(
                 .key(format!("dra-claim-btn-{idx}")),
         )
         .child(chip_pill(&format!("ns: {}", claim.namespace), theme))
-        .child(chip_pill(&format!("{} dev", claim.device_count), theme));
+        .child(chip_pill(
+            &tr_fmt(
+                lang,
+                "dra.dev_count",
+                &[("count", &claim.device_count.to_string())],
+            ),
+            theme,
+        ));
 
     if let Some(driver) = &claim.driver {
-        meta = meta.child(chip_pill(&format!("driver: {driver}"), theme));
+        meta = meta.child(chip_pill(
+            &tr_fmt(lang, "dra.driver_chip", &[("val", driver)]),
+            theme,
+        ));
     }
     if let Some(pool) = &claim.pool {
-        meta = meta.child(chip_pill(&format!("pool: {pool}"), theme));
+        meta = meta.child(chip_pill(
+            &tr_fmt(lang, "dra.pool_chip", &[("val", pool)]),
+            theme,
+        ));
     }
     if let Some(class) = &claim.device_class {
-        meta = meta.child(chip_pill(&format!("class: {class}"), theme));
+        meta = meta.child(chip_pill(
+            &tr_fmt(lang, "dra.class_chip", &[("val", class)]),
+            theme,
+        ));
     }
 
     let mut row_col = col()
@@ -675,10 +922,13 @@ fn render_templates<S: GuiHost>(report: &DeviceResourcesReport, ctx: &ViewRender
     let k = &theme.kit;
 
     if report.templates.is_empty() {
-        return empty_state(
+        return empty_state_with_action(
+            Some(&ICON_DRA),
             tr(ctx.lang, "dra.tab_templates"),
-            "No resource.k8s.io ResourceClaimTemplate objects found.",
+            tr(ctx.lang, "dra.no_templates"),
+            None,
             theme,
+            None::<fn(&mut S, &mut Tx)>,
         );
     }
 
@@ -730,15 +980,27 @@ fn render_template_row<S: GuiHost>(
         )
         .child(chip_pill(&format!("ns: {}", tpl.namespace), theme))
         .child(chip_pill(
-            &format!("requests: {}", tpl.request_count),
+            &tr_fmt(
+                ctx.lang,
+                "dra.requests_chip",
+                &[("count", &tpl.request_count.to_string())],
+            ),
             theme,
         ));
 
     if let Some(mode) = &tpl.allocation_mode {
-        r = r.child(chip_pill(&format!("mode: {mode}"), theme));
+        r = r.child(chip_pill(
+            &tr_fmt(ctx.lang, "dra.mode_chip", &[("val", mode)]),
+            theme,
+        ));
     }
     for cls in &tpl.device_classes {
-        r = r.child(status_pill(cls, theme.kit.c.info, theme));
+        r = r.child(ds_status_pill(
+            cls,
+            StatusGlyph::CirclePartial,
+            theme.kit.c.info,
+            theme,
+        ));
     }
     r
 }
@@ -748,10 +1010,13 @@ fn render_classes<S: GuiHost>(report: &DeviceResourcesReport, ctx: &ViewRenderCt
     let k = &theme.kit;
 
     if report.classes.is_empty() {
-        return empty_state(
+        return empty_state_with_action(
+            Some(&ICON_DRA),
             tr(ctx.lang, "dra.tab_classes"),
-            "No resource.k8s.io DeviceClass objects found.",
+            tr(ctx.lang, "dra.no_classes"),
+            None,
             theme,
+            None::<fn(&mut S, &mut Tx)>,
         );
     }
 
@@ -802,15 +1067,24 @@ fn render_class_row<S: GuiHost>(
                 .key(format!("dra-class-btn-{idx}")),
         )
         .child(chip_pill(
-            &format!("selectors: {}", cls.selector_count),
+            &tr_fmt(
+                ctx.lang,
+                "dra.selectors_chip",
+                &[("count", &cls.selector_count.to_string())],
+            ),
             theme,
         ));
 
     if cls.drivers.is_empty() {
-        r = r.child(chip_pill("drivers: —", theme));
+        r = r.child(chip_pill(tr(ctx.lang, "dra.drivers_empty"), theme));
     } else {
         for drv in &cls.drivers {
-            r = r.child(status_pill(drv, theme.kit.c.info, theme));
+            r = r.child(ds_status_pill(
+                drv,
+                StatusGlyph::CirclePartial,
+                theme.kit.c.info,
+                theme,
+            ));
         }
     }
     r
@@ -820,10 +1094,13 @@ fn render_slices<S: GuiHost>(report: &DeviceResourcesReport, ctx: &ViewRenderCtx
     let theme = ctx.theme;
 
     if report.slices.is_empty() {
-        return empty_state(
+        return empty_state_with_action(
+            Some(&ICON_DRA),
             tr(ctx.lang, "dra.tab_slices"),
-            "No resource.k8s.io ResourceSlice objects found.",
+            tr(ctx.lang, "dra.no_slices"),
+            None,
             theme,
+            None::<fn(&mut S, &mut Tx)>,
         );
     }
 
@@ -845,12 +1122,12 @@ fn render_slice_card<S: GuiHost>(
     let slice_key = slice.key.clone();
 
     let node_label = if slice.all_nodes {
-        "All Nodes".to_owned()
+        tr(ctx.lang, "dra.all_nodes").to_owned()
     } else {
         slice
             .node_name
             .as_deref()
-            .unwrap_or("Unspecified Node")
+            .unwrap_or(tr(ctx.lang, "dra.unspecified_node"))
             .to_owned()
     };
 
@@ -884,8 +1161,14 @@ fn render_slice_card<S: GuiHost>(
                 .build(k)
                 .key(format!("dra-slice-btn-{idx}")),
         )
-        .child(chip_pill(&format!("driver: {}", slice.driver), theme))
-        .child(chip_pill(&format!("pool: {}", slice.pool_name), theme))
+        .child(chip_pill(
+            &tr_fmt(ctx.lang, "dra.driver_chip", &[("val", &slice.driver)]),
+            theme,
+        ))
+        .child(chip_pill(
+            &tr_fmt(ctx.lang, "dra.pool_chip", &[("val", &slice.pool_name)]),
+            theme,
+        ))
         .child(chip_pill(&node_label, theme))
         .child(spacer())
         .child(
@@ -894,11 +1177,15 @@ fn render_slice_card<S: GuiHost>(
                 .min_w(0.0)
                 .gap(6.0)
                 .center_y()
-                .child(
-                    el().w(84.0)
-                        .shrink_by(0.0)
-                        .child(Progress::new(Some(ratio)).label("").build(k)),
-                )
+                .child(render_alloc_progress_bar(
+                    ratio,
+                    format!(
+                        "{} {}/{}",
+                        slice.name, slice.devices_allocated, slice.devices_total
+                    ),
+                    84.0,
+                    theme,
+                ))
                 .child(
                     text(format!(
                         "{}/{}",
@@ -915,6 +1202,78 @@ fn render_slice_card<S: GuiHost>(
         .gap(8.0)
         .child(header);
 
+    let lang = ctx.lang;
+    if slice.unhealthy_devices_count > 0
+        || slice.tainted_devices_count > 0
+        || slice.shared_counter_sets > 0
+    {
+        let mut p0_strip = row()
+            .key(format!("dra-slice-p0-strip-{idx}"))
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .flex_wrap()
+            .shrink()
+            .center_y();
+        if slice.unhealthy_devices_count > 0 {
+            p0_strip = p0_strip.child(ds_status_pill(
+                &format!(
+                    "{}: {}",
+                    tr(lang, "dra.unhealthy_devices"),
+                    slice.unhealthy_devices_count
+                ),
+                StatusGlyph::Diamond,
+                theme.k8s.failed,
+                theme,
+            ));
+        }
+        if slice.tainted_devices_count > 0 {
+            p0_strip = p0_strip.child(ds_status_pill(
+                &format!(
+                    "{}: {}",
+                    tr(lang, "dra.tainted_devices"),
+                    slice.tainted_devices_count
+                ),
+                StatusGlyph::Triangle,
+                theme.k8s.pending,
+                theme,
+            ));
+        }
+        if slice.shared_counter_sets > 0 {
+            let label = if lang == Language::En && slice.shared_counter_sets == 1 {
+                "1 counter set".to_owned()
+            } else {
+                tr_fmt(
+                    lang,
+                    "dra.shared_counter_sets",
+                    &[("count", &slice.shared_counter_sets.to_string())],
+                )
+            };
+            p0_strip = p0_strip.child(chip_pill(&label, theme));
+        }
+        card = card.child(p0_strip);
+    }
+
+    if !slice.mig_partitions.is_empty() {
+        let mut mig_col = col()
+            .key(format!("dra-slice-mig-{idx}"))
+            .w_full()
+            .min_w(0.0)
+            .gap(5.0)
+            .child(
+                text(tr(lang, "dra.mig_partitions"))
+                    .font(theme.ty_overline)
+                    .color(k.c.text_muted)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
+            );
+        for (m_idx, mig) in slice.mig_partitions.iter().enumerate() {
+            mig_col = mig_col.child(render_mig_partition_row(mig, m_idx, lang, theme));
+        }
+        card = card.child(h_divider(k.c.border_weak)).child(mig_col);
+    }
+
     if !slice.devices.is_empty() {
         let mut dev_wrap = row()
             .w_full()
@@ -923,83 +1282,140 @@ fn render_slice_card<S: GuiHost>(
             .flex_wrap()
             .shrink()
             .center_y();
+        let mut detail_rows = col().w_full().min_w(0.0).gap(5.0);
+        let mut has_simple = false;
+        let mut has_details = false;
+
         for (d_idx, dev) in slice.devices.iter().enumerate() {
-            if let Some(claim_key) = dev.allocated_claim_key.clone() {
+            let base_el = if let Some(claim_key) = dev.allocated_claim_key.clone() {
                 let claim_ref = match (&dev.allocated_by_namespace, &dev.allocated_by_claim) {
                     (Some(ns), Some(c)) if !ns.is_empty() => format!("{ns}/{c}"),
                     (_, Some(c)) => c.clone(),
-                    _ => "Claim".to_owned(),
+                    _ => tr(lang, "dra.claim_fallback").to_owned(),
                 };
-                dev_wrap = dev_wrap.child(
-                    Button::new(format!("{} → {claim_ref}", dev.name))
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(
-                                s,
-                                tx,
-                                GuiAction::OpenInspector {
-                                    key: claim_key.clone(),
-                                    tab: InspectorTab::Overview,
-                                },
-                            );
-                        })
-                        .build(k)
-                        .key(format!("dra-slice-{idx}-dev-{d_idx}")),
-                );
+                Button::new(format!("{} → {claim_ref}", dev.name))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::OpenInspector {
+                                key: claim_key.clone(),
+                                tab: InspectorTab::Overview,
+                            },
+                        );
+                    })
+                    .build(k)
+                    .key(format!("dra-slice-{idx}-dev-{d_idx}"))
             } else if let Some(c) = &dev.allocated_by_claim {
-                dev_wrap = dev_wrap.child(status_pill(
+                ds_status_pill(
                     &format!("{} → {c}", dev.name),
+                    StatusGlyph::CircleFilled,
                     theme.k8s.running,
                     theme,
-                ));
+                )
             } else {
-                dev_wrap = dev_wrap.child(chip_pill(&format!("{} (free)", dev.name), theme));
+                chip_pill(&tr_fmt(lang, "dra.dev_free", &[("name", &dev.name)]), theme)
+            };
+
+            if device_has_p0_details(dev) {
+                has_details = true;
+                let mut dev_row = row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .flex_wrap()
+                    .shrink()
+                    .center_y()
+                    .child(base_el);
+
+                let (h_label, h_glyph, h_colors) = device_health_meta(dev.health, lang, theme);
+                dev_row = dev_row.child(ds_status_pill(
+                    &format!("{}: {h_label}", tr(lang, "dra.device_health")),
+                    h_glyph,
+                    h_colors,
+                    theme,
+                ));
+
+                if let Some(profile) = dev.mig_profile.as_deref().filter(|p| !p.trim().is_empty()) {
+                    dev_row = dev_row.child(chip_pill(&format!("MIG: {profile}"), theme));
+                }
+
+                if !dev.taints.is_empty() {
+                    let mut taints_group = row()
+                        .min_w(0.0)
+                        .gap(5.0)
+                        .flex_wrap()
+                        .shrink()
+                        .center_y()
+                        .child(
+                            text(tr(lang, "dra.device_taints"))
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .truncate()
+                                .shrink()
+                                .min_w(0.0),
+                        );
+                    for taint in &dev.taints {
+                        let label = match taint.value.as_deref().filter(|v| !v.is_empty()) {
+                            Some(val) => format!("{}={val}:{}", taint.key, taint.effect),
+                            None => format!("{}:{}", taint.key, taint.effect),
+                        };
+                        let (t_glyph, t_colors) = if taint.effect.eq_ignore_ascii_case("NoExecute")
+                        {
+                            (StatusGlyph::Diamond, theme.k8s.failed)
+                        } else {
+                            (StatusGlyph::Triangle, theme.k8s.pending)
+                        };
+                        taints_group =
+                            taints_group.child(ds_status_pill(&label, t_glyph, t_colors, theme));
+                    }
+                    dev_row = dev_row.child(taints_group);
+                }
+
+                let mut dev_col = col()
+                    .key(format!("dra-slice-{idx}-dev-detail-{d_idx}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(3.0)
+                    .child(dev_row);
+
+                if let Some(msg) = dev
+                    .health_message
+                    .as_deref()
+                    .filter(|m| !m.trim().is_empty())
+                {
+                    let msg_color = if dev.health == DraDeviceHealth::Unhealthy {
+                        theme.k8s.failed.fg
+                    } else {
+                        k.c.text_muted
+                    };
+                    dev_col = dev_col.child(
+                        text(msg.to_owned())
+                            .font(k.ty.small)
+                            .color(msg_color)
+                            .wrap()
+                            .w_full()
+                            .min_w(0.0),
+                    );
+                }
+
+                detail_rows = detail_rows.child(dev_col);
+            } else {
+                has_simple = true;
+                dev_wrap = dev_wrap.child(base_el);
             }
         }
-        card = card.child(h_divider(k.c.border_weak)).child(dev_wrap);
+
+        card = card.child(h_divider(k.c.border_weak));
+        if has_details {
+            card = card.child(detail_rows);
+        }
+        if has_simple {
+            card = card.child(dev_wrap);
+        }
     }
 
     card
-}
-
-fn render_kpi_card(
-    key: &'static str,
-    title: &str,
-    primary: &str,
-    secondary: &str,
-    accent: rune::Color,
-    theme: &ClustivoTheme,
-) -> El {
-    let k = &theme.kit;
-    card_shell(theme)
-        .key(key)
-        .grow(1.0)
-        .shrink()
-        .min_w(150.0)
-        .gap(4.0)
-        .child(
-            text(title.to_ascii_uppercase())
-                .font(theme.ty_overline)
-                .color(k.c.text_muted)
-                .truncate()
-                .shrink()
-                .min_w(0.0),
-        )
-        .child(
-            text(primary)
-                .font(theme.ty_mono_num)
-                .color(accent)
-                .truncate()
-                .shrink()
-                .min_w(0.0),
-        )
-        .child(
-            text(secondary)
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .truncate()
-                .shrink()
-                .min_w(0.0),
-        )
 }

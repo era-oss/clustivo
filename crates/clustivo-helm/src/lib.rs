@@ -9,6 +9,7 @@ pub mod diff;
 pub mod flux;
 pub mod flux_ext;
 pub mod gitops;
+pub mod live_drift;
 pub mod local_drift;
 pub mod schema;
 pub mod template_preview;
@@ -54,6 +55,10 @@ pub use gitops::{
     flux_suspend_patch_at, lookup_fleet_cell, parse_argocd_app_project, parse_argocd_application,
     parse_argocd_application_set, parse_flux_git_repository, parse_flux_helm_release,
     parse_flux_kustomization, parse_gitops_object,
+};
+pub use live_drift::{
+    ExtractedHelmManifests, HelmManifestObject, REDACTED_SECRET_VALUE, compute_helm_live_drift,
+    extract_helm_manifest_objects, redact_secret_manifest_values,
 };
 pub use local_drift::{
     LocalDriftOptions, LocalDriftReport, MAX_LOCAL_DRIFT_YAML_BYTES, RenderedLocalManifests,

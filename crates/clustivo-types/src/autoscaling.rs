@@ -46,6 +46,12 @@ pub struct DetectedEcosystemModules {
     /// True when OpenEverest v2 (`*.openeverest.io`) or legacy v1 (`everest.percona.com`) CRDs exist.
     #[serde(default)]
     pub open_everest: bool,
+    /// True when `kueue.x-k8s.io` CRDs (`ClusterQueue`, `LocalQueue`, `Workload`) exist (`P0-5`).
+    #[serde(default)]
+    pub kueue: bool,
+    /// True when `jobset.x-k8s.io` `JobSet` CRDs exist (`P0-5`).
+    #[serde(default)]
+    pub jobset: bool,
 }
 
 impl DetectedEcosystemModules {
@@ -53,6 +59,12 @@ impl DetectedEcosystemModules {
     #[must_use]
     pub const fn show_argo_cd_section(self) -> bool {
         self.argo_cd || self.argo_rollouts
+    }
+
+    /// True when the dedicated Kueue & JobSet GPU Queue sidebar section should be visible (`P0-5`).
+    #[must_use]
+    pub const fn show_kueue_section(self) -> bool {
+        self.kueue || self.jobset
     }
 }
 

@@ -4,18 +4,19 @@
 //! MITRE ATT&CK for Containers, with SARIF 2.1.0 export and diff-gated safe auto-fix previews
 //! (never mutates the cluster directly).
 
-use clustivo_i18n::tr;
-use clustivo_types::{ComplianceFramework, ComplianceSeverity};
+use clustivo_i18n::{tr, tr_fmt};
+use clustivo_types::{ClusterConnectionState, ComplianceFramework, ComplianceSeverity, Language};
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, CodeView, ControlSize, ScrollBar};
 
+use crate::components::skeleton::skeleton_card;
+use crate::components::status::{StatusGlyph, status_pill as ds_status_pill};
+use crate::components::workbench::{KpiItem, empty_state_with_action, kpi_strip, workbench_header};
 use crate::correlation::{COMPLIANCE_COLLAPSED_RESOURCE_LIMIT, compliance_visible_resources};
 use crate::host::GuiHost;
+use crate::sidebar_icons::ICON_SECURITY;
 use crate::state::{GuiAction, InspectorTab};
-use crate::views::{
-    ViewRenderCtx, card_shell, chip_pill, empty_state, resource_jump_chip, score_ring, status_pill,
-    view_header,
-};
+use crate::views::{ViewRenderCtx, card_shell, chip_pill, resource_jump_chip, score_ring};
 
 fn framework_short_label(fw: ComplianceFramework) -> &'static str {
     match fw {
@@ -25,15 +26,32 @@ fn framework_short_label(fw: ComplianceFramework) -> &'static str {
     }
 }
 
-fn severity_badge<'a>(
+fn severity_badge(
+    lang: Language,
     sev: ComplianceSeverity,
     theme: &crate::theme::ClustivoTheme,
-) -> (&'a str, rune_kit::StateColors) {
+) -> (&'static str, StatusGlyph, rune_kit::StateColors) {
     match sev {
-        ComplianceSeverity::Critical => ("CRITICAL", theme.k8s.failed),
-        ComplianceSeverity::High => ("HIGH", theme.k8s.failed),
-        ComplianceSeverity::Medium => ("MEDIUM", theme.k8s.pending),
-        ComplianceSeverity::Low => ("LOW", theme.kit.c.info),
+        ComplianceSeverity::Critical => (
+            tr(lang, "overview.severity_critical"),
+            StatusGlyph::Diamond,
+            theme.k8s.failed,
+        ),
+        ComplianceSeverity::High => (
+            tr(lang, "security.kpi_high"),
+            StatusGlyph::Diamond,
+            theme.k8s.failed,
+        ),
+        ComplianceSeverity::Medium => (
+            tr(lang, "security.sev_medium_upper"),
+            StatusGlyph::Triangle,
+            theme.k8s.pending,
+        ),
+        ComplianceSeverity::Low => (
+            tr(lang, "security.sev_low_upper"),
+            StatusGlyph::CirclePartial,
+            theme.kit.c.info,
+        ),
     }
 }
 
@@ -87,7 +105,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             s,
                             tx,
                             GuiAction::CopyText {
-                                label: "SARIF 2.1.0 Scorecard".to_owned(),
+                                label: tr(lang, "compliance.sarif_label").to_owned(),
                                 text: json,
                                 sensitive: false,
                             },
@@ -103,14 +121,44 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .min_w(0.0)
         .padding(16.0)
         .gap(12.0)
-        .child(view_header(
+        .child(workbench_header(
             tr(lang, "compliance.title"),
             active_fw.display_name(),
+            Some(&ICON_SECURITY),
             Some(trailing),
             theme,
         ));
 
+    let is_connecting = active_cluster_state
+        .is_some_and(|c| matches!(c.entry.connection_state, ClusterConnectionState::Connecting));
     let Some(sc) = scorecard else {
+        let placeholder = if is_connecting {
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(10.0)
+                .child(skeleton_card(
+                    ctx.reduced_motion,
+                    theme,
+                    tr(lang, "compliance.loading"),
+                ))
+                .child(skeleton_card(
+                    ctx.reduced_motion,
+                    theme,
+                    tr(lang, "compliance.loading"),
+                ))
+        } else {
+            empty_state_with_action(
+                Some(&ICON_SECURITY),
+                tr(lang, "compliance.title"),
+                tr(lang, "compliance.empty_detail"),
+                Some(framework_short_label(active_fw)),
+                theme,
+                Some(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RunComplianceScorecard(active_fw));
+                }),
+            )
+        };
         return col()
             .key("compliance-view")
             .w_full()
@@ -120,11 +168,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
-            .child(content.child(empty_state(
-                tr(lang, "compliance.title"),
-                "Select a benchmark framework above to evaluate cluster hardening offline.",
-                theme,
-            )))
+            .child(content.child(placeholder))
             .scroll_bar(k);
     };
 
@@ -136,6 +180,11 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     } else {
         theme.k8s.failed
     };
+
+    let pct_s = format!("{pct:.1}%");
+    let pass_s = sc.passed_controls.to_string();
+    let fail_s = sc.failed_controls.to_string();
+    let total_s = sc.total_controls.to_string();
 
     // Score ring KPI header
     let header_card = card_shell(theme).key("compliance-score-card").child(
@@ -151,7 +200,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 64.0,
                 score_colors.fg,
                 k.c.icon_muted,
-                "Compliance Score",
+                tr(lang, "compliance.score_a11y"),
             ))
             .child(
                 col()
@@ -168,13 +217,19 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             .flex_wrap()
                             .shrink()
                             .center_y()
-                            .child(status_pill(
-                                &format!("{} Passed", sc.passed_controls),
+                            .child(ds_status_pill(
+                                &tr_fmt(lang, "compliance.passed_count", &[("count", &pass_s)]),
+                                StatusGlyph::CircleFilled,
                                 theme.k8s.running,
                                 theme,
                             ))
-                            .child(status_pill(
-                                &format!("{} Failed", sc.failed_controls),
+                            .child(ds_status_pill(
+                                &tr_fmt(lang, "compliance.failed_count", &[("count", &fail_s)]),
+                                if sc.failed_controls > 0 {
+                                    StatusGlyph::Diamond
+                                } else {
+                                    StatusGlyph::CircleFilled
+                                },
                                 if sc.failed_controls > 0 {
                                     theme.k8s.failed
                                 } else {
@@ -182,11 +237,53 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                                 },
                                 theme,
                             ))
-                            .child(chip_pill(&format!("{} Total", sc.total_controls), theme)),
+                            .child(chip_pill(
+                                &tr_fmt(lang, "compliance.total_count", &[("count", &total_s)]),
+                                theme,
+                            )),
                     ),
             ),
     );
-    content = content.child(header_card);
+    content = content.child(header_card).child(
+        kpi_strip(
+            &[
+                KpiItem {
+                    key: "compliance-kpi-score",
+                    label: tr(lang, "compliance.kpi_score"),
+                    value: &pct_s,
+                    value_color: Some(score_colors.fg),
+                    active: false,
+                },
+                KpiItem {
+                    key: "compliance-kpi-passed",
+                    label: tr(lang, "compliance.kpi_passed"),
+                    value: &pass_s,
+                    value_color: Some(theme.k8s.running.fg),
+                    active: false,
+                },
+                KpiItem {
+                    key: "compliance-kpi-failed",
+                    label: tr(lang, "helm.kpi_failed"),
+                    value: &fail_s,
+                    value_color: Some(if sc.failed_controls > 0 {
+                        theme.k8s.failed.fg
+                    } else {
+                        theme.k8s.running.fg
+                    }),
+                    active: false,
+                },
+                KpiItem {
+                    key: "compliance-kpi-total",
+                    label: tr(lang, "compliance.kpi_total_controls"),
+                    value: &total_s,
+                    value_color: Some(k.c.text_base),
+                    active: false,
+                },
+            ],
+            theme,
+        )
+        .key("compliance-kpi-strip"),
+    );
 
     // Inline auto-fix unified diff preview card (`F-22.2`)
     if let Some(proposal) = active_cluster_state.and_then(|c| c.autofix_proposal.as_ref()) {
@@ -204,7 +301,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         .flex_wrap()
                         .shrink()
                         .center_y()
-                        .child(status_pill(&proposal.rule_id, k.c.info, theme))
+                        .child(ds_status_pill(
+                            &proposal.rule_id,
+                            StatusGlyph::CirclePartial,
+                            k.c.info,
+                            theme,
+                        ))
                         .child(
                             text(proposal.title.clone())
                                 .font(k.ty.small_medium)
@@ -215,12 +317,17 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         )
                         .child(chip_pill(&proposal.target.display_qualified(), theme))
                         .child(if proposal.requires_restart {
-                            status_pill("Rollout Restart", theme.k8s.pending, theme)
+                            ds_status_pill(
+                                tr(lang, "action.restart"),
+                                StatusGlyph::Triangle,
+                                theme.k8s.pending,
+                                theme,
+                            )
                         } else {
-                            chip_pill("No Restart", theme)
+                            chip_pill(tr(lang, "security.no_restart"), theme)
                         })
                         .child(
-                            Button::new("Copy Patch YAML")
+                            Button::new(tr(lang, "security.copy_patch_yaml"))
                                 .variant(ButtonVariant::Outline)
                                 .control_size(ControlSize::Small)
                                 .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -228,7 +335,8 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                                         s,
                                         tx,
                                         GuiAction::CopyText {
-                                            label: "Auto-Fix Patch YAML".to_owned(),
+                                            label: tr(lang, "security.autofix_patch_label")
+                                                .to_owned(),
                                             text: patch_copy.clone(),
                                             sensitive: false,
                                         },
@@ -267,13 +375,17 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .shrink()
                 .center_y()
                 .child(
-                    text(format!("CONTROLS ({})", sc.controls.len()))
-                        .font(theme.ty_overline)
-                        .color(k.c.text_faint),
+                    text(tr_fmt(
+                        lang,
+                        "compliance.controls_heading",
+                        &[("count", &sc.controls.len().to_string())],
+                    ))
+                    .font(theme.ty_overline)
+                    .color(k.c.text_faint),
                 )
                 .child(spacer())
                 .child(
-                    text("Read-only evaluation — patches are previewed before copy")
+                    text(tr(lang, "compliance.readonly_hint"))
                         .font(k.ty.small)
                         .color(k.c.text_faint)
                         .truncate()
@@ -283,7 +395,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         );
 
     for (idx, ctrl) in sc.controls.iter().enumerate() {
-        let (sev_label, sev_colors) = severity_badge(ctrl.severity, theme);
+        let (sev_label, sev_glyph, sev_colors) = severity_badge(lang, ctrl.severity, theme);
         let mut header = row()
             .w_full()
             .min_w(0.0)
@@ -291,15 +403,32 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             .flex_wrap()
             .shrink()
             .center_y()
-            .child(status_pill(
+            .child(ds_status_pill(
                 &format!("{} · {sev_label}", ctrl.control_id),
+                sev_glyph,
                 sev_colors,
                 theme,
             ))
             .child(chip_pill(&ctrl.section, theme))
-            .child(chip_pill(&format!("{} pass", ctrl.passed_count), theme))
-            .child(status_pill(
-                &format!("{} fail", ctrl.failed_count),
+            .child(chip_pill(
+                &tr_fmt(
+                    lang,
+                    "compliance.pass_count",
+                    &[("count", &ctrl.passed_count.to_string())],
+                ),
+                theme,
+            ))
+            .child(ds_status_pill(
+                &tr_fmt(
+                    lang,
+                    "compliance.fail_count",
+                    &[("count", &ctrl.failed_count.to_string())],
+                ),
+                if ctrl.failed_count > 0 {
+                    StatusGlyph::Diamond
+                } else {
+                    StatusGlyph::CircleFilled
+                },
                 if ctrl.failed_count > 0 {
                     theme.k8s.failed
                 } else {
@@ -311,7 +440,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         if let Some(first_failed) = ctrl.failed_resources.first().cloned() {
             let inspect_key = first_failed.clone();
             header = header.child(
-                Button::new("Inspect")
+                Button::new(tr(lang, "table.inspect"))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -374,12 +503,16 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     .min_w(0.0),
             )
             .child(
-                text(format!("Remediation: {}", ctrl.remediation))
-                    .font(k.ty.small)
-                    .color(k.c.text_muted)
-                    .wrap()
-                    .w_full()
-                    .min_w(0.0),
+                text(tr_fmt(
+                    lang,
+                    "security.remediation_detail",
+                    &[("detail", &ctrl.remediation)],
+                ))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
             );
 
         if !ctrl.failed_resources.is_empty() {
@@ -398,9 +531,13 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .shrink()
                 .center_y()
                 .child(
-                    text(format!("Affected ({}):", ctrl.failed_resources.len()))
-                        .font(theme.ty_overline)
-                        .color(k.c.text_faint),
+                    text(tr_fmt(
+                        lang,
+                        "compliance.affected_heading",
+                        &[("count", &ctrl.failed_resources.len().to_string())],
+                    ))
+                    .font(theme.ty_overline)
+                    .color(k.c.text_faint),
                 );
             for (r_idx, res_key) in visible_resources.iter().enumerate() {
                 let mut chip_group =
@@ -419,7 +556,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 if let Some(rule_id) = ctrl.autofix_rule_id.clone() {
                     let fix_target = res_key.clone();
                     chip_group = chip_group.child(
-                        Button::new("Fix")
+                        Button::new(tr(lang, "compliance.fix_btn"))
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
                             .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -441,9 +578,13 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             if hidden_count > 0 || expanded {
                 let toggle_id = ctrl.control_id.clone();
                 let toggle_label = if expanded {
-                    "Show fewer".to_owned()
+                    tr(lang, "security.show_fewer").to_owned()
                 } else {
-                    format!("+{hidden_count} more")
+                    tr_fmt(
+                        lang,
+                        "security.plus_more",
+                        &[("count", &hidden_count.to_string())],
+                    )
                 };
                 affected_bar = affected_bar.child(
                     Button::new(toggle_label)

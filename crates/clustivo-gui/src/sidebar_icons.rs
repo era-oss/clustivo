@@ -303,3 +303,45 @@ pub static ICON_CLUSTIVO_BRAND_LIGHT: Icon = Icon {
     view: 640.0,
     body: r##"<g transform="translate(-192 -182)"><path d="M 489.48 459.00 Q 512.00 472.00 534.52 459.00 L 709.45 358.00 Q 731.97 345.00 709.45 332.00 L 534.52 231.00 Q 512.00 218.00 489.48 231.00 L 314.55 332.00 Q 292.03 345.00 314.55 358.00 Z" fill="#38BDF8"/><path d="M 454.84 519.00 Q 477.36 532.00 477.36 558.00 L 477.36 760.00 Q 477.36 786.00 454.84 773.00 L 279.91 672.00 Q 257.39 659.00 257.39 633.00 L 257.39 431.00 Q 257.39 405.00 279.91 418.00 Z" fill="#0284C7"/><path d="M 546.64 558.00 Q 546.64 532.00 569.16 519.00 L 744.09 418.00 Q 766.61 405.00 766.61 431.00 L 766.61 633.00 Q 766.61 659.00 744.09 672.00 L 569.16 773.00 Q 546.64 786.00 546.64 760.00 Z" fill="#0F172A"/></g>"##,
 };
+
+/// Expand panel into modal (diagonal outward arrows).
+pub static ICON_EXPAND_MODAL: Icon = Icon {
+    name: "clustivo-expand-modal",
+    view: 16.0,
+    body: r#"<path d="M9.6 2.6H13.4V6.4M13.4 2.6L9.1 6.9M6.4 13.4H2.6V9.6M2.6 13.4L6.9 9.1" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+/// Collapse modal back into docked pane (diagonal inward arrows).
+pub static ICON_COLLAPSE_MODAL: Icon = Icon {
+    name: "clustivo-collapse-modal",
+    view: 16.0,
+    body: r#"<path d="M13.2 6.8H9.2V2.8M9.2 6.8L13.5 2.5M2.8 9.2H6.8V13.2M6.8 9.2L2.5 13.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+/// Minimize / dock drawer into bottom dock.
+pub static ICON_DOCK_BOTTOM: Icon = Icon {
+    name: "clustivo-dock-bottom",
+    view: 16.0,
+    body: r#"<path d="M8 2.4V10M5.2 7.2L8 10L10.8 7.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M2.6 12.6H13.4" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+/// Tear out / minimized floating window glyph.
+pub static ICON_TEAR_OUT: Icon = Icon {
+    name: "clustivo-tear-out",
+    view: 16.0,
+    body: r#"<rect x="2.4" y="5.4" width="8.2" height="8.2" rx="1.3" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M6.2 5.4V3.7A1.3 1.3 0 0 1 7.5 2.4H12.3A1.3 1.3 0 0 1 13.6 3.7V8.5A1.3 1.3 0 0 1 12.3 9.8H10.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+/// Catalog 2x2 grid glyph.
+pub static ICON_CATALOG_GRID: Icon = Icon {
+    name: "clustivo-catalog-grid",
+    view: 16.0,
+    body: r#"<rect x="2.4" y="2.4" width="4.4" height="4.4" rx="1" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/><rect x="9.2" y="2.4" width="4.4" height="4.4" rx="1" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/><rect x="2.4" y="9.2" width="4.4" height="4.4" rx="1" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/><rect x="9.2" y="9.2" width="4.4" height="4.4" rx="1" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+/// Warning triangle with exclamation mark.
+pub static ICON_WARNING_TRIANGLE: Icon = Icon {
+    name: "clustivo-warning-triangle",
+    view: 16.0,
+    body: r#"<path d="M8 2.4L13.8 13H2.2L8 2.4Z" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M8 6.4V9.4M8 11.4H8.01" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};

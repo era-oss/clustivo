@@ -5,7 +5,7 @@ use std::num::NonZeroUsize;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use clustivo_types::{AppError, ErrorKind, RbacEffectiveSummary};
+use clustivo_types::{AppError, ErrorKind, ImpersonationSpec, RbacEffectiveSummary};
 use k8s_openapi::api::authorization::v1::{
     ResourceAttributes, ResourceRule, SelfSubjectAccessReview, SelfSubjectAccessReviewSpec,
     SelfSubjectRulesReview, SelfSubjectRulesReviewSpec,
@@ -26,6 +26,7 @@ struct SsarCacheKey {
     resource: String,
     subresource: String,
     namespace: Option<String>,
+    name: Option<String>,
 }
 
 struct CachedEntry<T> {
@@ -244,12 +245,30 @@ impl RbacEvaluator {
         subresource: &str,
         namespace: Option<&str>,
     ) -> Result<bool, AppError> {
+        self.check_access_named(client, verb, group, resource, subresource, namespace, None)
+            .await
+    }
+
+    /// Runs (or serves from the 60s LRU cache) a targeted `SelfSubjectAccessReview` optionally
+    /// scoped to a specific resource `name`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn check_access_named(
+        &self,
+        client: &Client,
+        verb: &str,
+        group: &str,
+        resource: &str,
+        subresource: &str,
+        namespace: Option<&str>,
+        name: Option<&str>,
+    ) -> Result<bool, AppError> {
         let key = SsarCacheKey {
             verb: verb.to_owned(),
             group: group.to_owned(),
             resource: resource.to_owned(),
             subresource: subresource.to_owned(),
             namespace: namespace.map(str::to_owned),
+            name: name.map(str::to_owned),
         };
 
         if let Some(allowed) = self.get_cached_ssar(&key) {
@@ -262,6 +281,7 @@ impl RbacEvaluator {
                 non_resource_attributes: None,
                 resource_attributes: Some(ResourceAttributes {
                     group: Some(group.to_owned()),
+                    name: name.map(str::to_owned),
                     namespace: namespace.map(str::to_owned),
                     resource: Some(resource.to_owned()),
                     subresource: if subresource.is_empty() {
@@ -287,7 +307,88 @@ impl RbacEvaluator {
         Ok(allowed)
     }
 
-    /// Clears all cached SSAR and SSRR decisions (e.g., after re-authentication).
+    /// Preflight RBAC check verifying whether the authentic caller (`base_client`) is authorized
+    /// to impersonate `spec` (`P0-1`). Always executes fresh (uncached) SSAR requests against
+    /// `base_client`, never an impersonated client, so revocations take effect immediately.
+    pub async fn check_impersonate_permission(
+        &self,
+        base_client: &Client,
+        spec: &ImpersonationSpec,
+    ) -> Result<bool, AppError> {
+        let user = spec.user.trim();
+        if user.is_empty() {
+            return Err(AppError::validation("impersonation user must not be empty"));
+        }
+
+        let user_allowed = if let Some(rest) = user.strip_prefix("system:serviceaccount:")
+            && let Some((ns, sa)) = rest.split_once(':')
+            && !ns.is_empty()
+            && !sa.is_empty()
+        {
+            run_ssar_uncached(
+                base_client,
+                "impersonate",
+                "",
+                "serviceaccounts",
+                "",
+                Some(ns),
+                Some(sa),
+            )
+            .await?
+        } else {
+            run_ssar_uncached(
+                base_client,
+                "impersonate",
+                "",
+                "users",
+                "",
+                None,
+                Some(user),
+            )
+            .await?
+        };
+        if !user_allowed {
+            return Ok(false);
+        }
+
+        for group in &spec.groups {
+            let trimmed = group.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let allowed = run_ssar_uncached(
+                base_client,
+                "impersonate",
+                "",
+                "groups",
+                "",
+                None,
+                Some(trimmed),
+            )
+            .await?;
+            if !allowed {
+                return Ok(false);
+            }
+        }
+
+        if let Some(uid) = spec.uid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let allowed =
+                run_ssar_uncached(base_client, "impersonate", "", "uids", "", None, Some(uid))
+                    .await?;
+            if !allowed {
+                return Ok(false);
+            }
+        }
+
+        Ok(true)
+    }
+
+    /// Clears all cached SSAR and SSRR decisions (alias for [`Self::invalidate_all`]).
+    pub fn clear_cache(&self) {
+        self.invalidate_all();
+    }
+
+    /// Clears all cached SSAR and SSRR decisions (e.g., after re-authentication or impersonation).
     pub fn invalidate_all(&self) {
         if let Ok(mut guard) = self.ssar_cache.lock() {
             guard.clear();
@@ -340,6 +441,49 @@ impl RbacEvaluator {
                     expires_at: Instant::now() + self.ttl,
                 },
             );
+        }
+    }
+}
+
+async fn run_ssar_uncached(
+    client: &Client,
+    verb: &str,
+    group: &str,
+    resource: &str,
+    subresource: &str,
+    namespace: Option<&str>,
+    name: Option<&str>,
+) -> Result<bool, AppError> {
+    let review = SelfSubjectAccessReview {
+        metadata: Default::default(),
+        spec: SelfSubjectAccessReviewSpec {
+            non_resource_attributes: None,
+            resource_attributes: Some(ResourceAttributes {
+                group: Some(group.to_owned()),
+                name: name.map(str::to_owned),
+                namespace: namespace.map(str::to_owned),
+                resource: Some(resource.to_owned()),
+                subresource: if subresource.is_empty() {
+                    None
+                } else {
+                    Some(subresource.to_owned())
+                },
+                verb: Some(verb.to_owned()),
+                ..ResourceAttributes::default()
+            }),
+        },
+        status: None,
+    };
+    let api: Api<SelfSubjectAccessReview> = Api::all(client.clone());
+    match api.create(&PostParams::default(), &review).await {
+        Ok(resp) => Ok(resp.status.is_some_and(|st| st.allowed)),
+        Err(err) => {
+            let mapped = map_kube_error("SelfSubjectAccessReview", &err);
+            if mapped.kind == ErrorKind::Forbidden {
+                Ok(false)
+            } else {
+                Err(mapped)
+            }
         }
     }
 }

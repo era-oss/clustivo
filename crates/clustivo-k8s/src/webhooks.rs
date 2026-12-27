@@ -8,11 +8,20 @@
 //! discovered Gatekeeper constraints while gracefully tolerating `403`/`404` on older clusters
 //! or restricted RBAC roles.
 
-use clustivo_types::AppError;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use clustivo_types::{
+    AppError, WebhookAuditContext, WebhookObjectProbeStatus, WebhookResourceMeta,
+    WebhookResourceObjectCount,
+};
+use futures_util::future::join_all;
+use k8s_openapi::api::core::v1::Namespace;
 use kube::Client;
 use kube::api::{Api, DynamicObject, GroupVersionKind, ListParams};
 use kube::discovery::{ApiResource, verbs};
 use serde_json::Value;
+use tokio::sync::Semaphore;
 
 use crate::discovery::DiscoveryCache;
 use crate::error::map_kube_error;
@@ -568,6 +577,400 @@ async fn list_admission_resource_strict_404(
     }
 }
 
+const WEBHOOK_PROBE_CONCURRENCY: usize = 8;
+const WEBHOOK_PROBE_LIST_LIMIT: u32 = 50;
+
+/// Built-in Kubernetes API groups that should not be probed as CRDs during webhook auditing.
+fn is_builtin_k8s_group(group: &str) -> bool {
+    matches!(
+        group,
+        "" | "admissionregistration.k8s.io"
+            | "apiextensions.k8s.io"
+            | "apiregistration.k8s.io"
+            | "apps"
+            | "authentication.k8s.io"
+            | "authorization.k8s.io"
+            | "autoscaling"
+            | "batch"
+            | "certificates.k8s.io"
+            | "coordination.k8s.io"
+            | "discovery.k8s.io"
+            | "events.k8s.io"
+            | "flowcontrol.apiserver.k8s.io"
+            | "internal.apiserver.k8s.io"
+            | "networking.k8s.io"
+            | "node.k8s.io"
+            | "policy"
+            | "rbac.authorization.k8s.io"
+            | "resource.k8s.io"
+            | "scheduling.k8s.io"
+            | "storage.k8s.io"
+    )
+}
+
+/// Trims, drops empties, and deduplicates extra critical namespaces preserving first-seen order.
+pub(crate) fn normalize_critical_namespaces(extra: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for ns in extra {
+        let trimmed = ns.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
+}
+
+/// Returns the default critical namespaces (`kube-system`, `kube-node-lease`) followed by any
+/// unique non-empty trimmed entries from `extra`.
+fn effective_critical_namespaces(extra: &[String]) -> Vec<String> {
+    let mut out = vec!["kube-system".to_owned(), "kube-node-lease".to_owned()];
+    for ns in extra {
+        if !out.iter().any(|existing| existing == ns) {
+            out.push(ns.clone());
+        }
+    }
+    out
+}
+
+/// Collects unique non-core, non-builtin, non-wildcard `(group, base_plural)` pairs referenced by
+/// `webhooks[].rules[]`, VAP/MAP `spec.matchConstraints.resourceRules[]`, and VAPB/MAPB
+/// `spec.matchResources.resourceRules[]`.
+fn collect_webhook_crd_targets(webhook_configs: &[Value]) -> BTreeSet<(String, String)> {
+    let mut targets = BTreeSet::new();
+    for cfg in webhook_configs {
+        if let Some(webhooks) = cfg.get("webhooks").and_then(Value::as_array) {
+            for wh in webhooks {
+                if let Some(rules) = wh.get("rules").and_then(Value::as_array) {
+                    collect_rule_crd_targets(rules, &mut targets);
+                }
+            }
+        }
+        if let Some(rules) = cfg
+            .pointer("/spec/matchConstraints/resourceRules")
+            .and_then(Value::as_array)
+        {
+            collect_rule_crd_targets(rules, &mut targets);
+        }
+        if let Some(rules) = cfg
+            .pointer("/spec/matchResources/resourceRules")
+            .and_then(Value::as_array)
+        {
+            collect_rule_crd_targets(rules, &mut targets);
+        }
+    }
+    targets
+}
+
+fn collect_rule_crd_targets(rules: &[Value], targets: &mut BTreeSet<(String, String)>) {
+    for rule in rules {
+        let Some(groups) = rule.get("apiGroups").and_then(Value::as_array) else {
+            continue;
+        };
+        let Some(resources) = rule.get("resources").and_then(Value::as_array) else {
+            continue;
+        };
+        for group_val in groups {
+            let Some(group) = group_val.as_str().map(str::trim) else {
+                continue;
+            };
+            if group.is_empty() || group.contains('*') || is_builtin_k8s_group(group) {
+                continue;
+            }
+            for res_val in resources {
+                let Some(res) = res_val.as_str().map(str::trim) else {
+                    continue;
+                };
+                let base_plural = res.split('/').next().unwrap_or(res).trim();
+                if base_plural.is_empty() || base_plural.contains('*') {
+                    continue;
+                }
+                targets.insert((group.to_owned(), base_plural.to_owned()));
+            }
+        }
+    }
+}
+
+/// Parses a `CustomResourceDefinition` JSON object into [`WebhookResourceMeta`].
+fn parse_crd_resource_meta(group: &str, plural: &str, crd: &Value) -> Option<WebhookResourceMeta> {
+    let namespaced = match crd.pointer("/spec/scope").and_then(Value::as_str)? {
+        "Namespaced" => true,
+        "Cluster" => false,
+        _ => return None,
+    };
+    let kind = crd
+        .pointer("/spec/names/kind")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(plural)
+        .to_owned();
+    let versions = crd.pointer("/spec/versions").and_then(Value::as_array);
+    let version = versions
+        .and_then(|vs| {
+            vs.iter()
+                .find(|v| {
+                    v.get("storage").and_then(Value::as_bool) == Some(true)
+                        && v.get("served").and_then(Value::as_bool) == Some(true)
+                })
+                .or_else(|| {
+                    vs.iter()
+                        .find(|v| v.get("served").and_then(Value::as_bool) == Some(true))
+                })
+                .or_else(|| vs.first())
+                .and_then(|v| v.get("name").and_then(Value::as_str))
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default()
+        .to_owned();
+
+    Some(WebhookResourceMeta {
+        group: group.to_owned(),
+        version,
+        plural: plural.to_owned(),
+        kind,
+        namespaced,
+    })
+}
+
+/// Probes cluster metadata needed for accurate admission webhook `kube-system` / critical
+/// namespace exclusion auditing:
+///
+/// 1. Resource scope metadata (`resource_scopes`, keyed `"{group}/{plural}"`) populated from
+///    `discovery` first, falling back to `GET customresourcedefinitions/{plural}.{group}` for
+///    missing CRD targets.
+/// 2. Actual Kubernetes `Namespace` labels (`namespace_labels`) for `kube-system`,
+///    `kube-node-lease`, and any user-supplied `critical_namespaces`.
+/// 3. Live namespaced CRD object counts (`existing_objects`, keyed `"{ns}|{group}/{plural}"`) in
+///    `kube-system` (and any extra critical namespaces excluding `kube-node-lease`), using
+///    bounded concurrency and `limit=50`.
+///
+/// Degrades gracefully on RBAC `403`, missing `404`, and transport errors without failing or
+/// panicking; individual object-count outcomes are recorded in [`WebhookObjectProbeStatus`].
+pub async fn probe_webhook_audit_context(
+    client: &Client,
+    discovery: &DiscoveryCache,
+    webhook_configs: &[Value],
+    critical_namespaces: &[String],
+) -> WebhookAuditContext {
+    let extra_critical = normalize_critical_namespaces(critical_namespaces);
+    let effective_ns = effective_critical_namespaces(&extra_critical);
+
+    let mut context = WebhookAuditContext {
+        critical_namespaces: extra_critical.clone(),
+        ..WebhookAuditContext::default()
+    };
+
+    // 1a. Populate resource scopes from cached discovery.
+    for res in discovery.list_discovered_resources() {
+        let key = format!("{}/{}", res.kind_ref.group, res.kind_ref.plural);
+        context.resource_scopes.insert(
+            key,
+            WebhookResourceMeta {
+                group: res.kind_ref.group,
+                version: res.kind_ref.version,
+                plural: res.kind_ref.plural,
+                kind: res.kind_ref.kind,
+                namespaced: res.kind_ref.namespaced,
+            },
+        );
+    }
+
+    // 1b. Collect CRD targets referenced by webhooks and fetch missing CRD definitions.
+    let crd_targets = collect_webhook_crd_targets(webhook_configs);
+    let missing_crds: Vec<(String, String)> = crd_targets
+        .iter()
+        .filter(|(group, plural)| {
+            !context
+                .resource_scopes
+                .contains_key(&format!("{group}/{plural}"))
+        })
+        .cloned()
+        .collect();
+
+    let semaphore = Arc::new(Semaphore::new(WEBHOOK_PROBE_CONCURRENCY));
+
+    let crd_gvk = GroupVersionKind::gvk("apiextensions.k8s.io", "v1", "CustomResourceDefinition");
+    let crd_ar = ApiResource::from_gvk_with_plural(&crd_gvk, "customresourcedefinitions");
+    let crd_api: Api<DynamicObject> = Api::all_with(client.clone(), &crd_ar);
+
+    let crd_futs = missing_crds.into_iter().map(|(group, plural)| {
+        let api = crd_api.clone();
+        let sem = Arc::clone(&semaphore);
+        async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return Err((
+                    group,
+                    plural,
+                    WebhookObjectProbeStatus::UnableToVerify,
+                    "CRD probe cancelled".to_owned(),
+                ));
+            };
+            let crd_name = format!("{plural}.{group}");
+            match api.get(&crd_name).await {
+                Ok(obj) => match serde_json::to_value(&obj)
+                    .ok()
+                    .and_then(|val| parse_crd_resource_meta(&group, &plural, &val))
+                {
+                    Some(meta) => Ok((format!("{group}/{plural}"), meta)),
+                    None => Err((
+                        group,
+                        plural,
+                        WebhookObjectProbeStatus::UnableToVerify,
+                        format!("failed parsing CRD metadata for {crd_name}"),
+                    )),
+                },
+                Err(kube::Error::Api(err)) if err.code == 403 => Err((
+                    group,
+                    plural,
+                    WebhookObjectProbeStatus::SkippedNoPermission,
+                    format!("CRD lookup forbidden for {crd_name}: {}", err.message),
+                )),
+                Err(kube::Error::Api(err)) if err.code == 404 => Err((
+                    group,
+                    plural,
+                    WebhookObjectProbeStatus::UnableToVerify,
+                    format!("CRD lookup not found for {crd_name}: {}", err.message),
+                )),
+                Err(err) => Err((
+                    group,
+                    plural,
+                    WebhookObjectProbeStatus::UnableToVerify,
+                    format!("CRD lookup failed for {crd_name}: {err}"),
+                )),
+            }
+        }
+    });
+
+    // 2. Fetch Namespace metadata labels for effective critical namespaces.
+    let ns_api: Api<Namespace> = Api::all(client.clone());
+    let ns_futs = effective_ns.into_iter().map(|ns| {
+        let api = ns_api.clone();
+        let sem = Arc::clone(&semaphore);
+        async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return None;
+            };
+            let obj = api.get(&ns).await.ok()?;
+            let mut labels = obj.metadata.labels.unwrap_or_default();
+            labels
+                .entry("kubernetes.io/metadata.name".to_owned())
+                .or_insert_with(|| ns.clone());
+            Some((ns, labels))
+        }
+    });
+
+    let mut probe_namespaces = vec!["kube-system".to_owned()];
+    for ns in &extra_critical {
+        if ns != "kube-node-lease" && !probe_namespaces.iter().any(|existing| existing == ns) {
+            probe_namespaces.push(ns.clone());
+        }
+    }
+
+    let (crd_results, ns_results) = tokio::join!(join_all(crd_futs), join_all(ns_futs));
+    for res in crd_results {
+        match res {
+            Ok((key, meta)) => {
+                context.resource_scopes.insert(key, meta);
+            }
+            Err((group, plural, status, detail)) => {
+                for ns in &probe_namespaces {
+                    let key = format!("{ns}|{group}/{plural}");
+                    context.existing_objects.insert(
+                        key,
+                        WebhookResourceObjectCount {
+                            kind: plural.clone(),
+                            status,
+                            count: 0,
+                            detail: Some(detail.clone()),
+                        },
+                    );
+                }
+            }
+        }
+    }
+    for (ns, labels) in ns_results.into_iter().flatten() {
+        context.namespace_labels.insert(ns, labels);
+    }
+
+    // 3. Probe live existing object counts for resolved Namespaced CRDs in kube-system
+    //    and any user-configured extra critical namespaces (excluding kube-node-lease).
+
+    let namespaced_crds: Vec<WebhookResourceMeta> = crd_targets
+        .into_iter()
+        .filter_map(|(group, plural)| {
+            let meta = context.resource_scopes.get(&format!("{group}/{plural}"))?;
+            if meta.namespaced && !meta.version.is_empty() {
+                Some(meta.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    let mut count_futs = Vec::with_capacity(probe_namespaces.len() * namespaced_crds.len());
+    for ns in &probe_namespaces {
+        for meta in &namespaced_crds {
+            let client_cloned = client.clone();
+            let ns_cloned = ns.clone();
+            let meta_cloned = meta.clone();
+            let sem = Arc::clone(&semaphore);
+            count_futs.push(async move {
+                let Ok(_permit) = sem.acquire_owned().await else {
+                    return None;
+                };
+                let key = format!("{ns_cloned}|{}/{}", meta_cloned.group, meta_cloned.plural);
+                let gvk = GroupVersionKind::gvk(
+                    &meta_cloned.group,
+                    &meta_cloned.version,
+                    &meta_cloned.kind,
+                );
+                let ar = ApiResource::from_gvk_with_plural(&gvk, &meta_cloned.plural);
+                let api: Api<DynamicObject> = Api::namespaced_with(client_cloned, &ns_cloned, &ar);
+                let params = ListParams::default().limit(WEBHOOK_PROBE_LIST_LIMIT);
+                let outcome = match api.list(&params).await {
+                    Ok(list) => {
+                        let remaining = list
+                            .metadata
+                            .remaining_item_count
+                            .and_then(|n| usize::try_from(n).ok())
+                            .unwrap_or(0);
+                        WebhookResourceObjectCount {
+                            kind: meta_cloned.kind,
+                            status: WebhookObjectProbeStatus::Counted,
+                            count: list.items.len().saturating_add(remaining),
+                            detail: None,
+                        }
+                    }
+                    Err(kube::Error::Api(err)) if err.code == 403 => WebhookResourceObjectCount {
+                        kind: meta_cloned.kind,
+                        status: WebhookObjectProbeStatus::SkippedNoPermission,
+                        count: 0,
+                        detail: Some(err.message),
+                    },
+                    Err(kube::Error::Api(err)) if err.code == 404 => WebhookResourceObjectCount {
+                        kind: meta_cloned.kind,
+                        status: WebhookObjectProbeStatus::UnableToVerify,
+                        count: 0,
+                        detail: Some(err.message),
+                    },
+                    Err(err) => WebhookResourceObjectCount {
+                        kind: meta_cloned.kind,
+                        status: WebhookObjectProbeStatus::UnableToVerify,
+                        count: 0,
+                        detail: Some(err.to_string()),
+                    },
+                };
+                Some((key, outcome))
+            });
+        }
+    }
+
+    for (key, outcome) in join_all(count_futs).await.into_iter().flatten() {
+        context.existing_objects.insert(key, outcome);
+    }
+
+    context
+}
+
 /// Risk summary extracted from a single admission webhook entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WebhookRiskSummary {
@@ -750,5 +1153,50 @@ mod tests {
 
         assert!(!risks[1].high_blast_radius);
         assert!(risks[1].risk_notes.is_empty());
+    }
+
+    #[test]
+    fn collect_webhook_crd_targets_scans_vap_map_and_bindings() {
+        let configs = vec![
+            serde_json::json!({
+                "kind": "ValidatingAdmissionPolicy",
+                "spec": {
+                    "matchConstraints": {
+                        "resourceRules": [{
+                            "apiGroups": ["cert-manager.io"],
+                            "resources": ["certificates/status"]
+                        }]
+                    }
+                }
+            }),
+            serde_json::json!({
+                "kind": "MutatingAdmissionPolicy",
+                "spec": {
+                    "matchConstraints": {
+                        "resourceRules": [{
+                            "apiGroups": ["keda.sh"],
+                            "resources": ["scaledobjects"]
+                        }]
+                    }
+                }
+            }),
+            serde_json::json!({
+                "kind": "MutatingAdmissionPolicyBinding",
+                "spec": {
+                    "matchResources": {
+                        "resourceRules": [{
+                            "apiGroups": ["serving.knative.dev", "apps"],
+                            "resources": ["services", "deployments"]
+                        }]
+                    }
+                }
+            }),
+        ];
+
+        let targets = collect_webhook_crd_targets(&configs);
+        assert!(targets.contains(&("cert-manager.io".to_owned(), "certificates".to_owned())));
+        assert!(targets.contains(&("keda.sh".to_owned(), "scaledobjects".to_owned())));
+        assert!(targets.contains(&("serving.knative.dev".to_owned(), "services".to_owned())));
+        assert!(!targets.iter().any(|(g, _)| g == "apps"));
     }
 }

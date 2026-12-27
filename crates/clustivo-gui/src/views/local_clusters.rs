@@ -4,19 +4,30 @@
 //! Reset / Delete / Import Kubeconfig actions guarded by typed-name confirmation on destructive
 //! operations, plus the read-only Cluster API (`CAPI`) inventory table.
 
-use clustivo_i18n::tr;
+use clustivo_i18n::{MsgKey, tr, tr_fmt, tr_key};
 use clustivo_types::{
-    CapiClusterSummary, HealthLevel, Language, LocalClusterActionKind, LocalClusterActionSpec,
-    LocalClusterProvider, LocalClusterProviderStatus,
+    CapiClusterSummary, DevPodWorkspaceSummary, HealthLevel, LocalClusterActionKind,
+    LocalClusterActionSpec, LocalClusterProvider, LocalClusterProviderStatus,
+    shell_quote_if_needed,
 };
-use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
+use rune::{El, Icon, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, StateColors, TextInput};
 
+use crate::components::status::{
+    SafetyPillKind, StatusGlyph, classify_status_glyph, safety_pill, status_pill,
+};
+use crate::components::workbench::{
+    empty_state_with_action, persistent_error_banner, workbench_header,
+};
 use crate::host::GuiHost;
 use crate::state::GuiAction;
 use crate::theme::ClustivoTheme;
-use crate::views::{
-    ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, status_pill, view_header,
+use crate::views::{ViewRenderCtx, card_shell, chip_pill, h_divider};
+
+static ICON_LOCAL_CLUSTER: Icon = Icon {
+    name: "clustivo-local-cluster",
+    view: 16.0,
+    body: r#"<rect x="2.2" y="3" width="11.6" height="4" rx="1.2" stroke="currentColor" stroke-width="1.35" fill="none"/><rect x="2.2" y="9" width="11.6" height="4" rx="1.2" stroke="currentColor" stroke-width="1.35" fill="none"/><circle cx="4.8" cy="5" r="0.8" fill="currentColor"/><circle cx="4.8" cy="11" r="0.8" fill="currentColor"/>"#,
 };
 
 fn provider_name(provider: LocalClusterProvider) -> &'static str {
@@ -25,6 +36,7 @@ fn provider_name(provider: LocalClusterProvider) -> &'static str {
         LocalClusterProvider::Kind => "kind",
         LocalClusterProvider::Minikube => "minikube",
         LocalClusterProvider::VCluster => "vcluster",
+        LocalClusterProvider::DevPod => "devpod",
     }
 }
 
@@ -62,9 +74,10 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .min_h(0.0)
         .padding(16.0)
         .gap(12.0)
-        .child(view_header(
+        .child(workbench_header(
             tr(lang, "local_clusters.title"),
             tr(lang, "local_clusters.nav"),
+            Some(&ICON_LOCAL_CLUSTER),
             Some(refresh_btn),
             theme,
         ));
@@ -93,58 +106,106 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .shrink()
                 .center_y()
                 .child(
-                    TextInput::new(&gui.widgets.local_cluster_name_edit)
-                        .placeholder("dev-local")
-                        .label(tr(lang, "local_clusters.name_label"))
-                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.local_cluster_name_edit)
-                        .build(k)
-                        .key("local-cluster-name-input")
+                    col()
                         .grow(1.0)
-                        .min_w(180.0),
+                        .min_w(180.0)
+                        .gap(4.0)
+                        .child(
+                            text(tr(lang, "local_clusters.name_label"))
+                                .font(theme.ty_overline)
+                                .color(k.c.text_muted)
+                                .truncate()
+                                .w_full()
+                                .min_w(0.0),
+                        )
+                        .child(
+                            TextInput::new(&gui.widgets.local_cluster_name_edit)
+                                .placeholder("dev-local")
+                                .label(tr(lang, "local_clusters.name_label"))
+                                .on_edit(|s: &mut S| {
+                                    &mut s.gui_mut().widgets.local_cluster_name_edit
+                                })
+                                .build(k)
+                                .key("local-cluster-name-input")
+                                .w_full(),
+                        ),
                 )
                 .child(
-                    TextInput::new(&gui.widgets.confirm_input_edit)
-                        .placeholder(&target_name)
-                        .label(tr(lang, "local_clusters.confirm_delete"))
-                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.confirm_input_edit)
-                        .build(k)
-                        .key("local-cluster-confirm-input")
+                    col()
                         .grow(1.0)
-                        .min_w(180.0),
+                        .min_w(180.0)
+                        .gap(4.0)
+                        .child(
+                            text(tr(lang, "local_clusters.confirm_delete"))
+                                .font(theme.ty_overline)
+                                .color(k.c.text_muted)
+                                .truncate()
+                                .w_full()
+                                .min_w(0.0),
+                        )
+                        .child(
+                            TextInput::new(&gui.widgets.confirm_input_edit)
+                                .placeholder(&target_name)
+                                .label(tr(lang, "local_clusters.confirm_delete"))
+                                .on_edit(|s: &mut S| &mut s.gui_mut().widgets.confirm_input_edit)
+                                .build(k)
+                                .key("local-cluster-confirm-input")
+                                .w_full(),
+                        ),
                 ),
         );
     root = root.child(wizard_card);
 
     if let Some(res) = &gui.last_local_cluster_result {
-        root = root.child(
-            card_shell(theme).key("local-clusters-last-result").child(
-                row()
-                    .w_full()
-                    .min_w(0.0)
-                    .gap(6.0)
-                    .flex_wrap()
-                    .shrink()
-                    .center_y()
-                    .child(status_pill(
-                        if res.exit_code == 0 { "OK" } else { "Error" },
-                        if res.exit_code == 0 {
-                            theme.k8s.running
-                        } else {
-                            theme.k8s.failed
-                        },
-                        theme,
-                    ))
-                    .child(chip_pill(provider_name(res.provider), theme))
-                    .child(
-                        text(res.summary.clone())
-                            .font(k.ty.small)
-                            .color(k.c.text_base)
-                            .wrap()
-                            .w_full()
-                            .min_w(0.0),
-                    ),
-            ),
-        );
+        if res.exit_code != 0 {
+            root = root.child(persistent_error_banner(
+                "local-clusters-last-result",
+                &tr_fmt(
+                    lang,
+                    "local_clusters.error_title",
+                    &[("provider", provider_name(res.provider))],
+                ),
+                &res.summary,
+                Some(tr(lang, "shell.refresh")),
+                tr(lang, "action.close"),
+                theme,
+                Some(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ProbeLocalClusterProviders);
+                    dispatch(s, tx, GuiAction::InspectClusterApi);
+                }),
+                move |s: &mut S, _tx: &mut Tx| {
+                    s.gui_mut().last_local_cluster_result = None;
+                    s.gui_mut().bump_revision();
+                },
+            ));
+        } else {
+            root = root.child(
+                card_shell(theme).key("local-clusters-last-result").child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .flex_wrap()
+                        .shrink()
+                        .center_y()
+                        .child(status_pill(
+                            "OK",
+                            StatusGlyph::CircleFilled,
+                            theme.k8s.running,
+                            theme,
+                        ))
+                        .child(chip_pill(provider_name(res.provider), theme))
+                        .child(
+                            text(res.summary.clone())
+                                .font(k.ty.small)
+                                .color(k.c.text_base)
+                                .wrap()
+                                .w_full()
+                                .min_w(0.0),
+                        ),
+                ),
+            );
+        }
     }
 
     let mut body = col().w_full().min_w(0.0).gap(12.0);
@@ -163,10 +224,16 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         );
 
     if gui.local_cluster_providers.is_empty() {
-        providers_card = providers_card.child(empty_state(
+        providers_card = providers_card.child(empty_state_with_action(
+            Some(&ICON_LOCAL_CLUSTER),
             tr(lang, "local_clusters.providers"),
-            "Click Refresh to probe k3d, kind, minikube, and vcluster binaries.",
+            tr(lang, "local_clusters.empty_providers"),
+            Some(tr(lang, "shell.refresh")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ProbeLocalClusterProviders);
+                dispatch(s, tx, GuiAction::InspectClusterApi);
+            }),
         ));
     } else {
         for (idx, p) in gui.local_cluster_providers.iter().enumerate() {
@@ -181,6 +248,17 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         }
     }
     body = body.child(providers_card);
+
+    // P1-4: DevPod Workspaces Bridge Card
+    body = body.child(render_devpod_workspaces_card(
+        gui.local_cluster_providers
+            .iter()
+            .find(|p| p.provider == LocalClusterProvider::DevPod),
+        &target_name,
+        delete_confirmed,
+        &typed_confirm,
+        ctx,
+    ));
 
     // Cluster API (CAPI) Inventory Section
     let mut capi_card = card_shell(theme)
@@ -207,19 +285,17 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         }
         Some(_) => {
             capi_card = capi_card.child(
-                text(
-                    "No Cluster API (CAPI) workload clusters detected on this management cluster.",
-                )
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .wrap()
-                .w_full()
-                .min_w(0.0),
+                text(tr(lang, "local_clusters.capi_empty"))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
             );
         }
         None => {
             capi_card = capi_card.child(
-                text("Cluster API inventory not scanned yet. Click Refresh.")
+                text(tr(lang, "local_clusters.capi_not_scanned"))
                     .font(k.ty.small)
                     .color(k.c.text_muted)
                     .wrap()
@@ -250,7 +326,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         .min_w(0.0),
                 )
                 .child(
-                    Button::new("Scan Lineage")
+                    Button::new(tr(lang, "local_clusters.scan_lineage"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -282,6 +358,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     .border(1.0, k.c.border_weak)
                     .child(status_pill(
                         &entry.status,
+                        classify_status_glyph(&entry.status, entry.health),
                         health_colors(entry.health, theme),
                         theme,
                     ))
@@ -294,21 +371,31 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             .min_w(0.0),
                     )
                     .child(chip_pill(
-                        &format!("{} synced pods", entry.synced_pod_count),
+                        &tr_fmt(
+                            lang,
+                            "local_clusters.synced_pods",
+                            &[("count", &entry.synced_pod_count.to_string())],
+                        ),
                         theme,
                     ));
                 if let Some(ctx_name) = &entry.virtual_context_name {
-                    r = r.child(chip_pill(&format!("virtual ctx: {ctx_name}"), theme));
+                    r = r.child(chip_pill(
+                        &tr_fmt(lang, "local_clusters.virtual_ctx", &[("ctx", ctx_name)]),
+                        theme,
+                    ));
                 }
                 if let Some(wk) = &entry.host_workload_key {
-                    r = r.child(chip_pill(&format!("host: {}", wk.name), theme));
+                    r = r.child(chip_pill(
+                        &tr_fmt(lang, "local_clusters.host_chip", &[("name", &wk.name)]),
+                        theme,
+                    ));
                 }
                 lineage_card = lineage_card.child(r);
             }
         }
         Some(_) => {
             lineage_card = lineage_card.child(
-                text("No vCluster StatefulSets/Pods detected on the active host cluster.")
+                text(tr(lang, "local_clusters.vcluster_empty"))
                     .font(k.ty.small)
                     .color(k.c.text_muted)
                     .wrap()
@@ -318,7 +405,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         }
         None => {
             lineage_card = lineage_card.child(
-                text("Click Scan Lineage to correlate host vCluster workloads with virtual cluster contexts.")
+                text(tr(lang, "local_clusters.vcluster_not_scanned"))
                     .font(k.ty.small)
                     .color(k.c.text_muted)
                     .wrap()
@@ -359,13 +446,15 @@ fn render_provider_card<S: GuiHost>(
     let name_base = target_name.to_owned();
     let confirm_opt = delete_confirmed.then(|| typed_confirm.to_owned());
     let is_vcluster = provider == LocalClusterProvider::VCluster;
+    let is_devpod = provider == LocalClusterProvider::DevPod;
+    let host_is_ro = ctx.gui.is_read_only(ctx.gui.active_cluster.as_ref());
     // DR-02 & BUG-P5-16: Bind VCluster actions to the active host cluster, block mutations when
     // no active cluster is selected or the active host cluster is Read-Only, and honor SafetyGuard
     // Production typed-confirmation parity on Create / Start / Stop / Reset / Delete!
     let vcluster_host_cluster_id = is_vcluster
         .then(|| ctx.gui.active_cluster.clone())
         .flatten();
-    let vcluster_host_is_ro = is_vcluster && ctx.gui.is_read_only(ctx.gui.active_cluster.as_ref());
+    let vcluster_host_is_ro = is_vcluster && host_is_ro;
     let vcluster_host_is_prod = is_vcluster
         && vcluster_host_cluster_id.is_some()
         && ctx.gui.is_production(ctx.gui.active_cluster.as_ref());
@@ -375,8 +464,9 @@ fn render_provider_card<S: GuiHost>(
         .unwrap_or_default();
     let vcluster_blocked =
         is_vcluster && (vcluster_host_cluster_id.is_none() || vcluster_host_is_ro);
+    let devpod_blocked = is_devpod && host_is_ro;
     let vcluster_prod_needs_confirm = vcluster_host_is_prod && !delete_confirmed;
-    let mutate_disabled = !p.available || vcluster_blocked;
+    let mutate_disabled = !p.available || vcluster_blocked || devpod_blocked;
     let vcluster_lifecycle_disabled = mutate_disabled || vcluster_prod_needs_confirm;
     let lifecycle_confirm = if vcluster_host_is_prod {
         confirm_opt.clone()
@@ -405,7 +495,16 @@ fn render_provider_card<S: GuiHost>(
         .shrink()
         .center_y()
         .child(status_pill(
-            if p.available { "Installed" } else { "Missing" },
+            if p.available {
+                tr(lang, "local_clusters.installed")
+            } else {
+                tr(lang, "local_clusters.missing")
+            },
+            if p.available {
+                StatusGlyph::CircleFilled
+            } else {
+                StatusGlyph::CircleDashed
+            },
             if p.available {
                 theme.k8s.running
             } else {
@@ -423,19 +522,26 @@ fn render_provider_card<S: GuiHost>(
         );
 
     if is_vcluster && !vcluster_host_label.is_empty() {
-        header = header.child(chip_pill(&format!("Host: {vcluster_host_label}"), theme));
+        header = header.child(chip_pill(
+            &tr_fmt(
+                lang,
+                "local_clusters.host_label",
+                &[("host", &vcluster_host_label)],
+            ),
+            theme,
+        ));
     }
     if vcluster_host_is_prod {
-        header = header.child(status_pill(
+        header = header.child(safety_pill(
+            SafetyPillKind::ProdLocked,
             tr(lang, "shell.prod_badge"),
-            theme.k8s.prod_lock,
             theme,
         ));
     }
     if vcluster_host_is_ro {
-        header = header.child(status_pill(
+        header = header.child(safety_pill(
+            SafetyPillKind::ClusterReadOnly,
             tr(lang, "shell.read_only_badge"),
-            theme.k8s.failed,
             theme,
         ));
     }
@@ -443,20 +549,23 @@ fn render_provider_card<S: GuiHost>(
         header = header.child(chip_pill(ver, theme));
     }
     if !p.existing_clusters.is_empty() {
+        let joined = p.existing_clusters.join(", ");
         header = header.child(chip_pill(
-            &format!("clusters: {}", p.existing_clusters.join(", ")),
+            &tr_fmt(lang, "local_clusters.clusters_chip", &[("list", &joined)]),
             theme,
         ));
     }
 
     let create_spec = mk_action(LocalClusterActionKind::Create, lifecycle_confirm.clone());
     let start_spec = mk_action(LocalClusterActionKind::Start, lifecycle_confirm.clone());
-    let stop_spec = mk_action(LocalClusterActionKind::Stop, lifecycle_confirm);
+    let stop_spec = mk_action(LocalClusterActionKind::Stop, lifecycle_confirm.clone());
+    let sleep_spec = mk_action(LocalClusterActionKind::Sleep, lifecycle_confirm.clone());
+    let wakeup_spec = mk_action(LocalClusterActionKind::WakeUp, lifecycle_confirm.clone());
     let reset_spec = mk_action(LocalClusterActionKind::Reset, confirm_opt.clone());
     let delete_spec = mk_action(LocalClusterActionKind::Delete, confirm_opt);
     let import_spec = mk_action(LocalClusterActionKind::ImportKubeconfig, None);
 
-    let actions_row = row()
+    let mut actions_row = row()
         .w_full()
         .min_w(0.0)
         .gap(6.0)
@@ -495,7 +604,33 @@ fn render_provider_card<S: GuiHost>(
                 })
                 .build(k)
                 .key(format!("local-provider-{idx}-stop-btn")),
-        )
+        );
+    if is_vcluster {
+        actions_row = actions_row
+            .child(
+                Button::new(tr_key(lang, MsgKey::LocalClustersVclusterSleep))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .disabled(vcluster_lifecycle_disabled)
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::RunLocalClusterAction(sleep_spec.clone()));
+                    })
+                    .build(k)
+                    .key(format!("local-provider-{idx}-sleep-btn")),
+            )
+            .child(
+                Button::new(tr_key(lang, MsgKey::LocalClustersVclusterWakeup))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .disabled(vcluster_lifecycle_disabled)
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::RunLocalClusterAction(wakeup_spec.clone()));
+                    })
+                    .build(k)
+                    .key(format!("local-provider-{idx}-wakeup-btn")),
+            );
+    }
+    let actions_row = actions_row
         .child(
             Button::new(tr(lang, "local_clusters.import_kubeconfig"))
                 .variant(ButtonVariant::Outline)
@@ -549,6 +684,86 @@ fn render_provider_card<S: GuiHost>(
         )
         .child(header)
         .child(actions_row);
+    if is_vcluster && !p.sleep_statuses.is_empty() {
+        for (sidx, vs) in p.sleep_statuses.iter().enumerate() {
+            let row_sleep_spec = LocalClusterActionSpec {
+                provider: LocalClusterProvider::VCluster,
+                action: if vs.sleeping {
+                    LocalClusterActionKind::WakeUp
+                } else {
+                    LocalClusterActionKind::Sleep
+                },
+                cluster_name: vs.name.clone(),
+                workers: 1,
+                k8s_image_or_version: None,
+                host_cluster_id: vcluster_host_cluster_id.clone(),
+                host_namespace: Some(vs.namespace.clone()),
+                confirmation_name: lifecycle_confirm.clone(),
+            };
+            card = card.child(
+                row()
+                    .key(format!("vcluster-sleep-row-{sidx}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .padding(6.0)
+                    .gap(6.0)
+                    .flex_wrap()
+                    .shrink()
+                    .center_y()
+                    .radius(6.0)
+                    .fill(k.c.layer_01)
+                    .border(1.0, k.c.border_weak)
+                    .child(status_pill(
+                        if vs.sleeping {
+                            tr_key(lang, MsgKey::LocalClustersVclusterSleeping)
+                        } else {
+                            vs.status.as_str()
+                        },
+                        if vs.sleeping {
+                            StatusGlyph::CircleDashed
+                        } else {
+                            StatusGlyph::CircleFilled
+                        },
+                        if vs.sleeping {
+                            theme.k8s.pending
+                        } else {
+                            theme.k8s.running
+                        },
+                        theme,
+                    ))
+                    .child(
+                        text(format!("{}/{}", vs.namespace, vs.name))
+                            .font(theme.ty_mono_num)
+                            .color(k.c.text_base)
+                            .truncate()
+                            .grow(1.0)
+                            .min_w(0.0),
+                    )
+                    .child(
+                        Button::new(tr_key(
+                            lang,
+                            if vs.sleeping {
+                                MsgKey::LocalClustersVclusterWakeup
+                            } else {
+                                MsgKey::LocalClustersVclusterSleep
+                            },
+                        ))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .disabled(vcluster_lifecycle_disabled)
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::RunLocalClusterAction(row_sleep_spec.clone()),
+                            );
+                        })
+                        .build(k)
+                        .key(format!("vcluster-sleep-toggle-{sidx}")),
+                    ),
+            );
+        }
+    }
     if vcluster_blocked {
         card = card.child(
             text(if vcluster_host_is_ro {
@@ -568,22 +783,16 @@ fn render_provider_card<S: GuiHost>(
         );
     } else if vcluster_host_is_prod {
         let prod_msg = if delete_confirmed {
-            if lang == Language::Vi {
-                format!(
-                    "Đã xác nhận SafetyGuard cho cụm Sản xuất `{vcluster_host_label}` (tên vcluster: `{target_name}`)."
-                )
-            } else {
-                format!(
-                    "SafetyGuard confirmed for Production host `{vcluster_host_label}` (vcluster: `{target_name}`)."
-                )
-            }
-        } else if lang == Language::Vi {
-            format!(
-                "Cảnh báo Sản xuất: cụm chủ `{vcluster_host_label}` là Production. Nhập chính xác `{target_name}` vào ô xác nhận phía trên để mở khóa Tạo/Chạy/Dừng/Đặt Lại/Xóa vcluster."
+            tr_fmt(
+                lang,
+                "local_clusters.vcluster_prod_confirmed",
+                &[("host", &vcluster_host_label), ("target", target_name)],
             )
         } else {
-            format!(
-                "Production Host Guardrail: `{vcluster_host_label}` is a Production cluster. Type `{target_name}` in the confirmation input above to unlock vcluster Create/Start/Stop/Reset/Delete."
+            tr_fmt(
+                lang,
+                "local_clusters.vcluster_prod_guardrail",
+                &[("host", &vcluster_host_label), ("target", target_name)],
             )
         };
         card = card.child(
@@ -626,6 +835,227 @@ fn render_provider_card<S: GuiHost>(
     card
 }
 
+fn render_devpod_workspaces_card<S: GuiHost>(
+    devpod_status: Option<&LocalClusterProviderStatus>,
+    _target_name: &str,
+    delete_confirmed: bool,
+    typed_confirm: &str,
+    ctx: &ViewRenderCtx<'_, S>,
+) -> El {
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let lang = ctx.lang;
+    let dispatch = ctx.dispatch;
+    let ro_blocked = ctx.gui.is_read_only(ctx.gui.active_cluster.as_ref());
+    let is_prod = ctx.gui.is_production(ctx.gui.active_cluster.as_ref());
+    let available = devpod_status.is_some_and(|p| p.available);
+
+    let mut card = card_shell(theme)
+        .key("local-clusters-devpod-card")
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    text(tr_key(lang, MsgKey::LocalClustersDevpodSection))
+                        .font(theme.ty_section)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(status_pill(
+                    if available {
+                        tr(lang, "local_clusters.installed")
+                    } else {
+                        tr(lang, "local_clusters.missing")
+                    },
+                    if available {
+                        StatusGlyph::CircleFilled
+                    } else {
+                        StatusGlyph::CircleDashed
+                    },
+                    if available {
+                        theme.k8s.running
+                    } else {
+                        theme.k8s.neutral
+                    },
+                    theme,
+                )),
+        );
+
+    if ro_blocked {
+        card = card.child(safety_pill(
+            SafetyPillKind::ClusterReadOnly,
+            tr(lang, "shell.read_only_badge"),
+            theme,
+        ));
+    }
+
+    if !available {
+        return card.child(
+            text(tr_key(lang, MsgKey::LocalClustersDevpodNotFound))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+    }
+
+    let workspaces: &[DevPodWorkspaceSummary] = devpod_status
+        .map(|p| p.devpod_workspaces.as_slice())
+        .unwrap_or(&[]);
+    if workspaces.is_empty() {
+        return card.child(
+            text(tr_key(lang, MsgKey::LocalClustersDevpodEmpty))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+    }
+
+    for (idx, ws) in workspaces.iter().enumerate() {
+        let needs_confirm = is_prod && (!delete_confirmed || typed_confirm != ws.id);
+        let action_disabled = ro_blocked || needs_confirm;
+        let conf = (is_prod && typed_confirm == ws.id).then(|| typed_confirm.to_owned());
+        let up_spec = LocalClusterActionSpec {
+            provider: LocalClusterProvider::DevPod,
+            action: LocalClusterActionKind::Start,
+            cluster_name: ws.id.clone(),
+            workers: 1,
+            k8s_image_or_version: None,
+            host_cluster_id: ctx.gui.active_cluster.clone(),
+            host_namespace: None,
+            confirmation_name: conf.clone(),
+        };
+        let stop_spec = LocalClusterActionSpec {
+            provider: LocalClusterProvider::DevPod,
+            action: LocalClusterActionKind::Stop,
+            cluster_name: ws.id.clone(),
+            workers: 1,
+            k8s_image_or_version: None,
+            host_cluster_id: ctx.gui.active_cluster.clone(),
+            host_namespace: None,
+            confirmation_name: conf,
+        };
+        let ssh_id = ws.id.clone();
+        let copy_cmd = format!("devpod ssh {}", shell_quote_if_needed(&ws.id));
+        let is_running = ws.status.eq_ignore_ascii_case("running");
+
+        let mut ws_row = row()
+            .key(format!("devpod-workspace-row-{idx}"))
+            .w_full()
+            .min_w(0.0)
+            .padding(8.0)
+            .gap(6.0)
+            .flex_wrap()
+            .shrink()
+            .center_y()
+            .radius(6.0)
+            .fill(k.c.layer_02)
+            .border(1.0, k.c.border_weak)
+            .child(status_pill(
+                &ws.status,
+                if is_running {
+                    StatusGlyph::CircleFilled
+                } else {
+                    StatusGlyph::CircleDashed
+                },
+                if is_running {
+                    theme.k8s.running
+                } else {
+                    theme.k8s.neutral
+                },
+                theme,
+            ))
+            .child(
+                text(ws.id.clone())
+                    .font(theme.ty_mono_num)
+                    .color(k.c.text_base)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
+            );
+        if !ws.provider.is_empty() {
+            ws_row = ws_row.child(chip_pill(&ws.provider, theme));
+        }
+        if !ws.ide.is_empty() {
+            ws_row = ws_row.child(chip_pill(&ws.ide, theme));
+        }
+        ws_row = ws_row
+            .child(spacer())
+            .child(
+                Button::new(tr_key(lang, MsgKey::LocalClustersDevpodUp))
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .disabled(action_disabled)
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::RunLocalClusterAction(up_spec.clone()));
+                    })
+                    .build(k)
+                    .key(format!("devpod-up-{idx}")),
+            )
+            .child(
+                Button::new(tr_key(lang, MsgKey::LocalClustersDevpodStop))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .disabled(action_disabled)
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::RunLocalClusterAction(stop_spec.clone()));
+                    })
+                    .build(k)
+                    .key(format!("devpod-stop-{idx}")),
+            )
+            .child(
+                Button::new(tr_key(lang, MsgKey::LocalClustersDevpodSsh))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .disabled(action_disabled)
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::OpenDevPodSshPty {
+                                name: ssh_id.clone(),
+                            },
+                        );
+                    })
+                    .build(k)
+                    .key(format!("devpod-ssh-{idx}")),
+            )
+            .child(
+                Button::new(tr(lang, "action.copy"))
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::CopyText {
+                                label: tr_key(lang, MsgKey::LocalClustersDevpodSshCopied)
+                                    .to_owned(),
+                                text: copy_cmd.clone(),
+                                sensitive: false,
+                            },
+                        );
+                    })
+                    .build(k)
+                    .key(format!("devpod-ssh-copy-{idx}")),
+            );
+        card = card.child(ws_row);
+    }
+
+    card
+}
+
 fn render_capi_cluster_row<S: GuiHost>(
     cluster: &CapiClusterSummary,
     idx: usize,
@@ -644,6 +1074,7 @@ fn render_capi_cluster_row<S: GuiHost>(
         .center_y()
         .child(status_pill(
             &format!("{}: {}", tr(lang, "capi.phase"), cluster.phase),
+            classify_status_glyph(&cluster.phase, cluster.health),
             health_colors(cluster.health, theme),
             theme,
         ))
@@ -660,9 +1091,9 @@ fn render_capi_cluster_row<S: GuiHost>(
                 "{}: {}",
                 tr(lang, "capi.control_plane"),
                 if cluster.control_plane_ready {
-                    "Ready"
+                    tr(lang, "col.ready")
                 } else {
-                    "Pending"
+                    tr(lang, "alerts.pending")
                 }
             ),
             theme,
@@ -699,7 +1130,9 @@ fn render_capi_cluster_row<S: GuiHost>(
                     "{} • {} • {}",
                     m.key.name,
                     m.phase,
-                    m.node_name.as_deref().unwrap_or("unassigned")
+                    m.node_name
+                        .as_deref()
+                        .unwrap_or(tr(lang, "local_clusters.capi_unassigned"))
                 ))
                 .font(theme.ty_mono_num)
                 .color(k.c.text_muted)

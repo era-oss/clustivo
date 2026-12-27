@@ -3,20 +3,21 @@
 //! Displays KPI cards, unhealthy-cluster & failed-backup triage with Copy/Ask AI, and dedicated
 //! sub-tabs for Clusters, Backups & ScheduledBackups, Poolers, and Databases & ImageCatalogs.
 
-use clustivo_i18n::tr;
+use clustivo_i18n::{tr, tr_fmt};
 use clustivo_types::{
     CnpgBackupRow, CnpgCatalogRow, CnpgClusterRow, CnpgDashboardReport, CnpgDatabaseRow,
-    CnpgPoolerRow, CnpgScheduledBackupRow, HealthLevel, NamespaceScope,
+    CnpgPoolerRow, CnpgScheduledBackupRow, HealthLevel, Language, NamespaceScope,
 };
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, StateColors};
 
+use crate::components::status::{StatusGlyph, classify_status_glyph, status_pill};
+use crate::components::workbench::{KpiItem, empty_state_with_action, kpi_strip, workbench_header};
 use crate::host::GuiHost;
+use crate::sidebar_icons::ICON_CNPG;
 use crate::state::{ActiveView, CnpgSubTab, GuiAction, InspectorTab};
-use crate::theme::ClustivoTheme;
-use crate::views::{
-    ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, status_pill, view_header,
-};
+use crate::theme::{ClustivoTheme, spacing};
+use crate::views::{ViewRenderCtx, card_shell, chip_pill, h_divider};
 
 fn sanitize_key(raw: &str) -> String {
     let cleaned: String = raw
@@ -45,49 +46,13 @@ fn health_colors(health: HealthLevel, theme: &ClustivoTheme) -> StateColors {
     }
 }
 
-fn kpi_card(
-    key: &str,
-    title: &str,
-    total: String,
-    detail: String,
-    accent: StateColors,
-    theme: &ClustivoTheme,
-) -> El {
-    let k = &theme.kit;
-    col()
-        .key(key.to_owned())
-        .shrink()
-        .grow(1.0)
-        .min_w(136.0)
-        .padding(10.0)
-        .gap(4.0)
-        .radius(6.0)
-        .fill(k.c.layer_02)
-        .border(1.0, accent.border)
-        .child(
-            text(title)
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .truncate()
-                .shrink()
-                .min_w(0.0),
-        )
-        .child(
-            text(total)
-                .font(theme.ty_page_title)
-                .color(accent.fg)
-                .truncate()
-                .shrink()
-                .min_w(0.0),
-        )
-        .child(
-            text(detail)
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .wrap()
-                .w_full()
-                .min_w(0.0),
-        )
+fn health_glyph(health: HealthLevel) -> StatusGlyph {
+    match health {
+        HealthLevel::Healthy => StatusGlyph::CircleFilled,
+        HealthLevel::Error => StatusGlyph::Diamond,
+        HealthLevel::Warning | HealthLevel::Pending => StatusGlyph::Triangle,
+        HealthLevel::Unknown => StatusGlyph::CircleDashed,
+    }
 }
 
 fn format_cnpg_summary_md(report: &CnpgDashboardReport) -> String {
@@ -156,6 +121,7 @@ fn format_cnpg_summary_md(report: &CnpgDashboardReport) -> String {
 
 fn render_cluster_row<S: GuiHost>(
     row_data: &CnpgClusterRow,
+    lang: Language,
     theme: &ClustivoTheme,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
@@ -192,27 +158,38 @@ fn render_cluster_row<S: GuiHost>(
 
     let mut chips = Vec::new();
     if let Some(primary) = row_data.current_primary.as_deref() {
-        chips.push(chip_pill(&format!("Primary: {primary}"), theme));
+        chips.push(chip_pill(
+            &tr_fmt(lang, "cnpg.primary_chip", &[("val", primary)]),
+            theme,
+        ));
     }
     if let Some(sz) = row_data.storage_size.as_deref() {
-        chips.push(chip_pill(&format!("Storage: {sz}"), theme));
+        chips.push(chip_pill(
+            &tr_fmt(lang, "cnpg.storage_chip", &[("val", sz)]),
+            theme,
+        ));
     }
     if let Some(sync) = row_data.sync_topology.as_deref() {
-        chips.push(chip_pill(&format!("Topology: {sync}"), theme));
+        chips.push(chip_pill(
+            &tr_fmt(lang, "cnpg.topology_chip", &[("val", sync)]),
+            theme,
+        ));
     }
     if let Some(img) = row_data.image.as_deref() {
         chips.push(chip_pill(img, theme));
     }
     if let Some(b) = row_data.last_successful_backup.as_deref() {
         chips.push(status_pill(
-            &format!("Last Backup: {b}"),
+            &tr_fmt(lang, "cnpg.last_backup_chip", &[("val", b)]),
+            StatusGlyph::CircleFilled,
             theme.k8s.running,
             theme,
         ));
     }
     if let Some(fb) = row_data.last_failed_backup.as_deref() {
         chips.push(status_pill(
-            &format!("Failed Backup: {fb}"),
+            &tr_fmt(lang, "cnpg.failed_backup_chip", &[("val", fb)]),
+            StatusGlyph::Diamond,
             theme.k8s.failed,
             theme,
         ));
@@ -235,7 +212,12 @@ fn render_cluster_row<S: GuiHost>(
                 .center_y()
                 .flex_wrap()
                 .shrink()
-                .child(status_pill(&row_data.phase, sc, theme))
+                .child(status_pill(
+                    &row_data.phase,
+                    classify_status_glyph(&row_data.phase, row_data.health),
+                    sc,
+                    theme,
+                ))
                 .child(
                     text(format!("{}/{}", row_data.namespace, row_data.name))
                         .font(k.ty.small_medium)
@@ -245,13 +227,21 @@ fn render_cluster_row<S: GuiHost>(
                         .min_w(0.0),
                 )
                 .child(status_pill(
-                    &format!("{}/{} ready", row_data.ready_instances, row_data.instances),
+                    &tr_fmt(
+                        lang,
+                        "federation.ready_ratio",
+                        &[
+                            ("ready", &row_data.ready_instances.to_string()),
+                            ("desired", &row_data.instances.to_string()),
+                        ],
+                    ),
+                    health_glyph(row_data.health),
                     sc,
                     theme,
                 ))
                 .child(spacer())
                 .child(
-                    Button::new("Inspect")
+                    Button::new(tr(lang, "table.inspect"))
                         .control_size(ControlSize::Small)
                         .variant(ButtonVariant::Ghost)
                         .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -304,7 +294,7 @@ fn render_cluster_row<S: GuiHost>(
                         .build(k),
                 )
                 .child(
-                    Button::new("Copy")
+                    Button::new(tr(lang, "action.copy"))
                         .control_size(ControlSize::Small)
                         .variant(ButtonVariant::Ghost)
                         .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -312,7 +302,7 @@ fn render_cluster_row<S: GuiHost>(
                                 s,
                                 tx,
                                 GuiAction::CopyText {
-                                    label: "CNPG Cluster".to_owned(),
+                                    label: tr(lang, "cnpg.cluster_copy_label").to_owned(),
                                     text: name_md.clone(),
                                     sensitive: false,
                                 },
@@ -345,6 +335,7 @@ fn render_cluster_row<S: GuiHost>(
 
 fn render_backup_row<S: GuiHost>(
     b: &CnpgBackupRow,
+    lang: Language,
     theme: &ClustivoTheme,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
@@ -372,7 +363,7 @@ fn render_backup_row<S: GuiHost>(
                 .center_y()
                 .flex_wrap()
                 .shrink()
-                .child(status_pill(&b.phase, sc, theme))
+                .child(status_pill(&b.phase, health_glyph(b.health), sc, theme))
                 .child(
                     text(format!("{}/{}", b.namespace, b.name))
                         .font(k.ty.small_medium)
@@ -381,7 +372,10 @@ fn render_backup_row<S: GuiHost>(
                         .shrink()
                         .min_w(0.0),
                 )
-                .child(chip_pill(&format!("cluster: {}", b.cluster_name), theme))
+                .child(chip_pill(
+                    &tr_fmt(lang, "cnpg.cluster_chip", &[("name", &b.cluster_name)]),
+                    theme,
+                ))
                 .child(chip_pill(&b.method, theme))
                 .child(spacer())
                 .child(
@@ -416,13 +410,18 @@ fn render_backup_row<S: GuiHost>(
 
 fn render_scheduled_backup_row<S: GuiHost>(
     sb: &CnpgScheduledBackupRow,
+    lang: Language,
     theme: &ClustivoTheme,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
     let k = &theme.kit;
     let sc = health_colors(sb.health, theme);
     let key_open = sb.key.clone();
-    let label = if sb.suspended { "Suspended" } else { "Active" };
+    let label = if sb.suspended {
+        tr(lang, "kueue.state_suspended")
+    } else {
+        tr(lang, "pf.state_active")
+    };
     row()
         .key(format!(
             "cnpg-sched-{}-{}",
@@ -439,7 +438,7 @@ fn render_scheduled_backup_row<S: GuiHost>(
         .radius(6.0)
         .fill(k.c.layer_02)
         .border(1.0, sc.border)
-        .child(status_pill(label, sc, theme))
+        .child(status_pill(label, health_glyph(sb.health), sc, theme))
         .child(
             text(format!("{}/{}", sb.namespace, sb.name))
                 .font(k.ty.small_medium)
@@ -448,7 +447,10 @@ fn render_scheduled_backup_row<S: GuiHost>(
                 .shrink()
                 .min_w(0.0),
         )
-        .child(chip_pill(&format!("cluster: {}", sb.cluster_name), theme))
+        .child(chip_pill(
+            &tr_fmt(lang, "cnpg.cluster_chip", &[("name", &sb.cluster_name)]),
+            theme,
+        ))
         .child(chip_pill(&sb.schedule, theme))
         .child(chip_pill(&sb.method, theme))
         .child(spacer())
@@ -472,6 +474,7 @@ fn render_scheduled_backup_row<S: GuiHost>(
 
 fn render_pooler_row<S: GuiHost>(
     p: &CnpgPoolerRow,
+    lang: Language,
     theme: &ClustivoTheme,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
@@ -494,7 +497,7 @@ fn render_pooler_row<S: GuiHost>(
         .radius(6.0)
         .fill(k.c.layer_02)
         .border(1.0, sc.border)
-        .child(status_pill(&p.status, sc, theme))
+        .child(status_pill(&p.status, health_glyph(p.health), sc, theme))
         .child(
             text(format!("{}/{}", p.namespace, p.name))
                 .font(k.ty.small_medium)
@@ -503,10 +506,19 @@ fn render_pooler_row<S: GuiHost>(
                 .shrink()
                 .min_w(0.0),
         )
-        .child(chip_pill(&format!("cluster: {}", p.cluster_name), theme))
-        .child(chip_pill(&format!("type: {}", p.pooler_type), theme));
+        .child(chip_pill(
+            &tr_fmt(lang, "cnpg.cluster_chip", &[("name", &p.cluster_name)]),
+            theme,
+        ))
+        .child(chip_pill(
+            &tr_fmt(lang, "cnpg.type_chip", &[("val", &p.pooler_type)]),
+            theme,
+        ));
     if let Some(mode) = p.pool_mode.as_deref() {
-        r = r.child(chip_pill(&format!("mode: {mode}"), theme));
+        r = r.child(chip_pill(
+            &tr_fmt(lang, "cnpg.mode_chip", &[("val", mode)]),
+            theme,
+        ));
     }
     r.child(spacer()).child(
         Button::new("YAML")
@@ -528,6 +540,7 @@ fn render_pooler_row<S: GuiHost>(
 
 fn render_database_row<S: GuiHost>(
     d: &CnpgDatabaseRow,
+    lang: Language,
     theme: &ClustivoTheme,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
@@ -535,9 +548,9 @@ fn render_database_row<S: GuiHost>(
     let sc = health_colors(d.health, theme);
     let key_open = d.key.clone();
     let label = match d.applied {
-        Some(true) => "Applied",
-        Some(false) => "Error",
-        None => "Pending",
+        Some(true) => tr(lang, "cnpg.applied"),
+        Some(false) => tr(lang, "pf.state_error"),
+        None => tr(lang, "alerts.pending"),
     };
     let mut header = row()
         .w_full()
@@ -546,7 +559,7 @@ fn render_database_row<S: GuiHost>(
         .center_y()
         .flex_wrap()
         .shrink()
-        .child(status_pill(label, sc, theme))
+        .child(status_pill(label, health_glyph(d.health), sc, theme))
         .child(
             text(format!("{}/{} ({})", d.namespace, d.name, d.db_name))
                 .font(k.ty.small_medium)
@@ -555,10 +568,19 @@ fn render_database_row<S: GuiHost>(
                 .shrink()
                 .min_w(0.0),
         )
-        .child(chip_pill(&format!("cluster: {}", d.cluster_name), theme))
-        .child(chip_pill(&format!("owner: {}", d.owner), theme));
+        .child(chip_pill(
+            &tr_fmt(lang, "cnpg.cluster_chip", &[("name", &d.cluster_name)]),
+            theme,
+        ))
+        .child(chip_pill(
+            &tr_fmt(lang, "cnpg.owner_chip", &[("val", &d.owner)]),
+            theme,
+        ));
     if let Some(rp) = d.reclaim_policy.as_deref() {
-        header = header.child(chip_pill(&format!("reclaim: {rp}"), theme));
+        header = header.child(chip_pill(
+            &tr_fmt(lang, "cnpg.reclaim_chip", &[("val", rp)]),
+            theme,
+        ));
     }
     header = header.child(spacer()).child(
         Button::new("YAML")
@@ -603,7 +625,7 @@ fn render_database_row<S: GuiHost>(
     card
 }
 
-fn render_catalog_row(c: &CnpgCatalogRow, theme: &ClustivoTheme) -> El {
+fn render_catalog_row(c: &CnpgCatalogRow, lang: Language, theme: &ClustivoTheme) -> El {
     let k = &theme.kit;
     row()
         .key(format!(
@@ -633,7 +655,14 @@ fn render_catalog_row(c: &CnpgCatalogRow, theme: &ClustivoTheme) -> El {
             .shrink()
             .min_w(0.0),
         )
-        .child(chip_pill(&format!("{} images", c.image_count), theme))
+        .child(chip_pill(
+            &tr_fmt(
+                lang,
+                "cnpg.images_count",
+                &[("count", &c.image_count.to_string())],
+            ),
+            theme,
+        ))
 }
 
 /// Renders the CloudNativePG (`postgresql.cnpg.io/v1`) management view.
@@ -649,7 +678,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     let active_tab = ctx.gui.cnpg_sub_tab;
 
     let mut header_row = row().gap(6.0).flex_wrap().shrink().min_w(0.0).child(
-        Button::new(tr(lang, "common.refresh"))
+        Button::new(tr(lang, "shell.refresh"))
             .control_size(ControlSize::Small)
             .variant(ButtonVariant::Ghost)
             .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -663,7 +692,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         let md_ai = md_copy.clone();
         header_row = header_row
             .child(
-                Button::new("Copy Summary")
+                Button::new(tr(lang, "cnpg.copy_summary"))
                     .control_size(ControlSize::Small)
                     .variant(ButtonVariant::Ghost)
                     .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -671,7 +700,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             s,
                             tx,
                             GuiAction::CopyText {
-                                label: "CNPG Summary".to_owned(),
+                                label: tr(lang, "cnpg.summary_copy_label").to_owned(),
                                 text: md_copy.clone(),
                                 sensitive: false,
                             },
@@ -681,7 +710,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     .key("cnpg-copy-summary-btn"),
             )
             .child(
-                Button::new("Ask AI")
+                Button::new(tr(lang, "inspector.ask_ai"))
                     .control_size(ControlSize::Small)
                     .variant(ButtonVariant::Submit)
                     .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -731,71 +760,60 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         match active_tab {
             CnpgSubTab::Dashboard => {
                 let kpis = &r.kpis;
-                sections.push(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .flex_wrap()
-                        .shrink()
-                        .min_w(0.0)
-                        .child(kpi_card(
-                            "cnpg-kpi-clusters",
-                            tr(lang, "cnpg.tab_clusters"),
-                            format!("{}/{}", kpis.clusters_ready, kpis.clusters_total),
-                            format!("{} degraded", kpis.clusters_degraded),
-                            if kpis.clusters_degraded > 0 {
-                                theme.k8s.failed
-                            } else {
-                                theme.k8s.running
-                            },
-                            theme,
-                        ))
-                        .child(kpi_card(
-                            "cnpg-kpi-instances",
-                            "Instances",
-                            format!("{}/{}", kpis.instances_ready, kpis.instances_desired),
-                            "PostgreSQL pods ready".to_owned(),
-                            if kpis.instances_ready < kpis.instances_desired {
-                                theme.k8s.pending
-                            } else {
-                                theme.k8s.running
-                            },
-                            theme,
-                        ))
-                        .child(kpi_card(
-                            "cnpg-kpi-backups",
-                            tr(lang, "cnpg.tab_backups"),
-                            format!("{}/{}", kpis.backups_completed, kpis.backups_total),
-                            format!(
-                                "{} failed · {} active schedules",
-                                kpis.backups_failed, kpis.scheduled_backups_active
-                            ),
-                            if kpis.backups_failed > 0 {
-                                theme.k8s.failed
-                            } else {
-                                theme.k8s.running
-                            },
-                            theme,
-                        ))
-                        .child(kpi_card(
-                            "cnpg-kpi-poolers",
-                            tr(lang, "cnpg.tab_poolers"),
-                            format!("{}/{}", kpis.poolers_ready, kpis.poolers_total),
-                            format!(
-                                "{} DBs · {} catalogs",
-                                kpis.databases_total, kpis.catalogs_total
-                            ),
-                            theme.k8s.neutral,
-                            theme,
-                        )),
-                );
+                let clusters_val = format!("{}/{}", kpis.clusters_ready, kpis.clusters_total);
+                let inst_val = format!("{}/{}", kpis.instances_ready, kpis.instances_desired);
+                let bkp_val = format!("{}/{}", kpis.backups_completed, kpis.backups_total);
+                let pooler_val = format!("{}/{}", kpis.poolers_ready, kpis.poolers_total);
+                let items = [
+                    KpiItem {
+                        key: "cnpg-kpi-clusters",
+                        label: tr(lang, "cnpg.tab_clusters"),
+                        value: &clusters_val,
+                        value_color: Some(if kpis.clusters_degraded > 0 {
+                            theme.k8s.failed.fg
+                        } else {
+                            theme.k8s.running.fg
+                        }),
+                        active: false,
+                    },
+                    KpiItem {
+                        key: "cnpg-kpi-instances",
+                        label: tr(lang, "cnpg.kpi_instances"),
+                        value: &inst_val,
+                        value_color: Some(if kpis.instances_ready < kpis.instances_desired {
+                            theme.k8s.pending.fg
+                        } else {
+                            theme.k8s.running.fg
+                        }),
+                        active: false,
+                    },
+                    KpiItem {
+                        key: "cnpg-kpi-backups",
+                        label: tr(lang, "cnpg.tab_backups"),
+                        value: &bkp_val,
+                        value_color: Some(if kpis.backups_failed > 0 {
+                            theme.k8s.failed.fg
+                        } else {
+                            theme.k8s.running.fg
+                        }),
+                        active: false,
+                    },
+                    KpiItem {
+                        key: "cnpg-kpi-poolers",
+                        label: tr(lang, "cnpg.tab_poolers"),
+                        value: &pooler_val,
+                        value_color: None,
+                        active: false,
+                    },
+                ];
+                sections.push(kpi_strip(&items, theme));
                 if !r.clusters.is_empty() {
                     sections.push(
                         card_shell(theme)
                             .key("cnpg-dash-clusters")
                             .gap(8.0)
                             .child(
-                                text("PostgreSQL Clusters")
+                                text(tr(lang, "cnpg.dash_clusters"))
                                     .font(theme.ty_section)
                                     .color(k.c.text_base),
                             )
@@ -803,7 +821,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                                 r.clusters
                                     .iter()
                                     .take(12)
-                                    .map(|c| render_cluster_row(c, theme, dispatch)),
+                                    .map(|c| render_cluster_row(c, lang, theme, dispatch)),
                             ),
                     );
                 }
@@ -818,7 +836,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             .key("cnpg-dash-failed-backups")
                             .gap(8.0)
                             .child(
-                                text("Failed Backups")
+                                text(tr(lang, "cnpg.dash_failed_backups"))
                                     .font(theme.ty_section)
                                     .color(theme.k8s.failed.fg),
                             )
@@ -826,32 +844,42 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                                 failed_backups
                                     .into_iter()
                                     .take(10)
-                                    .map(|b| render_backup_row(b, theme, dispatch)),
+                                    .map(|b| render_backup_row(b, lang, theme, dispatch)),
                             ),
                     );
                 }
             }
             CnpgSubTab::Clusters => {
                 if r.clusters.is_empty() {
-                    sections.push(empty_state(
-                        "No CNPG Clusters",
-                        "No postgresql.cnpg.io/v1 Cluster resources found in this scope.",
+                    sections.push(empty_state_with_action(
+                        Some(&ICON_CNPG),
+                        tr(lang, "cnpg.no_clusters_title"),
+                        tr(lang, "cnpg.no_clusters_body"),
+                        Some(tr(lang, "shell.refresh")),
                         theme,
+                        Some(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::InspectCnpg);
+                        }),
                     ));
                 } else {
                     sections.extend(
                         r.clusters
                             .iter()
-                            .map(|c| render_cluster_row(c, theme, dispatch)),
+                            .map(|c| render_cluster_row(c, lang, theme, dispatch)),
                     );
                 }
             }
             CnpgSubTab::Backups => {
                 if r.backups.is_empty() && r.scheduled_backups.is_empty() {
-                    sections.push(empty_state(
-                        "No CNPG Backups",
-                        "No Backup or ScheduledBackup resources found in this scope.",
+                    sections.push(empty_state_with_action(
+                        Some(&ICON_CNPG),
+                        tr(lang, "cnpg.no_backups_title"),
+                        tr(lang, "cnpg.no_backups_body"),
+                        Some(tr(lang, "shell.refresh")),
                         theme,
+                        Some(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::InspectCnpg);
+                        }),
                     ));
                 } else {
                     if !r.scheduled_backups.is_empty() {
@@ -863,7 +891,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         sections.extend(
                             r.scheduled_backups
                                 .iter()
-                                .map(|sb| render_scheduled_backup_row(sb, theme, dispatch)),
+                                .map(|sb| render_scheduled_backup_row(sb, lang, theme, dispatch)),
                         );
                     }
                     if !r.backups.is_empty() {
@@ -875,38 +903,48 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         sections.extend(
                             r.backups
                                 .iter()
-                                .map(|b| render_backup_row(b, theme, dispatch)),
+                                .map(|b| render_backup_row(b, lang, theme, dispatch)),
                         );
                     }
                 }
             }
             CnpgSubTab::Poolers => {
                 if r.poolers.is_empty() {
-                    sections.push(empty_state(
-                        "No CNPG Poolers",
-                        "No PgBouncer Pooler resources found in this scope.",
+                    sections.push(empty_state_with_action(
+                        Some(&ICON_CNPG),
+                        tr(lang, "cnpg.no_poolers_title"),
+                        tr(lang, "cnpg.no_poolers_body"),
+                        Some(tr(lang, "shell.refresh")),
                         theme,
+                        Some(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::InspectCnpg);
+                        }),
                     ));
                 } else {
                     sections.extend(
                         r.poolers
                             .iter()
-                            .map(|p| render_pooler_row(p, theme, dispatch)),
+                            .map(|p| render_pooler_row(p, lang, theme, dispatch)),
                     );
                 }
             }
             CnpgSubTab::Databases => {
                 if r.databases.is_empty() && r.catalogs.is_empty() {
-                    sections.push(empty_state(
-                        "No CNPG Databases or Catalogs",
-                        "No Database, ImageCatalog, or ClusterImageCatalog resources found.",
+                    sections.push(empty_state_with_action(
+                        Some(&ICON_CNPG),
+                        tr(lang, "cnpg.no_databases_title"),
+                        tr(lang, "cnpg.no_databases_body"),
+                        Some(tr(lang, "shell.refresh")),
                         theme,
+                        Some(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::InspectCnpg);
+                        }),
                     ));
                 } else {
                     sections.extend(
                         r.databases
                             .iter()
-                            .map(|d| render_database_row(d, theme, dispatch)),
+                            .map(|d| render_database_row(d, lang, theme, dispatch)),
                     );
                     if !r.catalogs.is_empty() {
                         sections.push(
@@ -914,17 +952,26 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                                 .font(theme.ty_section)
                                 .color(k.c.text_base),
                         );
-                        sections.extend(r.catalogs.iter().map(|c| render_catalog_row(c, theme)));
+                        sections.extend(
+                            r.catalogs
+                                .iter()
+                                .map(|c| render_catalog_row(c, lang, theme)),
+                        );
                     }
                 }
             }
         }
         col().w_full().min_w(0.0).gap(10.0).children(sections)
     } else {
-        empty_state(
+        empty_state_with_action(
+            Some(&ICON_CNPG),
             tr(lang, "cnpg.not_installed_title"),
-            "Install CloudNativePG (postgresql.cnpg.io/v1) or click Refresh to scan the active cluster.",
+            tr(lang, "cnpg.not_installed_body"),
+            Some(tr(lang, "shell.refresh")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::InspectCnpg);
+            }),
         )
     };
 
@@ -934,11 +981,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
-        .padding(14.0)
-        .gap(10.0)
-        .child(view_header(
+        .padding(spacing::XL)
+        .gap(spacing::MD)
+        .child(workbench_header(
             tr(lang, "nav.cnpg"),
-            "postgresql.cnpg.io/v1 — PostgreSQL HA clusters, backups, poolers & databases",
+            tr(lang, "cnpg.subtitle"),
+            Some(&ICON_CNPG),
             Some(header_row),
             theme,
         ))

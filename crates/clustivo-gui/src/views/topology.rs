@@ -1,6 +1,7 @@
 //! 4-Layout Resource Topology Map (`ZoomPan` + directional connector canvas)
 //! and hierarchical Node Topology (`Region -> Zone -> Node` donuts + Pod health squares).
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use clustivo_i18n::{format_bytes, format_millicores, tr, tr_fmt};
@@ -9,16 +10,52 @@ use clustivo_types::{
     ResourceRecord, TopologyGraph, TopologyLayoutKind, TopologyOverlayMode, TopologyRelationKind,
     TrafficEdgeMetric,
 };
-use rune::{Color, El, LineCap, ScrollSpec, Shape, Tx, canvas, col, el, row, spacer, text};
+use rune::{Color, El, Icon, LineCap, ScrollSpec, Shape, Tx, canvas, col, el, row, spacer, text};
 use rune_kit::zoom_pan::Canvas;
-use rune_kit::{Button, ButtonVariant, ControlSize, ProgressCircle, ScrollBar};
+use rune_kit::{Button, ButtonVariant, ControlSize, ProgressCircle, ScrollBar, StateColors};
 
+use crate::components::icon_btn::{IconChromeButton, IconChromeVariant};
+use crate::components::status::{classify_status_glyph, status_pill as ds_status_pill};
 use crate::host::GuiHost;
 use crate::state::{ActiveView, GuiAction, InspectorTab, format_utc_hms};
-use crate::theme::ClustivoTheme;
+use crate::theme::{ClustivoTheme, chrome, radius, spacing};
 use crate::views::{
-    ViewRenderCtx, card_shell, chip_pill, empty_state, health_dot_color, status_pill, view_header,
+    ViewRenderCtx, card_shell, chip_pill, empty_state, health_dot_color, view_header,
 };
+
+thread_local! {
+    static TOPOLOGY_LIST_VIEW: Cell<bool> = const { Cell::new(false) };
+}
+
+static ICON_TOPO_ZOOM_OUT: Icon = Icon {
+    name: "clustivo-topo-zoom-out",
+    view: 16.0,
+    body: r#"<path d="M3.5 8H12.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" fill="none"/>"#,
+};
+static ICON_TOPO_ZOOM_IN: Icon = Icon {
+    name: "clustivo-topo-zoom-in",
+    view: 16.0,
+    body: r#"<path d="M8 3.5V12.5M3.5 8H12.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" fill="none"/>"#,
+};
+static ICON_TOPO_FIT: Icon = Icon {
+    name: "clustivo-topo-fit",
+    view: 16.0,
+    body: r#"<path d="M2.5 5.6V3.5A1 1 0 0 1 3.5 2.5H5.6M10.4 2.5H12.5A1 1 0 0 1 13.5 3.5V5.6M13.5 10.4V12.5A1 1 0 0 1 12.5 13.5H10.4M5.6 13.5H3.5A1 1 0 0 1 2.5 12.5V10.4" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/><circle cx="8" cy="8" r="1.5" fill="currentColor"/>"#,
+};
+static ICON_TOPO_LIST: Icon = Icon {
+    name: "clustivo-topo-list",
+    view: 16.0,
+    body: r#"<path d="M5.5 4.2H13.5M5.5 8H13.5M5.5 11.8H13.5M2.6 4.2H2.8M2.6 8H2.8M2.6 11.8H2.8" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" fill="none"/>"#,
+};
+
+fn status_pill(label: &str, colors: StateColors, theme: &ClustivoTheme) -> El {
+    ds_status_pill(
+        label,
+        classify_status_glyph(label, HealthLevel::Unknown),
+        colors,
+        theme,
+    )
+}
 
 pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> El {
     let gui = ctx.gui;
@@ -91,8 +128,8 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
-        .padding(14.0)
-        .gap(10.0)
+        .padding(spacing::MD)
+        .gap(spacing::MD)
         .child(view_header(
             if hubble_tab {
                 tr(lang, "hubble.title")
@@ -119,7 +156,8 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             .child(content);
     }
 
-    // Interactive Controls Bar: Layouts + Kind Bridging + Ego Map + Blast Radius + Zoom Controls
+    // Floating Overlay Controls Pill Bar (moved on top of canvas to free vertical space at 960x620)
+    let list_view_on = TOPOLOGY_LIST_VIEW.with(Cell::get);
     let layouts = [
         (
             TopologyLayoutKind::Architecture,
@@ -134,11 +172,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     ];
 
     let mut controls = row()
-        .w_full()
-        .min_w(0.0)
-        .gap(6.0)
+        .key("topology-floating-controls-bar")
+        .role("toolbar")
+        .gap(spacing::SM)
         .flex_wrap()
         .shrink()
+        .min_w(0.0)
         .center_y();
     for (lk, label) in layouts {
         let active = gui.topology_layout == lk;
@@ -158,12 +197,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     }
 
     controls = controls
-        .child(el().w(1.0).h(18.0).fill(k.c.border_weak).a11y_hidden())
+        .child(el().w(1.0).h(16.0).fill(k.c.border_weak).a11y_hidden())
         .child(
             Button::new(if gui.topology_kind_bridging {
-                "Kind Bridge ●"
+                "Bridge ON"
             } else {
-                "Kind Bridge"
+                "Bridge"
             })
             .variant(if gui.topology_kind_bridging {
                 ButtonVariant::Submit
@@ -203,7 +242,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     controls = controls
         .child(
             Button::new(if gui.topology_blast_radius {
-                format!("{} ●", tr(lang, "topology.blast_radius"))
+                format!("{} ON", tr(lang, "topology.blast_radius"))
             } else {
                 tr(lang, "topology.blast_radius").to_owned()
             })
@@ -221,7 +260,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         )
         .child(
             Button::new(if devsec_on {
-                format!("{} ●", tr(lang, "attack_paths.devsec_overlay"))
+                format!("{} ON", tr(lang, "attack_paths.devsec_overlay"))
             } else {
                 tr(lang, "attack_paths.devsec_overlay").to_owned()
             })
@@ -248,7 +287,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         )
         .child(
             Button::new(if gui.topology_traffic_overlay {
-                format!("{} ●", tr(lang, "hubble.l7_overlay"))
+                format!("{} ON", tr(lang, "hubble.l7_overlay"))
             } else {
                 tr(lang, "hubble.l7_overlay").to_owned()
             })
@@ -303,21 +342,46 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .build(k)
                 .key("topology-export-png-btn"),
         )
-        .child(spacer())
+        .child(el().w(1.0).h(16.0).fill(k.c.border_weak).a11y_hidden())
+        .child(
+            IconChromeButton::new(
+                "topology-list-view-toggle",
+                &ICON_TOPO_LIST,
+                if list_view_on {
+                    "Switch to Canvas Map View"
+                } else {
+                    "Switch to Accessible List View"
+                },
+                theme,
+            )
+            .box_size(24.0)
+            .icon_size(14.0)
+            .variant(IconChromeVariant::Outline)
+            .active(list_view_on)
+            .build(move |s: &mut S, _tx: &mut Tx| {
+                TOPOLOGY_LIST_VIEW.with(|c| c.set(!c.get()));
+                s.gui_mut().bump_revision();
+            }),
+        )
         .child(
             row()
-                .gap(4.0)
+                .gap(spacing::XS)
                 .shrink_by(0.0)
                 .center_y()
                 .child(
-                    Button::new("−")
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press(|s: &mut S, tx: &mut Tx| {
-                            s.gui_mut().widgets.topology_zoom.zoom_by(0.8, tx);
-                        })
-                        .build(k)
-                        .label(tr(lang, "a11y.zoom_out")),
+                    IconChromeButton::new(
+                        "topology-zoom-out-btn",
+                        &ICON_TOPO_ZOOM_OUT,
+                        tr(lang, "a11y.zoom_out"),
+                        theme,
+                    )
+                    .box_size(24.0)
+                    .icon_size(14.0)
+                    .variant(IconChromeVariant::Outline)
+                    .tooltip(format!("{} (-)", tr(lang, "a11y.zoom_out")))
+                    .build(|s: &mut S, tx: &mut Tx| {
+                        s.gui_mut().widgets.topology_zoom.zoom_by(0.8, tx);
+                    }),
                 )
                 .child(chip_pill(
                     &format!(
@@ -327,31 +391,51 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     theme,
                 ))
                 .child(
-                    Button::new("Fit")
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press(|s: &mut S, tx: &mut Tx| {
-                            s.gui_mut().widgets.topology_zoom.fit(tx);
-                        })
-                        .build(k)
-                        .label(tr(lang, "a11y.zoom_reset")),
+                    IconChromeButton::new(
+                        "topology-zoom-fit-btn",
+                        &ICON_TOPO_FIT,
+                        tr(lang, "a11y.zoom_reset"),
+                        theme,
+                    )
+                    .box_size(24.0)
+                    .icon_size(14.0)
+                    .variant(IconChromeVariant::Ghost)
+                    .tooltip("Auto-fit / Reset zoom (0)")
+                    .build(|s: &mut S, tx: &mut Tx| {
+                        s.gui_mut().widgets.topology_zoom.fit(tx);
+                    }),
                 )
                 .child(
-                    Button::new("+")
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press(|s: &mut S, tx: &mut Tx| {
-                            s.gui_mut().widgets.topology_zoom.zoom_by(1.25, tx);
-                        })
-                        .build(k)
-                        .label(tr(lang, "a11y.zoom_in")),
+                    IconChromeButton::new(
+                        "topology-zoom-in-btn",
+                        &ICON_TOPO_ZOOM_IN,
+                        tr(lang, "a11y.zoom_in"),
+                        theme,
+                    )
+                    .box_size(24.0)
+                    .icon_size(14.0)
+                    .variant(IconChromeVariant::Outline)
+                    .tooltip(format!("{} (+)", tr(lang, "a11y.zoom_in")))
+                    .build(|s: &mut S, tx: &mut Tx| {
+                        s.gui_mut().widgets.topology_zoom.zoom_by(1.25, tx);
+                    }),
                 ),
         );
 
-    content = content.child(controls);
+    let floating_pill = row()
+        .max_w((ctx.topology_pane_size[0] - 24.0).max(240.0))
+        .min_w(0.0)
+        .px(spacing::MD)
+        .py(spacing::SM)
+        .radius(radius::LG)
+        .fill(theme.surface_glass)
+        .border(if theme.high_contrast { 1.5 } else { 1.0 }, k.c.border_weak)
+        .flex_wrap()
+        .shrink()
+        .child(controls);
 
     let Some(graph) = gui.active_cluster_state().and_then(|c| c.topology.as_ref()) else {
-        return content.child(empty_state(
+        return content.child(floating_pill).child(empty_state(
             "Topology Not Built Yet",
             "Select a layout above to build the cluster relationship graph.",
             theme,
@@ -474,22 +558,38 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     }
     content = content.child(legend_row);
 
-    // Build GPU ZoomPan Canvas with group frames, directional edges + arrows, and interactive node cards
-    let canvas_el = build_topology_canvas(graph, ctx);
-
-    content = content.child(
+    // Build GPU ZoomPan Canvas with floating overlay pill bar OR accessible List View
+    let canvas_frame = if list_view_on {
         col()
             .key("topology-canvas-frame")
             .w_full()
             .grow(1.0)
             .min_w(0.0)
             .min_h(320.0)
-            .radius(8.0)
+            .gap(spacing::SM)
+            .padding(spacing::SM)
+            .radius(radius::LG)
+            .fill(k.c.bg_deep)
+            .border(1.0, k.c.border_weak)
+            .child(floating_pill)
+            .child(build_topology_list_view(graph, ctx))
+    } else {
+        let canvas_el = build_topology_canvas(graph, ctx);
+        col()
+            .key("topology-canvas-frame")
+            .w_full()
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(320.0)
+            .radius(radius::LG)
             .fill(k.c.bg_deep)
             .border(1.0, k.c.border_weak)
             .clip_soft(0.0)
-            .child(canvas_el),
-    );
+            .child(canvas_el)
+            .child(floating_pill.absolute(8.0, 8.0))
+    };
+
+    content = content.child(canvas_frame);
 
     col()
         .key("topology-view")
@@ -497,7 +597,165 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
+        .on_key(|s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
+            if let rune::Key::Text(ch) = &ev.key {
+                match ch.as_str() {
+                    "+" | "=" => {
+                        s.gui_mut().widgets.topology_zoom.zoom_by(1.25, tx);
+                        return true;
+                    }
+                    "-" | "_" => {
+                        s.gui_mut().widgets.topology_zoom.zoom_by(0.8, tx);
+                        return true;
+                    }
+                    "0" => {
+                        s.gui_mut().widgets.topology_zoom.fit(tx);
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            false
+        })
         .child(content)
+}
+
+/// Accessible keyboard-navigable tabular alternative to the spatial topology canvas (`map-text-alternative`).
+fn build_topology_list_view<S: GuiHost>(graph: &TopologyGraph, ctx: &ViewRenderCtx<'_, S>) -> El {
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let dispatch = ctx.dispatch;
+
+    let mut in_deg: HashMap<&str, usize> = HashMap::with_capacity(graph.nodes.len());
+    let mut out_deg: HashMap<&str, usize> = HashMap::with_capacity(graph.nodes.len());
+    for edge in &graph.edges {
+        *out_deg.entry(edge.from.as_str()).or_insert(0) += 1;
+        *in_deg.entry(edge.to.as_str()).or_insert(0) += 1;
+    }
+
+    let mut rows = col()
+        .key("topology-list-view")
+        .role("table")
+        .label("Topology nodes accessible list view")
+        .w_full()
+        .min_w(0.0)
+        .gap(spacing::XS)
+        .padding(spacing::SM)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .min_h(chrome::TABLE_HEADER_H_DENSE)
+                .px(spacing::MD)
+                .gap(spacing::MD)
+                .center_y()
+                .child(
+                    text("RESOURCE")
+                        .font(theme.ty_overline)
+                        .color(k.c.text_faint)
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    text("KIND")
+                        .font(theme.ty_overline)
+                        .color(k.c.text_faint)
+                        .shrink_by(0.0),
+                )
+                .child(
+                    text("LINKS")
+                        .font(theme.ty_overline)
+                        .color(k.c.text_faint)
+                        .shrink_by(0.0),
+                )
+                .child(
+                    text("STATUS")
+                        .font(theme.ty_overline)
+                        .color(k.c.text_faint)
+                        .shrink_by(0.0),
+                ),
+        );
+
+    for node in &graph.nodes {
+        let nav_key = node.key.clone();
+        let select_id = node.id.clone();
+        let colors = theme.status_colors(&node.key.kind.kind, node.health);
+        let glyph = classify_status_glyph(&node.key.kind.kind, node.health);
+        let status_label = match node.health {
+            HealthLevel::Healthy => "Healthy",
+            HealthLevel::Warning => "Warning",
+            HealthLevel::Pending => "Pending",
+            HealthLevel::Error => "Error",
+            HealthLevel::Unknown => "Unknown",
+        };
+        let inbound = in_deg.get(node.id.as_str()).copied().unwrap_or(0);
+        let outbound = out_deg.get(node.id.as_str()).copied().unwrap_or(0);
+        let qualified = node.key.display_qualified();
+
+        rows = rows.child(
+            row()
+                .key(format!("topo-list-row-{}", node.id))
+                .role("button")
+                .label(format!(
+                    "{} {} ({status_label}, {inbound} in, {outbound} out)",
+                    node.key.kind.kind, qualified
+                ))
+                .w_full()
+                .min_w(0.0)
+                .min_h(if theme.dense {
+                    chrome::TABLE_ROW_H_DENSE
+                } else {
+                    chrome::TABLE_ROW_H
+                })
+                .px(spacing::MD)
+                .py(spacing::XS)
+                .gap(spacing::MD)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .radius(radius::MD)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_muted)
+                .hover_fill(k.c.layer_02)
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::SelectTopologyNode(Some(select_id.clone())),
+                    );
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::OpenInspector {
+                            key: nav_key.clone(),
+                            tab: InspectorTab::Overview,
+                        },
+                    );
+                })
+                .child(
+                    text(qualified)
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(120.0),
+                )
+                .child(chip_pill(&node.key.kind.kind, theme))
+                .child(chip_pill(&format!("{inbound} in / {outbound} out"), theme))
+                .child(ds_status_pill(status_label, glyph, colors, theme)),
+        );
+    }
+
+    col()
+        .w_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(rows)
+        .scroll_bar(k)
 }
 
 fn build_topology_canvas<S: GuiHost>(graph: &TopologyGraph, ctx: &ViewRenderCtx<'_, S>) -> El {
@@ -516,12 +774,12 @@ fn build_topology_canvas<S: GuiHost>(graph: &TopologyGraph, ctx: &ViewRenderCtx<
         let h = node.h.max(62.0);
         node_pos.insert(node.id.as_str(), (node.x, node.y, w, h));
         node_by_id.insert(node.id.as_str(), node);
-        max_x = max_x.max(node.x + w + 48.0);
-        max_y = max_y.max(node.y + h + 48.0);
+        max_x = max_x.max(node.x + w + 24.0);
+        max_y = max_y.max(node.y + h + 24.0);
     }
     for g in &graph.groups {
-        max_x = max_x.max(g.x + g.w + 32.0);
-        max_y = max_y.max(g.y + g.h + 32.0);
+        max_x = max_x.max(g.x + g.w + 16.0);
+        max_y = max_y.max(g.y + g.h + 16.0);
     }
     let content_size = [max_x.max(920.0), max_y.max(460.0)];
 
@@ -621,7 +879,7 @@ fn build_topology_canvas<S: GuiHost>(graph: &TopologyGraph, ctx: &ViewRenderCtx<
     let mut edge_badges: Vec<(f32, f32, String, bool, bool)> = Vec::new();
     for g in &graph.groups {
         shape = shape
-            .rounded_rect([g.x, g.y, g.w, g.h], 10.0, k.c.layer_01.alpha(0.45))
+            .rounded_rect([g.x, g.y, g.w, g.h], 10.0, k.c.layer_01.alpha(0.72))
             .stroke_with(
                 vec![
                     [g.x, g.y],
@@ -630,9 +888,9 @@ fn build_topology_canvas<S: GuiHost>(graph: &TopologyGraph, ctx: &ViewRenderCtx<
                     [g.x, g.y + g.h],
                 ],
                 true,
-                1.0,
+                1.2,
                 LineCap::Round,
-                k.c.border_base.alpha(0.8),
+                k.c.border_base.alpha(0.95),
             );
     }
 
@@ -659,7 +917,7 @@ fn build_topology_canvas<S: GuiHost>(graph: &TopologyGraph, ctx: &ViewRenderCtx<
         let col = if active {
             base_col
         } else {
-            base_col.alpha(0.12)
+            base_col.alpha(0.30)
         };
 
         let sx = fx + fw * 0.5;
@@ -861,11 +1119,11 @@ fn build_topology_canvas<S: GuiHost>(graph: &TopologyGraph, ctx: &ViewRenderCtx<
             colors.border
         };
         let node_opacity = if dimmed_by_blast {
-            0.18
+            0.52
         } else if in_ego && in_focus {
             1.0
         } else {
-            0.22
+            0.48
         };
 
         let mut card = col()
@@ -1077,7 +1335,7 @@ fn build_topology_canvas<S: GuiHost>(graph: &TopologyGraph, ctx: &ViewRenderCtx<
                 .radius(4.0)
                 .fill(k.c.bg_base)
                 .border(1.0, badge_colors.border)
-                .opacity(if active { 0.96 } else { 0.2 })
+                .opacity(if active { 0.96 } else { 0.48 })
                 .child(text(label).font(theme.ty_overline).color(badge_colors.fg)),
         );
     }
@@ -1093,7 +1351,7 @@ fn build_topology_canvas<S: GuiHost>(graph: &TopologyGraph, ctx: &ViewRenderCtx<
     )
     .key("topology-zoom-pan")
     .label(tr(ctx.lang, "nav.topology"))
-    .padding(20.0)
+    .padding(24.0)
     .min_scale(0.18)
     .max_scale(2.5)
     .build(&gui.widgets.topology_zoom, pane)

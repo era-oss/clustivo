@@ -11,7 +11,7 @@
 use std::cell::RefCell;
 use std::hash::{Hash, Hasher};
 
-use clustivo_i18n::tr;
+use clustivo_i18n::{tr, tr_fmt};
 
 type HelmNotesCacheKey = (String, u32, usize, u64);
 
@@ -35,19 +35,24 @@ fn cached_redacted_helm_notes(name: &str, revision: u32, raw_notes: &str) -> (St
         val
     })
 }
-use clustivo_types::{GitOpsTool, HealthLevel, HelmChartSearchHit, HelmRepoEntry};
+use clustivo_types::{
+    GitOpsTool, HealthLevel, HelmChartSearchHit, HelmReleaseSummary, HelmRepoEntry,
+    LocalDriftStatus,
+};
 use rune::{El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::diff::DiffView;
 use rune_kit::{Button, ButtonVariant, CodeView, ControlSize, Markdown, ScrollBar, TextInput};
 
+use crate::components::status::{StatusGlyph, classify_status_glyph, status_pill};
+use crate::components::workbench::{KpiItem, empty_state_with_action, kpi_strip, workbench_header};
 use crate::host::GuiHost;
+use crate::sidebar_icons::ICON_HELM;
 use crate::state::{
     ConfirmActionKind, GuiAction, HelmDetailTab, HelmDiffTarget, HelmSubTab, InspectorTab,
 };
+use crate::theme::spacing;
 use crate::view_state::HelmValuesViewMode;
-use crate::views::{
-    ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, status_pill, view_header,
-};
+use crate::views::{ViewRenderCtx, card_shell, chip_pill, h_divider};
 
 /// Returns `false` for `ApplicationSet` and `AppProject` which do not support Reconcile/Suspend (`T4-39`).
 #[must_use]
@@ -123,11 +128,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
-        .padding(14.0)
-        .gap(10.0)
-        .child(view_header(
+        .padding(spacing::XL)
+        .gap(spacing::MD)
+        .child(workbench_header(
             tr(lang, "nav.helm"),
-            "Zero-CLI Helm v3 inspector, Repo browser, Argo Sync dialog & multi-cluster GitOps matrix",
+            tr(lang, "helm.subtitle"),
+            Some(&ICON_HELM),
             Some(sub_tabs),
             theme,
         ));
@@ -140,12 +146,71 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     }
 
     let Some(cs) = gui.active_cluster_state() else {
-        return root.child(empty_state(
+        return root.child(empty_state_with_action(
+            Some(&ICON_HELM),
             tr(lang, "nav.helm"),
-            "Connect to a cluster to inspect Helm v3 releases and GitOps applications.",
+            tr(lang, "helm.connect_hint"),
+            Some(tr(lang, "shell.refresh")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::RefreshActiveView);
+            }),
         ));
     };
+
+    if gui.helm_sub_tab == HelmSubTab::Releases && !cs.helm_releases.is_empty() {
+        let total = cs.helm_releases.len();
+        let deployed = cs
+            .helm_releases
+            .iter()
+            .filter(|r| r.status.eq_ignore_ascii_case("deployed"))
+            .count();
+        let failed = cs
+            .helm_releases
+            .iter()
+            .filter(|r| r.status.eq_ignore_ascii_case("failed"))
+            .count();
+        let other = total.saturating_sub(deployed + failed);
+        let total_s = total.to_string();
+        let dep_s = deployed.to_string();
+        let fail_s = failed.to_string();
+        let oth_s = other.to_string();
+        let kpis = [
+            KpiItem {
+                key: "helm-kpi-total",
+                label: tr(lang, "helm.kpi_releases"),
+                value: &total_s,
+                value_color: None,
+                active: false,
+            },
+            KpiItem {
+                key: "helm-kpi-deployed",
+                label: tr(lang, "helm.kpi_deployed"),
+                value: &dep_s,
+                value_color: Some(theme.k8s.running.fg),
+                active: false,
+            },
+            KpiItem {
+                key: "helm-kpi-failed",
+                label: tr(lang, "helm.kpi_failed"),
+                value: &fail_s,
+                value_color: Some(if failed > 0 {
+                    theme.k8s.failed.fg
+                } else {
+                    k.c.text_muted
+                }),
+                active: failed > 0,
+            },
+            KpiItem {
+                key: "helm-kpi-other",
+                label: tr(lang, "helm.kpi_pending_other"),
+                value: &oth_s,
+                value_color: (other > 0).then_some(theme.k8s.pending.fg),
+                active: false,
+            },
+        ];
+        root = root.child(kpi_strip(&kpis, theme));
+    }
 
     let left_panel = if gui.helm_sub_tab == HelmSubTab::Releases {
         render_releases_list(cs, ctx)
@@ -208,10 +273,15 @@ fn render_releases_list<S: GuiHost>(
     let dispatch = ctx.dispatch;
 
     if cs.helm_releases.is_empty() {
-        return card_shell(theme).h_full().child(empty_state(
-            "No Helm Releases Found",
-            "Click Refresh or switch to Repo Browser to browse charts.",
+        return card_shell(theme).h_full().child(empty_state_with_action(
+            Some(&ICON_HELM),
+            tr(ctx.lang, "helm.empty_title"),
+            tr(ctx.lang, "helm.empty_detail"),
+            Some(tr(ctx.lang, "shell.refresh")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::RefreshActiveView);
+            }),
         ));
     }
 
@@ -224,22 +294,24 @@ fn render_releases_list<S: GuiHost>(
         let ns_click = rel.namespace.clone();
         let name_click = rel.name.clone();
         let rev = rel.revision;
-        let colors = theme.status_colors(
-            &rel.status,
-            if rel.status.eq_ignore_ascii_case("deployed") {
-                HealthLevel::Healthy
-            } else if rel.status.eq_ignore_ascii_case("failed") {
-                HealthLevel::Error
-            } else {
-                HealthLevel::Warning
-            },
-        );
+        let health = if rel.status.eq_ignore_ascii_case("deployed") {
+            HealthLevel::Healthy
+        } else if rel.status.eq_ignore_ascii_case("failed") {
+            HealthLevel::Error
+        } else {
+            HealthLevel::Warning
+        };
+        let colors = theme.status_colors(&rel.status, health);
 
         list = list.child(
             col()
                 .key(format!("helm-rel-{}-{}", rel.namespace, rel.name))
                 .role("button")
-                .label(format!("Helm release {}/{}", rel.namespace, rel.name))
+                .label(tr_fmt(
+                    ctx.lang,
+                    "helm.release_a11y",
+                    &[("ns", &rel.namespace), ("name", &rel.name)],
+                ))
                 .w_full()
                 .min_w(0.0)
                 .padding(10.0)
@@ -283,7 +355,12 @@ fn render_releases_list<S: GuiHost>(
                                 .grow(1.0)
                                 .min_w(0.0),
                         )
-                        .child(status_pill(&rel.status, colors, theme)),
+                        .child(status_pill(
+                            &rel.status,
+                            classify_status_glyph(&rel.status, health),
+                            colors,
+                            theme,
+                        )),
                 )
                 .child(
                     row()
@@ -294,16 +371,26 @@ fn render_releases_list<S: GuiHost>(
                         .shrink()
                         .center_y()
                         .child(chip_pill(&rel.namespace, theme))
-                        .child(chip_pill(&format!("rev {rev}"), theme))
-                        .child(chip_pill(&format!("app {}", rel.app_version), theme)),
+                        .child(chip_pill(
+                            &tr_fmt(ctx.lang, "helm.rev_chip", &[("rev", &rev.to_string())]),
+                            theme,
+                        ))
+                        .child(chip_pill(
+                            &tr_fmt(ctx.lang, "helm.app_chip", &[("ver", &rel.app_version)]),
+                            theme,
+                        )),
                 )
                 .child(
-                    text(format!("chart: {}-{}", rel.chart_name, rel.chart_version))
-                        .font(k.ty.small)
-                        .color(k.c.text_muted)
-                        .truncate()
-                        .shrink()
-                        .min_w(0.0),
+                    text(tr_fmt(
+                        ctx.lang,
+                        "helm.chart_line",
+                        &[("name", &rel.chart_name), ("ver", &rel.chart_version)],
+                    ))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
                 ),
         );
     }
@@ -361,12 +448,12 @@ fn render_gitops_list<S: GuiHost>(
                 .w_full()
                 .gap(8.0)
                 .child(
-                    text("GitOps Sync Status")
+                    text(tr(ctx.lang, "helm.gitops_status_title"))
                         .font(theme.ty_section)
                         .color(k.c.text_base),
                 )
                 .child(
-                    text("No Argo CD (argoproj.io) or Flux CD (toolkit.fluxcd.io) CRDs detected on this cluster. Clustivo remains 100% agentless and activates GitOps controls automatically when those controllers exist.")
+                    text(tr(ctx.lang, "helm.gitops_none_body"))
                         .font(k.ty.small)
                         .color(k.c.text_muted)
                         .wrap()
@@ -379,8 +466,18 @@ fn render_gitops_list<S: GuiHost>(
                         .flex_wrap()
                         .shrink()
                         .min_w(0.0)
-                        .child(status_pill("Argo CD: Not installed", theme.k8s.neutral, theme))
-                        .child(status_pill("Flux CD: Not installed", theme.k8s.neutral, theme)),
+                        .child(status_pill(
+                            tr(ctx.lang, "helm.argo_not_installed"),
+                            StatusGlyph::CircleDashed,
+                            theme.k8s.neutral,
+                            theme,
+                        ))
+                        .child(status_pill(
+                            tr(ctx.lang, "helm.flux_not_installed"),
+                            StatusGlyph::CircleDashed,
+                            theme.k8s.neutral,
+                            theme,
+                        )),
                 ),
         );
     }
@@ -456,7 +553,7 @@ fn render_gitops_list<S: GuiHost>(
                 );
         } else {
             actions_row = actions_row.child(
-                Button::new("Inspect")
+                Button::new(tr(lang, "table.inspect"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -505,7 +602,12 @@ fn render_gitops_list<S: GuiHost>(
                                 .grow(1.0)
                                 .min_w(0.0),
                         )
-                        .child(status_pill(&rec.status_phase, colors, theme)),
+                        .child(status_pill(
+                            &rec.status_phase,
+                            classify_status_glyph(&rec.status_phase, rec.health),
+                            colors,
+                            theme,
+                        )),
                 )
                 .child(actions_row),
         );
@@ -558,7 +660,7 @@ fn render_argo_sync_dialog<S: GuiHost>(read_only: bool, ctx: &ViewRenderCtx<'_, 
                     ),
             )
             .child(
-                text("Select an Argo CD Application and click Sync to configure sync options.")
+                text(tr(lang, "helm.argo_select_hint"))
                     .font(k.ty.small)
                     .color(k.c.text_muted)
                     .wrap()
@@ -568,21 +670,17 @@ fn render_argo_sync_dialog<S: GuiHost>(read_only: bool, ctx: &ViewRenderCtx<'_, 
     };
 
     let flag_btn = |label: &str, active: bool, field: &'static str| {
-        Button::new(if active {
-            format!("{label} ✓")
-        } else {
-            label.to_owned()
-        })
-        .variant(if active {
-            ButtonVariant::Submit
-        } else {
-            ButtonVariant::Outline
-        })
-        .control_size(ControlSize::Small)
-        .on_press(move |s: &mut S, tx: &mut Tx| {
-            dispatch(s, tx, GuiAction::ToggleArgoSyncOption(field));
-        })
-        .build(k)
+        Button::new(label)
+            .variant(if active {
+                ButtonVariant::Submit
+            } else {
+                ButtonVariant::Outline
+            })
+            .control_size(ControlSize::Small)
+            .on_press(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ToggleArgoSyncOption(field));
+            })
+            .build(k)
     };
 
     card_shell(theme)
@@ -611,12 +709,16 @@ fn render_argo_sync_dialog<S: GuiHost>(read_only: bool, ctx: &ViewRenderCtx<'_, 
                 ),
         )
         .child(
-            text(format!("Target: {}", target_key.display_qualified()))
-                .font(theme.ty_mono_num)
-                .color(k.c.text_muted)
-                .wrap()
-                .w_full()
-                .min_w(0.0),
+            text(tr_fmt(
+                lang,
+                "helm.target_line",
+                &[("target", &target_key.display_qualified())],
+            ))
+            .font(theme.ty_mono_num)
+            .color(k.c.text_muted)
+            .wrap()
+            .w_full()
+            .min_w(0.0),
         )
         .child(
             row()
@@ -722,8 +824,8 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .center_y()
                 .child(
                     TextInput::new(&gui.widgets.helm_repo_name_edit)
-                        .placeholder("repo name")
-                        .label("Repo Name")
+                        .placeholder(tr(lang, "helm.repo_name_placeholder"))
+                        .label(tr(lang, "helm.repo_name_label"))
                         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.helm_repo_name_edit)
                         .build(k)
                         .w(140.0),
@@ -731,7 +833,7 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .child(
                     TextInput::new(&gui.widgets.helm_repo_url_edit)
                         .placeholder("https://charts.bitnami.com/bitnami")
-                        .label("Repo URL")
+                        .label(tr(lang, "helm.repo_url_label"))
                         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.helm_repo_url_edit)
                         .build(k)
                         .grow(1.0)
@@ -759,8 +861,8 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .center_y()
                 .child(
                     TextInput::new(&gui.widgets.helm_install_release_edit)
-                        .placeholder("Release name for Install/Upgrade (defaults to chart name)")
-                        .label("Release Name")
+                        .placeholder(tr(lang, "helm.install_release_placeholder"))
+                        .label(tr(lang, "helm.install_release_label"))
                         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.helm_install_release_edit)
                         .build(k)
                         .grow(1.0)
@@ -768,8 +870,8 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 )
                 .child(
                     TextInput::new(&gui.widgets.helm_dry_run_values_edit)
-                        .placeholder("values.yaml overrides (e.g. replicaCount: 2)")
-                        .label("Values YAML")
+                        .placeholder(tr(lang, "helm.values_yaml_placeholder"))
+                        .label(tr(lang, "helm.values_yaml_label"))
                         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.helm_dry_run_values_edit)
                         .build(k)
                         .grow(1.0)
@@ -786,8 +888,8 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .center_y()
                 .child(
                     TextInput::new(&gui.widgets.helm_chart_search_edit)
-                        .placeholder("Search charts (e.g. nginx, postgres)")
-                        .label("Search Charts")
+                        .placeholder(tr(lang, "helm.search_charts_placeholder"))
+                        .label(tr(lang, "helm.search_charts_label"))
                         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.helm_chart_search_edit)
                         .on_submit(move |s: &mut S, tx: &mut Tx| {
                             let q = s.gui().widgets.helm_chart_search_edit.text.clone();
@@ -798,7 +900,7 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .min_w(180.0),
                 )
                 .child(
-                    Button::new("Search")
+                    Button::new(tr(lang, "helm.search_btn"))
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -817,10 +919,13 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let read_only = gui.is_read_only(None);
     let mut hits_col = col().w_full().min_w(0.0).gap(6.0);
     if gui.helm_chart_hits.is_empty() {
-        hits_col = hits_col.child(empty_state(
-            "Search Helm Charts",
-            "Run a chart search above to inspect READMEs, values.schema.json forms, and dry-run templates.",
+        hits_col = hits_col.child(empty_state_with_action(
+            Some(&ICON_HELM),
+            tr(lang, "helm.search_empty_title"),
+            tr(lang, "helm.search_empty_detail"),
+            None,
             theme,
+            None::<fn(&mut S, &mut Tx)>,
         ));
     } else {
         for hit in &gui.helm_chart_hits {
@@ -978,9 +1083,13 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         let mut readme_card = card_shell(theme)
             .gap(8.0)
             .child(
-                text(format!("README: {}", readme.chart_ref))
-                    .font(theme.ty_section)
-                    .color(k.c.text_base),
+                text(tr_fmt(
+                    lang,
+                    "helm.readme_header",
+                    &[("chart", &readme.chart_ref)],
+                ))
+                .font(theme.ty_section)
+                .color(k.c.text_base),
             )
             .child(Markdown::new(&readme.readme_markdown).build(k));
 
@@ -992,7 +1101,7 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             .and_then(|p| p.as_object())
         {
             let mut schema_form = col().w_full().gap(6.0).child(
-                text("Dynamic values.schema.json Form")
+                text(tr(lang, "helm.schema_form_title"))
                     .font(theme.ty_overline)
                     .color(k.c.text_accent),
             );
@@ -1017,9 +1126,12 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .shrink()
                         .center_y()
                         .child(chip_pill(&format!("{field}: {typ}"), theme))
-                        .child(chip_pill(&format!("val={preset_val}"), theme))
+                        .child(chip_pill(
+                            &tr_fmt(lang, "helm.val_chip", &[("val", &preset_val)]),
+                            theme,
+                        ))
                         .child(
-                            Button::new("Apply Default")
+                            Button::new(tr(lang, "helm.apply_default_btn"))
                                 .variant(ButtonVariant::Ghost)
                                 .control_size(ControlSize::Small)
                                 .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -1058,7 +1170,7 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .shrink()
                 .center_y()
                 .child(
-                    Button::new("Install with Schema Values")
+                    Button::new(tr(lang, "helm.install_with_schema_btn"))
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
                         .disabled(read_only)
@@ -1091,7 +1203,7 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .key("helm-schema-install-btn"),
                 )
                 .child(
-                    Button::new("Upgrade with Schema Values")
+                    Button::new(tr(lang, "helm.upgrade_with_schema_btn"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .disabled(read_only)
@@ -1181,7 +1293,7 @@ fn render_fleet_matrix<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let k = &theme.kit;
     let dispatch = ctx.dispatch;
 
-    let refresh_btn = Button::new("Build Matrix")
+    let refresh_btn = Button::new(tr(ctx.lang, "helm.build_matrix_btn"))
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Small)
         .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -1200,7 +1312,7 @@ fn render_fleet_matrix<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .min_w(0.0)
                 .center_y()
                 .child(
-                    text("Multi-Cluster GitOps Fleet Matrix")
+                    text(tr(ctx.lang, "helm.fleet_matrix_title"))
                         .font(theme.ty_section)
                         .color(k.c.text_base)
                         .grow(1.0)
@@ -1210,10 +1322,15 @@ fn render_fleet_matrix<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         );
 
     let Some(matrix) = &gui.gitops_fleet_matrix else {
-        return content.child(empty_state(
-            "Fleet Matrix Not Loaded",
-            "Click Build Matrix to compare Argo CD and Flux sync status across all connected clusters.",
+        return content.child(empty_state_with_action(
+            Some(&ICON_HELM),
+            tr(ctx.lang, "helm.fleet_matrix_empty_title"),
+            tr(ctx.lang, "helm.fleet_matrix_empty_detail"),
+            Some(tr(ctx.lang, "helm.build_matrix_btn")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::BuildGitOpsFleetMatrix);
+            }),
         ));
     };
 
@@ -1236,6 +1353,11 @@ fn render_fleet_matrix<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 };
                 cells_row = cells_row.child(status_pill(
                     &format!("{}: {}", cid.0, cell.sync_status),
+                    if cell.suspended {
+                        StatusGlyph::Square
+                    } else {
+                        classify_status_glyph(&cell.sync_status, health)
+                    },
                     theme.status_colors(&cell.sync_status, health),
                     theme,
                 ));
@@ -1288,19 +1410,22 @@ fn render_detail_pane<S: GuiHost>(
         .or_else(|| cs.helm_releases.first());
 
     let Some(rel) = selected_summary else {
-        return card_shell(theme).h_full().child(empty_state(
-            "Select a Helm Release",
-            "Choose a release on the left to inspect revision diffs, computed values, manifests, and release notes.",
+        return card_shell(theme).h_full().child(empty_state_with_action(
+            Some(&ICON_HELM),
+            tr(ctx.lang, "helm.select_release_title"),
+            tr(ctx.lang, "helm.select_release_detail"),
+            None,
             theme,
+            None::<fn(&mut S, &mut Tx)>,
         ));
     };
 
     let rev_from = gui.helm_from_rev.max(1);
     let rev_to = gui.helm_to_rev.max(rev_from);
     let guard_hint = if read_only {
-        "Read-Only"
+        tr(ctx.lang, "shell.read_only_badge")
     } else {
-        "SafetyGuard"
+        tr(ctx.lang, "helm.safety_guard_label")
     };
 
     let up_rel = rel.name.clone();
@@ -1316,6 +1441,9 @@ fn render_detail_pane<S: GuiHost>(
     let un_name = rel.name.clone();
     let diff_ns = rel.namespace.clone();
     let diff_name = rel.name.clone();
+    let drift_ns = rel.namespace.clone();
+    let drift_name = rel.name.clone();
+    let drift_rev = rel.revision;
     let hooks_active = gui.view_states.helm.hooks_tab_active;
     let hooks_count = cs.helm_detail.as_ref().map_or(0, |d| d.hooks.len());
 
@@ -1383,14 +1511,18 @@ fn render_detail_pane<S: GuiHost>(
         .shrink()
         .center_y()
         .child(
-            text("Upgrade Chart Ref:")
+            text(tr(ctx.lang, "helm.upgrade_chart_ref_label"))
                 .font(theme.ty_overline)
                 .color(k.c.text_muted),
         )
         .child(
             TextInput::new(&gui.widgets.helm_repo_name_edit)
-                .placeholder(format!("{default_chart_ref} (repo/chart or oci://…)"))
-                .label("Upgrade Chart Reference")
+                .placeholder(tr_fmt(
+                    ctx.lang,
+                    "helm.upgrade_chart_ref_placeholder",
+                    &[("chart_ref", &default_chart_ref)],
+                ))
+                .label(tr(ctx.lang, "helm.upgrade_chart_ref_a11y"))
                 .on_edit(|s: &mut S| &mut s.gui_mut().widgets.helm_repo_name_edit)
                 .build(k)
                 .key("helm-upgrade-chart-ref-input")
@@ -1420,7 +1552,20 @@ fn render_detail_pane<S: GuiHost>(
                         .shrink()
                         .min_w(0.0),
                 )
-                .child(chip_pill(&format!("Rev {rev_from} vs Rev {rev_to}"), theme))
+                .child(
+                    if !hooks_active && gui.helm_detail_tab == HelmDetailTab::LiveDrift {
+                        el().shrink_by(0.0)
+                    } else {
+                        chip_pill(
+                            &tr_fmt(
+                                ctx.lang,
+                                "helm.rev_compare_chip",
+                                &[("from", &rev_from.to_string()), ("to", &rev_to.to_string())],
+                            ),
+                            theme,
+                        )
+                    },
+                )
                 .child(spacer())
                 .child(
                     Button::new(tr(ctx.lang, "helm.upgrade"))
@@ -1466,6 +1611,26 @@ fn render_detail_pane<S: GuiHost>(
                             );
                         })
                         .build(k),
+                )
+                .child(
+                    Button::new(tr(ctx.lang, "helm.drift.check_live_drift"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            s.gui_mut().view_states.helm.hooks_tab_active = false;
+                            dispatch(s, tx, GuiAction::SetHelmDetailTab(HelmDetailTab::LiveDrift));
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::CheckHelmLiveDrift {
+                                    namespace: drift_ns.clone(),
+                                    release_name: drift_name.clone(),
+                                    revision: drift_rev,
+                                },
+                            );
+                        })
+                        .build(k)
+                        .key("helm-check-live-drift-btn"),
                 )
                 .child(
                     Button::new(format!("{} ({guard_hint})", tr(ctx.lang, "helm.rollback")))
@@ -1537,68 +1702,98 @@ fn render_detail_pane<S: GuiHost>(
                     ctx,
                 ))
                 .child(detail_tab_btn(
-                    "Notes",
+                    tr(ctx.lang, "helm.notes_tab"),
                     HelmDetailTab::Notes,
                     hooks_active,
                     ctx,
                 ))
                 .child(
-                    Button::new(format!("Hooks ({hooks_count})"))
-                        .variant(if hooks_active {
-                            ButtonVariant::Submit
-                        } else {
-                            ButtonVariant::Ghost
-                        })
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut S, _tx: &mut Tx| {
-                            s.gui_mut().view_states.helm.hooks_tab_active = true;
-                            s.gui_mut().bump_revision();
-                        })
-                        .build(k)
-                        .key("helm-detail-hooks-tab"),
+                    detail_tab_btn(
+                        tr(ctx.lang, "helm.drift.tab"),
+                        HelmDetailTab::LiveDrift,
+                        hooks_active,
+                        ctx,
+                    )
+                    .key("helm-detail-live-drift-tab"),
+                )
+                .child(
+                    Button::new(tr_fmt(
+                        ctx.lang,
+                        "helm.hooks_tab_count",
+                        &[("count", &hooks_count.to_string())],
+                    ))
+                    .variant(if hooks_active {
+                        ButtonVariant::Submit
+                    } else {
+                        ButtonVariant::Ghost
+                    })
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut S, _tx: &mut Tx| {
+                        s.gui_mut().view_states.helm.hooks_tab_active = true;
+                        s.gui_mut().bump_revision();
+                    })
+                    .build(k)
+                    .key("helm-detail-hooks-tab"),
                 )
                 .child(spacer())
                 .child(
-                    Button::new("Manifest Diff")
-                        .variant(if gui.helm_diff_target == HelmDiffTarget::Manifest {
-                            ButtonVariant::Submit
-                        } else {
-                            ButtonVariant::Ghost
-                        })
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut S, tx: &mut Tx| {
-                            s.gui_mut().view_states.helm.hooks_tab_active = false;
-                            dispatch(
-                                s,
-                                tx,
-                                GuiAction::SetHelmDiffTarget(HelmDiffTarget::Manifest),
-                            );
-                        })
-                        .build(k),
-                )
-                .child(
-                    Button::new("Values Diff")
-                        .variant(if gui.helm_diff_target == HelmDiffTarget::Values {
-                            ButtonVariant::Submit
-                        } else {
-                            ButtonVariant::Ghost
-                        })
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut S, tx: &mut Tx| {
-                            s.gui_mut().view_states.helm.hooks_tab_active = false;
-                            dispatch(s, tx, GuiAction::SetHelmDiffTarget(HelmDiffTarget::Values));
-                        })
-                        .build(k),
+                    if !hooks_active && gui.helm_detail_tab == HelmDetailTab::LiveDrift {
+                        el().shrink_by(0.0)
+                    } else {
+                        row()
+                            .shrink_by(0.0)
+                            .gap(5.0)
+                            .center_y()
+                            .child(
+                                Button::new(tr(ctx.lang, "helm.manifest_diff_btn"))
+                                    .variant(if gui.helm_diff_target == HelmDiffTarget::Manifest {
+                                        ButtonVariant::Submit
+                                    } else {
+                                        ButtonVariant::Ghost
+                                    })
+                                    .control_size(ControlSize::Small)
+                                    .on_press(move |s: &mut S, tx: &mut Tx| {
+                                        s.gui_mut().view_states.helm.hooks_tab_active = false;
+                                        dispatch(
+                                            s,
+                                            tx,
+                                            GuiAction::SetHelmDiffTarget(HelmDiffTarget::Manifest),
+                                        );
+                                    })
+                                    .build(k),
+                            )
+                            .child(
+                                Button::new(tr(ctx.lang, "helm.values_diff_btn"))
+                                    .variant(if gui.helm_diff_target == HelmDiffTarget::Values {
+                                        ButtonVariant::Submit
+                                    } else {
+                                        ButtonVariant::Ghost
+                                    })
+                                    .control_size(ControlSize::Small)
+                                    .on_press(move |s: &mut S, tx: &mut Tx| {
+                                        s.gui_mut().view_states.helm.hooks_tab_active = false;
+                                        dispatch(
+                                            s,
+                                            tx,
+                                            GuiAction::SetHelmDiffTarget(HelmDiffTarget::Values),
+                                        );
+                                    })
+                                    .build(k),
+                            )
+                    },
                 ),
         );
 
     let body = if hooks_active {
         if let Some(detail) = &cs.helm_detail {
             if detail.hooks.is_empty() {
-                empty_state(
-                    "No Helm Hooks",
-                    "No lifecycle hooks (pre-install, post-upgrade, test, etc.) were recorded for this revision.",
+                empty_state_with_action(
+                    Some(&ICON_HELM),
+                    tr(ctx.lang, "helm.no_hooks_title"),
+                    tr(ctx.lang, "helm.no_hooks_detail"),
+                    None,
                     theme,
+                    None::<fn(&mut S, &mut Tx)>,
                 )
             } else {
                 let mut hooks_col = col().w_full().min_w(0.0).padding(10.0).gap(8.0);
@@ -1631,26 +1826,47 @@ fn render_detail_pane<S: GuiHost>(
                                 .min_w(100.0),
                         );
                     if is_test {
-                        hook_hdr = hook_hdr.child(status_pill("test hook", k.c.info, theme));
+                        hook_hdr = hook_hdr.child(status_pill(
+                            tr(ctx.lang, "helm.hook_test"),
+                            StatusGlyph::CirclePartial,
+                            k.c.info,
+                            theme,
+                        ));
                     }
                     if is_delete {
-                        hook_hdr =
-                            hook_hdr.child(status_pill("delete hook", theme.k8s.pending, theme));
+                        hook_hdr = hook_hdr.child(status_pill(
+                            tr(ctx.lang, "helm.hook_delete"),
+                            StatusGlyph::Triangle,
+                            theme.k8s.pending,
+                            theme,
+                        ));
                     } else if is_upgrade_or_install {
-                        hook_hdr =
-                            hook_hdr.child(status_pill("lifecycle", theme.k8s.running, theme));
+                        hook_hdr = hook_hdr.child(status_pill(
+                            tr(ctx.lang, "helm.hook_lifecycle"),
+                            StatusGlyph::CircleFilled,
+                            theme.k8s.running,
+                            theme,
+                        ));
                     }
-                    hook_hdr = hook_hdr.child(chip_pill(&format!("weight {}", h.weight), theme));
+                    hook_hdr = hook_hdr.child(chip_pill(
+                        &tr_fmt(
+                            ctx.lang,
+                            "helm.hook_weight",
+                            &[("weight", &h.weight.to_string())],
+                        ),
+                        theme,
+                    ));
+                    let events_str = if h.events.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        h.events.join(", ")
+                    };
                     hooks_col = hooks_col.child(
                         card_shell(theme).gap(4.0).child(hook_hdr).child(
-                            text(format!(
-                                "Events: {}  •  Path: {}",
-                                if h.events.is_empty() {
-                                    "none".to_owned()
-                                } else {
-                                    h.events.join(", ")
-                                },
-                                h.path
+                            text(tr_fmt(
+                                ctx.lang,
+                                "helm.hook_meta",
+                                &[("events", &events_str), ("path", &h.path)],
                             ))
                             .font(k.ty.small)
                             .color(k.c.text_muted)
@@ -1672,10 +1888,13 @@ fn render_detail_pane<S: GuiHost>(
                     .scroll_bar(k)
             }
         } else {
-            empty_state(
-                "Hooks Not Loaded",
-                "Select a release on the left to inspect its Helm lifecycle hooks.",
+            empty_state_with_action(
+                Some(&ICON_HELM),
+                tr(ctx.lang, "helm.hooks_not_loaded_title"),
+                tr(ctx.lang, "helm.hooks_not_loaded_detail"),
+                None,
                 theme,
+                None::<fn(&mut S, &mut Tx)>,
             )
         }
     } else {
@@ -1693,22 +1912,42 @@ fn render_detail_pane<S: GuiHost>(
                         .center_y()
                         .fill(k.c.bg_deep)
                         .child(status_pill(
-                            &format!("+{} manifest", diff.manifest_added),
+                            &tr_fmt(
+                                ctx.lang,
+                                "helm.diff_manifest_added",
+                                &[("count", &diff.manifest_added.to_string())],
+                            ),
+                            StatusGlyph::CircleFilled,
                             theme.k8s.running,
                             theme,
                         ))
                         .child(status_pill(
-                            &format!("-{} manifest", diff.manifest_removed),
+                            &tr_fmt(
+                                ctx.lang,
+                                "helm.diff_manifest_removed",
+                                &[("count", &diff.manifest_removed.to_string())],
+                            ),
+                            StatusGlyph::Diamond,
                             theme.k8s.failed,
                             theme,
                         ))
                         .child(status_pill(
-                            &format!("+{} values", diff.values_added),
+                            &tr_fmt(
+                                ctx.lang,
+                                "helm.diff_values_added",
+                                &[("count", &diff.values_added.to_string())],
+                            ),
+                            StatusGlyph::CircleFilled,
                             theme.k8s.running,
                             theme,
                         ))
                         .child(status_pill(
-                            &format!("-{} values", diff.values_removed),
+                            &tr_fmt(
+                                ctx.lang,
+                                "helm.diff_values_removed",
+                                &[("count", &diff.values_removed.to_string())],
+                            ),
+                            StatusGlyph::Diamond,
                             theme.k8s.failed,
                             theme,
                         ));
@@ -1736,10 +1975,13 @@ fn render_detail_pane<S: GuiHost>(
                                 .child(diff_el),
                         )
                 } else {
-                    empty_state(
-                        "No Revision Diff Loaded",
-                        "Select a release with 2+ revisions or click Diff to compare rendered manifests and values.",
+                    empty_state_with_action(
+                        Some(&ICON_HELM),
+                        tr(ctx.lang, "helm.diff_empty_title"),
+                        tr(ctx.lang, "helm.diff_empty_detail"),
+                        None,
                         theme,
+                        None::<fn(&mut S, &mut Tx)>,
                     )
                 }
             }
@@ -1749,15 +1991,15 @@ fn render_detail_pane<S: GuiHost>(
                     let (selected_yaml, empty_comment) = match val_mode {
                         HelmValuesViewMode::User => (
                             detail.user_values_yaml.as_str(),
-                            "# No user-supplied values recorded for this revision.\n",
+                            tr(ctx.lang, "helm.no_user_values"),
                         ),
                         HelmValuesViewMode::Default => (
                             detail.default_values_yaml.as_str(),
-                            "# No chart default values recorded for this revision.\n",
+                            tr(ctx.lang, "helm.no_default_values"),
                         ),
                         HelmValuesViewMode::Computed => (
                             detail.computed_values_yaml.as_str(),
-                            "# No computed values recorded for this revision.\n",
+                            tr(ctx.lang, "helm.no_computed_values"),
                         ),
                     };
                     let shown_yaml = if selected_yaml.trim().is_empty() {
@@ -1776,7 +2018,7 @@ fn render_detail_pane<S: GuiHost>(
                         .center_y()
                         .fill(k.c.bg_deep)
                         .child(
-                            Button::new("User")
+                            Button::new(tr(ctx.lang, "helm.values_mode_user"))
                                 .variant(if val_mode == HelmValuesViewMode::User {
                                     ButtonVariant::Submit
                                 } else {
@@ -1792,7 +2034,7 @@ fn render_detail_pane<S: GuiHost>(
                                 .key("helm-values-mode-user"),
                         )
                         .child(
-                            Button::new("Default")
+                            Button::new(tr(ctx.lang, "helm.values_mode_default"))
                                 .variant(if val_mode == HelmValuesViewMode::Default {
                                     ButtonVariant::Submit
                                 } else {
@@ -1808,7 +2050,7 @@ fn render_detail_pane<S: GuiHost>(
                                 .key("helm-values-mode-default"),
                         )
                         .child(
-                            Button::new("Computed")
+                            Button::new(tr(ctx.lang, "helm.values_mode_computed"))
                                 .variant(if val_mode == HelmValuesViewMode::Computed {
                                     ButtonVariant::Submit
                                 } else {
@@ -1849,10 +2091,13 @@ fn render_detail_pane<S: GuiHost>(
                                 .scroll_bar(k),
                         )
                 } else {
-                    empty_state(
-                        "Values Not Loaded",
-                        "Click a release to decode its values.",
+                    empty_state_with_action(
+                        Some(&ICON_HELM),
+                        tr(ctx.lang, "helm.values_not_loaded_title"),
+                        tr(ctx.lang, "helm.values_not_loaded_detail"),
+                        None,
                         theme,
+                        None::<fn(&mut S, &mut Tx)>,
                     )
                 }
             }
@@ -1875,10 +2120,13 @@ fn render_detail_pane<S: GuiHost>(
                         )
                         .scroll_bar(k)
                 } else {
-                    empty_state(
-                        "Manifest Not Loaded",
-                        "Click a release to inspect its rendered YAML manifests.",
+                    empty_state_with_action(
+                        Some(&ICON_HELM),
+                        tr(ctx.lang, "helm.manifest_not_loaded_title"),
+                        tr(ctx.lang, "helm.manifest_not_loaded_detail"),
+                        None,
                         theme,
+                        None::<fn(&mut S, &mut Tx)>,
                     )
                 }
             }
@@ -1892,10 +2140,7 @@ fn render_detail_pane<S: GuiHost>(
                             &detail.notes,
                         )
                     } else {
-                        (
-                            "No release NOTES.txt recorded for this revision.".to_owned(),
-                            0,
-                        )
+                        (tr(ctx.lang, "helm.no_notes_recorded").to_owned(), 0)
                     };
                     let copy_notes = redacted_notes.clone();
                     let mut notes_hdr = row()
@@ -1909,7 +2154,7 @@ fn render_detail_pane<S: GuiHost>(
                         .center_y()
                         .fill(k.c.bg_deep)
                         .child(
-                            text("NOTES.txt (Post-Install Instructions)")
+                            text(tr(ctx.lang, "helm.notes_header"))
                                 .font(theme.ty_overline)
                                 .color(k.c.text_muted)
                                 .truncate()
@@ -1918,13 +2163,18 @@ fn render_detail_pane<S: GuiHost>(
                         );
                     if redacted_count > 0 {
                         notes_hdr = notes_hdr.child(status_pill(
-                            &format!("{redacted_count} redacted"),
+                            &tr_fmt(
+                                ctx.lang,
+                                "helm.notes_redacted",
+                                &[("count", &redacted_count.to_string())],
+                            ),
+                            StatusGlyph::CircleFilled,
                             theme.k8s.running,
                             theme,
                         ));
                     }
                     notes_hdr = notes_hdr.child(
-                        Button::new("Copy NOTES.txt")
+                        Button::new(tr(ctx.lang, "helm.copy_notes_btn"))
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
                             .disabled(!has_notes)
@@ -1971,13 +2221,17 @@ fn render_detail_pane<S: GuiHost>(
                                 .scroll_bar(k),
                         )
                 } else {
-                    empty_state(
-                        "Notes Not Loaded",
-                        "Click a release to view NOTES.txt.",
+                    empty_state_with_action(
+                        Some(&ICON_HELM),
+                        tr(ctx.lang, "helm.notes_not_loaded_title"),
+                        tr(ctx.lang, "helm.notes_not_loaded_detail"),
+                        None,
                         theme,
+                        None::<fn(&mut S, &mut Tx)>,
                     )
                 }
             }
+            HelmDetailTab::LiveDrift => render_helm_live_drift(ctx, cs, rel),
         }
     };
 
@@ -1993,6 +2247,443 @@ fn render_detail_pane<S: GuiHost>(
         .child(header)
         .child(h_divider(k.c.border_weak))
         .child(el().w_full().grow(1.0).min_w(0.0).min_h(0.0).child(body))
+}
+
+/// Defense-in-depth redactor for Helm Live Drift YAML previews (never leaks Secret values).
+#[must_use]
+fn sanitize_drift_yaml_for_display(kind: &str, yaml: &str) -> String {
+    if kind.eq_ignore_ascii_case("Secret") {
+        let has_secret_kind = yaml.lines().any(|l| {
+            let t = l.trim();
+            t == "kind: Secret" || t == "kind: \"Secret\"" || t == "kind: 'Secret'"
+        });
+        if has_secret_kind {
+            return clustivo_core::SafetyGuard::redact_yaml_secrets(yaml);
+        }
+        let wrapped = format!("kind: Secret\n{yaml}");
+        let redacted = clustivo_core::SafetyGuard::redact_yaml_secrets(&wrapped);
+        return redacted
+            .strip_prefix("kind: Secret\n")
+            .unwrap_or(&redacted)
+            .to_owned();
+    }
+    clustivo_core::redact_diagnostic_text(yaml, true).0
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DriftDiffLineKind {
+    Context,
+    Removed,
+    Added,
+}
+
+/// Computes compact line-by-line diff preview pairs between `local_yaml` (rendered) and `live_yaml`.
+#[must_use]
+fn compute_helm_drift_diff_lines(
+    local_yaml: &str,
+    live_yaml: &str,
+    max_lines: usize,
+) -> Vec<(DriftDiffLineKind, String)> {
+    let left: Vec<&str> = local_yaml.lines().collect();
+    let right: Vec<&str> = live_yaml.lines().collect();
+    let mut out = Vec::new();
+    let len = left.len().max(right.len());
+    for i in 0..len {
+        if out.len() >= max_lines {
+            break;
+        }
+        match (left.get(i), right.get(i)) {
+            (Some(l), Some(r)) if l == r => {
+                // Keep immediate context only when near changes; skip huge unchanged spans.
+                let near_change = (i > 0 && left.get(i - 1) != right.get(i - 1))
+                    || (i + 1 < len && left.get(i + 1) != right.get(i + 1));
+                if near_change {
+                    out.push((DriftDiffLineKind::Context, format!("  {l}")));
+                }
+            }
+            (Some(l), Some(r)) => {
+                out.push((DriftDiffLineKind::Removed, format!("- {l}")));
+                if out.len() < max_lines {
+                    out.push((DriftDiffLineKind::Added, format!("+ {r}")));
+                }
+            }
+            (Some(l), None) => out.push((DriftDiffLineKind::Removed, format!("- {l}"))),
+            (None, Some(r)) => out.push((DriftDiffLineKind::Added, format!("+ {r}"))),
+            (None, None) => {}
+        }
+    }
+    out
+}
+
+/// Renders the `UPG-1` Helm Live Drift Detection tab.
+fn render_helm_live_drift<S: GuiHost>(
+    ctx: &ViewRenderCtx<'_, S>,
+    cs: &crate::state::ClusterRuntimeState,
+    rel: &HelmReleaseSummary,
+) -> El {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let lang = ctx.lang;
+    let dispatch = ctx.dispatch;
+
+    let check_ns = rel.namespace.clone();
+    let check_name = rel.name.clone();
+    let check_rev = rel.revision;
+
+    if gui.helm_live_drift_loading {
+        return col()
+            .key("helm-live-drift-loading")
+            .w_full()
+            .grow(1.0)
+            .min_w(0.0)
+            .padding(14.0)
+            .gap(8.0)
+            .child(
+                text(tr(lang, "helm.drift.checking"))
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            );
+    }
+
+    let has_conflicting_target = match gui.helm_live_drift_target.as_ref() {
+        Some((cid, ns, name)) => {
+            cid != &cs.entry.cluster_id || ns != &rel.namespace || name != &rel.name
+        }
+        None => gui.helm_live_drift_report.as_ref().is_some_and(|rep| {
+            rep.cluster_id != cs.entry.cluster_id
+                || rep.namespace != rel.namespace
+                || rep.release_name != rel.name
+        }),
+    };
+    if let Some(err) = gui
+        .helm_live_drift_error
+        .as_ref()
+        .filter(|_| !has_conflicting_target)
+    {
+        return col()
+            .key("helm-live-drift-error")
+            .w_full()
+            .grow(1.0)
+            .min_w(0.0)
+            .padding(14.0)
+            .gap(8.0)
+            .child(
+                card_shell(theme)
+                    .border(1.0, theme.k8s.failed.border)
+                    .child(
+                        text(err.clone())
+                            .font(k.ty.small)
+                            .color(theme.k8s.failed.fg)
+                            .wrap()
+                            .w_full()
+                            .min_w(0.0),
+                    ),
+            )
+            .child(
+                Button::new(tr(lang, "helm.drift.check_live_drift"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::CheckHelmLiveDrift {
+                                namespace: check_ns.clone(),
+                                release_name: check_name.clone(),
+                                revision: check_rev,
+                            },
+                        );
+                    })
+                    .build(k)
+                    .key("helm-live-drift-retry-btn"),
+            );
+    }
+
+    let matching_report = gui.helm_live_drift_report.as_ref().filter(|rep| {
+        rep.cluster_id == cs.entry.cluster_id
+            && rep.namespace == rel.namespace
+            && rep.release_name == rel.name
+    });
+
+    let Some(report) = matching_report else {
+        return empty_state_with_action(
+            Some(&ICON_HELM),
+            tr(lang, "helm.drift.not_checked_title"),
+            tr(lang, "helm.drift.not_checked_detail"),
+            Some(tr(lang, "helm.drift.check_live_drift")),
+            theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(
+                    s,
+                    tx,
+                    GuiAction::CheckHelmLiveDrift {
+                        namespace: check_ns.clone(),
+                        release_name: check_name.clone(),
+                        revision: check_rev,
+                    },
+                );
+            }),
+        );
+    };
+
+    let mut stats = row()
+        .key("helm-live-drift-kpis")
+        .w_full()
+        .min_w(0.0)
+        .px(10.0)
+        .py(6.0)
+        .gap(6.0)
+        .flex_wrap()
+        .shrink()
+        .center_y()
+        .fill(k.c.bg_deep)
+        .child(
+            text(tr(lang, "helm.drift.live_drift_title"))
+                .font(theme.ty_overline)
+                .color(k.c.text_muted)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(status_pill(
+            &tr_fmt(
+                lang,
+                "helm.drift.in_sync_badge",
+                &[("count", &report.in_sync_count.to_string())],
+            ),
+            StatusGlyph::CircleFilled,
+            theme.k8s.running,
+            theme,
+        ))
+        .child(status_pill(
+            &tr_fmt(
+                lang,
+                "helm.drift.drifted_badge",
+                &[("count", &report.drifted_count.to_string())],
+            ),
+            if report.drifted_count > 0 {
+                StatusGlyph::Triangle
+            } else {
+                StatusGlyph::CircleDashed
+            },
+            if report.drifted_count > 0 {
+                theme.k8s.pending
+            } else {
+                theme.k8s.neutral
+            },
+            theme,
+        ))
+        .child(status_pill(
+            &tr_fmt(
+                lang,
+                "helm.drift.missing_badge",
+                &[("count", &report.missing_in_cluster_count.to_string())],
+            ),
+            if report.missing_in_cluster_count > 0 {
+                StatusGlyph::Diamond
+            } else {
+                StatusGlyph::CircleDashed
+            },
+            if report.missing_in_cluster_count > 0 {
+                theme.k8s.failed
+            } else {
+                theme.k8s.neutral
+            },
+            theme,
+        ));
+
+    if report.redacted_secret_count > 0 {
+        let redacted_note =
+            if lang == clustivo_types::Language::En && report.redacted_secret_count == 1 {
+                "1 Secret value redacted before diffing (key names preserved).".to_owned()
+            } else {
+                tr_fmt(
+                    lang,
+                    "helm.drift.redacted_secrets_note",
+                    &[("count", &report.redacted_secret_count.to_string())],
+                )
+            };
+        stats = stats.child(status_pill(
+            &redacted_note,
+            StatusGlyph::CircleFilled,
+            k.c.info,
+            theme,
+        ));
+    }
+
+    let mut content = col()
+        .key("helm-live-drift-list")
+        .w_full()
+        .min_w(0.0)
+        .padding(10.0)
+        .gap(8.0);
+
+    for warn in &report.warnings {
+        content = content.child(
+            card_shell(theme)
+                .border(1.0, theme.k8s.pending.border)
+                .child(
+                    text(warn.clone())
+                        .font(k.ty.small)
+                        .color(theme.k8s.pending.fg)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                ),
+        );
+    }
+
+    if report.drifted_count == 0 && report.missing_in_cluster_count == 0 {
+        content = content.child(
+            card_shell(theme)
+                .border(1.0, theme.k8s.running.border)
+                .child(
+                    text(tr(lang, "helm.drift.no_drift_summary"))
+                        .font(k.ty.small_medium)
+                        .color(theme.k8s.running.fg)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                ),
+        );
+    }
+
+    for (idx, entry) in report.entries.iter().enumerate() {
+        let (status_label, glyph, colors) = match entry.status {
+            LocalDriftStatus::InSync => ("In Sync", StatusGlyph::CircleFilled, theme.k8s.running),
+            LocalDriftStatus::Drifted => ("Drifted", StatusGlyph::Triangle, theme.k8s.pending),
+            LocalDriftStatus::LocalOnly => ("Missing", StatusGlyph::Diamond, theme.k8s.failed),
+            LocalDriftStatus::ClusterOnly => ("Cluster Only", StatusGlyph::CirclePartial, k.c.info),
+            LocalDriftStatus::ParseError => ("Parse Error", StatusGlyph::Diamond, theme.k8s.failed),
+        };
+        let target_label = match &entry.namespace {
+            Some(ns) if !ns.is_empty() => format!("{ns}/{}", entry.name),
+            _ => entry.name.clone(),
+        };
+        let safe_local = sanitize_drift_yaml_for_display(&entry.kind, &entry.local_yaml);
+        let safe_live = entry
+            .live_yaml
+            .as_deref()
+            .map(|y| sanitize_drift_yaml_for_display(&entry.kind, y))
+            .unwrap_or_default();
+
+        let mut card = card_shell(theme)
+            .key(format!("helm-drift-entry-{idx}"))
+            .gap(6.0)
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .flex_wrap()
+                    .shrink()
+                    .center_y()
+                    .child(chip_pill(&entry.kind, theme))
+                    .child(
+                        text(target_label.clone())
+                            .font(theme.ty_mono_num)
+                            .color(k.c.text_base)
+                            .truncate()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(80.0),
+                    )
+                    .child(status_pill(status_label, glyph, colors, theme)),
+            );
+
+        if !entry.summary.trim().is_empty() {
+            card = card.child(
+                text(entry.summary.clone())
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            );
+        }
+
+        if entry.status != LocalDriftStatus::InSync
+            && (!safe_local.is_empty() || !safe_live.is_empty())
+        {
+            let diff_lines = compute_helm_drift_diff_lines(&safe_local, &safe_live, 24);
+            if !diff_lines.is_empty() {
+                let mut diff_box = col()
+                    .w_full()
+                    .min_w(0.0)
+                    .padding(6.0)
+                    .gap(2.0)
+                    .radius(6.0)
+                    .fill(k.c.bg_deep)
+                    .border(1.0, k.c.border_muted);
+                for (line_kind, line_text) in diff_lines {
+                    let (fg, bg) = match line_kind {
+                        DriftDiffLineKind::Context => (k.c.text_muted, k.c.bg_deep),
+                        DriftDiffLineKind::Removed => (theme.k8s.failed.fg, theme.k8s.failed.bg),
+                        DriftDiffLineKind::Added => (theme.k8s.running.fg, theme.k8s.running.bg),
+                    };
+                    diff_box = diff_box.child(
+                        row().w_full().min_w(0.0).px(4.0).py(1.0).fill(bg).child(
+                            text(line_text)
+                                .font(theme.ty_mono_code)
+                                .color(fg)
+                                .wrap()
+                                .w_full()
+                                .min_w(0.0),
+                        ),
+                    );
+                }
+                card = card.child(diff_box);
+            }
+
+            let diff_label = format!("{}/{}", entry.kind, target_label);
+            let left_for_view = safe_local.clone();
+            let right_for_view = safe_live.clone();
+            card = card.child(
+                row().w_full().min_w(0.0).child(spacer()).child(
+                    Button::new(tr(lang, "inspector.diff"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            s.gui_mut().set_helm_diff_cached(
+                                &diff_label,
+                                &left_for_view,
+                                &right_for_view,
+                            );
+                            s.gui_mut().view_states.helm.hooks_tab_active = false;
+                            dispatch(s, tx, GuiAction::SetHelmDetailTab(HelmDetailTab::Diff));
+                        })
+                        .build(k),
+                ),
+            );
+        }
+
+        content = content.child(card);
+    }
+
+    col()
+        .key("helm-live-drift-tab")
+        .w_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .child(stats)
+        .child(h_divider(k.c.border_muted))
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(content)
+                .scroll_bar(k),
+        )
 }
 
 fn detail_tab_btn<S: GuiHost>(
@@ -2046,6 +2737,32 @@ mod tests {
         assert_eq!(
             resolve_default_chart_ref("oci://ghcr.io/org/app", &hits, &[]),
             "oci://ghcr.io/org/app"
+        );
+    }
+
+    #[test]
+    fn sanitize_drift_yaml_redacts_secret_values() {
+        let yaml = "kind: Secret\ndata:\n  password: supersecretvalue\nstringData:\n  token: abc\n";
+        let out = sanitize_drift_yaml_for_display("Secret", yaml);
+        assert!(!out.contains("supersecretvalue"));
+        assert!(!out.contains(": abc"));
+        assert!(out.contains("password: \"[REDACTED]\""));
+        assert!(out.contains("token: \"[REDACTED]\""));
+    }
+
+    #[test]
+    fn compute_helm_drift_diff_lines_marks_changed_lines() {
+        let lines =
+            compute_helm_drift_diff_lines("spec:\n  replicas: 2\n", "spec:\n  replicas: 3\n", 16);
+        assert!(
+            lines
+                .iter()
+                .any(|(k, l)| *k == DriftDiffLineKind::Removed && l.contains("replicas: 2"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|(k, l)| *k == DriftDiffLineKind::Added && l.contains("replicas: 3"))
         );
     }
 }

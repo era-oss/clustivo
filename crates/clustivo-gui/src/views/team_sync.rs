@@ -4,26 +4,32 @@
 //! `allow_import_plugins` opt-in warning (`SEC-06`), spaces list, and Preview Diff / Pull / Push
 //! / Conflict Resolution controls.
 
-use clustivo_i18n::tr;
+use clustivo_i18n::{tr, tr_fmt};
 use clustivo_types::{
-    RedactedSecret, SyncConflictResolution, TeamSyncBackendKind, TeamSyncConfig,
+    Language, RedactedSecret, SyncConflictResolution, TeamSyncBackendKind, TeamSyncConfig,
     TeamSyncSpaceSummary,
 };
-use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
+use rune::{El, Icon, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, Switch, TextInput};
 
+use crate::components::status::{StatusGlyph, status_pill};
+use crate::components::workbench::{empty_state_with_action, workbench_header};
 use crate::host::GuiHost;
 use crate::state::GuiAction;
-use crate::views::{
-    ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, status_pill, view_header,
+use crate::views::{ViewRenderCtx, card_shell, chip_pill, h_divider};
+
+static ICON_TEAM_SYNC: Icon = Icon {
+    name: "clustivo-team-sync",
+    view: 16.0,
+    body: r#"<path d="M13 6.5A5.2 5.2 0 0 0 4.2 4.2L3 5.4M3 5.4V2.8M3 5.4H5.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M3 9.5A5.2 5.2 0 0 0 11.8 11.8L13 10.6M13 10.6V13.2M13 10.6H10.4" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
 
-fn backend_kind_label(backend: &TeamSyncBackendKind) -> &'static str {
+fn backend_kind_label(backend: &TeamSyncBackendKind, lang: Language) -> &'static str {
     match backend {
-        TeamSyncBackendKind::LocalDirectory { .. } => "Local Directory",
-        TeamSyncBackendKind::GitRepo { .. } => "Git Repository",
-        TeamSyncBackendKind::WebDav { .. } => "WebDAV",
-        TeamSyncBackendKind::S3Compatible { .. } => "S3-Compatible",
+        TeamSyncBackendKind::LocalDirectory { .. } => tr(lang, "sync.backend_local_dir"),
+        TeamSyncBackendKind::GitRepo { .. } => tr(lang, "sync.backend_git_repo"),
+        TeamSyncBackendKind::WebDav { .. } => tr(lang, "sync.backend_webdav"),
+        TeamSyncBackendKind::S3Compatible { .. } => tr(lang, "sync.backend_s3"),
     }
 }
 
@@ -51,9 +57,10 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .min_h(0.0)
         .padding(16.0)
         .gap(12.0)
-        .child(view_header(
+        .child(workbench_header(
             tr(lang, "sync.title"),
             tr(lang, "sync.nav"),
+            Some(&ICON_TEAM_SYNC),
             Some(refresh_btn),
             theme,
         ));
@@ -186,6 +193,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .center_y()
                 .child(status_pill(
                     tr(lang, "sync.encrypted_badge"),
+                    StatusGlyph::CircleFilled,
                     theme.k8s.running,
                     theme,
                 ))
@@ -193,12 +201,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     &format!(
                         "{}: {}",
                         tr(lang, "sync.backend"),
-                        backend_kind_label(&sync_cfg.backend)
+                        backend_kind_label(&sync_cfg.backend, lang)
                     ),
                     theme,
                 ))
                 .child(
-                    Button::new("Local")
+                    Button::new(tr(lang, "sync.btn_local"))
                         .variant(if is_local {
                             ButtonVariant::Submit
                         } else {
@@ -216,7 +224,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         .key("team-sync-backend-local"),
                 )
                 .child(
-                    Button::new("Git")
+                    Button::new(tr(lang, "sync.btn_git"))
                         .variant(if is_git {
                             ButtonVariant::Submit
                         } else {
@@ -305,7 +313,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 )
                 .child(
                     TextInput::new(&gui.widgets.team_sync_extra_edit)
-                        .placeholder("main / user / bucket")
+                        .placeholder(tr(lang, "sync.extra_placeholder"))
                         .label(tr(lang, "sync.backend_extra"))
                         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.team_sync_extra_edit)
                         .build(k)
@@ -461,7 +469,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             );
                         })
                         .build(k)
-                        .label("Allow import plugins"),
+                        .label(tr(lang, "sync.allow_plugins_label")),
                 ),
         );
 
@@ -494,6 +502,11 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             &status.action
                         },
                         if status.conflict_detected {
+                            StatusGlyph::Triangle
+                        } else {
+                            StatusGlyph::CircleFilled
+                        },
+                        if status.conflict_detected {
                             theme.k8s.pending
                         } else {
                             theme.k8s.running
@@ -501,7 +514,14 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         theme,
                     ))
                     .child(chip_pill(
-                        &format!("{} rev {}", status.space_id, status.revision),
+                        &tr_fmt(
+                            lang,
+                            "sync.rev_badge",
+                            &[
+                                ("space", &status.space_id),
+                                ("rev", &status.revision.to_string()),
+                            ],
+                        ),
                         theme,
                     )),
             );
@@ -584,10 +604,15 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
 
     // Discovered spaces list
     if gui.team_sync_spaces.is_empty() {
-        body = body.child(empty_state(
+        body = body.child(empty_state_with_action(
+            Some(&ICON_TEAM_SYNC),
             tr(lang, "sync.title"),
-            "No encrypted shared spaces discovered yet. Configure a backend and click Refresh.",
+            tr(lang, "sync.empty_detail"),
+            Some(tr(lang, "shell.refresh")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ListTeamSyncSpaces);
+            }),
         ));
     } else {
         let mut list_col = col()
@@ -642,7 +667,12 @@ fn render_space_card<S: GuiHost>(
                     if space.has_conflict {
                         tr(lang, "sync.conflict_title")
                     } else {
-                        "In Sync"
+                        tr(lang, "drift.in_sync")
+                    },
+                    if space.has_conflict {
+                        StatusGlyph::Triangle
+                    } else {
+                        StatusGlyph::CircleFilled
                     },
                     if space.has_conflict {
                         theme.k8s.pending
@@ -660,9 +690,13 @@ fn render_space_card<S: GuiHost>(
                         .min_w(0.0),
                 )
                 .child(chip_pill(
-                    &format!(
-                        "local r{} / remote r{}",
-                        space.local_revision, space.remote_revision
+                    &tr_fmt(
+                        lang,
+                        "sync.rev_compare",
+                        &[
+                            ("local", &space.local_revision.to_string()),
+                            ("remote", &space.remote_revision.to_string()),
+                        ],
                     ),
                     theme,
                 ))

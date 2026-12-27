@@ -32,6 +32,38 @@ pub struct NodeAcceleratorRow {
     pub health: HealthLevel,
 }
 
+/// Hardware / driver health reported for a DRA device (`K8s 1.35–1.36 resourceHealth`, `P0-5`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DraDeviceHealth {
+    #[default]
+    Unknown,
+    Healthy,
+    Unhealthy,
+}
+
+/// Kubernetes DRA Device Taint (`ResourceSlice.spec.devices[*].taints[*]`, `P0-5`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraDeviceTaint {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    pub effect: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_added: Option<String>,
+}
+
+/// Partitionable Device / NVIDIA MIG partition slice derived from `sharedCounters` + `consumesCounters` (`P0-5`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraMigPartitionSummary {
+    pub profile: String,
+    pub counter_set_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_name: Option<String>,
+    pub allocated_count: usize,
+    pub total_count: usize,
+}
+
 /// Individual device entry published inside a `ResourceSlice` with allocation back-reference.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DraDeviceEntry {
@@ -42,6 +74,14 @@ pub struct DraDeviceEntry {
     pub allocated_by_namespace: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allocated_claim_key: Option<ObjectKey>,
+    #[serde(default)]
+    pub health: DraDeviceHealth,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub taints: Vec<DraDeviceTaint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mig_profile: Option<String>,
 }
 
 /// Summary row for a `resource.k8s.io/*` `ResourceSlice`.
@@ -61,6 +101,14 @@ pub struct DraSliceSummary {
     pub devices_allocated: usize,
     #[serde(default)]
     pub devices: Vec<DraDeviceEntry>,
+    #[serde(default)]
+    pub unhealthy_devices_count: usize,
+    #[serde(default)]
+    pub tainted_devices_count: usize,
+    #[serde(default)]
+    pub shared_counter_sets: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mig_partitions: Vec<DraMigPartitionSummary>,
 }
 
 /// Lifecycle state for a `ResourceClaim`.
@@ -159,4 +207,10 @@ pub struct DeviceResourcesReport {
     pub classes: Vec<DraClassSummary>,
     #[serde(default)]
     pub slices: Vec<DraSliceSummary>,
+    #[serde(default)]
+    pub unhealthy_devices_count: usize,
+    #[serde(default)]
+    pub tainted_devices_count: usize,
+    #[serde(default)]
+    pub mig_partition_count: usize,
 }

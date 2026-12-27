@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use clustivo_i18n::tr;
+use clustivo_i18n::{tr, tr_fmt};
 use clustivo_types::{
     EsoClusterExternalSecretRow, EsoDashboardReport, EsoExternalSecretRow, EsoGeneratorSummary,
     EsoPushSecretRow, EsoStoreSummary, HealthLevel,
@@ -14,12 +14,13 @@ use clustivo_types::{
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, StateColors};
 
+use crate::components::status::{StatusGlyph, classify_status_glyph, status_pill};
+use crate::components::workbench::{KpiItem, empty_state_with_action, kpi_strip, workbench_header};
 use crate::host::GuiHost;
+use crate::sidebar_icons::ICON_EXTERNAL_SECRETS;
 use crate::state::{ActiveView, ConfirmActionKind, ExternalSecretsSubTab, GuiAction, InspectorTab};
-use crate::theme::ClustivoTheme;
-use crate::views::{
-    ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, status_pill, view_header,
-};
+use crate::theme::{ClustivoTheme, spacing};
+use crate::views::{ViewRenderCtx, card_shell, chip_pill, h_divider};
 
 fn sanitize_key(raw: &str) -> String {
     let cleaned: String = raw
@@ -67,49 +68,32 @@ fn eso_colors(status: &str, health: HealthLevel, theme: &ClustivoTheme) -> State
     }
 }
 
-fn kpi_card(
-    key: &str,
-    title: &str,
-    total: usize,
-    detail: String,
-    accent: StateColors,
-    theme: &ClustivoTheme,
-) -> El {
-    let k = &theme.kit;
-    col()
-        .key(key.to_owned())
-        .shrink()
-        .grow(1.0)
-        .min_w(136.0)
-        .padding(10.0)
-        .gap(4.0)
-        .radius(6.0)
-        .fill(k.c.layer_02)
-        .border(1.0, accent.border)
-        .child(
-            text(title)
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .truncate()
-                .shrink()
-                .min_w(0.0),
-        )
-        .child(
-            text(total.to_string())
-                .font(theme.ty_page_title)
-                .color(accent.fg)
-                .truncate()
-                .shrink()
-                .min_w(0.0),
-        )
-        .child(
-            text(detail)
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .wrap()
-                .w_full()
-                .min_w(0.0),
-        )
+fn eso_glyph(status: &str, health: HealthLevel) -> StatusGlyph {
+    let lower = status.to_ascii_lowercase();
+    if lower.contains("invalid")
+        || lower.contains("error")
+        || lower.contains("fail")
+        || lower.contains("missing")
+        || health == HealthLevel::Error
+    {
+        StatusGlyph::Diamond
+    } else if lower.contains("valid")
+        || lower.contains("sync")
+        || lower.contains("ready")
+        || lower.contains("true")
+        || health == HealthLevel::Healthy
+    {
+        StatusGlyph::CircleFilled
+    } else if lower.contains("pend")
+        || lower.contains("progress")
+        || lower.contains("warn")
+        || health == HealthLevel::Pending
+        || health == HealthLevel::Warning
+    {
+        StatusGlyph::Triangle
+    } else {
+        classify_status_glyph(status, health)
+    }
 }
 
 fn render_not_installed<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
@@ -133,9 +117,15 @@ fn render_not_installed<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
-        .padding(16.0)
-        .gap(12.0)
-        .child(view_header("External Secrets", "ESO", None, theme))
+        .padding(spacing::XL)
+        .gap(spacing::LG)
+        .child(workbench_header(
+            tr(lang, "eso.tab_external_secrets"),
+            "ESO",
+            Some(&ICON_EXTERNAL_SECRETS),
+            None,
+            theme,
+        ))
         .child(
             card_shell(theme)
                 .key("eso-not-installed-card")
@@ -149,7 +139,7 @@ fn render_not_installed<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .min_w(0.0),
                 )
                 .child(
-                    text("No external-secrets.io or generators.external-secrets.io CRDs were detected on this cluster. Clustivo stays 100% agentless and activates this module automatically when ESO is installed.")
+                    text(tr(lang, "eso.not_installed_body"))
                         .font(k.ty.small)
                         .color(k.c.text_muted)
                         .wrap()
@@ -198,20 +188,26 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
-        .padding(16.0)
-        .gap(12.0)
-        .child(view_header(
-            "External Secrets",
+        .padding(spacing::XL)
+        .gap(spacing::LG)
+        .child(workbench_header(
+            tr(lang, "eso.tab_external_secrets"),
             "External Secrets Operator",
+            Some(&ICON_EXTERNAL_SECRETS),
             Some(refresh_btn),
             theme,
         ));
 
     let Some(report) = report_opt else {
-        return root.child(empty_state(
-            "External Secrets",
-            "No ESO snapshot loaded yet. Click Refresh to inspect ExternalSecrets, SecretStores, PushSecrets, and Generators.",
+        return root.child(empty_state_with_action(
+            Some(&ICON_EXTERNAL_SECRETS),
+            tr(lang, "eso.tab_external_secrets"),
+            tr(lang, "eso.empty_snapshot"),
+            Some(tr(lang, "shell.refresh")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::InspectExternalSecrets);
+            }),
         ));
     };
 
@@ -223,14 +219,22 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .flex_wrap()
         .shrink()
         .center_y()
-        .child(status_pill("Redacted", theme.k8s.neutral, theme));
+        .child(status_pill(
+            tr(lang, "eso.redacted"),
+            StatusGlyph::CircleDashed,
+            theme.k8s.neutral,
+            theme,
+        ));
     if let Some(ver) = report
         .eso_api_version
         .as_deref()
         .map(str::trim)
         .filter(|v| !v.is_empty())
     {
-        banner_chips = banner_chips.child(chip_pill(&format!("API: {ver}"), theme));
+        banner_chips = banner_chips.child(chip_pill(
+            &tr_fmt(lang, "eso.api_chip", &[("ver", ver)]),
+            theme,
+        ));
     }
     root = root.child(
         card_shell(theme)
@@ -367,6 +371,7 @@ fn render_dashboard<S: GuiHost>(
 ) -> El {
     let theme = ctx.theme;
     let k = &theme.kit;
+    let lang = ctx.lang;
     let kpis = &report.kpis;
 
     let es_accent = if kpis.external_secrets_error > 0 {
@@ -400,67 +405,49 @@ fn render_dashboard<S: GuiHost>(
         theme.k8s.neutral
     };
 
-    let kpi_strip = row()
-        .key("eso-kpi-strip")
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .flex_wrap()
-        .shrink()
-        .child(kpi_card(
-            "eso-kpi-external-secrets",
-            "ExternalSecrets",
-            kpis.external_secrets_total,
-            format!(
-                "{} synced · {} err · {} pend",
-                kpis.external_secrets_synced,
-                kpis.external_secrets_error,
-                kpis.external_secrets_pending
-            ),
-            es_accent,
-            theme,
-        ))
-        .child(kpi_card(
-            "eso-kpi-secret-stores",
-            "SecretStores",
-            kpis.stores_total,
-            format!(
-                "{} valid · {} invalid",
-                kpis.stores_valid, kpis.stores_invalid
-            ),
-            store_accent,
-            theme,
-        ))
-        .child(kpi_card(
-            "eso-kpi-cluster-external-secrets",
-            "ClusterExternalSecrets",
-            kpis.cluster_external_secrets_total,
-            format!(
-                "{} ready · {} err",
-                kpis.cluster_external_secrets_ready, kpis.cluster_external_secrets_error
-            ),
-            ces_accent,
-            theme,
-        ))
-        .child(kpi_card(
-            "eso-kpi-push-secrets",
-            "PushSecrets",
-            kpis.push_secrets_total,
-            format!(
-                "{} synced · {} err",
-                kpis.push_secrets_synced, kpis.push_secrets_error
-            ),
-            ps_accent,
-            theme,
-        ))
-        .child(kpi_card(
-            "eso-kpi-generators",
-            "Generators",
-            kpis.generators_total,
-            "Redacted spec summaries".to_owned(),
-            theme.k8s.neutral,
-            theme,
-        ));
+    let es_val = kpis.external_secrets_total.to_string();
+    let store_val = kpis.stores_total.to_string();
+    let ces_val = kpis.cluster_external_secrets_total.to_string();
+    let ps_val = kpis.push_secrets_total.to_string();
+    let gen_val = kpis.generators_total.to_string();
+    let kpi_items = [
+        KpiItem {
+            key: "eso-kpi-external-secrets",
+            label: tr(lang, "eso.kpi_external_secrets"),
+            value: &es_val,
+            value_color: Some(es_accent.fg),
+            active: kpis.external_secrets_error > 0,
+        },
+        KpiItem {
+            key: "eso-kpi-secret-stores",
+            label: tr(lang, "eso.kpi_secret_stores"),
+            value: &store_val,
+            value_color: Some(store_accent.fg),
+            active: kpis.stores_invalid > 0,
+        },
+        KpiItem {
+            key: "eso-kpi-cluster-external-secrets",
+            label: tr(lang, "eso.kpi_cluster_es"),
+            value: &ces_val,
+            value_color: Some(ces_accent.fg),
+            active: kpis.cluster_external_secrets_error > 0,
+        },
+        KpiItem {
+            key: "eso-kpi-push-secrets",
+            label: tr(lang, "eso.kpi_push_secrets"),
+            value: &ps_val,
+            value_color: Some(ps_accent.fg),
+            active: kpis.push_secrets_error > 0,
+        },
+        KpiItem {
+            key: "eso-kpi-generators",
+            label: tr(lang, "eso.kpi_generators"),
+            value: &gen_val,
+            value_color: None,
+            active: false,
+        },
+    ];
+    let strip = kpi_strip(&kpi_items, theme).key("eso-kpi-strip");
 
     // Sync Errors & Unhealthy Stores triage table
     let failing_es: Vec<&EsoExternalSecretRow> = report
@@ -489,7 +476,7 @@ fn render_dashboard<S: GuiHost>(
             .shrink()
             .center_y()
             .child(
-                text("Sync Errors & Unhealthy Stores")
+                text(tr(lang, "eso.triage_title"))
                     .font(theme.ty_section)
                     .color(k.c.text_base)
                     .truncate()
@@ -504,7 +491,7 @@ fn render_dashboard<S: GuiHost>(
 
     if failing_es.is_empty() && unhealthy_stores.is_empty() {
         triage_card = triage_card.child(
-            text("All ExternalSecrets and SecretStores are healthy.")
+            text(tr(lang, "eso.triage_all_healthy"))
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .wrap()
@@ -531,8 +518,8 @@ fn render_dashboard<S: GuiHost>(
         .key("eso-dashboard-body")
         .w_full()
         .min_w(0.0)
-        .gap(12.0)
-        .child(kpi_strip)
+        .gap(spacing::LG)
+        .child(strip)
         .child(triage_card)
 }
 
@@ -545,10 +532,16 @@ fn render_external_secrets<S: GuiHost>(
     let k = &theme.kit;
 
     if report.external_secrets.is_empty() {
-        return empty_state(
-            "No ExternalSecrets",
-            "No external-secrets.io ExternalSecret objects found in the selected scope.",
+        let dispatch = ctx.dispatch;
+        return empty_state_with_action(
+            Some(&ICON_EXTERNAL_SECRETS),
+            tr(ctx.lang, "eso.no_es_title"),
+            tr(ctx.lang, "eso.no_es_body"),
+            Some(tr(ctx.lang, "shell.refresh")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::InspectExternalSecrets);
+            }),
         );
     }
 
@@ -607,6 +600,7 @@ fn render_es_row<S: GuiHost>(
         )
         .child(status_pill(
             &es.status,
+            eso_glyph(&es.status, es.health),
             eso_colors(&es.status, es.health, theme),
             theme,
         ))
@@ -621,7 +615,10 @@ fn render_es_row<S: GuiHost>(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        header = header.child(chip_pill(&format!("interval: {interval}"), theme));
+        header = header.child(chip_pill(
+            &tr_fmt(lang, "eso.interval_chip", &[("val", interval)]),
+            theme,
+        ));
     }
     if let Some(reason) = es
         .reason
@@ -637,7 +634,10 @@ fn render_es_row<S: GuiHost>(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        header = header.child(chip_pill(&format!("synced: {sync_time}"), theme));
+        header = header.child(chip_pill(
+            &tr_fmt(lang, "eso.synced_chip", &[("val", sync_time)]),
+            theme,
+        ));
     }
 
     let mut meta = col().w_full().min_w(0.0).gap(4.0).child(header);
@@ -713,7 +713,7 @@ fn render_es_row<S: GuiHost>(
     }
 
     actions = actions.child(
-        Button::new("Inspect")
+        Button::new(tr(lang, "table.inspect"))
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
             .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -745,10 +745,16 @@ fn render_stores<S: GuiHost>(report: &EsoDashboardReport, ctx: &ViewRenderCtx<'_
     let k = &theme.kit;
 
     if report.stores.is_empty() {
-        return empty_state(
-            "No Secret Stores",
-            "No SecretStore or ClusterSecretStore objects found.",
+        let dispatch = ctx.dispatch;
+        return empty_state_with_action(
+            Some(&ICON_EXTERNAL_SECRETS),
+            tr(ctx.lang, "eso.no_stores_title"),
+            tr(ctx.lang, "eso.no_stores_body"),
+            Some(tr(ctx.lang, "shell.refresh")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::InspectExternalSecrets);
+            }),
         );
     }
 
@@ -782,9 +788,9 @@ fn render_store_row<S: GuiHost>(
     let key = store.key.clone();
     let row_key = format!("{prefix}-{idx}-{}", sanitize_key(&store.name));
     let scope_label = if store.is_cluster_scope {
-        "Cluster"
+        tr(ctx.lang, "eso.scope_cluster")
     } else {
-        "Namespaced"
+        tr(ctx.lang, "runtime_sec.namespaced")
     };
     let display_name = match &store.namespace {
         Some(ns) if !store.is_cluster_scope && !ns.is_empty() => format!("{ns}/{}", store.name),
@@ -798,7 +804,12 @@ fn render_store_row<S: GuiHost>(
         .flex_wrap()
         .shrink()
         .center_y()
-        .child(status_pill(scope_label, theme.k8s.neutral, theme))
+        .child(status_pill(
+            scope_label,
+            StatusGlyph::CircleDashed,
+            theme.k8s.neutral,
+            theme,
+        ))
         .child(
             text(display_name)
                 .font(k.ty.small_medium)
@@ -815,22 +826,30 @@ fn render_store_row<S: GuiHost>(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        header = header.child(chip_pill(&format!("auth: {auth}"), theme));
+        header = header.child(chip_pill(
+            &tr_fmt(ctx.lang, "eso.auth_chip", &[("val", auth)]),
+            theme,
+        ));
     }
 
     header = header
         .child(status_pill(
             &store.connectivity_status,
+            eso_glyph(&store.connectivity_status, store.health),
             eso_colors(&store.connectivity_status, store.health, theme),
             theme,
         ))
         .child(chip_pill(
-            &format!("{} consumers", store.consumer_count),
+            &tr_fmt(
+                ctx.lang,
+                "eso.consumers_count",
+                &[("count", &store.consumer_count.to_string())],
+            ),
             theme,
         ))
         .child(spacer())
         .child(
-            Button::new("Inspect")
+            Button::new(tr(ctx.lang, "table.inspect"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -880,10 +899,16 @@ fn render_cluster_external_secrets<S: GuiHost>(
     let k = &theme.kit;
 
     if report.cluster_external_secrets.is_empty() {
-        return empty_state(
-            "No Cluster External Secrets",
-            "No ClusterExternalSecret objects found.",
+        let dispatch = ctx.dispatch;
+        return empty_state_with_action(
+            Some(&ICON_EXTERNAL_SECRETS),
+            tr(ctx.lang, "eso.no_ces_title"),
+            tr(ctx.lang, "eso.no_ces_body"),
+            Some(tr(ctx.lang, "shell.refresh")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::InspectExternalSecrets);
+            }),
         );
     }
 
@@ -917,7 +942,16 @@ fn render_ces_row<S: GuiHost>(
     let row_key = format!("eso-ces-{idx}-{}", sanitize_key(&ces.name));
 
     let failed_pill = status_pill(
-        &format!("{} failed ns", ces.failed_namespaces),
+        &tr_fmt(
+            ctx.lang,
+            "eso.failed_ns_count",
+            &[("count", &ces.failed_namespaces.to_string())],
+        ),
+        if ces.failed_namespaces > 0 {
+            StatusGlyph::Diamond
+        } else {
+            StatusGlyph::CircleFilled
+        },
         if ces.failed_namespaces > 0 {
             theme.k8s.failed
         } else {
@@ -950,21 +984,30 @@ fn render_ces_row<S: GuiHost>(
                 )
                 .child(status_pill(
                     &ces.status,
+                    eso_glyph(&ces.status, ces.health),
                     eso_colors(&ces.status, ces.health, theme),
                     theme,
                 ))
                 .child(chip_pill(
-                    &format!("target ES: {}", ces.external_secret_name),
+                    &tr_fmt(
+                        ctx.lang,
+                        "eso.target_es_chip",
+                        &[("name", &ces.external_secret_name)],
+                    ),
                     theme,
                 ))
                 .child(chip_pill(
-                    &format!("{} provisioned ns", ces.provisioned_namespaces),
+                    &tr_fmt(
+                        ctx.lang,
+                        "eso.provisioned_ns_count",
+                        &[("count", &ces.provisioned_namespaces.to_string())],
+                    ),
                     theme,
                 ))
                 .child(failed_pill)
                 .child(spacer())
                 .child(
-                    Button::new("Inspect")
+                    Button::new(tr(ctx.lang, "table.inspect"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -1004,10 +1047,16 @@ fn render_push_secrets<S: GuiHost>(report: &EsoDashboardReport, ctx: &ViewRender
     let k = &theme.kit;
 
     if report.push_secrets.is_empty() {
-        return empty_state(
-            "No Push Secrets",
-            "No PushSecret objects found in the selected scope.",
+        let dispatch = ctx.dispatch;
+        return empty_state_with_action(
+            Some(&ICON_EXTERNAL_SECRETS),
+            tr(ctx.lang, "eso.no_ps_title"),
+            tr(ctx.lang, "eso.no_ps_body"),
+            Some(tr(ctx.lang, "shell.refresh")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::InspectExternalSecrets);
+            }),
         );
     }
 
@@ -1064,18 +1113,26 @@ fn render_push_secret_row<S: GuiHost>(
         )
         .child(status_pill(
             &ps.status,
+            eso_glyph(&ps.status, ps.health),
             eso_colors(&ps.status, ps.health, theme),
             theme,
         ))
         .child(chip_pill(
-            &format!("source: {}", ps.secret_source_name),
+            &tr_fmt(
+                ctx.lang,
+                "eso.source_chip",
+                &[("name", &ps.secret_source_name)],
+            ),
             theme,
         ));
     for st in &ps.store_names {
-        header = header.child(chip_pill(&format!("store: {st}"), theme));
+        header = header.child(chip_pill(
+            &tr_fmt(ctx.lang, "eso.store_chip", &[("name", st)]),
+            theme,
+        ));
     }
     header = header.child(spacer()).child(
-        Button::new("Inspect")
+        Button::new(tr(ctx.lang, "table.inspect"))
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
             .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -1122,10 +1179,16 @@ fn render_generators<S: GuiHost>(report: &EsoDashboardReport, ctx: &ViewRenderCt
     let k = &theme.kit;
 
     if report.generators.is_empty() {
-        return empty_state(
-            "No Generators",
-            "No generators.external-secrets.io resources found in the selected scope.",
+        let dispatch = ctx.dispatch;
+        return empty_state_with_action(
+            Some(&ICON_EXTERNAL_SECRETS),
+            tr(ctx.lang, "eso.no_gen_title"),
+            tr(ctx.lang, "eso.no_gen_body"),
+            Some(tr(ctx.lang, "shell.refresh")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::InspectExternalSecrets);
+            }),
         );
     }
 
@@ -1208,18 +1271,19 @@ fn render_generator_row<S: GuiHost>(
                 )
                 .child(status_pill(
                     match generator.health {
-                        HealthLevel::Healthy => "Ready",
-                        HealthLevel::Warning => "Warning",
-                        HealthLevel::Pending => "Pending",
-                        HealthLevel::Error => "Error",
-                        HealthLevel::Unknown => "Unknown",
+                        HealthLevel::Healthy => tr(ctx.lang, "col.ready"),
+                        HealthLevel::Warning => tr(ctx.lang, "overview.ev_reason_warning"),
+                        HealthLevel::Pending => tr(ctx.lang, "alerts.pending"),
+                        HealthLevel::Error => tr(ctx.lang, "pf.state_error"),
+                        HealthLevel::Unknown => tr(ctx.lang, "inspector.conditions.state_unknown"),
                     },
+                    eso_glyph("", generator.health),
                     eso_colors("", generator.health, theme),
                     theme,
                 ))
                 .child(spacer())
                 .child(
-                    Button::new("Inspect")
+                    Button::new(tr(ctx.lang, "table.inspect"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut S, tx: &mut Tx| {

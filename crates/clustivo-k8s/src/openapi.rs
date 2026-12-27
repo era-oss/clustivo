@@ -17,6 +17,10 @@ use crate::error::map_kube_error;
 
 /// Default number of parsed `(apiVersion, Kind)` schemas retained per cluster session.
 pub const DEFAULT_OPENAPI_CACHE_CAPACITY: usize = 64;
+/// Maximum number of distinct referenced definitions bundled into [`OpenApiSchemaDoc::raw_schema_json`].
+pub const MAX_RAW_SCHEMA_DEFS: usize = 256;
+/// Maximum serialized byte size of [`OpenApiSchemaDoc::raw_schema_json`] (512 KiB).
+pub const MAX_RAW_SCHEMA_JSON_BYTES: usize = 512 * 1024;
 const MAX_SCHEMA_RECURSION_DEPTH: usize = 6;
 
 /// Per-cluster in-memory `/openapi/v3` + `/openapi/v2` schema fetcher and bounded LRU cache.
@@ -301,6 +305,8 @@ fn extract_schema_from_table(
     let mut visited = HashSet::new();
     visited.insert(schema_name.clone());
     let fields = extract_properties(schema_val, table, &mut visited, 0);
+    let raw_schema_json =
+        build_bounded_raw_schema_json(schema_name, schema_val, table, source_spec);
 
     Some(OpenApiSchemaDoc {
         cluster_id: cluster_id.clone(),
@@ -309,7 +315,215 @@ fn extract_schema_from_table(
         description,
         fields,
         source_spec: source_spec.to_owned(),
+        raw_schema_json,
     })
+}
+
+/// Builds a self-contained, bounded OpenAPI schema JSON bundle for `schema_name` by copying the
+/// root schema node and attaching referenced definitions under `components.schemas` (for
+/// `openapi/v3`) or `definitions` (for `openapi/v2`).
+///
+/// Enforces:
+/// - Maximum recursion depth (`MAX_SCHEMA_RECURSION_DEPTH`).
+/// - Branch-scoped cycle detection (`visited_refs`: insert on enter, remove on exit) so shared
+///   non-cyclic sibling `$ref`s are preserved while true cycles terminate safely.
+/// - Hard cap of [`MAX_RAW_SCHEMA_DEFS`] (256) referenced definitions.
+/// - Hard cap of [`MAX_RAW_SCHEMA_JSON_BYTES`] (512 KiB) serialized JSON bytes.
+fn build_bounded_raw_schema_json(
+    schema_name: &str,
+    schema_val: &Value,
+    table: &serde_json::Map<String, Value>,
+    source_spec: &str,
+) -> Option<Value> {
+    let mut root_obj = match schema_val {
+        Value::Object(map) => map.clone(),
+        _ => return None,
+    };
+    // Avoid overwriting an embedded defs table if the root schema itself somehow carries one.
+    let base_bytes = serde_json::to_vec(&Value::Object(root_obj.clone()))
+        .ok()?
+        .len();
+    if base_bytes > MAX_RAW_SCHEMA_JSON_BYTES {
+        return None;
+    }
+
+    let mut collected_defs: serde_json::Map<String, Value> = serde_json::Map::new();
+    let mut visited_refs: HashSet<String> = HashSet::new();
+    let mut min_explored_depth: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let wrapper_overhead = if source_spec == "openapi/v2" {
+        br#","definitions":{}"#.len()
+    } else {
+        br#","components":{"schemas":{}}"#.len()
+    };
+    let mut running_bytes = base_bytes.saturating_add(wrapper_overhead);
+
+    visited_refs.insert(schema_name.to_owned());
+    min_explored_depth.insert(schema_name.to_owned(), 0);
+    collect_referenced_defs(
+        schema_val,
+        table,
+        &mut visited_refs,
+        &mut min_explored_depth,
+        &mut collected_defs,
+        &mut running_bytes,
+        0,
+    );
+    visited_refs.remove(schema_name);
+
+    if !collected_defs.is_empty() {
+        if source_spec == "openapi/v2" {
+            root_obj.insert("definitions".to_owned(), Value::Object(collected_defs));
+        } else {
+            let mut components = serde_json::Map::new();
+            components.insert("schemas".to_owned(), Value::Object(collected_defs));
+            root_obj.insert("components".to_owned(), Value::Object(components));
+        }
+    }
+
+    let mut bundle = Value::Object(root_obj);
+    // Final strict byte-size verification; trim definitions from the back if JSON overhead pushed
+    // the bundle past `MAX_RAW_SCHEMA_JSON_BYTES`.
+    while serialized_len(&bundle).is_none_or(|len| len > MAX_RAW_SCHEMA_JSON_BYTES) {
+        let removed = {
+            let defs_map_opt = if source_spec == "openapi/v2" {
+                bundle.get_mut("definitions").and_then(Value::as_object_mut)
+            } else {
+                bundle
+                    .pointer_mut("/components/schemas")
+                    .and_then(Value::as_object_mut)
+            };
+            let Some(defs_map) = defs_map_opt else {
+                break;
+            };
+            let Some(last_key) = defs_map.keys().next_back().cloned() else {
+                break;
+            };
+            defs_map.remove(&last_key).is_some()
+        };
+        if !removed {
+            break;
+        }
+    }
+
+    // Drop empty wrapper keys if trimming removed all defs.
+    if source_spec == "openapi/v2" {
+        if bundle
+            .get("definitions")
+            .and_then(Value::as_object)
+            .is_some_and(serde_json::Map::is_empty)
+            && let Some(obj) = bundle.as_object_mut()
+        {
+            obj.remove("definitions");
+        }
+    } else if bundle
+        .pointer("/components/schemas")
+        .and_then(Value::as_object)
+        .is_some_and(serde_json::Map::is_empty)
+        && let Some(obj) = bundle.as_object_mut()
+    {
+        obj.remove("components");
+    }
+
+    serialized_len(&bundle)
+        .filter(|&len| len <= MAX_RAW_SCHEMA_JSON_BYTES)
+        .map(|_| bundle)
+}
+
+fn serialized_len(val: &Value) -> Option<usize> {
+    serde_json::to_vec(val).ok().map(|b| b.len())
+}
+
+fn collect_referenced_defs(
+    node: &Value,
+    table: &serde_json::Map<String, Value>,
+    visited_refs: &mut HashSet<String>,
+    min_explored_depth: &mut std::collections::HashMap<String, usize>,
+    collected_defs: &mut serde_json::Map<String, Value>,
+    running_bytes: &mut usize,
+    depth: usize,
+) {
+    if depth >= MAX_SCHEMA_RECURSION_DEPTH {
+        return;
+    }
+    match node {
+        Value::Object(map) => {
+            if let Some(ref_str) = map.get("$ref").and_then(Value::as_str)
+                && let Some(ref_name) = ref_target_name(ref_str)
+                && let Some(target) = table.get(ref_name)
+                && !visited_refs.contains(ref_name)
+            {
+                let already_collected = collected_defs.contains_key(ref_name);
+                if !already_collected {
+                    if collected_defs.len() >= MAX_RAW_SCHEMA_DEFS {
+                        return;
+                    }
+                    let Some(val_len) = serialized_len(target) else {
+                        return;
+                    };
+                    let key_len = serde_json::to_string(ref_name)
+                        .map(|s| s.len())
+                        .unwrap_or(ref_name.len() + 2);
+                    let entry_cost = key_len.saturating_add(val_len).saturating_add(2);
+                    if running_bytes.saturating_add(entry_cost) > MAX_RAW_SCHEMA_JSON_BYTES {
+                        return;
+                    }
+                    *running_bytes = running_bytes.saturating_add(entry_cost);
+                    collected_defs.insert(ref_name.to_owned(), target.clone());
+                }
+
+                // Skip re-recursing when we already explored this ref at the same or shallower
+                // depth (avoids exponential work on diamond DAGs while keeping branch-scoped
+                // cycle tracking intact).
+                let next_depth = depth + 1;
+                let should_recurse = min_explored_depth
+                    .get(ref_name)
+                    .is_none_or(|&prev| next_depth < prev);
+                if should_recurse {
+                    min_explored_depth.insert(ref_name.to_owned(), next_depth);
+                    visited_refs.insert(ref_name.to_owned());
+                    collect_referenced_defs(
+                        target,
+                        table,
+                        visited_refs,
+                        min_explored_depth,
+                        collected_defs,
+                        running_bytes,
+                        next_depth,
+                    );
+                    visited_refs.remove(ref_name);
+                }
+            }
+            for (k, v) in map {
+                if k == "$ref" {
+                    continue;
+                }
+                collect_referenced_defs(
+                    v,
+                    table,
+                    visited_refs,
+                    min_explored_depth,
+                    collected_defs,
+                    running_bytes,
+                    depth,
+                );
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_referenced_defs(
+                    item,
+                    table,
+                    visited_refs,
+                    min_explored_depth,
+                    collected_defs,
+                    running_bytes,
+                    depth,
+                );
+            }
+        }
+        _ => {}
+    }
 }
 
 fn extract_properties(
@@ -327,12 +541,12 @@ fn extract_properties(
         let Some(ref_name) = ref_target_name(ref_str) else {
             return Vec::new();
         };
-        if !visited.insert(ref_name.to_owned()) {
-            return Vec::new();
-        }
         let Some(target) = table.get(ref_name) else {
             return Vec::new();
         };
+        if !visited.insert(ref_name.to_owned()) {
+            return Vec::new();
+        }
         let out = extract_properties(target, table, visited, depth + 1);
         visited.remove(ref_name);
         return out;

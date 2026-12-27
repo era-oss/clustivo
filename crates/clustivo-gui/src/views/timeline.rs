@@ -4,18 +4,33 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
-use clustivo_i18n::tr;
-use clustivo_types::{ChangeTimelineEntry, ChangeTimelineKind, SnapshotChangeKind};
-use rune::{El, ScrollSpec, Tx, col, el, row, spacer, text};
+use clustivo_i18n::{tr, tr_fmt};
+use clustivo_types::{
+    ChangeTimelineEntry, ChangeTimelineKind, ClusterConnectionState, SnapshotChangeKind,
+};
+use rune::{El, Icon, ScrollSpec, Tx, col, icon, row, spacer, text};
 use rune_kit::diff::{DiffView, FileDiff, LineKind};
 use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, TextInput};
 
+use crate::components::skeleton::skeleton_card;
+use crate::components::status::{
+    StatusGlyph, classify_status_glyph, status_pill as ds_status_pill,
+};
+use crate::components::workbench::{KpiItem, empty_state_with_action, kpi_strip, workbench_header};
 use crate::correlation::resolve_timeline_target_key;
 use crate::host::GuiHost;
+use crate::sidebar_icons::ICON_EVENTS;
 use crate::state::{GuiAction, InspectorTab, TimelineSubTab, format_utc_hms};
+use crate::theme::chrome;
 use crate::views::{
-    ViewRenderCtx, card_shell, chip_pill, empty_state, format_record_age, resource_ego_map_button,
-    resource_jump_chip, status_pill, view_header,
+    ViewRenderCtx, card_shell, chip_pill, format_record_age, resource_ego_map_button,
+    resource_jump_chip,
+};
+
+static ICON_TIMELINE_CHECK: Icon = Icon {
+    name: "clustivo-timeline-check",
+    view: 16.0,
+    body: r#"<path d="M3.2 8.4L6.6 11.8L12.8 4.4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
 
 const MAX_TIMELINE_INLINE_HUNK_LINES: usize = 40;
@@ -213,9 +228,10 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .min_w(0.0)
         .padding(16.0)
         .gap(12.0)
-        .child(view_header(
+        .child(workbench_header(
             tr(lang, "timeline.title"),
             tr(lang, "nav.snapshots"),
+            Some(&ICON_EVENTS),
             Some(tabs),
             theme,
         ));
@@ -334,10 +350,25 @@ fn render_live_timeline<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
     filtered.sort_by_key(|a| std::cmp::Reverse(a.timestamp_epoch_ms));
 
     if filtered.is_empty() {
-        return content.child(empty_state(
+        let is_connecting = gui.active_cluster_state().is_some_and(|c| {
+            matches!(c.entry.connection_state, ClusterConnectionState::Connecting)
+        });
+        if is_connecting {
+            return content.child(skeleton_card(
+                ctx.reduced_motion,
+                theme,
+                tr(lang, "timeline.loading"),
+            ));
+        }
+        return content.child(empty_state_with_action(
+            Some(&ICON_EVENTS),
             tr(lang, "timeline.title"),
             tr(lang, "timeline.empty"),
+            Some(tr(lang, "shell.refresh")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::RefreshActiveView);
+            }),
         ));
     }
 
@@ -367,21 +398,25 @@ fn render_live_timeline<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
             ChangeTimelineKind::KubernetesEvent => tr(lang, "timeline.filter_k8s_event"),
         };
         let pin_ts = entry.timestamp_epoch_ms;
+        let row_h = if theme.dense {
+            chrome::TABLE_ROW_H_DENSE
+        } else {
+            chrome::TABLE_ROW_H
+        };
         let mut header = row()
             .w_full()
             .min_w(0.0)
+            .min_h(row_h)
             .gap(8.0)
             .flex_wrap()
             .shrink()
             .center_y()
-            .child(
-                el().size(8.0, 8.0)
-                    .radius(4.0)
-                    .fill(colors.fg)
-                    .shrink_by(0.0)
-                    .a11y_hidden(),
-            )
-            .child(status_pill(kind_label, colors, theme))
+            .child(ds_status_pill(
+                kind_label,
+                classify_status_glyph(&entry.summary, entry.health),
+                colors,
+                theme,
+            ))
             .child(
                 text(entry.target_name.clone())
                     .font(theme.ty_mono_num)
@@ -391,8 +426,9 @@ fn render_live_timeline<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
                     .min_w(100.0),
             );
         if grp.count > 1 {
-            header = header.child(status_pill(
+            header = header.child(ds_status_pill(
                 &format!("×{}", grp.count),
+                StatusGlyph::Triangle,
                 theme.k8s.pending,
                 theme,
             ));
@@ -412,7 +448,7 @@ fn render_live_timeline<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
                 .unwrap_or_else(|| "default".to_owned());
             let rel_name = entry.target_name.clone();
             header = header.child(
-                Button::new("Open Release")
+                Button::new(tr(lang, "images.open_release"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -436,7 +472,7 @@ fn render_live_timeline<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
             );
             header = header
                 .child(resource_jump_chip(
-                    "Inspect",
+                    tr(lang, "table.inspect"),
                     target_key.clone(),
                     InspectorTab::Overview,
                     format!("timeline-inspect-{grp_idx}"),
@@ -450,7 +486,7 @@ fn render_live_timeline<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
             if supports_logs {
                 let logs_key = target_key;
                 header = header.child(
-                    Button::new("Logs")
+                    Button::new(tr(lang, "nav.logs"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -552,10 +588,15 @@ fn render_snapshots_tab<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
     );
 
     if snaps.is_empty() {
-        return content.child(empty_state(
+        return content.child(empty_state_with_action(
+            Some(&ICON_EVENTS),
             tr(lang, "snapshots.title"),
             tr(lang, "timeline.no_snapshots"),
+            Some(tr(lang, "shell.refresh")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ListConfigSnapshots);
+            }),
         ));
     }
 
@@ -582,41 +623,104 @@ fn render_snapshots_tab<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
                             .shrink()
                             .min_w(0.0),
                     )
-                    .child(chip_pill(&format!("{} objs", sn.resource_count), theme))
-                    .child(
-                        Button::new(if is_l {
-                            format!("{} ✓", tr(lang, "timeline.compare_left"))
-                        } else {
-                            tr(lang, "timeline.compare_left").to_owned()
-                        })
-                        .variant(if is_l {
-                            ButtonVariant::Submit
-                        } else {
-                            ButtonVariant::Ghost
-                        })
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::SetSnapshotCompareLeft(id_l.clone()));
-                        })
-                        .build(k),
-                    )
-                    .child(
-                        Button::new(if is_r {
-                            format!("{} ✓", tr(lang, "timeline.compare_right"))
-                        } else {
-                            tr(lang, "timeline.compare_right").to_owned()
-                        })
-                        .variant(if is_r {
-                            ButtonVariant::Submit
-                        } else {
-                            ButtonVariant::Ghost
-                        })
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::SetSnapshotCompareRight(id_r.clone()));
-                        })
-                        .build(k),
-                    ),
+                    .child(chip_pill(
+                        &tr_fmt(
+                            lang,
+                            "timeline.objs_count",
+                            &[("count", &sn.resource_count.to_string())],
+                        ),
+                        theme,
+                    ))
+                    .child({
+                        let lbl = tr(lang, "timeline.compare_left");
+                        let mut btn = row()
+                            .role("button")
+                            .label(lbl.to_owned())
+                            .shrink_by(0.0)
+                            .h(26.0)
+                            .px(8.0)
+                            .gap(4.0)
+                            .center_y()
+                            .radius(5.0)
+                            .fill(if is_l {
+                                k.c.info.bg
+                            } else {
+                                rune::Color::TRANSPARENT
+                            })
+                            .border(
+                                1.0,
+                                if is_l {
+                                    k.c.info.border
+                                } else {
+                                    rune::Color::TRANSPARENT
+                                },
+                            )
+                            .focus_ring(2.0, 1.0, k.c.border_focus)
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::SetSnapshotCompareLeft(id_l.clone()));
+                            });
+                        if is_l {
+                            btn = btn.child(
+                                icon(&ICON_TIMELINE_CHECK, 12.0)
+                                    .color(k.c.info.fg)
+                                    .shrink_by(0.0)
+                                    .a11y_hidden(),
+                            );
+                        }
+                        btn.child(
+                            text(lbl)
+                                .font(k.ty.small_medium)
+                                .color(if is_l { k.c.info.fg } else { k.c.text_muted })
+                                .truncate()
+                                .shrink()
+                                .min_w(0.0),
+                        )
+                    })
+                    .child({
+                        let lbl = tr(lang, "timeline.compare_right");
+                        let mut btn = row()
+                            .role("button")
+                            .label(lbl.to_owned())
+                            .shrink_by(0.0)
+                            .h(26.0)
+                            .px(8.0)
+                            .gap(4.0)
+                            .center_y()
+                            .radius(5.0)
+                            .fill(if is_r {
+                                k.c.info.bg
+                            } else {
+                                rune::Color::TRANSPARENT
+                            })
+                            .border(
+                                1.0,
+                                if is_r {
+                                    k.c.info.border
+                                } else {
+                                    rune::Color::TRANSPARENT
+                                },
+                            )
+                            .focus_ring(2.0, 1.0, k.c.border_focus)
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::SetSnapshotCompareRight(id_r.clone()));
+                            });
+                        if is_r {
+                            btn = btn.child(
+                                icon(&ICON_TIMELINE_CHECK, 12.0)
+                                    .color(k.c.info.fg)
+                                    .shrink_by(0.0)
+                                    .a11y_hidden(),
+                            );
+                        }
+                        btn.child(
+                            text(lbl)
+                                .font(k.ty.small_medium)
+                                .color(if is_r { k.c.info.fg } else { k.c.text_muted })
+                                .truncate()
+                                .shrink()
+                                .min_w(0.0),
+                        )
+                    }),
             ),
         );
     }
@@ -624,6 +728,10 @@ fn render_snapshots_tab<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
     if let Some(diff) = cs.and_then(|c| c.config_snapshot_diff.as_ref()) {
         let active_diff_idx = gui.snapshot_active_diff_idx;
         let diff_summary = cached_snapshot_summary(diff);
+        let added_s = format!("+{}", diff_summary.added);
+        let removed_s = format!("-{}", diff_summary.removed);
+        let modified_s = format!("~{}", diff_summary.modified);
+        let high_risk_s = diff_summary.high_risk_count.to_string();
         let mut summary_strip = row()
             .key("timeline-snapshot-diff-summary-strip")
             .w_full()
@@ -632,28 +740,46 @@ fn render_snapshots_tab<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
             .flex_wrap()
             .shrink()
             .center_y()
-            .child(status_pill(
-                &format!("+{} added", diff_summary.added),
-                theme.k8s.running,
-                theme,
-            ))
-            .child(status_pill(
-                &format!("-{} removed", diff_summary.removed),
-                theme.k8s.failed,
-                theme,
-            ))
-            .child(status_pill(
-                &format!("~{} modified", diff_summary.modified),
-                k.c.info,
-                theme,
-            ));
-        if diff_summary.high_risk_count > 0 {
-            summary_strip = summary_strip.child(status_pill(
-                &format!("{} high risk", diff_summary.high_risk_count),
-                theme.k8s.failed,
-                theme,
-            ));
-        }
+            .child(
+                kpi_strip(
+                    &[
+                        KpiItem {
+                            key: "timeline-diff-kpi-added",
+                            label: tr(lang, "snapshots.added"),
+                            value: &added_s,
+                            value_color: Some(theme.k8s.running.fg),
+                            active: false,
+                        },
+                        KpiItem {
+                            key: "timeline-diff-kpi-removed",
+                            label: tr(lang, "snapshots.removed"),
+                            value: &removed_s,
+                            value_color: Some(theme.k8s.failed.fg),
+                            active: false,
+                        },
+                        KpiItem {
+                            key: "timeline-diff-kpi-modified",
+                            label: tr(lang, "snapshots.modified"),
+                            value: &modified_s,
+                            value_color: Some(k.c.info.fg),
+                            active: false,
+                        },
+                        KpiItem {
+                            key: "timeline-diff-kpi-risk",
+                            label: tr(lang, "timeline.kpi_high_risk"),
+                            value: &high_risk_s,
+                            value_color: Some(if diff_summary.high_risk_count > 0 {
+                                theme.k8s.failed.fg
+                            } else {
+                                theme.k8s.running.fg
+                            }),
+                            active: false,
+                        },
+                    ],
+                    theme,
+                )
+                .key("timeline-diff-kpi-strip"),
+            );
         for tag in &diff_summary.semantic_tags {
             summary_strip = summary_strip.child(chip_pill(tag, theme));
         }
@@ -684,7 +810,7 @@ fn render_snapshots_tab<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
                             .min_w(0.0),
                         )
                         .child(
-                            Button::new("Copy Markdown")
+                            Button::new(tr(lang, "timeline.copy_markdown"))
                                 .variant(ButtonVariant::Outline)
                                 .control_size(ControlSize::Small)
                                 .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -700,7 +826,11 @@ fn render_snapshots_tab<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
                                         s,
                                         tx,
                                         GuiAction::CopyText {
-                                            label: "Snapshot Diff".to_owned(),
+                                            label: tr(
+                                                s.gui().config.language,
+                                                "timeline.snapshot_diff_label",
+                                            )
+                                            .to_owned(),
                                             text: md,
                                             sensitive: false,
                                         },
@@ -739,12 +869,16 @@ fn render_snapshots_tab<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
                             .shrink()
                             .center_y()
                             .child(
-                                text(format!("DiffView: {}", active_entry.object_ref))
-                                    .font(theme.ty_section)
-                                    .color(k.c.text_base)
-                                    .truncate()
-                                    .grow(1.0)
-                                    .min_w(120.0),
+                                text(tr_fmt(
+                                    lang,
+                                    "timeline.diff_view_title",
+                                    &[("ref_name", &active_entry.object_ref)],
+                                ))
+                                .font(theme.ty_section)
+                                .color(k.c.text_base)
+                                .truncate()
+                                .grow(1.0)
+                                .min_w(120.0),
                             )
                             .child(
                                 Button::new(tr(lang, "action.close"))
@@ -765,15 +899,24 @@ fn render_snapshots_tab<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
         let collapse_inline_hunks = diff.entries.len() > 6;
         for (idx, entry) in diff.entries.iter().enumerate() {
             let badge = match entry.change {
-                SnapshotChangeKind::Added => {
-                    status_pill(tr(lang, "snapshots.added"), theme.k8s.running, theme)
-                }
-                SnapshotChangeKind::Removed => {
-                    status_pill(tr(lang, "snapshots.removed"), theme.k8s.failed, theme)
-                }
-                SnapshotChangeKind::Modified => {
-                    status_pill(tr(lang, "snapshots.modified"), theme.k8s.pending, theme)
-                }
+                SnapshotChangeKind::Added => ds_status_pill(
+                    tr(lang, "snapshots.added"),
+                    StatusGlyph::CircleFilled,
+                    theme.k8s.running,
+                    theme,
+                ),
+                SnapshotChangeKind::Removed => ds_status_pill(
+                    tr(lang, "snapshots.removed"),
+                    StatusGlyph::Diamond,
+                    theme.k8s.failed,
+                    theme,
+                ),
+                SnapshotChangeKind::Modified => ds_status_pill(
+                    tr(lang, "snapshots.modified"),
+                    StatusGlyph::Triangle,
+                    theme.k8s.pending,
+                    theme,
+                ),
             };
             let left_src = entry.left_yaml.as_deref().unwrap_or("");
             let right_src = entry.right_yaml.as_deref().unwrap_or("");
@@ -841,10 +984,20 @@ fn render_snapshots_tab<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
                             .grow(1.0)
                             .min_w(120.0),
                     )
-                    .child(status_pill(&format!("+{adds}"), theme.k8s.running, theme))
-                    .child(status_pill(&format!("-{dels}"), theme.k8s.failed, theme))
+                    .child(ds_status_pill(
+                        &format!("+{adds}"),
+                        StatusGlyph::CircleFilled,
+                        theme.k8s.running,
+                        theme,
+                    ))
+                    .child(ds_status_pill(
+                        &format!("-{dels}"),
+                        StatusGlyph::Diamond,
+                        theme.k8s.failed,
+                        theme,
+                    ))
                     .child(
-                        Button::new("DiffView")
+                        Button::new(tr(lang, "timeline.diff_view_btn"))
                             .variant(if is_active_entry {
                                 ButtonVariant::Submit
                             } else {
@@ -899,7 +1052,11 @@ fn render_snapshots_tab<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
                                     s,
                                     tx,
                                     GuiAction::CopyText {
-                                        label: "Snapshot Diff".to_owned(),
+                                        label: tr(
+                                            s.gui().config.language,
+                                            "timeline.snapshot_diff_label",
+                                        )
+                                        .to_owned(),
                                         text: patch,
                                         sensitive: false,
                                     },
@@ -966,9 +1123,10 @@ fn render_snapshots_tab<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
                 }
                 if total_lines > emitted_lines {
                     diff_lines_col = diff_lines_col.child(
-                        text(format!(
-                            "… {} more diff lines (click DiffView to inspect full diff)",
-                            total_lines - emitted_lines
+                        text(tr_fmt(
+                            lang,
+                            "timeline.more_diff_lines",
+                            &[("count", &(total_lines - emitted_lines).to_string())],
                         ))
                         .font(theme.ty_overline)
                         .color(k.c.text_faint)

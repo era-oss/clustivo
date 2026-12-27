@@ -727,6 +727,8 @@ fn shard_6_local_clusters_and_capi() {
                     binary_path: Some("/usr/local/bin/k3d".to_owned()),
                     version: Some("v5.7.4".to_owned()),
                     existing_clusters: vec!["dev-local".to_owned()],
+                    sleep_statuses: Vec::new(),
+                    devpod_workspaces: Vec::new(),
                 },
                 LocalClusterProviderStatus {
                     provider: LocalClusterProvider::Kind,
@@ -734,6 +736,8 @@ fn shard_6_local_clusters_and_capi() {
                     binary_path: Some("/usr/local/bin/kind".to_owned()),
                     version: Some("v0.25.0".to_owned()),
                     existing_clusters: Vec::new(),
+                    sleep_statuses: Vec::new(),
+                    devpod_workspaces: Vec::new(),
                 },
                 LocalClusterProviderStatus {
                     provider: LocalClusterProvider::Minikube,
@@ -741,6 +745,8 @@ fn shard_6_local_clusters_and_capi() {
                     binary_path: None,
                     version: None,
                     existing_clusters: Vec::new(),
+                    sleep_statuses: Vec::new(),
+                    devpod_workspaces: Vec::new(),
                 },
                 LocalClusterProviderStatus {
                     provider: LocalClusterProvider::VCluster,
@@ -748,6 +754,8 @@ fn shard_6_local_clusters_and_capi() {
                     binary_path: Some("/usr/local/bin/vcluster".to_owned()),
                     version: Some("v0.21.0".to_owned()),
                     existing_clusters: vec!["pr-123".to_owned()],
+                    sleep_statuses: Vec::new(),
+                    devpod_workspaces: Vec::new(),
                 },
             ];
             state.last_local_cluster_result = Some(LocalClusterActionResult {

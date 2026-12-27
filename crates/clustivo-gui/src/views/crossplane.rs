@@ -11,22 +11,24 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use clustivo_i18n::tr;
+use clustivo_i18n::{tr, tr_fmt};
 use clustivo_types::{
     CrossplaneCompositionSummary, CrossplaneMutationAction, CrossplaneNode, CrossplaneNodeKind,
     CrossplanePackageSummary, CrossplaneRelationKind, CrossplaneReport, CrossplaneXrdSummary,
-    HealthLevel,
+    HealthLevel, Language,
 };
 use rune::{Color, El, LineCap, ScrollSpec, Shape, Tx, canvas, col, el, row, spacer, text};
 use rune_kit::zoom_pan::Canvas;
 use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, StateColors, TextInput};
 
+use crate::components::skeleton::{skeleton_card, skeleton_table_rows};
+use crate::components::status::{StatusGlyph, status_pill};
+use crate::components::workbench::{KpiItem, empty_state_with_action, kpi_strip, workbench_header};
 use crate::host::GuiHost;
+use crate::sidebar_icons::ICON_CRD;
 use crate::state::{CrossplaneReadinessFilter, CrossplaneSubTab, GuiAction, InspectorTab};
-use crate::theme::ClustivoTheme;
-use crate::views::{
-    ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, status_pill, view_header,
-};
+use crate::theme::{ClustivoTheme, spacing};
+use crate::views::{ViewRenderCtx, card_shell, chip_pill, h_divider};
 
 fn sanitize_key(raw: &str) -> String {
     let cleaned: String = raw
@@ -67,6 +69,27 @@ fn health_colors(h: HealthLevel, theme: &ClustivoTheme) -> StateColors {
     }
 }
 
+fn health_glyph(h: HealthLevel) -> StatusGlyph {
+    match h {
+        HealthLevel::Healthy => StatusGlyph::CircleFilled,
+        HealthLevel::Warning | HealthLevel::Pending => StatusGlyph::Triangle,
+        HealthLevel::Error => StatusGlyph::Diamond,
+        HealthLevel::Unknown => StatusGlyph::CircleDashed,
+    }
+}
+
+fn node_glyph(node: &CrossplaneNode) -> StatusGlyph {
+    if node.health == HealthLevel::Error {
+        StatusGlyph::Diamond
+    } else if node.orphaned || node.paused || node.health == HealthLevel::Warning {
+        StatusGlyph::Triangle
+    } else if node.health == HealthLevel::Healthy {
+        StatusGlyph::CircleFilled
+    } else {
+        StatusGlyph::CircleDashed
+    }
+}
+
 fn edge_color(rel: CrossplaneRelationKind, degraded: bool, theme: &ClustivoTheme) -> Color {
     if degraded {
         return theme.k8s.failed.fg;
@@ -85,51 +108,6 @@ fn edge_color(rel: CrossplaneRelationKind, degraded: bool, theme: &ClustivoTheme
         | CrossplaneRelationKind::ProviderConfigToProvider
         | CrossplaneRelationKind::XrdDefinesXr => k.c.text_muted,
     }
-}
-
-fn kpi_card(
-    key: &str,
-    title: &str,
-    value: String,
-    detail: String,
-    accent: StateColors,
-    theme: &ClustivoTheme,
-) -> El {
-    let k = &theme.kit;
-    col()
-        .key(key.to_owned())
-        .shrink()
-        .grow(1.0)
-        .min_w(116.0)
-        .padding(9.0)
-        .gap(3.0)
-        .radius(6.0)
-        .fill(k.c.layer_02)
-        .border(1.0, accent.border)
-        .child(
-            text(title)
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .truncate()
-                .shrink()
-                .min_w(0.0),
-        )
-        .child(
-            text(value)
-                .font(theme.ty_page_title)
-                .color(accent.fg)
-                .truncate()
-                .shrink()
-                .min_w(0.0),
-        )
-        .child(
-            text(detail)
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .truncate()
-                .shrink()
-                .min_w(0.0),
-        )
 }
 
 pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> El {
@@ -183,11 +161,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
-        .padding(14.0)
-        .gap(10.0)
-        .child(view_header(
+        .padding(spacing::XL)
+        .gap(spacing::MD)
+        .child(workbench_header(
             tr(lang, "nav.crossplane"),
             tr(lang, "crossplane.subtitle"),
+            Some(&ICON_CRD),
             Some(tab_bar),
             theme,
         ));
@@ -196,101 +175,114 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .active_cluster_state()
         .and_then(|c| c.crossplane.as_ref())
     else {
-        return root.child(empty_state(
-            "Loading Crossplane Composition DAG...",
-            "Scanning apiextensions.crossplane.io, pkg.crossplane.io, dynamic XRDs, Claims, XRs, Functions, and Managed Resources.",
-            theme,
-        ));
+        return root.child(
+            col()
+                .key("crossplane-loading-skeleton")
+                .w_full()
+                .min_w(0.0)
+                .gap(spacing::MD)
+                .child(skeleton_card(
+                    ctx.reduced_motion,
+                    theme,
+                    tr(lang, "crossplane.loading_dag"),
+                ))
+                .child(skeleton_table_rows(
+                    5,
+                    ctx.reduced_motion,
+                    theme,
+                    tr(lang, "crossplane.scanning"),
+                )),
+        );
     };
 
     if !report.installed {
-        return root.child(empty_state(
+        return root.child(empty_state_with_action(
+            Some(&ICON_CRD),
             tr(lang, "crossplane.not_installed_title"),
             tr(lang, "crossplane.not_installed_body"),
+            Some(tr(lang, "shell.refresh")),
             theme,
+            Some(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::InspectCrossplane);
+            }),
         ));
     }
 
     // 1. Summary KPI Strip
     let kpis = &report.kpis;
-    let strip = row()
-        .key("crossplane-kpi-strip")
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .flex_wrap()
-        .shrink()
-        .child(kpi_card(
-            "xp-kpi-providers",
-            "Providers",
-            format!("{}/{}", kpis.providers_healthy, kpis.providers_total),
-            "Healthy / Total".to_owned(),
-            if kpis.providers_healthy == kpis.providers_total {
-                theme.k8s.running
+    let providers_val = format!("{}/{}", kpis.providers_healthy, kpis.providers_total);
+    let functions_val = format!("{}/{}", kpis.functions_healthy, kpis.functions_total);
+    let xrds_val = kpis.xrds_total.to_string();
+    let claims_val = format!("{}/{}", kpis.claims_ready, kpis.claims_total);
+    let xrs_val = format!("{}/{}", kpis.xrs_ready, kpis.xrs_total);
+    let managed_val = format!("{}/{}", kpis.managed_ready, kpis.managed_total);
+    let kpi_items = [
+        KpiItem {
+            key: "xp-kpi-providers",
+            label: tr(lang, "crossplane.kpi_providers"),
+            value: &providers_val,
+            value_color: Some(if kpis.providers_healthy == kpis.providers_total {
+                theme.k8s.running.fg
             } else {
-                theme.k8s.failed
-            },
-            theme,
-        ))
-        .child(kpi_card(
-            "xp-kpi-functions",
-            "Functions",
-            format!("{}/{}", kpis.functions_healthy, kpis.functions_total),
-            "Pipeline Fns".to_owned(),
-            if kpis.functions_healthy == kpis.functions_total {
-                theme.k8s.running
+                theme.k8s.failed.fg
+            }),
+            active: kpis.providers_healthy < kpis.providers_total,
+        },
+        KpiItem {
+            key: "xp-kpi-functions",
+            label: tr(lang, "crossplane.kpi_functions"),
+            value: &functions_val,
+            value_color: Some(if kpis.functions_healthy == kpis.functions_total {
+                theme.k8s.running.fg
             } else {
-                theme.k8s.failed
-            },
-            theme,
-        ))
-        .child(kpi_card(
-            "xp-kpi-xrds",
-            "XRDs",
-            kpis.xrds_total.to_string(),
-            format!("{} Compositions", kpis.compositions_total),
-            k.c.info,
-            theme,
-        ))
-        .child(kpi_card(
-            "xp-kpi-claims",
-            "Claims",
-            format!("{}/{}", kpis.claims_ready, kpis.claims_total),
-            "Ready / Total".to_owned(),
-            if kpis.claims_ready == kpis.claims_total {
-                theme.k8s.running
+                theme.k8s.failed.fg
+            }),
+            active: kpis.functions_healthy < kpis.functions_total,
+        },
+        KpiItem {
+            key: "xp-kpi-xrds",
+            label: tr(lang, "crossplane.kpi_xrds"),
+            value: &xrds_val,
+            value_color: Some(k.c.info.fg),
+            active: false,
+        },
+        KpiItem {
+            key: "xp-kpi-claims",
+            label: tr(lang, "crossplane.kpi_claims"),
+            value: &claims_val,
+            value_color: Some(if kpis.claims_ready == kpis.claims_total {
+                theme.k8s.running.fg
             } else {
-                theme.k8s.failed
-            },
-            theme,
-        ))
-        .child(kpi_card(
-            "xp-kpi-xrs",
-            "XRs",
-            format!("{}/{}", kpis.xrs_ready, kpis.xrs_total),
-            "Composites".to_owned(),
-            if kpis.xrs_ready == kpis.xrs_total {
-                theme.k8s.running
+                theme.k8s.failed.fg
+            }),
+            active: kpis.claims_ready < kpis.claims_total,
+        },
+        KpiItem {
+            key: "xp-kpi-xrs",
+            label: tr(lang, "crossplane.kpi_xrs"),
+            value: &xrs_val,
+            value_color: Some(if kpis.xrs_ready == kpis.xrs_total {
+                theme.k8s.running.fg
             } else {
-                theme.k8s.failed
-            },
-            theme,
-        ))
-        .child(kpi_card(
-            "xp-kpi-managed",
-            "Managed",
-            format!("{}/{}", kpis.managed_ready, kpis.managed_total),
-            format!(
-                "{} synced · {} orphan",
-                kpis.managed_synced, kpis.orphaned_count
+                theme.k8s.failed.fg
+            }),
+            active: kpis.xrs_ready < kpis.xrs_total,
+        },
+        KpiItem {
+            key: "xp-kpi-managed",
+            label: tr(lang, "crossplane.kpi_managed"),
+            value: &managed_val,
+            value_color: Some(
+                if kpis.orphaned_count > 0 || kpis.managed_ready < kpis.managed_total {
+                    theme.k8s.pending.fg
+                } else {
+                    theme.k8s.running.fg
+                },
             ),
-            if kpis.orphaned_count > 0 || kpis.managed_ready < kpis.managed_total {
-                theme.k8s.pending
-            } else {
-                theme.k8s.running
-            },
-            theme,
-        ));
+            active: kpis.orphaned_count > 0,
+        },
+    ];
+    let strip = kpi_strip(&kpi_items, theme).key("crossplane-kpi-strip");
     root = root.child(strip);
 
     // Cycle warnings banner (if any)
@@ -357,12 +349,13 @@ fn render_dag_tab<S: GuiHost>(report: &CrossplaneReport, ctx: &ViewRenderCtx<'_,
     let gui = ctx.gui;
     let theme = ctx.theme;
     let k = &theme.kit;
+    let lang = ctx.lang;
     let dispatch = ctx.dispatch;
 
     // Filter Bar: search + readiness + provider/XRD filter pills + zoom controls
     let search_input = TextInput::new(&gui.widgets.crossplane_search_edit)
-        .placeholder("Filter nodes, XRD, provider...")
-        .label("Crossplane DAG Filter")
+        .placeholder(tr(lang, "crossplane.search_placeholder"))
+        .label(tr(lang, "crossplane.search_label"))
         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.crossplane_search_edit)
         .build(k)
         .key("crossplane-search-input")
@@ -381,10 +374,19 @@ fn render_dag_tab<S: GuiHost>(report: &CrossplaneReport, ctx: &ViewRenderCtx<'_,
         .child(search_input);
 
     for (rf, label) in [
-        (CrossplaneReadinessFilter::All, "All"),
-        (CrossplaneReadinessFilter::Ready, "Ready"),
-        (CrossplaneReadinessFilter::Degraded, "Degraded"),
-        (CrossplaneReadinessFilter::Orphaned, "Orphaned"),
+        (
+            CrossplaneReadinessFilter::All,
+            tr(lang, "timeline.filter_all"),
+        ),
+        (CrossplaneReadinessFilter::Ready, tr(lang, "col.ready")),
+        (
+            CrossplaneReadinessFilter::Degraded,
+            tr(lang, "autoscaling.status_degraded"),
+        ),
+        (
+            CrossplaneReadinessFilter::Orphaned,
+            tr(lang, "crossplane.filter_orphaned"),
+        ),
     ] {
         let active = gui.crossplane_readiness_filter == rf;
         filter_bar = filter_bar.child(
@@ -419,7 +421,7 @@ fn render_dag_tab<S: GuiHost>(report: &CrossplaneReport, ctx: &ViewRenderCtx<'_,
     if !scope_options.is_empty() {
         let is_all = gui.crossplane_scope_filter.is_none();
         filter_bar = filter_bar.child(
-            Button::new("All Scopes")
+            Button::new(tr(lang, "crossplane.all_scopes"))
                 .variant(if is_all {
                     ButtonVariant::Submit
                 } else {
@@ -487,7 +489,7 @@ fn render_dag_tab<S: GuiHost>(report: &CrossplaneReport, ctx: &ViewRenderCtx<'_,
                     .key("crossplane-zoom-in"),
             )
             .child(
-                Button::new("Fit")
+                Button::new(tr(lang, "crossplane.zoom_fit"))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -687,12 +689,12 @@ fn build_crossplane_canvas<S: GuiHost>(
 
     // Layer column headings
     for (layer_idx, title) in [
-        (0usize, "CLAIMS / XRDS"),
-        (1, "COMPOSITE (XR)"),
-        (2, "COMPOSITIONS"),
-        (3, "PIPELINE & FUNCTIONS"),
-        (4, "MANAGED RESOURCES"),
-        (5, "PROVIDER CONFIG & PROVIDERS"),
+        (0usize, tr(ctx.lang, "crossplane.lane_claims")),
+        (1, tr(ctx.lang, "crossplane.lane_xr")),
+        (2, tr(ctx.lang, "crossplane.lane_compositions")),
+        (3, tr(ctx.lang, "crossplane.lane_pipeline")),
+        (4, tr(ctx.lang, "crossplane.lane_managed")),
+        (5, tr(ctx.lang, "crossplane.lane_providers")),
     ] {
         if let Some(&lx) = layer_x.get(&layer_idx) {
             stage = stage.child(
@@ -713,15 +715,15 @@ fn build_crossplane_canvas<S: GuiHost>(
         let nid = node.id.clone();
 
         let status_tag = if node.orphaned {
-            "ORPHAN"
+            tr(ctx.lang, "crossplane.tag_orphan")
         } else if node.paused {
-            "PAUSED"
+            tr(ctx.lang, "crossplane.tag_paused")
         } else if node.health == HealthLevel::Error {
-            "ERROR"
+            tr(ctx.lang, "crossplane.tag_error")
         } else if node.ready == Some(true) {
-            "READY"
+            tr(ctx.lang, "crossplane.tag_ready")
         } else {
-            "SYNCING"
+            tr(ctx.lang, "crossplane.tag_syncing")
         };
 
         let card = col()
@@ -832,11 +834,12 @@ fn render_selected_node_drilldown<S: GuiHost>(
     let gui = ctx.gui;
     let theme = ctx.theme;
     let k = &theme.kit;
+    let lang = ctx.lang;
     let dispatch = ctx.dispatch;
 
     let Some(node) = selected else {
         return card_shell(theme).child(
-            text("Click any node in the Crossplane DAG to inspect conditions, pipeline steps, and events.")
+            text(tr(lang, "crossplane.select_node_hint"))
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .wrap()
@@ -852,7 +855,7 @@ fn render_selected_node_drilldown<S: GuiHost>(
     if let Some(obj_key) = node.key.clone() {
         let inspect_key = obj_key.clone();
         actions = actions.child(
-            Button::new("Jump to Inspect")
+            Button::new(tr(lang, "crossplane.jump_inspect"))
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -880,7 +883,11 @@ fn render_selected_node_drilldown<S: GuiHost>(
             } else {
                 CrossplaneMutationAction::Pause
             };
-            let pause_label = if node.paused { "Resume" } else { "Pause" };
+            let pause_label = if node.paused {
+                tr(lang, "flux.action_resume")
+            } else {
+                tr(lang, "crossplane.action_pause")
+            };
             let pause_key = obj_key.clone();
             actions = actions.child(
                 Button::new(pause_label)
@@ -902,7 +909,7 @@ fn render_selected_node_drilldown<S: GuiHost>(
             );
             let rec_key = obj_key;
             actions = actions.child(
-                Button::new("Reconcile")
+                Button::new(tr(lang, "flux.action_reconcile"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .disabled(read_only)
@@ -930,7 +937,12 @@ fn render_selected_node_drilldown<S: GuiHost>(
             .flex_wrap()
             .shrink()
             .center_y()
-            .child(status_pill(node.kind.label(), colors, theme))
+            .child(status_pill(
+                node.kind.label(),
+                node_glyph(node),
+                colors,
+                theme,
+            ))
             .child(
                 text(format!("{} / {}", node.resource_kind, node.name))
                     .font(theme.ty_section)
@@ -954,7 +966,7 @@ fn render_selected_node_drilldown<S: GuiHost>(
                 .fill(theme.k8s.failed.bg)
                 .border(1.0, theme.k8s.failed.border)
                 .child(
-                    text(format!("Root Cause / Propagated Error: {err_msg}"))
+                    text(tr_fmt(lang, "crossplane.root_cause", &[("err", err_msg)]))
                         .font(k.ty.small_medium)
                         .color(theme.k8s.failed.fg)
                         .wrap()
@@ -966,13 +978,13 @@ fn render_selected_node_drilldown<S: GuiHost>(
 
     // Two-column detail: Conditions + Pipeline Steps / Related Events
     let mut left_col = col().grow(1.0).min_w(220.0).gap(4.0).child(
-        text("Conditions")
+        text(tr(lang, "flux.conditions_title"))
             .font(theme.ty_overline)
             .color(k.c.text_muted),
     );
     if node.conditions.is_empty() {
         left_col = left_col.child(
-            text("No status.conditions reported on this node.")
+            text(tr(lang, "crossplane.no_conditions"))
                 .font(k.ty.small)
                 .color(k.c.text_faint)
                 .wrap()
@@ -997,6 +1009,11 @@ fn render_selected_node_drilldown<S: GuiHost>(
                     .center_y()
                     .child(status_pill(
                         &format!("{}={}", c.condition_type, c.status),
+                        if ok {
+                            StatusGlyph::CircleFilled
+                        } else {
+                            StatusGlyph::Diamond
+                        },
                         sc,
                         theme,
                     ))
@@ -1023,9 +1040,13 @@ fn render_selected_node_drilldown<S: GuiHost>(
         && !comp.pipeline_steps.is_empty()
     {
         right_col = right_col.child(
-            text(format!("Composition Pipeline (`{}`)", comp.name))
-                .font(theme.ty_overline)
-                .color(k.c.text_muted),
+            text(tr_fmt(
+                lang,
+                "crossplane.pipeline_title",
+                &[("name", &comp.name)],
+            ))
+            .font(theme.ty_overline)
+            .color(k.c.text_muted),
         );
         for (idx, st) in comp.pipeline_steps.iter().enumerate() {
             right_col = right_col.child(
@@ -1047,6 +1068,7 @@ fn render_selected_node_drilldown<S: GuiHost>(
                     )
                     .child(status_pill(
                         &st.input_summary,
+                        health_glyph(st.health),
                         health_colors(st.health, theme),
                         theme,
                     )),
@@ -1067,16 +1089,16 @@ fn render_selected_node_drilldown<S: GuiHost>(
     };
     right_col = right_col.child(
         text(if has_node_events {
-            "Node Events"
+            tr(lang, "crossplane.node_events")
         } else {
-            "Recent Crossplane Events"
+            tr(lang, "crossplane.recent_events")
         })
         .font(theme.ty_overline)
         .color(k.c.text_muted),
     );
     if shown_events.is_empty() {
         right_col = right_col.child(
-            text("No warning or reconcile events recorded.")
+            text(tr(lang, "crossplane.no_events"))
                 .font(k.ty.small)
                 .color(k.c.text_faint)
                 .wrap()
@@ -1096,6 +1118,11 @@ fn render_selected_node_drilldown<S: GuiHost>(
                     .center_y()
                     .child(status_pill(
                         &ev.reason,
+                        if is_warn {
+                            StatusGlyph::Triangle
+                        } else {
+                            StatusGlyph::CircleFilled
+                        },
                         if is_warn { theme.k8s.failed } else { k.c.info },
                         theme,
                     ))
@@ -1134,14 +1161,16 @@ fn render_pipelines_and_packages_tab<S: GuiHost>(
     let mut body = col().w_full().min_w(0.0).gap(10.0);
 
     body = body.child(render_pkg_card(
-        "Installed Providers (pkg.crossplane.io)",
+        tr(ctx.lang, "crossplane.installed_providers"),
         &report.providers,
+        ctx.lang,
         theme,
         dispatch,
     ));
     body = body.child(render_pkg_card(
-        "Composition Functions (pkg.crossplane.io)",
+        tr(ctx.lang, "crossplane.installed_functions"),
         &report.functions,
+        ctx.lang,
         theme,
         dispatch,
     ));
@@ -1161,6 +1190,7 @@ fn render_pipelines_and_packages_tab<S: GuiHost>(
 fn render_pkg_card<S: GuiHost>(
     title: &str,
     items: &[CrossplanePackageSummary],
+    lang: Language,
     theme: &ClustivoTheme,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
@@ -1175,7 +1205,7 @@ fn render_pkg_card<S: GuiHost>(
     );
     if items.is_empty() {
         return card.child(
-            text("None installed.")
+            text(tr(lang, "crossplane.none_installed"))
                 .font(k.ty.small)
                 .color(k.c.text_muted),
         );
@@ -1189,7 +1219,12 @@ fn render_pkg_card<S: GuiHost>(
             .shrink()
             .center_y()
             .child(status_pill(
-                if pkg.healthy { "Healthy" } else { "Unhealthy" },
+                if pkg.healthy {
+                    tr(lang, "autoscaling.status_healthy")
+                } else {
+                    tr(lang, "dra.health_unhealthy")
+                },
+                health_glyph(pkg.health),
                 health_colors(pkg.health, theme),
                 theme,
             ))
@@ -1211,7 +1246,7 @@ fn render_pkg_card<S: GuiHost>(
             );
         if let Some(key) = pkg.key.clone() {
             r = r.child(
-                Button::new("Inspect")
+                Button::new(tr(lang, "table.inspect"))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -1241,25 +1276,25 @@ fn render_xrds_and_compositions_tab<S: GuiHost>(
     let dispatch = ctx.dispatch;
 
     let mut xrd_card = card_shell(theme).child(
-        text("CompositeResourceDefinitions (XRDs)")
+        text(tr(ctx.lang, "crossplane.xrds_title"))
             .font(theme.ty_section)
             .color(k.c.text_base),
     );
     for xrd in &report.xrds {
         xrd_card = xrd_card
             .child(h_divider(k.c.border_weak))
-            .child(render_xrd_row(xrd, theme, dispatch));
+            .child(render_xrd_row(xrd, ctx.lang, theme, dispatch));
     }
 
     let mut comp_card = card_shell(theme).child(
-        text("Compositions & Pipeline Steps")
+        text(tr(ctx.lang, "crossplane.comps_title"))
             .font(theme.ty_section)
             .color(k.c.text_base),
     );
     for comp in &report.compositions {
         comp_card = comp_card
             .child(h_divider(k.c.border_weak))
-            .child(render_comp_row(comp, theme, dispatch));
+            .child(render_comp_row(comp, ctx.lang, theme, dispatch));
     }
 
     let body = col()
@@ -1283,6 +1318,7 @@ fn render_xrds_and_compositions_tab<S: GuiHost>(
 
 fn render_xrd_row<S: GuiHost>(
     xrd: &CrossplaneXrdSummary,
+    lang: Language,
     theme: &ClustivoTheme,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
@@ -1296,10 +1332,11 @@ fn render_xrd_row<S: GuiHost>(
         .center_y()
         .child(status_pill(
             if xrd.established {
-                "Established"
+                tr(lang, "crossplane.established")
             } else {
-                "Pending"
+                tr(lang, "alerts.pending")
             },
+            health_glyph(xrd.health),
             health_colors(xrd.health, theme),
             theme,
         ))
@@ -1312,19 +1349,22 @@ fn render_xrd_row<S: GuiHost>(
                 .min_w(0.0),
         )
         .child(chip_pill(
-            &format!(
-                "XR: {} ({}) · Claim: {} ({})",
-                xrd.kind,
-                xrd.xr_count,
-                xrd.claim_kind.as_deref().unwrap_or("none"),
-                xrd.claim_count
+            &tr_fmt(
+                lang,
+                "crossplane.xrd_summary",
+                &[
+                    ("xr", &xrd.kind),
+                    ("xr_count", &xrd.xr_count.to_string()),
+                    ("claim", xrd.claim_kind.as_deref().unwrap_or("none")),
+                    ("claim_count", &xrd.claim_count.to_string()),
+                ],
             ),
             theme,
         ))
         .child(spacer());
     if let Some(key) = xrd.key.clone() {
         r = r.child(
-            Button::new("Inspect")
+            Button::new(tr(lang, "table.inspect"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -1345,6 +1385,7 @@ fn render_xrd_row<S: GuiHost>(
 
 fn render_comp_row<S: GuiHost>(
     comp: &CrossplaneCompositionSummary,
+    lang: Language,
     theme: &ClustivoTheme,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> El {
@@ -1358,6 +1399,7 @@ fn render_comp_row<S: GuiHost>(
         .center_y()
         .child(status_pill(
             &comp.mode,
+            health_glyph(comp.health),
             health_colors(comp.health, theme),
             theme,
         ))
@@ -1370,16 +1412,20 @@ fn render_comp_row<S: GuiHost>(
                 .min_w(0.0),
         )
         .child(chip_pill(
-            &format!(
-                "Type: {} · {} XRs",
-                comp.composite_type_kind, comp.xrs_using
+            &tr_fmt(
+                lang,
+                "crossplane.comp_summary",
+                &[
+                    ("kind", &comp.composite_type_kind),
+                    ("count", &comp.xrs_using.to_string()),
+                ],
             ),
             theme,
         ))
         .child(spacer());
     if let Some(key) = comp.key.clone() {
         header = header.child(
-            Button::new("Inspect")
+            Button::new(tr(lang, "table.inspect"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -1407,7 +1453,14 @@ fn render_comp_row<S: GuiHost>(
                 .flex_wrap()
                 .shrink()
                 .center_y()
-                .child(chip_pill(&format!("Step {}", idx + 1), theme))
+                .child(chip_pill(
+                    &tr_fmt(
+                        lang,
+                        "crossplane.step_chip",
+                        &[("num", &(idx + 1).to_string())],
+                    ),
+                    theme,
+                ))
                 .child(
                     text(format!("{} -> {}", st.step_name, st.function_ref))
                         .font(k.ty.small)

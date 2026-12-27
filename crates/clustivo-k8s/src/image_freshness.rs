@@ -135,6 +135,56 @@ pub fn load_docker_registry_auth_readonly(registry: &str) -> Option<DockerRegist
     load_docker_registry_auth_from_path(&path, registry)
 }
 
+fn local_container_auth_candidate_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(docker_cfg) = docker_config_json_path() {
+        paths.push(docker_cfg);
+    }
+    if let Some(explicit) = std::env::var_os("REGISTRY_AUTH_FILE")
+        && !explicit.is_empty()
+    {
+        paths.push(PathBuf::from(explicit));
+    }
+    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR")
+        && !runtime_dir.is_empty()
+    {
+        paths.push(
+            PathBuf::from(runtime_dir)
+                .join("containers")
+                .join("auth.json"),
+        );
+    }
+    if let Some(home) = clustivo_platform::resolve_os_home_dir() {
+        paths.push(home.join(".config").join("containers").join("auth.json"));
+    }
+    paths
+}
+
+fn load_local_container_registry_auth_from_paths(
+    paths: &[PathBuf],
+    registry: &str,
+) -> Option<DockerRegistryAuth> {
+    for path in paths {
+        if let Some(auth) = load_docker_registry_auth_from_path(path, registry) {
+            return Some(auth);
+        }
+    }
+    None
+}
+
+/// Searches read-only local container runtime auth files in standard priority order:
+/// 1. `$DOCKER_CONFIG/config.json` or `~/.docker/config.json`
+/// 2. `$REGISTRY_AUTH_FILE`
+/// 3. `$XDG_RUNTIME_DIR/containers/auth.json` (Podman)
+/// 4. `~/.config/containers/auth.json` (Podman / Buildah / Skopeo / containerd)
+///
+/// Never mutates any file and never logs credentials.
+#[must_use]
+pub fn load_local_container_registry_auth_readonly(registry: &str) -> Option<DockerRegistryAuth> {
+    let candidates = local_container_auth_candidate_paths();
+    load_local_container_registry_auth_from_paths(&candidates, registry)
+}
+
 fn load_docker_registry_auth_from_path(
     path: &std::path::Path,
     registry: &str,
@@ -307,5 +357,40 @@ mod tests {
         let dbg = format!("{auth:?}");
         assert!(dbg.contains("[REDACTED]"));
         assert!(!dbg.contains("s3cr3t"));
+    }
+
+    #[test]
+    fn loads_local_container_registry_auth_in_priority_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let docker_cfg = dir.path().join("docker-config.json");
+        let podman_cfg = dir.path().join("podman-auth.json");
+        // base64("podman-user:podman-pass") == "cG9kbWFuLXVzZXI6cG9kbWFuLXBhc3M="
+        // base64("docker-user:docker-pass") == "ZG9ja2VyLXVzZXI6ZG9ja2VyLXBhc3M="
+        std::fs::write(
+            &docker_cfg,
+            r#"{"auths":{"ghcr.io":{"auth":"ZG9ja2VyLXVzZXI6ZG9ja2VyLXBhc3M="}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &podman_cfg,
+            r#"{"auths":{"quay.io":{"auth":"cG9kbWFuLXVzZXI6cG9kbWFuLXBhc3M="},"ghcr.io":{"auth":"cG9kbWFuLXVzZXI6cG9kbWFuLXBhc3M="}}}"#,
+        )
+        .unwrap();
+
+        let paths = vec![dir.path().join("nonexistent.json"), docker_cfg, podman_cfg];
+
+        // Priority 1 (Docker) wins over Podman for ghcr.io.
+        let ghcr = load_local_container_registry_auth_from_paths(&paths, "ghcr.io")
+            .expect("ghcr.io auth should resolve");
+        assert_eq!(ghcr.username, "docker-user");
+
+        // Falls through to Podman auth.json for quay.io.
+        let quay = load_local_container_registry_auth_from_paths(&paths, "quay.io")
+            .expect("quay.io auth should fall through to podman auth.json");
+        assert_eq!(quay.username, "podman-user");
+        let dbg = format!("{quay:?}");
+        assert!(!dbg.contains("podman-pass"));
+
+        assert!(load_local_container_registry_auth_from_paths(&paths, "gcr.io").is_none());
     }
 }

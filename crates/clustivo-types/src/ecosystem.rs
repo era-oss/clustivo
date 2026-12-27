@@ -318,3 +318,31 @@ pub struct AiDiagnosticBundle {
     #[serde(default = "default_true")]
     pub secrets_redacted: bool,
 }
+
+/// Secret-free audit entry recorded by the AI read-only Kubernetes proxy (`UPG-3`).
+///
+/// Never stores query strings, fragments, headers, bearer tokens, or response bodies.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoProxyAuditEntryDto {
+    pub timestamp_epoch_ms: i64,
+    pub method: String,
+    pub path: String,
+    pub allowed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_code: Option<u16>,
+    pub status_or_reason: String,
+    #[serde(default)]
+    pub redacted_count: u32,
+}
+
+/// Aggregated audit counters and recent entries for the AI RO Proxy Audit Strip (`UPG-3`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoProxyAuditSummary {
+    pub total_requests: u64,
+    pub allowed_count: u64,
+    pub blocked_403_count: u64,
+    pub blocked_406_count: u64,
+    pub total_redacted_fields: u64,
+    #[serde(default)]
+    pub recent_entries: Vec<RoProxyAuditEntryDto>,
+}

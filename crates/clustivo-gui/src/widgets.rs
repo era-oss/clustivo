@@ -163,6 +163,23 @@ pub struct GuiWidgets {
     pub dns_probe_image_edit: TextEdit,
     pub dns_probe_confirm_edit: TextEdit,
     pub auth_health_search_edit: TextEdit,
+    // P2-1 Signed WASM Catalog & Trusted Publishers
+    pub wasm_catalog_source_name_edit: TextEdit,
+    pub wasm_catalog_source_loc_edit: TextEdit,
+    pub wasm_publisher_label_edit: TextEdit,
+    pub wasm_publisher_pubkey_edit: TextEdit,
+    // P2-2 Local Cloud Billing CSV Importer
+    pub billing_csv_path_edit: TextEdit,
+    pub billing_csv_label_edit: TextEdit,
+    pub billing_export_path_edit: TextEdit,
+    // P2-3 Encrypted Offline `.clustivo-case` Replay (passphrases zeroized on drop/close/submit/error)
+    pub case_export_title_edit: TextEdit,
+    pub case_export_notes_edit: TextEdit,
+    pub case_export_path_edit: TextEdit,
+    pub case_export_passphrase_edit: TextEdit,
+    pub case_export_passphrase_confirm_edit: TextEdit,
+    pub case_open_path_edit: TextEdit,
+    pub case_open_passphrase_edit: TextEdit,
     /// Secret scratch buffer zeroized on drop.
     pub secret_edit_scratch: String,
     pub toast_stack: ToastStack<u64>,
@@ -324,10 +341,36 @@ impl Default for GuiWidgets {
             dns_probe_image_edit: TextEdit::new("busybox:1.36"),
             dns_probe_confirm_edit: TextEdit::new(""),
             auth_health_search_edit: TextEdit::new(""),
+            wasm_catalog_source_name_edit: TextEdit::new(""),
+            wasm_catalog_source_loc_edit: TextEdit::new(""),
+            wasm_publisher_label_edit: TextEdit::new(""),
+            wasm_publisher_pubkey_edit: TextEdit::new(""),
+            billing_csv_path_edit: TextEdit::new(""),
+            billing_csv_label_edit: TextEdit::new(""),
+            billing_export_path_edit: TextEdit::new(""),
+            case_export_title_edit: TextEdit::new(""),
+            case_export_notes_edit: TextEdit::new(""),
+            case_export_path_edit: TextEdit::new(""),
+            case_export_passphrase_edit: TextEdit::new(""),
+            case_export_passphrase_confirm_edit: TextEdit::new(""),
+            case_open_path_edit: TextEdit::new(""),
+            case_open_passphrase_edit: TextEdit::new(""),
             secret_edit_scratch: String::new(),
             toast_stack: ToastStack::default(),
             toast_heights: HashMap::new(),
         }
+    }
+}
+
+impl GuiWidgets {
+    /// Zeroizes and resets all `.clustivo-case` passphrase input buffers (`P2-3`).
+    pub fn zeroize_case_passphrases(&mut self) {
+        self.case_export_passphrase_edit.text.zeroize();
+        self.case_export_passphrase_confirm_edit.text.zeroize();
+        self.case_open_passphrase_edit.text.zeroize();
+        self.case_export_passphrase_edit = TextEdit::new("");
+        self.case_export_passphrase_confirm_edit = TextEdit::new("");
+        self.case_open_passphrase_edit = TextEdit::new("");
     }
 }
 
@@ -340,5 +383,8 @@ impl Drop for GuiWidgets {
         self.team_sync_backend_secret_edit.text.zeroize();
         self.falco_webhook_token_edit.text.zeroize();
         self.ai_api_key_edit.text.zeroize();
+        self.case_export_passphrase_edit.text.zeroize();
+        self.case_export_passphrase_confirm_edit.text.zeroize();
+        self.case_open_passphrase_edit.text.zeroize();
     }
 }

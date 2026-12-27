@@ -1094,8 +1094,39 @@ pub fn redact_bundle_text(raw: &str) -> String {
         }
         let trimmed = line.trim();
         if trimmed.contains("-----BEGIN ") && trimmed.contains("PRIVATE KEY-----") {
-            in_pem_block = true;
-            result.push_str(BUNDLE_REDACTED_MARKER);
+            if trimmed.contains("-----END ") {
+                let mut replaced = line.to_owned();
+                let mut search_from = 0;
+                let mut matched_span = false;
+                while let Some(b_rel) = replaced[search_from..].find("-----BEGIN ") {
+                    let b_idx = search_from + b_rel;
+                    let after_b = &replaced[b_idx..];
+                    let Some(e_rel) = after_b.find("-----END ") else {
+                        break;
+                    };
+                    if !after_b[..e_rel].contains("PRIVATE KEY-----") {
+                        search_from = b_idx + "-----BEGIN ".len();
+                        continue;
+                    }
+                    let after_e = &after_b[e_rel + "-----END ".len()..];
+                    let Some(close_rel) = after_e.find("-----") else {
+                        break;
+                    };
+                    let end_idx = b_idx + e_rel + "-----END ".len() + close_rel + 5;
+                    replaced.replace_range(b_idx..end_idx, BUNDLE_REDACTED_MARKER);
+                    search_from = b_idx + BUNDLE_REDACTED_MARKER.len();
+                    matched_span = true;
+                }
+                in_pem_block = false;
+                if matched_span {
+                    result.push_str(&redact_single_line(&replaced));
+                } else {
+                    result.push_str(BUNDLE_REDACTED_MARKER);
+                }
+            } else {
+                in_pem_block = true;
+                result.push_str(BUNDLE_REDACTED_MARKER);
+            }
             continue;
         }
         if in_pem_block {
@@ -1111,21 +1142,34 @@ pub fn redact_bundle_text(raw: &str) -> String {
 
 fn redact_single_line(line: &str) -> String {
     let mut out = line.to_owned();
-    // Redact `Bearer <token>` / `Basic <token>`
+    // Redact all `Bearer <token>` / `Basic <token>` occurrences per line.
     for prefix in ["Bearer ", "bearer ", "Basic ", "basic "] {
-        if let Some(pos) = out.find(prefix) {
+        let mut search_from = 0;
+        while search_from < out.len() {
+            let Some(rel) = out[search_from..].find(prefix) else {
+                break;
+            };
+            let pos = search_from + rel;
             let val_start = pos + prefix.len();
             let val_end = out[val_start..]
                 .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')'))
                 .map_or(out.len(), |off| val_start + off);
-            if val_end > val_start {
+            if val_end > val_start && &out[val_start..val_end] != BUNDLE_REDACTED_MARKER {
                 out.replace_range(val_start..val_end, BUNDLE_REDACTED_MARKER);
+                search_from = val_start + BUNDLE_REDACTED_MARKER.len();
+            } else {
+                search_from = val_end.max(val_start);
             }
         }
     }
-    // Redact common API key prefixes (`sk-`, `ghp_`, `gho_`, `AKIA`, `eyJ` JWTs)
+    // Redact common API key prefixes (`sk-`, `ghp_`, `gho_`, `glpat-`, `AKIA`, `xoxb-`, `xoxp-`).
     for token_prefix in ["sk-", "ghp_", "gho_", "glpat-", "AKIA", "xoxb-", "xoxp-"] {
-        while let Some(pos) = out.find(token_prefix) {
+        let mut search_from = 0;
+        while search_from < out.len() {
+            let Some(rel) = out[search_from..].find(token_prefix) else {
+                break;
+            };
+            let pos = search_from + rel;
             let end = out[pos..]
                 .find(|c: char| {
                     c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | '}')
@@ -1133,13 +1177,43 @@ fn redact_single_line(line: &str) -> String {
                 .map_or(out.len(), |off| pos + off);
             if end - pos >= token_prefix.len() + 4 {
                 out.replace_range(pos..end, BUNDLE_REDACTED_MARKER);
+                search_from = pos + BUNDLE_REDACTED_MARKER.len();
             } else {
-                break;
+                search_from = end.max(pos + token_prefix.len());
             }
         }
     }
-    // Redact `password=...`, `token=...`, `api_key=...`, `secret=...`
-    let lower = out.to_ascii_lowercase();
+    // Redact 3-segment `eyJ...` JWT tokens (header.payload.signature).
+    let mut jwt_search = 0;
+    while jwt_search < out.len() {
+        let Some(rel) = out[jwt_search..].find("eyJ") else {
+            break;
+        };
+        let pos = jwt_search + rel;
+        let prev_ok = pos == 0
+            || !out[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        let raw_end = out[pos..]
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+            .map_or(out.len(), |off| pos + off);
+        let end = pos + out[pos..raw_end].trim_end_matches('.').len();
+        let candidate = &out[pos..end];
+        let mut segs = candidate.split('.');
+        let is_jwt = prev_ok
+            && matches!(
+                (segs.next(), segs.next(), segs.next(), segs.next()),
+                (Some(h), Some(p), Some(s), None) if h.len() >= 4 && p.len() >= 4 && !s.is_empty()
+            );
+        if is_jwt {
+            out.replace_range(pos..end, BUNDLE_REDACTED_MARKER);
+            jwt_search = pos + BUNDLE_REDACTED_MARKER.len();
+        } else {
+            jwt_search = raw_end.max(pos + 3);
+        }
+    }
+    // Redact all `password=...`, `token=...`, `api_key=...`, `secret=...` occurrences per line.
     for key_eq in [
         "password=",
         "passwd=",
@@ -1150,18 +1224,30 @@ fn redact_single_line(line: &str) -> String {
         "auth_token=",
         "token=",
     ] {
-        if let Some(pos) = lower.find(key_eq) {
+        let mut search_from = 0;
+        loop {
+            let lower = out.to_ascii_lowercase();
+            if search_from >= lower.len() {
+                break;
+            }
+            let Some(rel) = lower[search_from..].find(key_eq) else {
+                break;
+            };
+            let pos = search_from + rel;
             let val_start = pos + key_eq.len();
-            if val_start < out.len() {
-                let val_end = out[val_start..]
-                    .find(|c: char| {
-                        c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '&' | ')')
-                    })
-                    .map_or(out.len(), |off| val_start + off);
-                if val_end > val_start && &out[val_start..val_end] != BUNDLE_REDACTED_MARKER {
-                    out.replace_range(val_start..val_end, BUNDLE_REDACTED_MARKER);
-                    break;
-                }
+            if val_start >= out.len() {
+                break;
+            }
+            let val_end = out[val_start..]
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '&' | ')')
+                })
+                .map_or(out.len(), |off| val_start + off);
+            if val_end > val_start && &out[val_start..val_end] != BUNDLE_REDACTED_MARKER {
+                out.replace_range(val_start..val_end, BUNDLE_REDACTED_MARKER);
+                search_from = val_start + BUNDLE_REDACTED_MARKER.len();
+            } else {
+                search_from = val_end.max(val_start);
             }
         }
     }
@@ -1495,5 +1581,27 @@ mod tests {
             super::estimate_bundle_tokens(&bundle),
             bundle.byte_len.div_ceil(4)
         );
+    }
+
+    #[test]
+    fn redacts_jwt_multiple_tokens_per_line_and_single_line_pem() {
+        let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+        let line = format!(
+            "a=Bearer tok_one b=Bearer tok_two password=first password=second token=t1 token=t2 jwt={jwt}"
+        );
+        let redacted = super::redact_bundle_text(&line);
+        for leaked in ["tok_one", "tok_two", "first", "second", "t1", "t2", jwt] {
+            assert!(
+                !redacted.contains(leaked),
+                "expected `{leaked}` to be redacted in `{redacted}`"
+            );
+        }
+
+        let single_line_pem =
+            "{\"key\":\"-----BEGIN PRIVATE KEY-----MIIE123-----END PRIVATE KEY-----\",\"ok\":true}";
+        let pem_redacted = super::redact_bundle_text(&format!("{single_line_pem}\nafter=visible"));
+        assert!(!pem_redacted.contains("MIIE123"));
+        assert!(pem_redacted.contains("\"ok\":true"));
+        assert!(pem_redacted.contains("after=visible"));
     }
 }
