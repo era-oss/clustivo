@@ -5,6 +5,36 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.3] - 2026-12-28
+
+Patch release delivering comprehensive CPU, RAM, disk/SQLite, subprocess, network, concurrency, and correctness improvements across all 9 crates, plus transient admission webhook retries and per-entry diagnostic version attribution.
+
+### Changed
+
+- **CPU & Algorithmic Optimizations (`clustivo-types`, `clustivo-analysis`, `clustivo-gui`)**:
+  - Added bounded thread-local regex caches (`is_regex_match_bounded`, `validate_bounded_regex`), `ColumnFilterExpr::compile() -> CompiledColumnFilter`, zero-clone regex lookup, and zero-allocation image/label scanning.
+  - Added `LabelSelectorIndex` inverted indexing in `topology`, `xray`, `attack_paths`, and `rbac`, precomputed `NodeCapacitySummary` in `scheduling`, namespace-indexed PDB checks in `sanitizer` (`CLV-113`), pre-parsed label selectors and borrowed kind counts in `sweep`, and in-place sorting in `capacity`.
+  - Switched `filtered_resources`, `palette_items`, and `VtGridSnapshot` to `Arc`, keyed `FilteredResourcesCacheKey` off active cluster revisions instead of global `state_revision`, memoized `table`/`heatmap`/`timeline` views, switched `pulse` to `select_nth_unstable_by` (with `limit` in cache key), and restricted `what_if` to its 5 target kinds.
+- **Memory, Leaks & Buffer Bounds (`clustivo-core`, `clustivo-k8s`, `clustivo-terminal`, `clustivo-gui`)**:
+  - Fixed orphaned `LogEngine` ring buffers across overwritten streams, secondary clusters, and terminated pods; added global soft caps (`64` streams / `256 MiB`) and non-cloning `filter()` / bounded-heap `recent_lines()`; capped `EventState::pty_writes` at `64`.
+  - Stripped `last-applied-configuration` from non-Secret list projections and omitted raw `ConfigMap` `data`/`binaryData` payloads (keeping `dataKeys`); avoided full `DynamicObject` cloning during CRD printer-column evaluation; flushed initial watch lists incrementally.
+  - Capped `helm_cache` (`10` rev/release, `500`/cluster), `security_cache` (`50`/cluster), `ReplayStore` (`8` cases), `TearOutSnapshot` queue (`4`), `ai_messages` (`4 MiB` total), OpenAPI `v2`/`v3` raw doc caches (TTL + byte budget + incremental trimming), and evicted unwatched non-core kinds on `UnwatchResourceKind`.
+  - Enforced cumulative gzip/body budgets, `all_spans` bounds, `H2BufferedAccount` (`8 MiB/conn`, `32 MiB/global`), and RFC 7541 `4096B` HPACK eviction in `otlp_receiver.rs`.
+  - Added `shrink_to_fit()` on cache/buffer clears, cleaned `query_cache`/`inspector` on disconnect, switched `TerminalInputQueue` to bounded `mpsc::channel(256)` reusing one worker channel, and pruned removed catalog entries in `ClusterPool`.
+- **Disk, SQLite, Subprocess & Network Efficiency (`clustivo-platform`, `clustivo-helm`, `clustivo-k8s`, `clustivo-core`)**:
+  - Offloaded hot-path SQLite audit writes to `tokio::task::spawn_blocking`, added `PRAGMA temp_store = MEMORY`, `wal_autocheckpoint = 1000`, `PRAGMA optimize`, 3 composite/covering `app_error_logs` indexes, SQL pushdown for `list_app_error_logs`, `prepare_cached` retention guards, and retention helpers + 30-day `timeline_events` pruning.
+  - Added process-wide `HelmCli` major-version caching, local CLI semver caching, single `helm show all` parsing for remote charts, single disk read in `PlainYamlDir` preview, single YAML parse in `auth_health`, bounded local file reads across config/TLS/cert/registry/update-cache paths, and startup sweeping of stale updater staging dirs.
+  - Ran `cfs_query` and `oom_query` concurrently in `handle_fetch_kubelet_node_stats`, raised `fetch_crd_metadata` page limit to `500` with cycle guards, and used `match_any()` (`rv=0`) on `list_namespaces`.
+
+### Fixed
+
+- **Correctness, Security & Concurrency**:
+  - Revoked Break-Glass unlock if its SQLite audit write fails, refreshed `snapshot.read_only` for all expired clusters in the auto-relock timer, merged RBAC impersonation client + spec into a single `RwLock`, guarded `ClusterPool::disconnect` with `disconnect_epoch`, dropped `ssh_tunnel` lock before `stop_sync()`, refunded `ApiRateLimiter` tokens on cancellation, re-checked shutdown in daemon `ensure_connection` + retried cancelled waiter, and surfaced non-`NotFound` Windows `.old` removal errors before updater swap.
+  - Fixed UTF-8 panic in `parse_hex_rgb` on non-ASCII 6-byte inputs, fixed case-sensitive log `Substring`/`Fuzzy` search, added `namespace` (+ `container`) to `LogStreamId`, added `seen_tokens` + `MAX_SWEEP_PAGES` cycle guards to `sweep_all_resources`, and included `clustivo-daemon.log` in Web Console `ListAppErrorLogs`.
+- **Admission Webhook Retries & Diagnostic Attribution (`clustivo-k8s`, `clustivo-core`)**:
+  - Added bounded retry (`250ms`, `750ms`, respecting capped `retry_after_seconds` on `429`) for transient HTTP `429 | 500 | 502 | 503 | 504` responses in `list_admission_resource_strict_404` with a shared `12s` deadline and graceful degradation of optional VAP/MAP/binding APIs into warnings.
+  - Emitted per-entry `App Version` and `Session` in Markdown bundle/single-entry reports whenever they differ from the current environment header, and redacted persisted `app_version` in JSON bundle exports.
+
 ## [0.4.2] - 2026-12-28
 
 Patch release fixing Admission Webhook Audit false positives for in-process CEL policies (`ValidatingAdmissionPolicy`, `MutatingAdmissionPolicy`, `MutatingAdmissionPolicyBinding`), plus security, Helm impersonation, metrics/watch, GUI async state, i18n, and release pipeline fixes from a full four-pass codebase review.

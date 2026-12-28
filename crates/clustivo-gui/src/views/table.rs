@@ -14,11 +14,19 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
+use std::sync::Arc;
 
 type OwnerIndexMap = BTreeMap<(String, String), (ObjectKey, String)>;
+type NodeKubeletStatsMap = HashMap<(ClusterId, String), KubeletNodeStats>;
+type SelectedUidsMap = BTreeMap<String, BTreeSet<String>>;
+type SelectedUidsCacheEntry = ((usize, u64), Rc<SelectedUidsMap>);
 
 thread_local! {
     static OWNER_INDEX_CACHE: RefCell<Option<(u64, Rc<OwnerIndexMap>)>> =
+        const { RefCell::new(None) };
+    static NODE_KUBELET_STATS_CACHE: RefCell<Option<(u64, Rc<NodeKubeletStatsMap>)>> =
+        const { RefCell::new(None) };
+    static SELECTED_UIDS_CACHE: RefCell<Option<SelectedUidsCacheEntry>> =
         const { RefCell::new(None) };
     static TOOLS_MENU_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -44,8 +52,8 @@ use crate::components::workbench::{ActionOverflowMenu, OverflowMenuItem, empty_s
 use crate::host::GuiHost;
 use crate::sidebar_icons::ICON_SEARCH;
 use crate::state::{
-    BulkTableActionKind, ConfirmActionKind, FilteredResourceRow, GuiAction, InspectorTab, RbacPerm,
-    TableSortDir, collect_dynamic_extra_columns, effective_status_label, tokenize_filter_chips,
+    BulkTableActionKind, ConfirmActionKind, GuiAction, InspectorTab, RbacPerm, TableSortDir,
+    effective_status_label, tokenize_filter_chips,
 };
 use crate::theme::{ClustivoTheme, chrome, radius, spacing};
 use crate::views::{ViewRenderCtx, chip_pill, format_record_age};
@@ -105,7 +113,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
     let dispatch = ctx.dispatch;
     let now_ms = ctx.now_ms;
 
-    let rows: Rc<Vec<FilteredResourceRow>> = Rc::new(gui.filtered_resources(now_ms));
+    let (rows, table_meta) = gui.filtered_resources_with_meta(now_ms);
     let total_rows = rows.len();
     let multi_cluster = gui.active_table_clusters().len() > 1;
     let sweep_mode = gui.sweep_all.active;
@@ -113,23 +121,8 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
     let kind_name = gui.active_kind.kind.clone();
     let custom_label_cols = gui.custom_label_columns_for_active_kind();
 
-    // Dynamic CRD `additionalPrinterColumns` (`F-05.5`)
-    let rec_refs: Vec<&ResourceRecord> = rows.iter().map(|r| &r.record).collect();
-    let dynamic_extra_cols =
-        if !sweep_mode && !matches!(kind_name.as_str(), "Pod" | "Node" | "Event") {
-            let mut cols = collect_dynamic_extra_columns(&rec_refs, 4);
-            if kind_name == "Service" {
-                // `svc_endpoints` and `ip` are already built-in columns for Service.
-                cols.retain(|c| {
-                    !c.eq_ignore_ascii_case("endpoints")
-                        && !c.eq_ignore_ascii_case("clusterip")
-                        && !c.eq_ignore_ascii_case("ip")
-                });
-            }
-            cols
-        } else {
-            Vec::new()
-        };
+    // Dynamic CRD `additionalPrinterColumns` (`F-05.5`) — memoized alongside `filtered_resources`.
+    let dynamic_extra_cols = &table_meta.dynamic_extra_cols;
 
     // Compact 1-row filter bar: Search + Suggest + Active NS/Error facets + Counter + Kind mode + Stick Top + Tools ▾
     let filter_input = TextInput::new(&gui.widgets.filter_edit)
@@ -1331,11 +1324,11 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
         );
     }
 
-    let rows_for_len = Rc::clone(&rows);
-    let rows_for_id = Rc::clone(&rows);
-    let rows_for_cell = Rc::clone(&rows);
-    let rows_for_select = Rc::clone(&rows);
-    let rows_for_open = Rc::clone(&rows);
+    let rows_for_len = Arc::clone(&rows);
+    let rows_for_id = Arc::clone(&rows);
+    let rows_for_cell = Arc::clone(&rows);
+    let rows_for_select = Arc::clone(&rows);
+    let rows_for_open = Arc::clone(&rows);
     let theme_cloned = theme.clone();
     let jp_open = gui.jsonpath_bar.open && gui.jsonpath_bar.result.is_some();
     let jp_values_by_uid: Rc<BTreeMap<String, HashMap<String, String>>> = Rc::new(if jp_open {
@@ -1359,19 +1352,11 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
             .collect(),
     );
     let active_ns_scope_for_cell = gui.namespace_scope.clone();
-    let node_kubelet_stats: Rc<HashMap<(ClusterId, String), KubeletNodeStats>> =
-        Rc::new(if kind_name == "Node" {
-            gui.clusters
-                .iter()
-                .flat_map(|(cid, cs)| {
-                    cs.kubelet_stats
-                        .iter()
-                        .map(|st| ((cid.clone(), st.node_name.clone()), st.clone()))
-                })
-                .collect()
-        } else {
-            HashMap::new()
-        });
+    let node_kubelet_stats: Rc<NodeKubeletStatsMap> = if kind_name == "Node" {
+        cached_node_kubelet_stats(gui)
+    } else {
+        Rc::new(HashMap::new())
+    };
     let cell_tooltip_layer: Rc<std::cell::RefCell<Vec<El>>> =
         Rc::new(std::cell::RefCell::new(Vec::new()));
     let cell_tooltip_layer_for_cell = Rc::clone(&cell_tooltip_layer);
@@ -1380,14 +1365,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
     } else {
         Rc::new(BTreeMap::new())
     };
-    let mut selected_by_cluster: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for sel in &gui.table_selected_keys {
-        selected_by_cluster
-            .entry(sel.cluster_id.0.clone())
-            .or_default()
-            .insert(sel.uid.0.clone());
-    }
-    let selected_uids: Rc<BTreeMap<String, BTreeSet<String>>> = Rc::new(selected_by_cluster);
+    let selected_uids: Rc<SelectedUidsMap> = cached_selected_uids(&gui.table_selected_keys);
     let visible_selected_count = rows
         .iter()
         .filter(|r| {
@@ -1496,13 +1474,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
         container = container.child(bulk_bar);
     }
 
-    let has_ephemeral = !sweep_mode
-        && kind_name == "Pod"
-        && rec_refs.iter().any(|r| {
-            r.extra_columns
-                .get("Ephemeral")
-                .is_some_and(|v| !v.is_empty() && v != "0")
-        });
+    let has_ephemeral = table_meta.has_ephemeral;
     let mut table = Table::new(
         |s: &S| &s.gui().widgets.resources_table,
         |s: &mut S| &mut s.gui_mut().widgets.resources_table,
@@ -1521,7 +1493,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
         multi_cluster,
         namespaced,
         has_ephemeral,
-        &dynamic_extra_cols,
+        dynamic_extra_cols,
         &custom_label_cols,
         jp_open,
     );
@@ -3600,8 +3572,66 @@ fn extract_pod_containers(rec: &ResourceRecord) -> Vec<PodContainerChip> {
     chips
 }
 
+fn cached_node_kubelet_stats(gui: &crate::state::GuiState) -> Rc<NodeKubeletStatsMap> {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    gui.clusters.len().hash(&mut h);
+    for (cid, cs) in &gui.clusters {
+        cid.0.hash(&mut h);
+        cs.resources_revision.hash(&mut h);
+        cs.kubelet_stats.len().hash(&mut h);
+    }
+    let fp = h.finish();
+    NODE_KUBELET_STATS_CACHE.with(|cache| {
+        let mut slot = cache.borrow_mut();
+        if let Some((cached_fp, ref map)) = *slot
+            && cached_fp == fp
+        {
+            return Rc::clone(map);
+        }
+        let built: Rc<NodeKubeletStatsMap> = Rc::new(
+            gui.clusters
+                .iter()
+                .flat_map(|(cid, cs)| {
+                    cs.kubelet_stats
+                        .iter()
+                        .map(|st| ((cid.clone(), st.node_name.clone()), st.clone()))
+                })
+                .collect(),
+        );
+        *slot = Some((fp, Rc::clone(&built)));
+        built
+    })
+}
+
+fn cached_selected_uids(selected_keys: &[ObjectKey]) -> Rc<SelectedUidsMap> {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for sel in selected_keys {
+        sel.cluster_id.0.hash(&mut h);
+        sel.uid.0.hash(&mut h);
+    }
+    let cache_key = (selected_keys.len(), h.finish());
+    SELECTED_UIDS_CACHE.with(|cache| {
+        let mut slot = cache.borrow_mut();
+        if let Some((ref cached_key, ref map)) = *slot
+            && *cached_key == cache_key
+        {
+            return Rc::clone(map);
+        }
+        let mut selected_by_cluster: SelectedUidsMap = BTreeMap::new();
+        for sel in selected_keys {
+            selected_by_cluster
+                .entry(sel.cluster_id.0.clone())
+                .or_default()
+                .insert(sel.uid.0.clone());
+        }
+        let built = Rc::new(selected_by_cluster);
+        *slot = Some((cache_key, Rc::clone(&built)));
+        built
+    })
+}
+
 /// Computes a lightweight fingerprint across active table clusters keyed on each cluster's
-/// monotonic `resources_revision` so `owner_index` catches every in-place/middle mutation.
+/// monotonic `non_event_resources_revision` so `owner_index` ignores high-frequency Event ticks.
 fn owner_index_fingerprint(gui: &crate::state::GuiState) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let active = gui.active_table_clusters();
@@ -3612,7 +3642,7 @@ fn owner_index_fingerprint(gui: &crate::state::GuiState) -> u64 {
             0u64.hash(&mut h);
             continue;
         };
-        cs.resources_revision.hash(&mut h);
+        cs.non_event_resources_revision.hash(&mut h);
         cs.resources_by_kind.len().hash(&mut h);
     }
     h.finish()
@@ -3640,7 +3670,10 @@ fn build_owner_index(gui: &crate::state::GuiState) -> OwnerIndexMap {
         let Some(cs) = gui.clusters.get(&cid) else {
             continue;
         };
-        for records in cs.resources_by_kind.values() {
+        for (kind_key, records) in &cs.resources_by_kind {
+            if kind_key.ends_with("/Event") {
+                continue;
+            }
             for r in records {
                 if r.key.uid.0.is_empty() {
                     continue;

@@ -494,6 +494,9 @@ pub struct MountedCaseReplay {
     pub bundle: IncidentCaseBundle,
 }
 
+/// Maximum concurrently mounted `.clustivo-case` replay bundles held in RAM.
+pub const MAX_OPEN_REPLAY_CASES: usize = 8;
+
 /// Thread-safe, RAM-only registry of mounted Offline Case Replay bundles (`P2-3`).
 ///
 /// **CRITICAL INVARIANTS:**
@@ -503,6 +506,7 @@ pub struct MountedCaseReplay {
 #[derive(Debug, Default)]
 pub struct ReplayStore {
     cases: RwLock<BTreeMap<ClusterId, Arc<MountedCaseReplay>>>,
+    order: RwLock<Vec<ClusterId>>,
 }
 
 impl ReplayStore {
@@ -534,6 +538,21 @@ impl ReplayStore {
             .cases
             .write()
             .map_err(|_| AppError::internal("replay store lock poisoned"))?;
+        let mut order = self
+            .order
+            .write()
+            .map_err(|_| AppError::internal("replay store order lock poisoned"))?;
+        order.retain(|id| id != &cluster_id);
+        while !guard.contains_key(&cluster_id) && guard.len() >= MAX_OPEN_REPLAY_CASES {
+            if let Some(oldest) = (!order.is_empty()).then(|| order.remove(0)) {
+                guard.remove(&oldest);
+            } else if let Some(first_key) = guard.keys().next().cloned() {
+                guard.remove(&first_key);
+            } else {
+                break;
+            }
+        }
+        order.push(cluster_id.clone());
         guard.insert(cluster_id, Arc::clone(&entry));
         Ok(entry)
     }
@@ -558,10 +577,15 @@ impl ReplayStore {
 
     /// Unmounts and returns the replay entry for `cluster_id`, if present.
     pub fn close(&self, cluster_id: &ClusterId) -> Option<Arc<MountedCaseReplay>> {
-        self.cases
+        let removed = self
+            .cases
             .write()
             .ok()
-            .and_then(|mut guard| guard.remove(cluster_id))
+            .and_then(|mut guard| guard.remove(cluster_id));
+        if let Ok(mut order) = self.order.write() {
+            order.retain(|id| id != cluster_id);
+        }
+        removed
     }
 
     /// Returns summaries of all currently mounted offline case replays ordered by `ClusterId`.
@@ -632,6 +656,9 @@ impl ReplayStore {
     pub fn clear(&self) {
         if let Ok(mut guard) = self.cases.write() {
             guard.clear();
+        }
+        if let Ok(mut order) = self.order.write() {
+            order.clear();
         }
     }
 }
@@ -2452,5 +2479,25 @@ metadata:
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn replay_store_caps_open_cases_and_evicts_oldest() {
+        let store = ReplayStore::new();
+        for idx in 0..=MAX_OPEN_REPLAY_CASES {
+            let cid = ClusterId::from(format!("replay:case-{idx}"));
+            let summary = OpenedCaseReplaySummary {
+                replay_cluster_id: cid.clone(),
+                case_id: format!("case-{idx}"),
+                ..OpenedCaseReplaySummary::default()
+            };
+            let bundle = IncidentCaseBundle::default();
+            store.open(summary, bundle).unwrap();
+        }
+        assert_eq!(store.list().len(), MAX_OPEN_REPLAY_CASES);
+        assert!(!store.is_open(&ClusterId::from("replay:case-0")));
+        assert!(store.is_open(&ClusterId::from(format!(
+            "replay:case-{MAX_OPEN_REPLAY_CASES}"
+        ))));
     }
 }

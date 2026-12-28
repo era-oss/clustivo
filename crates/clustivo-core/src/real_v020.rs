@@ -555,14 +555,17 @@ impl RealCoreBackend {
             current_epoch_ms(),
             &alias_refs,
         ) {
-            drop(self.audit_mutation(cmd, &format!("BLOCKED: {}", err.message)));
+            drop(
+                self.audit_mutation_async(cmd, &format!("BLOCKED: {}", err.message))
+                    .await,
+            );
             return Err(err);
         }
         let session = self.pool.session(cluster_id)?;
         let client = session.effective_client();
         create_velero_backup(&client, namespace, backup_name, included_namespaces, None).await?;
         let summary = format!("Triggered Velero backup {namespace}/{backup_name}");
-        drop(self.audit_mutation(cmd, &summary));
+        drop(self.audit_mutation_async(cmd, &summary).await);
         drop(
             events
                 .send(CoreEvent::MutationCompleted {
@@ -592,14 +595,17 @@ impl RealCoreBackend {
             current_epoch_ms(),
             &alias_refs,
         ) {
-            drop(self.audit_mutation(cmd, &format!("BLOCKED: {}", err.message)));
+            drop(
+                self.audit_mutation_async(cmd, &format!("BLOCKED: {}", err.message))
+                    .await,
+            );
             return Err(err);
         }
         let session = self.pool.session(&key.cluster_id)?;
         let client = session.effective_client();
         patch_flagger_canary(&client, key, action).await?;
         let summary = format!("Flagger canary {:?} on {}", action, key.display_qualified());
-        drop(self.audit_mutation(cmd, &summary));
+        drop(self.audit_mutation_async(cmd, &summary).await);
         drop(
             events
                 .send(CoreEvent::MutationCompleted {
@@ -667,11 +673,14 @@ impl RealCoreBackend {
             current_epoch_ms(),
             &alias_refs,
         ) {
-            drop(self.audit_mutation(&cmd, &format!("BLOCKED: {}", err.message)));
+            drop(
+                self.audit_mutation_async(&cmd, &format!("BLOCKED: {}", err.message))
+                    .await,
+            );
             return Err(err);
         }
         let summary = format!("Started tail on {}:{path}", key.display_qualified());
-        drop(self.audit_mutation(&cmd, &summary));
+        drop(self.audit_mutation_async(&cmd, &summary).await);
         let session = self.pool.session(&key.cluster_id)?;
         let (chunk_tx, mut chunk_rx) = mpsc::channel::<ContainerTailChunk>(32);
         let events_fwd = events.clone();
@@ -736,7 +745,10 @@ impl RealCoreBackend {
             current_epoch_ms(),
             &alias_refs,
         ) {
-            drop(self.audit_mutation(&cmd, &format!("BLOCKED: {}", err.message)));
+            drop(
+                self.audit_mutation_async(&cmd, &format!("BLOCKED: {}", err.message))
+                    .await,
+            );
             return Err(err);
         }
         let valid_paths: Vec<String> = paths
@@ -775,7 +787,7 @@ impl RealCoreBackend {
             valid_paths.len(),
             key.display_qualified()
         );
-        drop(self.audit_mutation(&cmd, &summary));
+        drop(self.audit_mutation_async(&cmd, &summary).await);
         drop(
             events
                 .send(CoreEvent::ContainerTarExported {
@@ -808,7 +820,10 @@ impl RealCoreBackend {
             current_epoch_ms(),
             &alias_refs,
         ) {
-            drop(self.audit_mutation(cmd, &format!("BLOCKED: {}", err.message)));
+            drop(
+                self.audit_mutation_async(cmd, &format!("BLOCKED: {}", err.message))
+                    .await,
+            );
             return Err(err);
         }
         let session = self.pool.session(&key.cluster_id)?;
@@ -819,7 +834,7 @@ impl RealCoreBackend {
             "Uploaded {bytes} bytes to {}:{remote_path}",
             key.display_qualified()
         );
-        drop(self.audit_mutation(cmd, &summary));
+        drop(self.audit_mutation_async(cmd, &summary).await);
         drop(
             events
                 .send(CoreEvent::MutationCompleted {

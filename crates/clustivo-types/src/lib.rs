@@ -122,7 +122,10 @@ pub use expansion::{
     WasmExtensionInstallSpec, WasmHostDispatchRequest, WasmHostDispatchResult, WebAuthMode,
     WebServerConfig, WebServerState,
 };
-pub use filter::{ColumnFilterExpr, FilterOp, FilterParseError, FilterToken, parse_duration_secs};
+pub use filter::{
+    ColumnFilterExpr, CompiledColumnFilter, FilterOp, FilterParseError, FilterToken,
+    parse_duration_secs,
+};
 pub use helm::{
     ArgoAnalysisSummary, ArgoAppSetRow, ArgoCdDashboardReport, ArgoCdKpis, ArgoClusterSettingRow,
     ArgoConfigEntry, ArgoExperimentSummary, ArgoProjectRow, ArgoRepoSettingRow, ArgoRolloutAction,

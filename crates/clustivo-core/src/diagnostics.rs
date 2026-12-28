@@ -200,6 +200,16 @@ pub fn format_single_error_markdown(
     let _ = writeln!(raw, "- **Subsystem:** `{}`", entry.source.as_str()).ok();
     let _ = writeln!(raw, "- **Origin:** `{}`", entry.origin.as_str()).ok();
     let _ = writeln!(raw, "- **Target:** `{}`", entry.target).ok();
+    if let Some(ref ver) = entry.app_version
+        && ver != &env.app_version
+    {
+        let _ = writeln!(raw, "- **App Version:** `{ver}`").ok();
+    }
+    if let Some(ref sid) = entry.session_id
+        && env.session_id.as_deref() != Some(sid.as_str())
+    {
+        let _ = writeln!(raw, "- **Session:** `{sid}`").ok();
+    }
     let _ = writeln!(
         raw,
         "- **Timestamp:** `{}`",
@@ -323,6 +333,16 @@ pub fn format_bundle_markdown_with_extras(
             }
             raw.push('\n');
             let _ = writeln!(raw, "- **Target:** `{}`", entry.target).ok();
+            if let Some(ref ver) = entry.app_version
+                && ver != &env.app_version
+            {
+                let _ = writeln!(raw, "- **App Version:** `{ver}`").ok();
+            }
+            if let Some(ref sid) = entry.session_id
+                && env.session_id.as_deref() != Some(sid.as_str())
+            {
+                let _ = writeln!(raw, "- **Session:** `{sid}`").ok();
+            }
             if let Some(ref cid) = entry.cluster_id {
                 let _ = writeln!(raw, "- **Cluster:** `{}`", cid.as_str()).ok();
             }
@@ -441,6 +461,11 @@ pub fn format_bundle_json_with_extras(
             let (s, r_sess) = redact_diagnostic_text(sess, true);
             item.session_id = Some(s);
             total_redacted += r_sess;
+        }
+        if let Some(ref ver) = item.app_version {
+            let (v, r_ver) = redact_diagnostic_text(ver, true);
+            item.app_version = Some(v);
+            total_redacted += r_ver;
         }
 
         if let Some(ref detail) = item.detail {
@@ -1255,5 +1280,73 @@ mod tests {
         .unwrap();
         assert!(json_str.contains("\"app_error_log_rows\": 12"));
         assert!(!json_str.contains("eyJhbGciOiJSUzI1NiJ9"));
+    }
+
+    #[test]
+    fn format_bundle_markdown_includes_per_entry_app_version_and_session() {
+        let entry = AppErrorLogEntry {
+            id: 42,
+            timestamp_epoch_ms: 1_750_000_000_000,
+            severity: AppErrorSeverity::Warn,
+            source: AppErrorSource::K8s,
+            target: "clustivo_k8s::metrics".to_owned(),
+            error_kind: None,
+            error_code: None,
+            os_errno: None,
+            cluster_id: Some(ClusterId::from("nonprod")),
+            message: "old persisted entry".to_owned(),
+            detail: None,
+            callsite: None,
+            thread_name: None,
+            span_trace: Vec::new(),
+            session_id: Some("gui-1234-old".to_owned()),
+            app_version: Some("0.4.0".to_owned()),
+            schema_version: Some(4),
+            origin: AppErrorLogOrigin::Live,
+            occurrence_count: 1,
+            first_seen_epoch_ms: None,
+            last_seen_epoch_ms: None,
+        };
+        let profile = PlatformProfile::default();
+        let env = ClustivoDiagnosticEnv {
+            app_version: "0.4.2".to_owned(),
+            session_id: Some("gui-7988-new".to_owned()),
+            ..ClustivoDiagnosticEnv::default()
+        };
+
+        let (md, _) = format_bundle_markdown(std::slice::from_ref(&entry), &profile, &env, "");
+        assert!(md.contains("- **App Version:** `0.4.0`"));
+        assert!(md.contains("- **Session:** `gui-1234-old`"));
+
+        let (single_md, _) = format_single_error_markdown(&entry, &profile, &env);
+        assert!(single_md.contains("- **App Version:** `0.4.0`"));
+        assert!(single_md.contains("- **Session:** `gui-1234-old`"));
+
+        let matching_env = ClustivoDiagnosticEnv {
+            app_version: "0.4.0".to_owned(),
+            session_id: Some("gui-1234-old".to_owned()),
+            ..ClustivoDiagnosticEnv::default()
+        };
+        let (matching_md, _) =
+            format_bundle_markdown(std::slice::from_ref(&entry), &profile, &matching_env, "");
+        let (_, matching_captured) = matching_md
+            .split_once("### Captured Entries")
+            .expect("Captured Entries heading");
+        assert!(!matching_captured.contains("- **App Version:**"));
+        assert!(!matching_captured.contains("- **Session:**"));
+
+        let (matching_single_md, _) = format_single_error_markdown(&entry, &profile, &matching_env);
+        let (_, matching_meta) = matching_single_md
+            .split_once("### Entry Metadata")
+            .expect("Entry Metadata heading");
+        assert!(!matching_meta.contains("- **App Version:**"));
+        assert!(!matching_meta.contains("- **Session:**"));
+
+        let mut secret_ver_entry = entry;
+        secret_ver_entry.app_version =
+            Some("0.4.0-token-ghp_abcdefghijklmnopqrstuvwxyz0123456789".to_owned());
+        let (json_out, _) =
+            format_bundle_json(&[secret_ver_entry], &profile, &env, "", 1_750_000_000_000).unwrap();
+        assert!(!json_out.contains("ghp_abcdefghijklmnopqrstuvwxyz0123456789"));
     }
 }

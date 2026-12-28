@@ -979,8 +979,8 @@ mod rune_ui_coverage {
         );
         let asc_names: Vec<String> = state
             .filtered_resources(1_735_000_060_000)
-            .into_iter()
-            .map(|r| r.record.key.name)
+            .iter()
+            .map(|r| r.record.key.name.clone())
             .collect();
         assert_eq!(asc_names, vec!["pod-2", "pod-3", "pod-1"]);
 
@@ -994,8 +994,8 @@ mod rune_ui_coverage {
         );
         let desc_names: Vec<String> = state
             .filtered_resources(1_735_000_060_000)
-            .into_iter()
-            .map(|r| r.record.key.name)
+            .iter()
+            .map(|r| r.record.key.name.clone())
             .collect();
         assert_eq!(desc_names, vec!["pod-1", "pod-3", "pod-2"]);
 

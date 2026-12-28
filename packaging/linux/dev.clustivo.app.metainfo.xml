@@ -51,6 +51,23 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.4.3" date="2026-12-28">
+      <description>
+        <p>
+          Clustivo 0.4.3 delivers comprehensive performance, memory, disk, and
+          correctness improvements across all 9 crates. Highlights include
+          Arc-backed resource/palette/terminal caches, scoped table cache
+          invalidation, memoized secondary views, inverted label selector
+          indexing, bounded regex/filter pre-compilation, offloaded async
+          SQLite audit writes with indexes and retention pruning, global
+          LogEngine and OTLP memory caps, Helm version/show-all caching,
+          stripped ConfigMap/last-applied list projections, atomic RBAC
+          impersonation locks, Break-Glass audit ordering, case-sensitive log
+          search fixes, transient admission webhook retries, and per-entry
+          App Version/Session diagnostics.
+        </p>
+      </description>
+    </release>
     <release version="0.4.2" date="2026-12-28">
       <description>
         <p>

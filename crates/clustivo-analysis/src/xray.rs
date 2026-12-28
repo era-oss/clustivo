@@ -6,8 +6,8 @@ use clustivo_types::{ClusterSnapshot, HealthLevel, ObjectKey, ResourceRecord, XR
 use serde_json::Value;
 
 use crate::helpers::{
-    all_resources, extract_pod_spec, extract_workload_selector, json_at, json_str, object_node_id,
-    owner_ref_tuples,
+    LabelSelectorIndex, all_resources, extract_pod_spec, extract_workload_selector, json_at,
+    json_str, object_node_id, owner_ref_tuples,
 };
 
 /// Builds a cycle-safe `ownerReferences` + selector hierarchy tree with health rollups.
@@ -29,10 +29,50 @@ pub fn build_xray_tree(
         return Vec::new();
     }
 
+    struct IndexedPods<'a> {
+        pods: Vec<(&'a ResourceRecord, String)>,
+        index: LabelSelectorIndex<'a>,
+    }
+
+    impl<'a> IndexedPods<'a> {
+        fn new() -> Self {
+            Self {
+                pods: Vec::new(),
+                index: LabelSelectorIndex::new(),
+            }
+        }
+
+        fn push(&mut self, pod: &'a ResourceRecord, id: String) {
+            let pos = self.pods.len();
+            self.index.insert_labels(pos, &pod.labels);
+            self.pods.push((pod, id));
+        }
+
+        fn for_each_match(&self, sel: &crate::helpers::LabelSelectorSpec, mut f: impl FnMut(&str)) {
+            match self.index.candidates(sel) {
+                Some(cands) => {
+                    for &pos in cands {
+                        let (pod, pod_id) = &self.pods[pos];
+                        if sel.matches(&pod.labels) {
+                            f(pod_id);
+                        }
+                    }
+                }
+                None => {
+                    for (pod, pod_id) in &self.pods {
+                        if sel.matches(&pod.labels) {
+                            f(pod_id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let mut by_id: HashMap<String, &ResourceRecord> = HashMap::new();
     let mut uid_to_id: HashMap<String, String> = HashMap::new();
     let mut by_ns_kind_name: HashMap<(Option<String>, String, String), String> = HashMap::new();
-    let mut pods_by_ns: HashMap<Option<String>, Vec<(&ResourceRecord, String)>> = HashMap::new();
+    let mut pods_by_ns: HashMap<Option<&str>, IndexedPods<'_>> = HashMap::new();
 
     for rec in &records {
         let id = object_node_id(&rec.key);
@@ -50,9 +90,9 @@ pub fn build_xray_tree(
         );
         if rec.key.kind.kind.eq_ignore_ascii_case("Pod") {
             pods_by_ns
-                .entry(rec.key.namespace.clone())
-                .or_default()
-                .push((*rec, id));
+                .entry(rec.key.namespace.as_deref())
+                .or_insert_with(IndexedPods::new)
+                .push(rec, id);
         }
     }
 
@@ -87,13 +127,11 @@ pub fn build_xray_tree(
                     && let Some(sel_val) = json_at(j, &["spec", "selector"])
                     && let Some(sel) =
                         crate::helpers::LabelSelectorSpec::from_k8s_selector_json(sel_val)
-                    && let Some(ns_pods) = pods_by_ns.get(&rec.key.namespace)
+                    && let Some(ns_pods) = pods_by_ns.get(&rec.key.namespace.as_deref())
                 {
-                    for (pod, pod_id) in ns_pods {
-                        if sel.matches(&pod.labels) {
-                            add_badge(&mut node_badges, pod_id, "PDB");
-                        }
-                    }
+                    ns_pods.for_each_match(&sel, |pod_id| {
+                        add_badge(&mut node_badges, pod_id, "PDB");
+                    });
                 }
             }
             "NetworkPolicy" => {
@@ -101,13 +139,11 @@ pub fn build_xray_tree(
                     && let Some(sel_val) = json_at(j, &["spec", "podSelector"])
                     && let Some(sel) =
                         crate::helpers::LabelSelectorSpec::from_k8s_selector_json(sel_val)
-                    && let Some(ns_pods) = pods_by_ns.get(&rec.key.namespace)
+                    && let Some(ns_pods) = pods_by_ns.get(&rec.key.namespace.as_deref())
                 {
-                    for (pod, pod_id) in ns_pods {
-                        if sel.matches(&pod.labels) {
-                            add_badge(&mut node_badges, pod_id, "NetPol");
-                        }
-                    }
+                    ns_pods.for_each_match(&sel, |pod_id| {
+                        add_badge(&mut node_badges, pod_id, "NetPol");
+                    });
                 }
             }
             _ => {}
@@ -162,13 +198,11 @@ pub fn build_xray_tree(
         if rec.key.kind.kind.eq_ignore_ascii_case("Service")
             && let Some(sel) = extract_workload_selector(rec)
             && !sel.is_empty()
-            && let Some(ns_pods) = pods_by_ns.get(&rec.key.namespace)
+            && let Some(ns_pods) = pods_by_ns.get(&rec.key.namespace.as_deref())
         {
-            for (pod, pod_id) in ns_pods {
-                if sel.matches(&pod.labels) {
-                    link(&child_id, pod_id, false);
-                }
-            }
+            ns_pods.for_each_match(&sel, |pod_id| {
+                link(&child_id, pod_id, false);
+            });
         }
 
         // 4. Ingress -> Service backend references

@@ -26,9 +26,10 @@ use clustivo_helm::{
     FluxExtendedInputs, HelmChartOptions, HelmCli, LocalDriftOptions, VersionSkewLevel,
     argo_rollout_action_patch, argocd_refresh_patch, argocd_sync_patch, argocd_terminate_patch,
     build_argo_cd_dashboard_report, build_flux_dashboard_report_full, build_gitops_fleet_matrix,
-    compute_local_drift, extract_flux_source_ref, flux_force_at_patch, flux_reconcile_patch,
-    flux_suspend_patch_at, parse_yaml_documents as parse_drift_yaml_documents,
-    render_local_manifests, render_template_preview,
+    compute_local_drift, detect_version_skew, extract_flux_source_ref, flux_force_at_patch,
+    flux_reconcile_patch, flux_suspend_patch_at,
+    parse_yaml_documents as parse_drift_yaml_documents, render_local_manifests,
+    render_template_preview,
 };
 use clustivo_k8s::codec::json_to_yaml;
 use clustivo_k8s::metrics::{
@@ -50,9 +51,9 @@ use clustivo_platform::{
     clear_persisted_log_file, current_build_target, current_git_sha, current_session_id,
     global_breadcrumbs, global_diagnostic_ring, load_aliases_or_default, load_keymaps_or_default,
     load_logs_cleared_after, load_policies_or_default, load_promql_snippets_or_default,
-    open_local_file_in_os, parse_ssh_config_hosts, read_recent_log_files_after,
-    save_aliases_atomic, save_config_atomic, save_keymaps_atomic, save_promql_snippets_atomic,
-    validate_external_url, write_orphan_backup_bundle,
+    open_local_file_in_os, parse_ssh_config_hosts, read_bounded_local_file,
+    read_recent_log_files_after, save_aliases_atomic, save_config_atomic, save_keymaps_atomic,
+    save_promql_snippets_atomic, validate_external_url, write_orphan_backup_bundle,
 };
 use clustivo_terminal::{LocalPtyConfig, strip_and_parse_ansi};
 use clustivo_types::{
@@ -197,7 +198,7 @@ impl RealCoreBackend {
     ) -> Result<(), AppError> {
         self.pool.rollout_pause(key).await?;
         let summary = format!("Paused rollout for {}", key.display_qualified());
-        drop(self.audit_mutation(cmd, &summary));
+        drop(self.audit_mutation_async(cmd, &summary).await);
         drop(
             events
                 .send(CoreEvent::MutationCompleted {
@@ -217,7 +218,7 @@ impl RealCoreBackend {
     ) -> Result<(), AppError> {
         self.pool.rollout_resume(key).await?;
         let summary = format!("Resumed rollout for {}", key.display_qualified());
-        drop(self.audit_mutation(cmd, &summary));
+        drop(self.audit_mutation_async(cmd, &summary).await);
         drop(
             events
                 .send(CoreEvent::MutationCompleted {
@@ -241,7 +242,7 @@ impl RealCoreBackend {
             "Rolled back {} to revision {target_rev}",
             key.display_qualified()
         );
-        drop(self.audit_mutation(cmd, &summary));
+        drop(self.audit_mutation_async(cmd, &summary).await);
         drop(
             events
                 .send(CoreEvent::MutationCompleted {
@@ -264,7 +265,7 @@ impl RealCoreBackend {
             "Triggered Job `{job_name}` from CronJob {}",
             key.display_qualified()
         );
-        drop(self.audit_mutation(cmd, &summary));
+        drop(self.audit_mutation_async(cmd, &summary).await);
         drop(
             events
                 .send(CoreEvent::MutationCompleted {
@@ -289,7 +290,7 @@ impl RealCoreBackend {
             if applied { "Suspended" } else { "Resumed" },
             key.display_qualified()
         );
-        drop(self.audit_mutation(cmd, &summary));
+        drop(self.audit_mutation_async(cmd, &summary).await);
         drop(
             events
                 .send(CoreEvent::MutationCompleted {
@@ -310,7 +311,7 @@ impl RealCoreBackend {
     ) -> Result<(), AppError> {
         self.pool.evict_pod(key, grace_period_seconds).await?;
         let summary = format!("Evicted Pod {}", key.display_qualified());
-        drop(self.audit_mutation(cmd, &summary));
+        drop(self.audit_mutation_async(cmd, &summary).await);
         drop(
             events
                 .send(CoreEvent::MutationCompleted {
@@ -331,7 +332,7 @@ impl RealCoreBackend {
     ) -> Result<(), AppError> {
         let applied = self.pool.resize_pvc(key, new_size).await?;
         let summary = format!("Resized PVC {} to {applied}", key.display_qualified());
-        drop(self.audit_mutation(cmd, &summary));
+        drop(self.audit_mutation_async(cmd, &summary).await);
         drop(
             events
                 .send(CoreEvent::MutationCompleted {
@@ -351,7 +352,7 @@ impl RealCoreBackend {
     ) -> Result<(), AppError> {
         self.pool.set_default_ingress_class(key).await?;
         let summary = format!("Set IngressClass `{}` as cluster default", key.name);
-        drop(self.audit_mutation(cmd, &summary));
+        drop(self.audit_mutation_async(cmd, &summary).await);
         drop(
             events
                 .send(CoreEvent::MutationCompleted {
@@ -383,7 +384,7 @@ impl RealCoreBackend {
             updates_b64.len(),
             remove_keys.len()
         );
-        drop(self.audit_mutation(cmd, &summary));
+        drop(self.audit_mutation_async(cmd, &summary).await);
         drop(
             events
                 .send(CoreEvent::SecretRevealed {
@@ -521,17 +522,14 @@ impl RealCoreBackend {
             patch.add_taints.len(),
             patch.remove_taint_keys.len()
         );
-        let imp = self.impersonation().impersonated_as_label(cluster_id);
         drop(
-            SafetyGuard::record_mutation_audit_with_diff_and_impersonation(
-                self.store(),
+            self.audit_mutation_with_diff_async(
                 cmd,
                 &summary,
                 Some(&before_yaml),
                 Some(&after_yaml),
-                current_epoch_ms(),
-                imp.as_deref(),
-            ),
+            )
+            .await,
         );
         drop(
             events
@@ -569,7 +567,7 @@ impl RealCoreBackend {
             spec.image,
             key.display_qualified()
         );
-        drop(self.audit_mutation(cmd, &summary));
+        drop(self.audit_mutation_async(cmd, &summary).await);
         drop(
             events
                 .send(CoreEvent::MutationCompleted {
@@ -604,7 +602,10 @@ impl RealCoreBackend {
             current_epoch_ms(),
             &alias_refs,
         ) {
-            drop(self.audit_mutation(&cmd, &format!("BLOCKED: {}", err.message)));
+            drop(
+                self.audit_mutation_async(&cmd, &format!("BLOCKED: {}", err.message))
+                    .await,
+            );
             return Err(err);
         }
         let entries = self
@@ -616,7 +617,7 @@ impl RealCoreBackend {
             entries.len(),
             key.display_qualified()
         );
-        drop(self.audit_mutation(&cmd, &summary));
+        drop(self.audit_mutation_async(&cmd, &summary).await);
         drop(
             events
                 .send(CoreEvent::ContainerFilesListed {
@@ -655,7 +656,10 @@ impl RealCoreBackend {
             current_epoch_ms(),
             &alias_refs,
         ) {
-            drop(self.audit_mutation(&cmd, &format!("BLOCKED: {}", err.message)));
+            drop(
+                self.audit_mutation_async(&cmd, &format!("BLOCKED: {}", err.message))
+                    .await,
+            );
             return Err(err);
         }
         let content = self
@@ -667,7 +671,7 @@ impl RealCoreBackend {
             content.total_bytes,
             key.display_qualified()
         );
-        drop(self.audit_mutation(&cmd, &summary));
+        drop(self.audit_mutation_async(&cmd, &summary).await);
         drop(
             events
                 .send(CoreEvent::ContainerFileLoaded {
@@ -980,14 +984,13 @@ impl RealCoreBackend {
 
     fn helm_cli_for_cluster(&self, cluster_id: Option<&ClusterId>) -> HelmCli {
         let cfg = self.config();
-        if let Some(cid) = cluster_id
-            && let Some(ov) = cfg.kube_binary_overrides.get(cid)
-            && let Some(ref bin) = ov.helm_path
-            && !bin.trim().is_empty()
-        {
-            return HelmCli::with_binary(PathBuf::from(bin));
-        }
-        HelmCli::new()
+        let override_path = cluster_id
+            .and_then(|cid| cfg.kube_binary_overrides.get(cid))
+            .and_then(|ov| ov.helm_path.as_deref())
+            .map(str::trim)
+            .filter(|bin| !bin.is_empty())
+            .map(PathBuf::from);
+        self.cached_helm_cli(override_path)
     }
 
     pub(crate) async fn handle_helm_list_repos(
@@ -1143,7 +1146,7 @@ impl RealCoreBackend {
             spec.chart_ref
         );
         if !spec.dry_run {
-            drop(self.audit_mutation(cmd, &summary));
+            drop(self.audit_mutation_async(cmd, &summary).await);
         } else {
             drop(
                 events
@@ -1213,7 +1216,7 @@ impl RealCoreBackend {
             spec.chart_ref
         );
         if !spec.dry_run {
-            drop(self.audit_mutation(cmd, &summary));
+            drop(self.audit_mutation_async(cmd, &summary).await);
         } else {
             drop(
                 events
@@ -1361,7 +1364,7 @@ impl RealCoreBackend {
             key.display_qualified()
         );
         if !options.dry_run {
-            drop(self.audit_mutation(cmd, &summary));
+            drop(self.audit_mutation_async(cmd, &summary).await);
         }
         drop(
             events
@@ -1392,7 +1395,7 @@ impl RealCoreBackend {
         };
         self.apply_gitops_patch_object(key, patch, false).await?;
         let summary = format!("Triggered GitOps reconcile on {}", key.display_qualified());
-        drop(self.audit_mutation(cmd, &summary));
+        drop(self.audit_mutation_async(cmd, &summary).await);
         drop(
             events
                 .send(CoreEvent::MutationCompleted {
@@ -1436,7 +1439,7 @@ impl RealCoreBackend {
             if suspend { "Suspended" } else { "Resumed" },
             key.display_qualified()
         );
-        drop(self.audit_mutation(cmd, &summary));
+        drop(self.audit_mutation_async(cmd, &summary).await);
         drop(
             events
                 .send(CoreEvent::MutationCompleted {
@@ -1621,13 +1624,16 @@ impl RealCoreBackend {
             if let Some(ext) = session.external_prometheus() {
                 let cfs_query = promql_cpu_cfs_throttling(None, None);
                 let oom_query = promql_oom_kills(None, None);
-                if let Ok(cfs_series) = ext.query_instant(&cfs_query, MetricUnit::Percent).await {
+                let (cfs_res, oom_res) = tokio::join!(
+                    ext.query_instant(&cfs_query, MetricUnit::Percent),
+                    ext.query_instant(&oom_query, MetricUnit::CountPerSec),
+                );
+                if let Ok(cfs_series) = cfs_res {
                     stats.cpu_cfs_throttled_percent =
                         compute_node_cfs_throttled_percent(&snap, &node_name, &cfs_series);
                     extra_series.extend(label_prom_series(cfs_series, "cpu_cfs_throttled_percent"));
                 }
-                if let Ok(oom_series) = ext.query_instant(&oom_query, MetricUnit::CountPerSec).await
-                {
+                if let Ok(oom_series) = oom_res {
                     extra_series.extend(label_prom_series(oom_series, "oom_kills"));
                 }
             } else {
@@ -3728,13 +3734,8 @@ impl RealCoreBackend {
             tokio::task::spawn_blocking(move || -> Result<_, AppError> {
                 let current_sess = current_session_id();
                 let cleared_after = load_logs_cleared_after(&paths);
-                let (db_entries, total_stored) = store.list_app_error_logs(
-                    &AppErrorLogFilter {
-                        limit: clustivo_platform::MAX_STORED_APP_ERROR_LOGS,
-                        ..AppErrorLogFilter::default()
-                    },
-                    current_sess,
-                )?;
+                let (db_entries, total_stored) =
+                    store.list_app_error_logs(&filter, current_sess)?;
                 let live_entries = global_diagnostic_ring().snapshot();
                 let log_path = paths.clustivo_log_file();
                 let daemon_log_path = paths.clustivo_daemon_log_file();
@@ -4015,25 +4016,66 @@ impl RealCoreBackend {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
+        let helm_override = cfg
+            .kube_binary_overrides
+            .get(cluster_id)
+            .and_then(|ov| ov.helm_path.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
         let helm_cli = self.helm_cli_for_cluster(Some(cluster_id));
 
-        let kubectl_fut = tokio::time::timeout(
-            Duration::from_secs(2),
-            helm_cli.check_kubectl_version_skew(kubectl_override.as_deref(), cluster_version),
-        );
-        let helm_fut = tokio::time::timeout(
-            Duration::from_secs(2),
-            helm_cli.check_helm_version_skew(cluster_version),
-        );
+        let kubectl_meta = resolve_cli_binary_meta(kubectl_override.as_deref(), "kubectl");
+        let helm_meta = resolve_cli_binary_meta(helm_override.as_deref(), "helm");
+
+        let cached_kubectl = kubectl_meta
+            .as_ref()
+            .and_then(|(p, mtime, len)| self.cached_cli_version(p, *mtime, *len));
+        let cached_helm = helm_meta
+            .as_ref()
+            .and_then(|(p, mtime, len)| self.cached_cli_version(p, *mtime, *len));
+
+        let kubectl_fut = async {
+            if let Some(raw) = cached_kubectl {
+                return Ok(detect_version_skew("kubectl", &raw, cluster_version));
+            }
+            let report = tokio::time::timeout(
+                Duration::from_secs(2),
+                helm_cli.check_kubectl_version_skew(kubectl_override.as_deref(), cluster_version),
+            )
+            .await
+            .map_err(|_| AppError::internal("kubectl version skew check timed out"))??;
+            if let Some((path, mtime, len)) = kubectl_meta.clone()
+                && let Some(ref lv) = report.local_version
+            {
+                self.store_cli_version(path, mtime, len, lv.to_string());
+            }
+            Ok::<_, AppError>(report)
+        };
+        let helm_fut = async {
+            if let Some(raw) = cached_helm {
+                return Ok(detect_version_skew("helm", &raw, cluster_version));
+            }
+            let report = tokio::time::timeout(
+                Duration::from_secs(2),
+                helm_cli.check_helm_version_skew(cluster_version),
+            )
+            .await
+            .map_err(|_| AppError::internal("helm version skew check timed out"))??;
+            if let Some((path, mtime, len)) = helm_meta.clone()
+                && let Some(ref lv) = report.local_version
+            {
+                self.store_cli_version(path, mtime, len, lv.to_string());
+            }
+            Ok::<_, AppError>(report)
+        };
         let (kubectl_res, helm_res) = tokio::join!(kubectl_fut, helm_fut);
 
-        for res in [kubectl_res, helm_res] {
-            if let Ok(Ok(report)) = res
-                && matches!(
-                    report.level,
-                    VersionSkewLevel::MinorSkewWarning | VersionSkewLevel::UnsupportedSkew
-                )
-            {
+        for report in [kubectl_res, helm_res].into_iter().flatten() {
+            if matches!(
+                report.level,
+                VersionSkewLevel::MinorSkewWarning | VersionSkewLevel::UnsupportedSkew
+            ) {
                 drop(events.send(CoreEvent::WarningToast(report.message)).await);
             }
         }
@@ -4218,7 +4260,7 @@ impl RealCoreBackend {
             deleted_keys.len(),
             failed.len()
         );
-        drop(self.audit_mutation(cmd, &summary));
+        drop(self.audit_mutation_async(cmd, &summary).await);
 
         let result = OrphanDeleteResult {
             backup_bundle_path,
@@ -4352,17 +4394,14 @@ impl RealCoreBackend {
             preview.will_restart_containers,
             preview.no_restart_containers
         );
-        let imp = self.impersonation().impersonated_as_label(&key.cluster_id);
         drop(
-            SafetyGuard::record_mutation_audit_with_diff_and_impersonation(
-                self.store(),
+            self.audit_mutation_with_diff_async(
                 cmd,
                 &summary,
                 Some(&preview.before_yaml),
                 Some(&preview.after_yaml),
-                current_epoch_ms(),
-                imp.as_deref(),
-            ),
+            )
+            .await,
         );
         drop(
             events
@@ -4394,7 +4433,7 @@ impl RealCoreBackend {
             key.display_qualified(),
             class_name.trim()
         );
-        drop(self.audit_mutation(cmd, &summary));
+        drop(self.audit_mutation_async(cmd, &summary).await);
         drop(
             events
                 .send(CoreEvent::MutationCompleted {
@@ -4647,7 +4686,9 @@ impl RealCoreBackend {
             now_ms,
         )?;
 
-        // Record SQLite `break_glass_unlock` audit trail entry (`F-20.8`).
+        // Record SQLite `break_glass_unlock` audit trail entry (`F-20.8`). If the audit write
+        // fails, immediately revoke the in-memory unlock so the cluster never stays unlocked
+        // without an audit trail or auto-relock timer.
         let store = Arc::clone(self.store());
         let cid_audit = cluster_id.clone();
         let detail = format!(
@@ -4657,7 +4698,7 @@ impl RealCoreBackend {
             state.expires_at_epoch_ms,
             state.reason.as_deref().unwrap_or("none")
         );
-        tokio::task::spawn_blocking(move || {
+        let audit_res = tokio::task::spawn_blocking(move || {
             SafetyGuard::record_break_glass_audit(
                 &store,
                 &cid_audit,
@@ -4667,7 +4708,12 @@ impl RealCoreBackend {
             )
         })
         .await
-        .map_err(|e| AppError::internal(format!("break-glass audit task failed: {e}")))??;
+        .map_err(|e| AppError::internal(format!("break-glass audit task failed: {e}")))
+        .and_then(|inner| inner);
+        if let Err(err) = audit_res {
+            let _ = self.break_glass().revoke(&cluster_id);
+            return Err(err);
+        }
 
         let shard = self.snapshot_shard(&cluster_id);
         if let Ok(mut entry) = shard.write() {
@@ -4690,7 +4736,7 @@ impl RealCoreBackend {
         let sql_store = Arc::clone(self.store());
         let config_bg = self.config_arc();
         let observer_arc = self.event_observer_arc();
-        let shard_bg = shard;
+        let snapshots_bg = self.snapshots_arc();
         let cid_bg = cluster_id.clone();
         let wait_dur = Duration::from_secs(duration.as_secs());
         tokio::spawn(async move {
@@ -4729,15 +4775,23 @@ impl RealCoreBackend {
                     .await,
                 );
                 let live_cfg = config_bg.read().map(|g| g.clone()).unwrap_or_default();
-                let effective_ro = SafetyGuard::is_effective_read_only_full(
-                    &cid_bg,
-                    &live_cfg,
-                    &bg_store,
-                    &imp_store,
-                    expired_now,
-                );
-                if let Ok(mut entry) = shard_bg.write() {
-                    entry.snapshot.read_only = effective_ro;
+                for st in &expired {
+                    let effective_ro = SafetyGuard::is_effective_read_only_full(
+                        &st.cluster_id,
+                        &live_cfg,
+                        &bg_store,
+                        &imp_store,
+                        expired_now,
+                    );
+                    let shard_opt = snapshots_bg
+                        .read()
+                        .ok()
+                        .and_then(|g| g.get(&st.cluster_id).cloned());
+                    if let Some(shard_st) = shard_opt
+                        && let Ok(mut entry) = shard_st.write()
+                    {
+                        entry.snapshot.read_only = effective_ro;
+                    }
                 }
                 let remaining = bg_store.active_states(expired_now);
                 let ev = CoreEvent::BreakGlassStateUpdated(remaining);
@@ -5261,7 +5315,10 @@ impl RealCoreBackend {
             current_epoch_ms(),
             &alias_refs,
         ) {
-            drop(self.audit_mutation(cmd, &format!("BLOCKED: {}", err.message)));
+            drop(
+                self.audit_mutation_async(cmd, &format!("BLOCKED: {}", err.message))
+                    .await,
+            );
             return Err(err);
         }
 
@@ -5294,7 +5351,7 @@ impl RealCoreBackend {
             LocalClusterProvider::VCluster | LocalClusterProvider::DevPod
         ) && !matches!(spec.action, LocalClusterActionKind::ImportKubeconfig)
         {
-            drop(self.audit_mutation(cmd, &result.summary));
+            drop(self.audit_mutation_async(cmd, &result.summary).await);
         }
 
         if let Some(ref imported_path) = result.imported_kubeconfig_path {
@@ -5424,7 +5481,7 @@ impl RealCoreBackend {
             spec.mode,
             spec.target.display_qualified()
         );
-        drop(self.audit_mutation(cmd, &summary));
+        drop(self.audit_mutation_async(cmd, &summary).await);
 
         let login_path = resolve_login_shell_path().await;
         let cfg = self.config();
@@ -6182,15 +6239,46 @@ fn parse_external_prom_client_cert(
             key_pem: key_part.trim().as_bytes().to_vec(),
         });
     }
+    const MAX_PROM_CLIENT_CERT_BYTES: u64 = 1024 * 1024;
     if let Some((cert_path, key_path)) = raw.split_once("::")
         && let (Ok(cert_pem), Ok(key_pem)) = (
-            std::fs::read(cert_path.trim()),
-            std::fs::read(key_path.trim()),
+            read_bounded_local_file(Path::new(cert_path.trim()), MAX_PROM_CLIENT_CERT_BYTES),
+            read_bounded_local_file(Path::new(key_path.trim()), MAX_PROM_CLIENT_CERT_BYTES),
         )
     {
         return Some(ExternalPrometheusClientCert { cert_pem, key_pem });
     }
     None
+}
+
+fn resolve_cli_binary_meta(
+    override_path: Option<&Path>,
+    default_name: &str,
+) -> Option<(PathBuf, Option<std::time::SystemTime>, u64)> {
+    let candidate = if let Some(path) = override_path {
+        path.to_path_buf()
+    } else {
+        let path_env = std::env::var_os("PATH")?;
+        let mut found = None;
+        for dir in std::env::split_paths(&path_env) {
+            let p = dir.join(default_name);
+            if p.is_file() {
+                found = Some(p);
+                break;
+            }
+            #[cfg(windows)]
+            {
+                let exe = dir.join(format!("{default_name}.exe"));
+                if exe.is_file() {
+                    found = Some(exe);
+                    break;
+                }
+            }
+        }
+        found?
+    };
+    let meta = std::fs::metadata(&candidate).ok()?;
+    Some((candidate, meta.modified().ok(), meta.len()))
 }
 
 fn build_node_patch_after_yaml(
@@ -6502,7 +6590,7 @@ impl RealCoreBackend {
             if paused { "Paused" } else { "Resumed" },
             key.display_qualified()
         );
-        drop(self.audit_mutation(cmd, &summary));
+        drop(self.audit_mutation_async(cmd, &summary).await);
         drop(
             events
                 .send(CoreEvent::MutationCompleted {
@@ -6624,7 +6712,7 @@ impl RealCoreBackend {
             action.as_str(),
             key.display_qualified()
         );
-        drop(self.audit_mutation(cmd, &summary));
+        drop(self.audit_mutation_async(cmd, &summary).await);
         drop(
             events
                 .send(CoreEvent::MutationCompleted {
@@ -6648,7 +6736,7 @@ impl RealCoreBackend {
             "Triggered Argo CD hard refresh on {}",
             key.display_qualified()
         );
-        drop(self.audit_mutation(cmd, &summary));
+        drop(self.audit_mutation_async(cmd, &summary).await);
         drop(
             events
                 .send(CoreEvent::MutationCompleted {
@@ -6672,7 +6760,7 @@ impl RealCoreBackend {
             "Terminated Argo CD operation on {}",
             key.display_qualified()
         );
-        drop(self.audit_mutation(cmd, &summary));
+        drop(self.audit_mutation_async(cmd, &summary).await);
         drop(
             events
                 .send(CoreEvent::MutationCompleted {
@@ -6829,7 +6917,7 @@ impl RealCoreBackend {
             .merge_patch_object(&target_key, src_patch, false)
             .await?;
         let summary = format!("Pulled Flux source {}", target_key.display_qualified());
-        drop(self.audit_mutation(cmd, &summary));
+        drop(self.audit_mutation_async(cmd, &summary).await);
         drop(
             events
                 .send(CoreEvent::MutationCompleted {
@@ -6923,7 +7011,7 @@ impl RealCoreBackend {
             ),
             None => format!("Force-synced Flux {}", key.display_qualified()),
         };
-        drop(self.audit_mutation(cmd, &summary));
+        drop(self.audit_mutation_async(cmd, &summary).await);
         drop(
             events
                 .send(CoreEvent::MutationCompleted {
@@ -7073,7 +7161,7 @@ impl RealCoreBackend {
             "Forced ExternalSecret refresh on {}",
             key.display_qualified()
         );
-        drop(self.audit_mutation(cmd, &summary));
+        drop(self.audit_mutation_async(cmd, &summary).await);
         drop(
             events
                 .send(CoreEvent::MutationCompleted {

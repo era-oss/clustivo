@@ -3,13 +3,23 @@
 //! Pure Layer 0 DTOs and ReDoS-bounded regex matching shared between `clustivo-analysis`
 //! (form builder & validator) and `clustivo-gui` (dynamic CRD form renderer).
 
-use regex::RegexBuilder;
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 
 /// Maximum pattern byte length allowed in [`validate_bounded_regex`].
 pub const MAX_OPENAPI_REGEX_LEN: usize = 256;
 /// Maximum compiled regex and DFA memory budget (`64 KiB`) in [`validate_bounded_regex`].
 pub const MAX_OPENAPI_REGEX_SIZE_BYTES: usize = 64 * 1024;
+/// Maximum number of compiled OpenAPI regexes cached per thread.
+const MAX_OPENAPI_REGEX_CACHE_ENTRIES: usize = 128;
+
+thread_local! {
+    static OPENAPI_REGEX_CACHE: RefCell<HashMap<String, Regex>> =
+        RefCell::new(HashMap::new());
+}
 
 /// Widget / data type for a single node inside an [`OpenApiFormSchema`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -91,12 +101,25 @@ pub fn validate_bounded_regex(pattern: &str, value: &str) -> Result<bool, String
             "regex pattern exceeds maximum length of {MAX_OPENAPI_REGEX_LEN} bytes"
         ));
     }
+    let hit =
+        OPENAPI_REGEX_CACHE.with(|cache| cache.borrow().get(pattern).map(|re| re.is_match(value)));
+    if let Some(matched) = hit {
+        return Ok(matched);
+    }
     let compiled = RegexBuilder::new(pattern)
         .size_limit(MAX_OPENAPI_REGEX_SIZE_BYTES)
         .dfa_size_limit(MAX_OPENAPI_REGEX_SIZE_BYTES)
         .build()
         .map_err(|err| format!("invalid regex pattern: {err}"))?;
-    Ok(compiled.is_match(value))
+    let matched = compiled.is_match(value);
+    OPENAPI_REGEX_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if map.len() >= MAX_OPENAPI_REGEX_CACHE_ENTRIES {
+            map.clear();
+        }
+        map.insert(pattern.to_owned(), compiled);
+    });
+    Ok(matched)
 }
 
 #[cfg(test)]
@@ -118,6 +141,20 @@ mod tests {
         // Pathological repetition exceeding 64 KiB compiled NFA budget must fail closed.
         let huge = "a{1000}{1000}";
         assert!(validate_bounded_regex(huge, "aaa").is_err());
+
+        // Repeated calls hit the bounded thread-local cache and eviction keeps size bounded.
+        assert_eq!(
+            validate_bounded_regex("^[a-z0-9-]+$", "cache-hit"),
+            Ok(true)
+        );
+        for i in 0..(MAX_OPENAPI_REGEX_CACHE_ENTRIES + 8) {
+            let pat = format!("^schema-{i}$");
+            let val = format!("schema-{i}");
+            assert_eq!(validate_bounded_regex(&pat, &val), Ok(true));
+        }
+        OPENAPI_REGEX_CACHE.with(|cache| {
+            assert!(cache.borrow().len() <= MAX_OPENAPI_REGEX_CACHE_ENTRIES);
+        });
     }
 
     #[test]

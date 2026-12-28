@@ -10,6 +10,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use clustivo_types::{
     AppError, WebhookAuditContext, WebhookObjectProbeStatus, WebhookResourceMeta,
@@ -24,7 +25,7 @@ use serde_json::Value;
 use tokio::sync::Semaphore;
 
 use crate::discovery::DiscoveryCache;
-use crate::error::map_kube_error;
+use crate::error::{is_sign_in_error, map_kube_error};
 
 /// Snapshot of admission control configurations fetched from a live Kubernetes cluster
 /// (`F-05.8`, `F-20.3`).
@@ -88,12 +89,14 @@ pub async fn fetch_admission_webhooks(
     client: &Client,
 ) -> Result<AdmissionWebhookSnapshot, AppError> {
     let mut snapshot = AdmissionWebhookSnapshot::default();
+    let deadline = tokio::time::Instant::now() + ADMISSION_FETCH_DEADLINE;
 
     let (mutating, mutating_warn) = list_admission_resource(
         client,
         "v1",
         "MutatingWebhookConfiguration",
         "mutatingwebhookconfigurations",
+        deadline,
     )
     .await?;
     snapshot.mutating_webhooks = mutating;
@@ -106,6 +109,7 @@ pub async fn fetch_admission_webhooks(
         "v1",
         "ValidatingWebhookConfiguration",
         "validatingwebhookconfigurations",
+        deadline,
     )
     .await?;
     snapshot.validating_webhooks = validating;
@@ -113,46 +117,36 @@ pub async fn fetch_admission_webhooks(
         snapshot.warnings.push(w);
     }
 
-    match list_admission_resource_strict_404(
+    match list_admission_resource_with_fallback(
         client,
-        "v1",
+        &["v1", "v1beta1"],
         "ValidatingAdmissionPolicy",
         "validatingadmissionpolicies",
+        deadline,
     )
-    .await?
+    .await
     {
-        ResourceListOutcome::Items(items) => {
+        Ok(ResourceListOutcome::Items(items)) => {
             snapshot.validating_admission_policies = items;
         }
-        ResourceListOutcome::Forbidden(msg) => {
+        Ok(ResourceListOutcome::Forbidden(msg)) => {
             snapshot.vap_unavailable = true;
             snapshot.warnings.push(msg);
         }
-        ResourceListOutcome::NotFound => {
-            // Fall back to `v1beta1` for Kubernetes 1.28–1.29 clusters.
-            match list_admission_resource_strict_404(
-                client,
-                "v1beta1",
-                "ValidatingAdmissionPolicy",
-                "validatingadmissionpolicies",
-            )
-            .await?
-            {
-                ResourceListOutcome::Items(items) => {
-                    snapshot.validating_admission_policies = items;
-                }
-                ResourceListOutcome::Forbidden(msg) => {
-                    snapshot.vap_unavailable = true;
-                    snapshot.warnings.push(msg);
-                }
-                ResourceListOutcome::NotFound => {
-                    snapshot.vap_unavailable = true;
-                    snapshot.warnings.push(
-                        "ValidatingAdmissionPolicy API (admissionregistration.k8s.io/v1, v1beta1) is not served by this cluster"
-                            .to_owned(),
-                    );
-                }
-            }
+        Ok(ResourceListOutcome::NotFound) => {
+            snapshot.vap_unavailable = true;
+            snapshot.warnings.push(
+                "ValidatingAdmissionPolicy API (admissionregistration.k8s.io/v1, v1beta1) is not served by this cluster"
+                    .to_owned(),
+            );
+        }
+        Err(err) if is_sign_in_error(&err) => return Err(err),
+        Err(err) => {
+            snapshot.vap_unavailable = true;
+            snapshot.warnings.push(format!(
+                "ValidatingAdmissionPolicy unavailable due to transient/API error: {}",
+                err.message
+            ));
         }
     }
 
@@ -161,20 +155,28 @@ pub async fn fetch_admission_webhooks(
         &["v1", "v1beta1"],
         "ValidatingAdmissionPolicyBinding",
         "validatingadmissionpolicybindings",
+        deadline,
     )
-    .await?
+    .await
     {
-        ResourceListOutcome::Items(items) => {
+        Ok(ResourceListOutcome::Items(items)) => {
             snapshot.validating_admission_policy_bindings = items;
         }
-        ResourceListOutcome::Forbidden(msg) => {
+        Ok(ResourceListOutcome::Forbidden(msg)) => {
             snapshot.warnings.push(msg);
         }
-        ResourceListOutcome::NotFound => {
+        Ok(ResourceListOutcome::NotFound) => {
             snapshot.warnings.push(
                 "ValidatingAdmissionPolicyBinding API (admissionregistration.k8s.io/v1, v1beta1) is not served by this cluster"
                     .to_owned(),
             );
+        }
+        Err(err) if is_sign_in_error(&err) => return Err(err),
+        Err(err) => {
+            snapshot.warnings.push(format!(
+                "ValidatingAdmissionPolicyBinding unavailable due to transient/API error: {}",
+                err.message
+            ));
         }
     }
 
@@ -183,22 +185,31 @@ pub async fn fetch_admission_webhooks(
         &["v1", "v1beta1", "v1alpha1"],
         "MutatingAdmissionPolicy",
         "mutatingadmissionpolicies",
+        deadline,
     )
-    .await?
+    .await
     {
-        ResourceListOutcome::Items(items) => {
+        Ok(ResourceListOutcome::Items(items)) => {
             snapshot.mutating_admission_policies = items;
         }
-        ResourceListOutcome::Forbidden(msg) => {
+        Ok(ResourceListOutcome::Forbidden(msg)) => {
             snapshot.map_unavailable = true;
             snapshot.warnings.push(msg);
         }
-        ResourceListOutcome::NotFound => {
+        Ok(ResourceListOutcome::NotFound) => {
             snapshot.map_unavailable = true;
             snapshot.warnings.push(
                 "MutatingAdmissionPolicy API (admissionregistration.k8s.io/v1, v1beta1, v1alpha1) is not served by this cluster"
                     .to_owned(),
             );
+        }
+        Err(err) if is_sign_in_error(&err) => return Err(err),
+        Err(err) => {
+            snapshot.map_unavailable = true;
+            snapshot.warnings.push(format!(
+                "MutatingAdmissionPolicy unavailable due to transient/API error: {}",
+                err.message
+            ));
         }
     }
 
@@ -207,20 +218,28 @@ pub async fn fetch_admission_webhooks(
         &["v1", "v1beta1", "v1alpha1"],
         "MutatingAdmissionPolicyBinding",
         "mutatingadmissionpolicybindings",
+        deadline,
     )
-    .await?
+    .await
     {
-        ResourceListOutcome::Items(items) => {
+        Ok(ResourceListOutcome::Items(items)) => {
             snapshot.mutating_admission_policy_bindings = items;
         }
-        ResourceListOutcome::Forbidden(msg) => {
+        Ok(ResourceListOutcome::Forbidden(msg)) => {
             snapshot.warnings.push(msg);
         }
-        ResourceListOutcome::NotFound => {
+        Ok(ResourceListOutcome::NotFound) => {
             snapshot.warnings.push(
                 "MutatingAdmissionPolicyBinding API (admissionregistration.k8s.io/v1, v1beta1, v1alpha1) is not served by this cluster"
                     .to_owned(),
             );
+        }
+        Err(err) if is_sign_in_error(&err) => return Err(err),
+        Err(err) => {
+            snapshot.warnings.push(format!(
+                "MutatingAdmissionPolicyBinding unavailable due to transient/API error: {}",
+                err.message
+            ));
         }
     }
 
@@ -446,10 +465,11 @@ async fn list_admission_resource_with_fallback(
     versions: &[&str],
     kind: &str,
     plural: &str,
+    deadline: tokio::time::Instant,
 ) -> Result<ResourceListOutcome, AppError> {
     let mut last_forbidden: Option<String> = None;
     for version in versions {
-        match list_admission_resource_strict_404(client, version, kind, plural).await? {
+        match list_admission_resource_strict_404(client, version, kind, plural, deadline).await? {
             ResourceListOutcome::Items(items) => return Ok(ResourceListOutcome::Items(items)),
             ResourceListOutcome::Forbidden(msg) => {
                 last_forbidden = Some(msg);
@@ -524,8 +544,9 @@ async fn list_admission_resource(
     version: &str,
     kind: &str,
     plural: &str,
+    deadline: tokio::time::Instant,
 ) -> Result<(Vec<Value>, Option<String>), AppError> {
-    match list_admission_resource_strict_404(client, version, kind, plural).await? {
+    match list_admission_resource_strict_404(client, version, kind, plural, deadline).await? {
         ResourceListOutcome::Items(items) => Ok((items, None)),
         ResourceListOutcome::Forbidden(msg) => Ok((Vec::new(), Some(msg))),
         ResourceListOutcome::NotFound => Ok((
@@ -537,43 +558,125 @@ async fn list_admission_resource(
     }
 }
 
+const ADMISSION_LIST_RETRY_DELAYS_MS: [u64; 2] = [250, 750];
+const ADMISSION_FETCH_DEADLINE: Duration = Duration::from_secs(12);
+const MAX_ADMISSION_RETRY_AFTER_MS: u64 = 2_000;
+
+fn is_transient_admission_list_error(err: &kube::Error) -> bool {
+    matches!(
+        err,
+        kube::Error::Api(status) if matches!(status.code, 429 | 500 | 502 | 503 | 504)
+    )
+}
+
+fn admission_retry_delay_ms(err: &kube::Error, default_ms: u64) -> u64 {
+    if let kube::Error::Api(status) = err
+        && status.code == 429
+        && let Some(secs) = status
+            .details
+            .as_ref()
+            .map(|d| d.retry_after_seconds)
+            .filter(|&s| s > 0)
+    {
+        return u64::from(secs)
+            .saturating_mul(1_000)
+            .min(MAX_ADMISSION_RETRY_AFTER_MS);
+    }
+    default_ms
+}
+
 async fn list_admission_resource_strict_404(
     client: &Client,
     version: &str,
     kind: &str,
     plural: &str,
+    deadline: tokio::time::Instant,
 ) -> Result<ResourceListOutcome, AppError> {
     let gvk = GroupVersionKind::gvk("admissionregistration.k8s.io", version, kind);
     let ar = ApiResource::from_gvk_with_plural(&gvk, plural);
     let api: Api<DynamicObject> = Api::all_with(client.clone(), &ar);
 
-    match api.list(&ListParams::default()).await {
-        Ok(list) => {
-            let api_version = format!("admissionregistration.k8s.io/{version}");
-            let mut items = Vec::with_capacity(list.items.len());
-            for obj in list.items {
-                let mut val = serde_json::to_value(&obj)?;
-                if let Some(map) = val.as_object_mut() {
-                    map.entry("apiVersion")
-                        .or_insert_with(|| Value::String(api_version.clone()));
-                    map.entry("kind")
-                        .or_insert_with(|| Value::String(kind.to_owned()));
-                }
-                items.push(val);
+    let mut attempt = 0usize;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(AppError::new(
+                clustivo_types::ErrorKind::Network,
+                format!(
+                    "timed out listing {kind} (admissionregistration.k8s.io/{version}): shared admission fetch deadline exceeded"
+                ),
+            ));
+        }
+        let result = match tokio::time::timeout_at(deadline, api.list(&ListParams::default())).await
+        {
+            Ok(res) => res,
+            Err(_) => {
+                return Err(AppError::new(
+                    clustivo_types::ErrorKind::Network,
+                    format!(
+                        "timed out listing {kind} (admissionregistration.k8s.io/{version}): shared admission fetch deadline exceeded"
+                    ),
+                ));
             }
-            Ok(ResourceListOutcome::Items(items))
+        };
+        match result {
+            Ok(list) => {
+                let api_version = format!("admissionregistration.k8s.io/{version}");
+                let mut items = Vec::with_capacity(list.items.len());
+                for obj in list.items {
+                    let mut val = serde_json::to_value(&obj)?;
+                    if let Some(map) = val.as_object_mut() {
+                        map.entry("apiVersion")
+                            .or_insert_with(|| Value::String(api_version.clone()));
+                        map.entry("kind")
+                            .or_insert_with(|| Value::String(kind.to_owned()));
+                    }
+                    items.push(val);
+                }
+                return Ok(ResourceListOutcome::Items(items));
+            }
+            Err(kube::Error::Api(status)) if status.code == 404 => {
+                return Ok(ResourceListOutcome::NotFound);
+            }
+            Err(kube::Error::Api(status)) if status.code == 403 => {
+                return Ok(ResourceListOutcome::Forbidden(format!(
+                    "RBAC denied listing {kind} (admissionregistration.k8s.io/{version}): {}",
+                    status.message
+                )));
+            }
+            Err(err)
+                if attempt < ADMISSION_LIST_RETRY_DELAYS_MS.len()
+                    && is_transient_admission_list_error(&err) =>
+            {
+                let delay_ms =
+                    admission_retry_delay_ms(&err, ADMISSION_LIST_RETRY_DELAYS_MS[attempt]);
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let sleep_dur = Duration::from_millis(delay_ms);
+                if remaining <= sleep_dur {
+                    return Err(map_kube_error(
+                        &format!("list {kind} (admissionregistration.k8s.io/{version})"),
+                        &err,
+                    ));
+                }
+                tracing::debug!(
+                    target: "clustivo_k8s::webhooks",
+                    kind,
+                    version,
+                    attempt = attempt + 1,
+                    delay_ms,
+                    error = %err,
+                    "retrying transient admission webhook list error"
+                );
+                attempt += 1;
+                tokio::time::sleep(sleep_dur).await;
+            }
+            Err(err) => {
+                return Err(map_kube_error(
+                    &format!("list {kind} (admissionregistration.k8s.io/{version})"),
+                    &err,
+                ));
+            }
         }
-        Err(kube::Error::Api(status)) if status.code == 404 => Ok(ResourceListOutcome::NotFound),
-        Err(kube::Error::Api(status)) if status.code == 403 => {
-            Ok(ResourceListOutcome::Forbidden(format!(
-                "RBAC denied listing {kind} (admissionregistration.k8s.io/{version}): {}",
-                status.message
-            )))
-        }
-        Err(err) => Err(map_kube_error(
-            &format!("list {kind} (admissionregistration.k8s.io/{version})"),
-            &err,
-        )),
     }
 }
 
@@ -1198,5 +1301,50 @@ mod tests {
         assert!(targets.contains(&("keda.sh".to_owned(), "scaledobjects".to_owned())));
         assert!(targets.contains(&("serving.knative.dev".to_owned(), "services".to_owned())));
         assert!(!targets.iter().any(|(g, _)| g == "apps"));
+    }
+
+    #[test]
+    fn is_transient_admission_list_error_only_matches_retryable_http_codes() {
+        let api_err = |code: u16| {
+            kube::Error::Api(
+                kube::core::Status::failure("transient", "InternalError")
+                    .with_code(code)
+                    .boxed(),
+            )
+        };
+        for code in [429, 500, 502, 503, 504] {
+            assert!(
+                is_transient_admission_list_error(&api_err(code)),
+                "expected HTTP {code} to be retryable"
+            );
+        }
+        for code in [400, 401, 403, 404, 422] {
+            assert!(
+                !is_transient_admission_list_error(&api_err(code)),
+                "expected HTTP {code} NOT to be retryable"
+            );
+        }
+    }
+
+    #[test]
+    fn admission_retry_delay_caps_retry_after_seconds_on_429() {
+        let make_429 = |retry_after: u32| {
+            kube::Error::Api(
+                kube::core::Status::failure("rate limited", "TooManyRequests")
+                    .with_code(429)
+                    .with_details(kube::core::response::StatusDetails {
+                        name: String::new(),
+                        group: String::new(),
+                        kind: String::new(),
+                        uid: String::new(),
+                        causes: Vec::new(),
+                        retry_after_seconds: retry_after,
+                    })
+                    .boxed(),
+            )
+        };
+        assert_eq!(admission_retry_delay_ms(&make_429(1), 250), 1_000);
+        assert_eq!(admission_retry_delay_ms(&make_429(30), 250), 2_000);
+        assert_eq!(admission_retry_delay_ms(&make_429(0), 250), 250);
     }
 }

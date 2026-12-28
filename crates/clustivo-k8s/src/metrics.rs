@@ -291,33 +291,21 @@ impl MetricsClient {
             && cached.key == cache_key
             && std::time::Instant::now() < cached.expires_at
         {
-            match cached.service {
-                None => return Ok(None),
-                Some(ref svc) => {
-                    // Single targeted GET verifies the cached Service still exists (avoiding
-                    // 6 namespace LISTs while reacting immediately if the Service is deleted).
-                    let svcs: Api<Service> = Api::namespaced(client.clone(), &svc.namespace);
-                    match svcs.get(&svc.service_name).await {
-                        Ok(_) => return Ok(Some(svc.clone())),
-                        Err(kube::Error::Api(status)) if status.code == 404 => {
-                            self.invalidate_prometheus_cache();
-                        }
-                        Err(err) => {
-                            let mapped = map_kube_error("validate cached Prometheus service", &err);
-                            if is_sign_in_error(&mapped) {
-                                self.invalidate_prometheus_cache();
-                                return Err(mapped);
-                            }
-                            tracing::debug!(
-                                namespace = %svc.namespace,
-                                service = %svc.service_name,
-                                error = %mapped.message,
-                                "cached Prometheus service validation GET failed; keeping cached target"
-                            );
-                            return Ok(Some(svc.clone()));
-                        }
-                    }
+            if let Some(ref svc) = cached.service {
+                let svcs: Api<Service> = Api::namespaced(client.clone(), &svc.namespace);
+                if svcs
+                    .get_opt(&svc.service_name)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_none()
+                {
+                    self.invalidate_prometheus_cache();
+                } else {
+                    return Ok(cached.service);
                 }
+            } else {
+                return Ok(None);
             }
         }
 

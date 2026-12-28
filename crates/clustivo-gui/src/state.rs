@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 #[cfg(feature = "rune-ui")]
 use std::hash::{Hash, Hasher};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clustivo_core::{ClustivoDiagnosticEnv, ConfirmationLevel, MutationAction, SafetyGuard};
@@ -104,6 +104,7 @@ pub const MAX_LOG_RING_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_TIMELINE_ENTRIES: usize = 2_000;
 pub const MAX_AI_MESSAGES: usize = 200;
 const MAX_AI_MESSAGE_BYTES: usize = 512 * 1024;
+const MAX_AI_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_AI_TOOL_NOTICES: usize = 100;
 pub const MAX_AI_PENDING_PROPOSALS: usize = 50;
 pub const MAX_MINIMIZED_DRAWERS: usize = 12;
@@ -1435,58 +1436,81 @@ pub struct ClusterRuntimeState {
     pub dns_probe: Option<DnsProbeReport>,
     /// Monotonic counter bumped on every `CoreEvent::ResourceBatch` and `clear_heavy_caches()`.
     pub resources_revision: u64,
+    /// Monotonic counter bumped on non-Event `ResourceBatch` updates and `clear_heavy_caches()`.
+    pub non_event_resources_revision: u64,
 }
 
 impl ClusterRuntimeState {
     /// Clears heavy cached tables and derived analysis graphs when a cluster disconnects (`GUI-08`, `GUI-09`).
     pub fn clear_heavy_caches(&mut self) {
         self.namespaces.clear();
+        self.namespaces.shrink_to_fit();
         self.discovered_kinds.clear();
+        self.discovered_kinds.shrink_to_fit();
         self.resources_by_kind.clear();
         self.resources_revision = self.resources_revision.wrapping_add(1).max(1);
+        self.non_event_resources_revision =
+            self.non_event_resources_revision.wrapping_add(1).max(1);
         self.resource_uid_index.clear();
         self.timeline_entries.clear();
+        self.timeline_entries.shrink_to_fit();
         self.timeline_uid_index.clear();
+        self.timeline_uid_index.shrink_to_fit();
         self.config_snapshots.clear();
+        self.config_snapshots.shrink_to_fit();
         self.dns_probe = None;
         self.control_plane = None;
         self.rbac_summary = None;
         self.helm_releases.clear();
+        self.helm_releases.shrink_to_fit();
         self.helm_detail = None;
         self.helm_diff = None;
         self.sanitizer_report = None;
         self.topology = None;
         self.node_topology = None;
         self.xray_roots.clear();
+        self.xray_roots.shrink_to_fit();
         self.reachability = None;
         self.rbac_tree = None;
         self.metrics.clear();
+        self.metrics.shrink_to_fit();
         self.tls_certs.clear();
+        self.tls_certs.shrink_to_fit();
         self.promql_result = None;
         self.prometheus_alerts.clear();
+        self.prometheus_alerts.shrink_to_fit();
         self.upgrade_report = None;
         self.security_reports.clear();
+        self.security_reports.shrink_to_fit();
         self.cloud_iam = None;
         self.rightsizing.clear();
+        self.rightsizing.shrink_to_fit();
         self.last_sarif_json = None;
         if let Some((_, ref mut kc)) = self.last_sa_kubeconfig {
             zeroize_string(kc);
         }
         self.last_sa_kubeconfig = None;
         self.kubelet_stats.clear();
+        self.kubelet_stats.shrink_to_fit();
         self.policy_report = None;
         self.opencost_allocations.clear();
+        self.opencost_allocations.shrink_to_fit();
         self.config_snapshot_diff = None;
         self.webhook_report = None;
         self.operator_summaries.clear();
+        self.operator_summaries.shrink_to_fit();
         self.local_drift_entries.clear();
+        self.local_drift_entries.shrink_to_fit();
         self.traffic_edges.clear();
+        self.traffic_edges.shrink_to_fit();
         self.orphan_report = None;
         self.last_orphan_delete = None;
         self.policy_reports = None;
         self.attack_paths = None;
         self.incidents.clear();
+        self.incidents.shrink_to_fit();
         self.pvc_disk_usage.clear();
+        self.pvc_disk_usage.shrink_to_fit();
         self.hubble_flows = None;
         self.optimization_plan = None;
         self.last_gitops_pr = None;
@@ -1512,6 +1536,7 @@ impl ClusterRuntimeState {
         self.vcluster_lineage = None;
         self.autofix_proposal = None;
         self.tail_chunks.clear();
+        self.tail_chunks.shrink_to_fit();
         self.last_slice_export = None;
     }
 
@@ -1928,6 +1953,7 @@ impl LogDockState {
     /// Clears buffered lines and bumps `buffer_generation` so derived caches invalidate immediately.
     pub fn reset_buffer(&mut self) {
         self.lines.clear();
+        self.lines.shrink_to_fit();
         self.total_bytes = 0;
         self.buffer_generation = self.buffer_generation.wrapping_add(1).max(1);
     }
@@ -1938,9 +1964,9 @@ impl LogDockState {
 pub struct TerminalDockState {
     pub active_session_id: Option<TerminalSessionId>,
     pub sessions: Vec<TerminalTabMeta>,
-    pub snapshots_by_session: BTreeMap<TerminalSessionId, VtGridSnapshot>,
+    pub snapshots_by_session: BTreeMap<TerminalSessionId, Arc<VtGridSnapshot>>,
     pub target_label: String,
-    pub snapshot: Option<VtGridSnapshot>,
+    pub snapshot: Option<Arc<VtGridSnapshot>>,
     pub closed_reason: Option<String>,
     pub input_draft: String,
     pub raw_tty_mode: bool,
@@ -1999,6 +2025,7 @@ impl TerminalDockState {
 
     /// Marks `session_id` as closed (updating both per-tab metadata and active banner if active).
     pub fn mark_session_closed(&mut self, session_id: &TerminalSessionId, reason: String) {
+        self.snapshots_by_session.remove(session_id);
         if let Some(meta) = self
             .sessions
             .iter_mut()
@@ -3272,9 +3299,17 @@ pub enum GuiAction {
     },
 }
 
+/// Precomputed table metadata derived from [`FilteredResourceRow`]s to avoid per-frame scans.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FilteredTableMeta {
+    pub dynamic_extra_cols: Vec<String>,
+    pub has_ephemeral: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FilteredResourcesCacheKey {
-    state_revision: u64,
+    cluster_revisions: Vec<(ClusterId, u64)>,
+    sweep_revision: u64,
     active_kind_key: String,
     namespace_scope: NamespaceScope,
     filter_query: String,
@@ -3283,7 +3318,7 @@ struct FilteredResourcesCacheKey {
     sort_dir: TableSortDir,
     sweep_active: bool,
     sweep_exclude_kinds: Vec<String>,
-    active_clusters: Vec<ClusterId>,
+    custom_label_cols: Vec<String>,
     now_bucket: i64,
 }
 
@@ -3296,7 +3331,7 @@ struct PaletteItemsCacheKey {
     promql_snippet_count: usize,
     history_len: usize,
     recent_len: usize,
-    mru_ids: Vec<String>,
+    mru_revision: u64,
     favorites_len: usize,
     tabs_len: usize,
 }
@@ -3321,8 +3356,12 @@ pub(crate) struct SidebarKindsSnapshot {
 
 #[derive(Default)]
 struct GuiQueryCache {
-    filtered_resources: Option<(FilteredResourcesCacheKey, Vec<FilteredResourceRow>)>,
-    palette_items: Option<(PaletteItemsCacheKey, Vec<CommandPaletteItem>)>,
+    filtered_resources: Option<(
+        FilteredResourcesCacheKey,
+        Arc<Vec<FilteredResourceRow>>,
+        Arc<FilteredTableMeta>,
+    )>,
+    palette_items: Option<(PaletteItemsCacheKey, Arc<Vec<CommandPaletteItem>>)>,
     #[cfg(feature = "rune-ui")]
     sidebar_kinds: Option<(SidebarKindsCacheKey, std::sync::Arc<SidebarKindsSnapshot>)>,
     #[cfg(feature = "rune-ui")]
@@ -3800,6 +3839,8 @@ pub struct GuiState {
     pub widgets: crate::widgets::GuiWidgets,
     /// Revision-keyed query & diff memoization cache (isolated per `GuiState`, `Send + Sync`).
     query_cache: Mutex<GuiQueryCache>,
+    /// Monotonic counter bumped whenever `sweep_all.result` changes.
+    sweep_revision: u64,
 }
 
 impl GuiState {
@@ -4235,6 +4276,7 @@ impl GuiState {
             #[cfg(feature = "rune-ui")]
             widgets: crate::widgets::GuiWidgets::default(),
             query_cache: Mutex::new(GuiQueryCache::default()),
+            sweep_revision: 0,
         }
     }
 
@@ -4954,6 +4996,8 @@ impl GuiState {
             }
         }
 
+        let mut changed = false;
+        let resources_revision = &mut cs.resources_revision;
         for (canonical, records) in resources_by_kind {
             if canonical == "/v1/Pod" || canonical.ends_with("/Pod") {
                 for rec in records.iter_mut() {
@@ -4966,9 +5010,11 @@ impl GuiState {
                     let next_mem = pod_mem.get(&lookup).copied();
                     if rec.cpu_usage_m != next_cpu {
                         rec.cpu_usage_m = next_cpu;
+                        changed = true;
                     }
                     if rec.mem_usage_bytes != next_mem {
                         rec.mem_usage_bytes = next_mem;
+                        changed = true;
                     }
                 }
             } else if canonical == "/v1/Node" || canonical.ends_with("/Node") {
@@ -4980,12 +5026,17 @@ impl GuiState {
                     let next_mem = node_mem.get(rec.key.name.as_str()).copied();
                     if rec.cpu_usage_m != next_cpu {
                         rec.cpu_usage_m = next_cpu;
+                        changed = true;
                     }
                     if rec.mem_usage_bytes != next_mem {
                         rec.mem_usage_bytes = next_mem;
+                        changed = true;
                     }
                 }
             }
+        }
+        if changed {
+            *resources_revision = resources_revision.wrapping_add(1).max(1);
         }
     }
 
@@ -5672,14 +5723,31 @@ impl GuiState {
 
     /// Evaluates active cluster(s), namespace scope, Error Zoom, Property Filter DSL, and sorting.
     /// When `:all` sweep mode is active, filters across `sweep_all.result` records instead.
-    /// Results are memoized per `(state_revision, view/filter/sort parameters)`.
+    /// Results are memoized per active cluster `resources_revision` and filter/sort parameters.
     #[must_use]
-    pub fn filtered_resources(&self, now_ms: i64) -> Vec<FilteredResourceRow> {
+    pub fn filtered_resources(&self, now_ms: i64) -> Arc<Vec<FilteredResourceRow>> {
+        self.filtered_resources_with_meta(now_ms).0
+    }
+
+    /// Evaluates and memoizes both filtered rows and derived table metadata (`dynamic_extra_cols`,
+    /// `has_ephemeral`) under the same cache key.
+    #[must_use]
+    pub fn filtered_resources_with_meta(
+        &self,
+        now_ms: i64,
+    ) -> (Arc<Vec<FilteredResourceRow>>, Arc<FilteredTableMeta>) {
         let active_clusters = if self.sweep_all.active {
             Vec::new()
         } else {
             self.active_table_clusters()
         };
+        let cluster_revisions: Vec<(ClusterId, u64)> = active_clusters
+            .iter()
+            .map(|cid| {
+                let rev = self.clusters.get(cid).map_or(0, |cs| cs.resources_revision);
+                (cid.clone(), rev)
+            })
+            .collect();
         let sweep_exclude_kinds = if self.sweep_all.active {
             self.sweep_all.exclude_kinds.clone()
         } else {
@@ -5691,7 +5759,12 @@ impl GuiState {
             now_ms / 1_000
         };
         let cache_key = FilteredResourcesCacheKey {
-            state_revision: self.state_revision,
+            cluster_revisions,
+            sweep_revision: if self.sweep_all.active {
+                self.sweep_revision
+            } else {
+                0
+            },
             active_kind_key: self.active_kind.canonical_key(),
             namespace_scope: self.namespace_scope.clone(),
             filter_query: self.filter_query.clone(),
@@ -5700,14 +5773,14 @@ impl GuiState {
             sort_dir: self.sort_dir,
             sweep_active: self.sweep_all.active,
             sweep_exclude_kinds,
-            active_clusters: active_clusters.clone(),
+            custom_label_cols: self.custom_label_columns_for_active_kind(),
             now_bucket,
         };
         if let Ok(guard) = self.query_cache.lock()
-            && let Some((ref k, ref rows)) = guard.filtered_resources
+            && let Some((ref k, ref rows, ref meta)) = guard.filtered_resources
             && *k == cache_key
         {
-            return rows.clone();
+            return (Arc::clone(rows), Arc::clone(meta));
         }
 
         let visible_cols = self.visible_table_columns();
@@ -5920,10 +5993,43 @@ impl GuiState {
             });
         }
 
+        let kind_name = self.active_kind.kind.as_str();
+        let meta = if !self.sweep_all.active {
+            let rec_refs: Vec<&ResourceRecord> = out.iter().map(|r| &r.record).collect();
+            let dynamic_extra_cols = if !matches!(kind_name, "Pod" | "Node" | "Event") {
+                let mut cols = collect_dynamic_extra_columns(&rec_refs, 4);
+                if kind_name == "Service" {
+                    cols.retain(|c| {
+                        !c.eq_ignore_ascii_case("endpoints")
+                            && !c.eq_ignore_ascii_case("clusterip")
+                            && !c.eq_ignore_ascii_case("ip")
+                    });
+                }
+                cols
+            } else {
+                Vec::new()
+            };
+            let has_ephemeral = kind_name == "Pod"
+                && rec_refs.iter().any(|r| {
+                    r.extra_columns
+                        .get("Ephemeral")
+                        .is_some_and(|v| !v.is_empty() && v != "0")
+                });
+            FilteredTableMeta {
+                dynamic_extra_cols,
+                has_ephemeral,
+            }
+        } else {
+            FilteredTableMeta::default()
+        };
+
+        let out_arc = Arc::new(out);
+        let meta_arc = Arc::new(meta);
         if let Ok(mut guard) = self.query_cache.lock() {
-            guard.filtered_resources = Some((cache_key, out.clone()));
+            guard.filtered_resources =
+                Some((cache_key, Arc::clone(&out_arc), Arc::clone(&meta_arc)));
         }
-        out
+        (out_arc, meta_arc)
     }
 
     /// Finds a cached `ResourceRecord` by `ObjectKey`, using `resource_uid_index` for O(1) lookup.
@@ -8018,7 +8124,7 @@ impl GuiState {
     /// `!` plugins), indexes plugins/workspaces/presets/snippets/recent resources & command
     /// history, and ranks matches using fuzzy match score + MRU boost.
     #[must_use]
-    pub fn palette_items(&self) -> Vec<CommandPaletteItem> {
+    pub fn palette_items(&self) -> Arc<Vec<CommandPaletteItem>> {
         use crate::command_parser::{PaletteFilterScope, parse_palette_prefix};
 
         let cache_key = PaletteItemsCacheKey {
@@ -8029,12 +8135,7 @@ impl GuiState {
             promql_snippet_count: self.promql_snippets.len(),
             history_len: self.palette_history.k9s_history.len(),
             recent_len: self.palette_history.recent_inspected_keys.len(),
-            mru_ids: self
-                .palette_history
-                .mru_palette_ids
-                .iter()
-                .cloned()
-                .collect(),
+            mru_revision: self.palette_history.mru_revision,
             favorites_len: self.favorites.len(),
             tabs_len: self.workspace_tabs.len(),
         };
@@ -8042,7 +8143,7 @@ impl GuiState {
             && let Some((ref k, ref cached)) = guard.palette_items
             && *k == cache_key
         {
-            return cached.clone();
+            return Arc::clone(cached);
         }
 
         let (scope, query) = parse_palette_prefix(&self.palette_query);
@@ -8638,10 +8739,11 @@ impl GuiState {
             scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             scored.into_iter().map(|(_, _, item)| item).collect()
         };
+        let result_arc = Arc::new(result);
         if let Ok(mut guard) = self.query_cache.lock() {
-            guard.palette_items = Some((cache_key, result.clone()));
+            guard.palette_items = Some((cache_key, Arc::clone(&result_arc)));
         }
-        result
+        result_arc
     }
 
     fn prune_toast_heights(&mut self) {
@@ -8756,12 +8858,41 @@ impl GuiState {
         }
     }
 
-    /// Appends a message to `ai_messages` while enforcing [`MAX_AI_MESSAGES`] (`GUI-09`).
+    /// Appends a message to `ai_messages` while enforcing [`MAX_AI_MESSAGES`],
+    /// [`MAX_AI_MESSAGE_BYTES`], and [`MAX_AI_TOTAL_BYTES`] (`GUI-09`).
     pub fn push_ai_message(&mut self, role: impl Into<String>, text: impl Into<String>) {
-        self.ai_messages.push((role.into(), text.into()));
+        let mut body = text.into();
+        if body.len() > MAX_AI_MESSAGE_BYTES {
+            let mut cut = MAX_AI_MESSAGE_BYTES;
+            while cut > 0 && !body.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            body.truncate(cut);
+            body.push_str("\n…[truncated at 512 KiB]");
+        }
+        self.ai_messages.push((role.into(), body));
+        self.prune_ai_messages_budget();
+    }
+
+    fn prune_ai_messages_budget(&mut self) {
         if self.ai_messages.len() > MAX_AI_MESSAGES {
             let overflow = self.ai_messages.len() - MAX_AI_MESSAGES;
             self.ai_messages.drain(..overflow);
+        }
+        let mut total_bytes: usize = self
+            .ai_messages
+            .iter()
+            .map(|(r, b)| r.len() + b.len())
+            .sum();
+        let mut drop_count = 0usize;
+        while total_bytes > MAX_AI_TOTAL_BYTES && drop_count + 1 < self.ai_messages.len() {
+            total_bytes = total_bytes.saturating_sub(
+                self.ai_messages[drop_count].0.len() + self.ai_messages[drop_count].1.len(),
+            );
+            drop_count += 1;
+        }
+        if drop_count > 0 {
+            self.ai_messages.drain(..drop_count);
         }
     }
 
@@ -8972,6 +9103,43 @@ impl GuiState {
                     self.impersonation_by_cluster.remove(&cluster_id);
                     self.pod_cert_requests_by_cluster.remove(&cluster_id);
                     self.kueue_report_by_cluster.remove(&cluster_id);
+                    if let Ok(mut guard) = self.query_cache.lock() {
+                        if let Some((ref k, _, _)) = guard.filtered_resources
+                            && k.cluster_revisions
+                                .iter()
+                                .any(|(cid, _)| cid == &cluster_id)
+                        {
+                            guard.filtered_resources = None;
+                        }
+                        #[cfg(feature = "rune-ui")]
+                        if let Some((ref k, _)) = guard.sidebar_kinds
+                            && k.cluster_id.as_ref() == Some(&cluster_id)
+                        {
+                            guard.sidebar_kinds = None;
+                        }
+                        guard.palette_items = None;
+                    }
+                    if self
+                        .inspector
+                        .key
+                        .as_ref()
+                        .is_some_and(|k| k.cluster_id == cluster_id)
+                    {
+                        self.inspector.zeroize_sensitive();
+                        self.inspector.open = false;
+                        self.inspector.key = None;
+                        self.inspector.yaml.clear();
+                        self.inspector.yaml.shrink_to_fit();
+                        self.inspector.yaml_draft.clear();
+                        self.inspector.yaml_draft.shrink_to_fit();
+                        self.inspector.raw_json = None;
+                        self.inspector.ego_graph = None;
+                        self.inspector.triage = None;
+                        self.inspector.used_by.clear();
+                        self.inspector.used_by.shrink_to_fit();
+                        #[cfg(feature = "rune-ui")]
+                        self.widgets.inspector_pane.set_open(false);
+                    }
                     if self.active_cluster.as_ref() == Some(&cluster_id) {
                         self.clear_cluster_scoped_diagnostics();
                     }
@@ -9025,6 +9193,10 @@ impl GuiState {
                 let cs = self.clusters.entry(cluster_id.clone()).or_default();
                 if !pause_event_table {
                     cs.resources_revision = cs.resources_revision.wrapping_add(1).max(1);
+                    if !is_event_kind {
+                        cs.non_event_resources_revision =
+                            cs.non_event_resources_revision.wrapping_add(1).max(1);
+                    }
                 }
                 let bucket = cs.resources_by_kind.entry(canonical.clone()).or_default();
                 let idx_map = cs.resource_uid_index.entry(canonical).or_default();
@@ -9388,10 +9560,11 @@ impl GuiState {
                 if self.terminal.active_session_id.is_none() {
                     self.terminal.active_session_id = Some(session_id.clone());
                 }
+                let snapshot = Arc::new(snapshot);
                 if self.terminal.active_session_id.as_ref() == Some(&session_id) {
                     self.terminal
                         .snapshots_by_session
-                        .insert(session_id.clone(), snapshot.clone());
+                        .insert(session_id.clone(), Arc::clone(&snapshot));
                     self.terminal.snapshot = Some(snapshot);
                     self.terminal.closed_reason = None;
                     if let Some(meta) = self
@@ -9577,6 +9750,7 @@ impl GuiState {
                     return true;
                 }
                 self.sweep_all.result = Some(result);
+                self.sweep_revision = self.sweep_revision.wrapping_add(1).max(1);
             }
             CoreEvent::JsonPathQueryReady(result) => {
                 if let Some(origin) = self.pending_jsonpath_cluster.take()
@@ -9799,6 +9973,7 @@ impl GuiState {
                                 body.push_str("\n…[truncated at 512 KiB]");
                             }
                         }
+                        self.prune_ai_messages_budget();
                     } else {
                         self.push_ai_message("assistant", text);
                     }
@@ -9861,6 +10036,7 @@ impl GuiState {
                 let cs = self.clusters.entry(stats.cluster_id.clone()).or_default();
                 cs.kubelet_stats.retain(|s| s.node_name != stats.node_name);
                 cs.kubelet_stats.push(stats);
+                cs.resources_revision = cs.resources_revision.wrapping_add(1).max(1);
             }
             CoreEvent::PolicyEvaluationReady(report) => {
                 let cs = self.clusters.entry(report.cluster_id.clone()).or_default();
@@ -11824,7 +12000,7 @@ pub fn is_healthy_record(record: &ResourceRecord) -> bool {
 
 fn parse_hex_rgb(raw: &str) -> Option<(u8, u8, u8)> {
     let hex = raw.trim().trim_start_matches('#');
-    if hex.len() != 6 {
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
@@ -15045,5 +15221,13 @@ status:
         })));
         assert!(gui.rca_loading);
         assert!(gui.rca_dossier.is_none());
+    }
+
+    #[test]
+    fn parse_hex_rgb_rejects_non_ascii_without_panicking() {
+        assert_eq!(parse_hex_rgb("#ééé"), None);
+        assert_eq!(parse_hex_rgb("あいう"), None);
+        assert_eq!(parse_hex_rgb("#zzzzzz"), None);
+        assert_eq!(parse_hex_rgb("#1a2b3c"), Some((0x1a, 0x2b, 0x3c)));
     }
 }

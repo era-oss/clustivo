@@ -1029,8 +1029,20 @@ fn atomic_swap_file_from_path_verified(
         ));
     }
 
-    if std::fs::symlink_metadata(&backup_path).is_ok() {
-        drop(std::fs::remove_file(&backup_path));
+    match std::fs::remove_file(&backup_path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                backup = %backup_path.display(),
+                "failed removing previous backup binary before swap"
+            );
+            return Err(AppError::internal(format!(
+                "failed removing previous backup binary `{}` before swap: {err}",
+                backup_path.display()
+            )));
+        }
     }
 
     #[cfg(unix)]

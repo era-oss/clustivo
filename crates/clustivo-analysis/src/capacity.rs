@@ -377,12 +377,9 @@ fn append_cluster_capacity(snapshot: &ClusterSnapshot, out: &mut Vec<CapacityRow
     let nodes = resources_of_kind(snapshot, "Node");
     let pods = resources_of_kind(snapshot, "Pod");
 
-    let mut pods_by_node: BTreeMap<String, Vec<&ResourceRecord>> = BTreeMap::new();
+    let mut pods_by_node: BTreeMap<&str, Vec<&ResourceRecord>> = BTreeMap::new();
     for pod in &pods {
-        let nn = pod
-            .node_name
-            .clone()
-            .unwrap_or_else(|| "unscheduled".to_owned());
+        let nn = pod.node_name.as_deref().unwrap_or("unscheduled");
         pods_by_node.entry(nn).or_default().push(*pod);
     }
 
@@ -413,7 +410,7 @@ fn append_cluster_capacity(snapshot: &ClusterSnapshot, out: &mut Vec<CapacityRow
     };
 
     let cluster_insert_idx = out.len();
-    out.push(cluster_row.clone());
+    out.push(CapacityRow::default());
 
     for (pool_name, mut pool_nodes) in pools {
         pool_nodes.sort_by(|a, b| a.key.name.cmp(&b.key.name));
@@ -433,16 +430,12 @@ fn append_cluster_capacity(snapshot: &ClusterSnapshot, out: &mut Vec<CapacityRow
             gpu_count: Some(0),
             ..CapacityRow::default()
         };
-        out.push(pool_row.clone());
+        out.push(CapacityRow::default());
 
         for node in pool_nodes {
             let (cpu_alloc, mem_alloc, pod_cap, gpu_alloc) = extract_node_allocatable(node);
             let node_id = format!("node:{}:{}", snapshot.cluster_id, node.key.name);
             let node_insert_idx = out.len();
-            let node_pods = pods_by_node
-                .get(&node.key.name)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
 
             let mut node_row = CapacityRow {
                 id: node_id.clone(),
@@ -460,93 +453,96 @@ fn append_cluster_capacity(snapshot: &ClusterSnapshot, out: &mut Vec<CapacityRow
                 gpu_count: if gpu_alloc > 0 { Some(gpu_alloc) } else { None },
                 ..CapacityRow::default()
             };
-            out.push(node_row.clone());
+            out.push(CapacityRow::default());
 
             let node_had_cpu = node_row.cpu_usage_m.is_some();
             let node_had_mem = node_row.mem_usage_bytes.is_some();
 
-            let mut sorted_pods = node_pods.to_vec();
-            sorted_pods.sort_by(|a, b| a.key.name.cmp(&b.key.name));
+            if let Some(node_pods) = pods_by_node.get_mut(node.key.name.as_str()) {
+                node_pods.sort_by(|a, b| a.key.name.cmp(&b.key.name));
 
-            for pod in sorted_pods {
-                let pod_id = format!("pod:{}:{}", snapshot.cluster_id, pod.key.uid);
-                let pod_cpu_req = pod.cpu_request_m.unwrap_or(0);
-                let pod_cpu_lim = pod.cpu_limit_m.unwrap_or(0);
-                let pod_mem_req = pod.mem_request_bytes.unwrap_or(0);
-                let pod_mem_lim = pod.mem_limit_bytes.unwrap_or(0);
-                let pod_gpu = extract_pod_gpu_request(pod);
+                for pod in node_pods.iter().copied() {
+                    let pod_id = format!("pod:{}:{}", snapshot.cluster_id, pod.key.uid);
+                    let pod_cpu_req = pod.cpu_request_m.unwrap_or(0);
+                    let pod_cpu_lim = pod.cpu_limit_m.unwrap_or(0);
+                    let pod_mem_req = pod.mem_request_bytes.unwrap_or(0);
+                    let pod_mem_lim = pod.mem_limit_bytes.unwrap_or(0);
+                    let pod_gpu = extract_pod_gpu_request(pod);
 
-                let pod_row = CapacityRow {
-                    id: pod_id.clone(),
-                    parent_id: Some(node_id.clone()),
-                    cluster_id: snapshot.cluster_id.clone(),
-                    level: CapacityRowLevel::Pod,
-                    depth: 3,
-                    name: pod.key.name.clone(),
-                    namespace: pod.key.namespace.clone(),
-                    cpu_allocatable_m: None,
-                    cpu_request_m: pod_cpu_req,
-                    cpu_limit_m: pod_cpu_lim,
-                    cpu_usage_m: pod.cpu_usage_m,
-                    mem_allocatable_bytes: None,
-                    mem_request_bytes: pod_mem_req,
-                    mem_limit_bytes: pod_mem_lim,
-                    mem_usage_bytes: pod.mem_usage_bytes,
-                    pod_count: 1,
-                    pod_capacity: None,
-                    gpu_count: if pod_gpu > 0 { Some(pod_gpu) } else { None },
-                    overprovisioned_warning: is_overprovisioned(
-                        pod_cpu_req,
-                        pod.cpu_usage_m,
-                        pod_mem_req,
-                        pod.mem_usage_bytes,
-                    ),
-                    oom_risk_warning: is_oom_risk(pod_mem_lim, pod.mem_usage_bytes),
-                };
-                out.push(pod_row);
+                    let pod_row = CapacityRow {
+                        id: pod_id.clone(),
+                        parent_id: Some(node_id.clone()),
+                        cluster_id: snapshot.cluster_id.clone(),
+                        level: CapacityRowLevel::Pod,
+                        depth: 3,
+                        name: pod.key.name.clone(),
+                        namespace: pod.key.namespace.clone(),
+                        cpu_allocatable_m: None,
+                        cpu_request_m: pod_cpu_req,
+                        cpu_limit_m: pod_cpu_lim,
+                        cpu_usage_m: pod.cpu_usage_m,
+                        mem_allocatable_bytes: None,
+                        mem_request_bytes: pod_mem_req,
+                        mem_limit_bytes: pod_mem_lim,
+                        mem_usage_bytes: pod.mem_usage_bytes,
+                        pod_count: 1,
+                        pod_capacity: None,
+                        gpu_count: if pod_gpu > 0 { Some(pod_gpu) } else { None },
+                        overprovisioned_warning: is_overprovisioned(
+                            pod_cpu_req,
+                            pod.cpu_usage_m,
+                            pod_mem_req,
+                            pod.mem_usage_bytes,
+                        ),
+                        oom_risk_warning: is_oom_risk(pod_mem_lim, pod.mem_usage_bytes),
+                    };
+                    out.push(pod_row);
 
-                // Container breakdown rows when summary_json has spec.containers
-                if let Some(containers) = pod
-                    .summary_json
-                    .as_ref()
-                    .and_then(|j| json_at(j, &["spec", "containers"]))
-                    .and_then(Value::as_array)
-                {
-                    for c in containers {
-                        let cname = c.get("name").and_then(Value::as_str).unwrap_or("container");
-                        let c_cpu_req = parse_res_cpu(c, &["resources", "requests", "cpu"]);
-                        let c_cpu_lim = parse_res_cpu(c, &["resources", "limits", "cpu"]);
-                        let c_mem_req = parse_res_mem(c, &["resources", "requests", "memory"]);
-                        let c_mem_lim = parse_res_mem(c, &["resources", "limits", "memory"]);
-                        out.push(CapacityRow {
-                            id: format!("{pod_id}:c:{cname}"),
-                            parent_id: Some(pod_id.clone()),
-                            cluster_id: snapshot.cluster_id.clone(),
-                            level: CapacityRowLevel::Container,
-                            depth: 4,
-                            name: cname.to_owned(),
-                            namespace: pod.key.namespace.clone(),
-                            cpu_request_m: c_cpu_req,
-                            cpu_limit_m: c_cpu_lim,
-                            mem_request_bytes: c_mem_req,
-                            mem_limit_bytes: c_mem_lim,
-                            ..CapacityRow::default()
-                        });
+                    // Container breakdown rows when summary_json has spec.containers
+                    if let Some(containers) = pod
+                        .summary_json
+                        .as_ref()
+                        .and_then(|j| json_at(j, &["spec", "containers"]))
+                        .and_then(Value::as_array)
+                    {
+                        for c in containers {
+                            let cname =
+                                c.get("name").and_then(Value::as_str).unwrap_or("container");
+                            let c_cpu_req = parse_res_cpu(c, &["resources", "requests", "cpu"]);
+                            let c_cpu_lim = parse_res_cpu(c, &["resources", "limits", "cpu"]);
+                            let c_mem_req = parse_res_mem(c, &["resources", "requests", "memory"]);
+                            let c_mem_lim = parse_res_mem(c, &["resources", "limits", "memory"]);
+                            out.push(CapacityRow {
+                                id: format!("{pod_id}:c:{cname}"),
+                                parent_id: Some(pod_id.clone()),
+                                cluster_id: snapshot.cluster_id.clone(),
+                                level: CapacityRowLevel::Container,
+                                depth: 4,
+                                name: cname.to_owned(),
+                                namespace: pod.key.namespace.clone(),
+                                cpu_request_m: c_cpu_req,
+                                cpu_limit_m: c_cpu_lim,
+                                mem_request_bytes: c_mem_req,
+                                mem_limit_bytes: c_mem_lim,
+                                ..CapacityRow::default()
+                            });
+                        }
                     }
-                }
 
-                node_row.cpu_request_m = node_row.cpu_request_m.saturating_add(pod_cpu_req);
-                node_row.cpu_limit_m = node_row.cpu_limit_m.saturating_add(pod_cpu_lim);
-                node_row.mem_request_bytes = node_row.mem_request_bytes.saturating_add(pod_mem_req);
-                node_row.mem_limit_bytes = node_row.mem_limit_bytes.saturating_add(pod_mem_lim);
-                node_row.pod_count = node_row.pod_count.saturating_add(1);
-                if !node_had_cpu && let Some(u) = pod.cpu_usage_m {
-                    node_row.cpu_usage_m =
-                        Some(node_row.cpu_usage_m.unwrap_or(0).saturating_add(u));
-                }
-                if !node_had_mem && let Some(u) = pod.mem_usage_bytes {
-                    node_row.mem_usage_bytes =
-                        Some(node_row.mem_usage_bytes.unwrap_or(0).saturating_add(u));
+                    node_row.cpu_request_m = node_row.cpu_request_m.saturating_add(pod_cpu_req);
+                    node_row.cpu_limit_m = node_row.cpu_limit_m.saturating_add(pod_cpu_lim);
+                    node_row.mem_request_bytes =
+                        node_row.mem_request_bytes.saturating_add(pod_mem_req);
+                    node_row.mem_limit_bytes = node_row.mem_limit_bytes.saturating_add(pod_mem_lim);
+                    node_row.pod_count = node_row.pod_count.saturating_add(1);
+                    if !node_had_cpu && let Some(u) = pod.cpu_usage_m {
+                        node_row.cpu_usage_m =
+                            Some(node_row.cpu_usage_m.unwrap_or(0).saturating_add(u));
+                    }
+                    if !node_had_mem && let Some(u) = pod.mem_usage_bytes {
+                        node_row.mem_usage_bytes =
+                            Some(node_row.mem_usage_bytes.unwrap_or(0).saturating_add(u));
+                    }
                 }
             }
 
@@ -557,7 +553,6 @@ fn append_cluster_capacity(snapshot: &ClusterSnapshot, out: &mut Vec<CapacityRow
                 node_row.mem_usage_bytes,
             );
             node_row.oom_risk_warning = is_oom_risk(mem_alloc, node_row.mem_usage_bytes);
-            out[node_insert_idx] = node_row.clone();
 
             pool_row.cpu_allocatable_m = Some(
                 pool_row
@@ -592,9 +587,8 @@ fn append_cluster_capacity(snapshot: &ClusterSnapshot, out: &mut Vec<CapacityRow
                 pool_row.mem_usage_bytes =
                     Some(pool_row.mem_usage_bytes.unwrap_or(0).saturating_add(u));
             }
+            out[node_insert_idx] = node_row;
         }
-
-        out[pool_insert_idx] = pool_row.clone();
 
         cluster_row.cpu_allocatable_m = Some(
             cluster_row
@@ -638,9 +632,10 @@ fn append_cluster_capacity(snapshot: &ClusterSnapshot, out: &mut Vec<CapacityRow
             cluster_row.mem_usage_bytes =
                 Some(cluster_row.mem_usage_bytes.unwrap_or(0).saturating_add(u));
         }
+        out[pool_insert_idx] = pool_row;
     }
 
-    if let Some(unscheduled_pods) = pods_by_node.get("unscheduled")
+    if let Some(unscheduled_pods) = pods_by_node.get_mut("unscheduled")
         && !unscheduled_pods.is_empty()
     {
         let pool_id = format!("pool:{}:unscheduled", snapshot.cluster_id);
@@ -655,7 +650,7 @@ fn append_cluster_capacity(snapshot: &ClusterSnapshot, out: &mut Vec<CapacityRow
             namespace: None,
             ..CapacityRow::default()
         };
-        out.push(pool_row.clone());
+        out.push(CapacityRow::default());
 
         let node_id = format!("node:{}:unscheduled", snapshot.cluster_id);
         let node_insert_idx = out.len();
@@ -669,12 +664,11 @@ fn append_cluster_capacity(snapshot: &ClusterSnapshot, out: &mut Vec<CapacityRow
             namespace: None,
             ..CapacityRow::default()
         };
-        out.push(node_row.clone());
+        out.push(CapacityRow::default());
 
-        let mut sorted_pods = unscheduled_pods.clone();
-        sorted_pods.sort_by(|a, b| a.key.name.cmp(&b.key.name));
+        unscheduled_pods.sort_by(|a, b| a.key.name.cmp(&b.key.name));
 
-        for pod in sorted_pods {
+        for pod in unscheduled_pods.iter().copied() {
             let pod_id = format!("pod:{}:{}", snapshot.cluster_id, pod.key.uid);
             let pod_cpu_req = pod.cpu_request_m.unwrap_or(0);
             let pod_cpu_lim = pod.cpu_limit_m.unwrap_or(0);
@@ -756,8 +750,6 @@ fn append_cluster_capacity(snapshot: &ClusterSnapshot, out: &mut Vec<CapacityRow
             }
         }
 
-        out[node_insert_idx] = node_row.clone();
-
         pool_row.cpu_request_m = node_row.cpu_request_m;
         pool_row.cpu_limit_m = node_row.cpu_limit_m;
         pool_row.mem_request_bytes = node_row.mem_request_bytes;
@@ -766,7 +758,7 @@ fn append_cluster_capacity(snapshot: &ClusterSnapshot, out: &mut Vec<CapacityRow
         pool_row.gpu_count = node_row.gpu_count;
         pool_row.cpu_usage_m = node_row.cpu_usage_m;
         pool_row.mem_usage_bytes = node_row.mem_usage_bytes;
-        out[pool_insert_idx] = pool_row.clone();
+        out[node_insert_idx] = node_row;
 
         cluster_row.cpu_request_m = cluster_row
             .cpu_request_m
@@ -789,6 +781,7 @@ fn append_cluster_capacity(snapshot: &ClusterSnapshot, out: &mut Vec<CapacityRow
             cluster_row.mem_usage_bytes =
                 Some(cluster_row.mem_usage_bytes.unwrap_or(0).saturating_add(u));
         }
+        out[pool_insert_idx] = pool_row;
     }
 
     if cluster_row.gpu_count == Some(0) {

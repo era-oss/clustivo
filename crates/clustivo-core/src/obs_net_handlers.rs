@@ -219,7 +219,10 @@ impl RealCoreBackend {
             current_epoch_ms(),
             &alias_refs,
         ) {
-            drop(self.audit_mutation(cmd, &format!("BLOCKED: {}", err.message)));
+            drop(
+                self.audit_mutation_async(cmd, &format!("BLOCKED: {}", err.message))
+                    .await,
+            );
             return Err(err);
         }
 
@@ -251,7 +254,7 @@ impl RealCoreBackend {
             "Active ephemeral DNS probe `{}/{pod_name}` -> `{}` (resolved={dns_resolved}, cleaned_up={cleaned_up})",
             spec.namespace, spec.target_host
         );
-        drop(self.audit_mutation(cmd, &summary));
+        drop(self.audit_mutation_async(cmd, &summary).await);
 
         let snapshot = self.snapshot_or_empty(&spec.cluster_id);
         let ns_opt = Some(spec.namespace.clone());

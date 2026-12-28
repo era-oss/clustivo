@@ -25,9 +25,17 @@ const MAX_FILTER_DEPTH: usize = 64;
 /// Maximum number of compiled case-insensitive regexes cached per thread.
 const MAX_REGEX_CACHE_ENTRIES: usize = 128;
 
+#[derive(Default)]
+struct BoundedRegexCache {
+    total_entries: usize,
+    by_limit: HashMap<usize, HashMap<String, Regex>>,
+}
+
 thread_local! {
     static CASE_INSENSITIVE_REGEX_CACHE: RefCell<HashMap<String, Regex>> =
         RefCell::new(HashMap::new());
+    static BOUNDED_REGEX_CACHE: RefCell<BoundedRegexCache> =
+        RefCell::new(BoundedRegexCache::default());
 }
 
 /// Comparison operator for a column predicate in [`ColumnFilterExpr`].
@@ -124,6 +132,16 @@ impl ColumnFilterExpr {
         Ok(expr)
     }
 
+    /// Compiles this filter into a reusable [`CompiledColumnFilter`] with pre-parsed
+    /// numeric/duration/quantity literals, pre-compiled regexes, and pre-parsed label selector
+    /// clauses for fast repeated evaluation over large resource tables.
+    #[must_use]
+    pub fn compile(&self) -> CompiledColumnFilter {
+        CompiledColumnFilter {
+            root: CompiledFilterNode::compile(self),
+        }
+    }
+
     /// Evaluates this filter against `record`.
     ///
     /// Returns:
@@ -177,10 +195,11 @@ impl ColumnFilterExpr {
                 }
             }
             Self::FreeRegex { pattern, negated } => {
-                let Ok(re) = get_or_compile_case_insensitive_regex(pattern) else {
+                let Ok(found) = with_case_insensitive_regex(pattern, |re| {
+                    find_free_regex_match(record, re, visible_cols)
+                }) else {
                     return false;
                 };
-                let found = find_free_regex_match(record, &re, visible_cols);
                 match (*negated, found) {
                     (false, Some(hit)) => {
                         if let Some((col, val)) = hit {
@@ -416,46 +435,111 @@ fn get_or_compile_case_insensitive_regex(pattern: &str) -> Result<Regex, regex::
     Ok(compiled)
 }
 
+fn with_case_insensitive_regex<R>(
+    pattern: &str,
+    mut f: impl FnMut(&Regex) -> R,
+) -> Result<R, regex::Error> {
+    if let Some(res) =
+        CASE_INSENSITIVE_REGEX_CACHE.with(|cache| cache.borrow().get(pattern).map(&mut f))
+    {
+        return Ok(res);
+    }
+    let compiled = build_case_insensitive_regex(pattern)?;
+    let res = f(&compiled);
+    CASE_INSENSITIVE_REGEX_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if map.len() >= MAX_REGEX_CACHE_ENTRIES {
+            map.clear();
+        }
+        map.insert(pattern.to_owned(), compiled);
+    });
+    Ok(res)
+}
+
 /// Evaluates a case-sensitive regex match with a strict compiled-size limit.
+///
+/// Uses a bounded per-thread cache keyed by `(pattern, size_limit)` so repeated evaluations
+/// avoid recompiling identical regexes.
 pub fn is_regex_match_bounded(
     pattern: &str,
     text: &str,
     size_limit: usize,
 ) -> Result<bool, String> {
+    let hit = BOUNDED_REGEX_CACHE.with(|cache| {
+        cache
+            .borrow()
+            .by_limit
+            .get(&size_limit)
+            .and_then(|map| map.get(pattern))
+            .map(|re| re.is_match(text))
+    });
+    if let Some(matched) = hit {
+        return Ok(matched);
+    }
     let re = RegexBuilder::new(pattern)
         .size_limit(size_limit)
         .build()
         .map_err(|err| err.to_string())?;
-    Ok(re.is_match(text))
+    let matched = re.is_match(text);
+    BOUNDED_REGEX_CACHE.with(|cache| {
+        let mut state = cache.borrow_mut();
+        if state.total_entries >= MAX_REGEX_CACHE_ENTRIES {
+            state.by_limit.clear();
+            state.total_entries = 0;
+        }
+        let inner = state.by_limit.entry(size_limit).or_default();
+        if inner.insert(pattern.to_owned(), re).is_none() {
+            state.total_entries += 1;
+        }
+    });
+    Ok(matched)
 }
 
-/// Splits a Kubernetes label selector on top-level commas (outside `(...)` sets).
-fn split_selector_clauses(selector: &str) -> Vec<&str> {
-    let mut clauses = Vec::new();
-    let mut depth = 0usize;
-    let mut start = 0usize;
-    for (idx, ch) in selector.char_indices() {
-        match ch {
-            '(' => depth = depth.saturating_add(1),
-            ')' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                clauses.push(&selector[start..idx]);
-                start = idx + 1;
-            }
-            _ => {}
+/// Pre-compiled representation of [`ColumnFilterExpr`] for fast repeated evaluation over
+/// large resource sets (10k–100k+ rows).
+#[derive(Clone, Debug)]
+pub struct CompiledColumnFilter {
+    root: CompiledFilterNode,
+}
+
+impl CompiledColumnFilter {
+    /// Evaluates this compiled filter against `record`.
+    ///
+    /// Semantics and hidden-column match chip output match [`ColumnFilterExpr::evaluate`].
+    #[must_use]
+    pub fn evaluate(
+        &self,
+        record: &ResourceRecord,
+        visible_cols: &[&str],
+        now_epoch_ms: i64,
+    ) -> Option<Vec<(String, String)>> {
+        let mut hidden = Vec::new();
+        if self
+            .root
+            .eval_inner(record, visible_cols, now_epoch_ms, &mut hidden)
+        {
+            Some(hidden)
+        } else {
+            None
         }
     }
-    clauses.push(&selector[start..]);
-    clauses
 }
 
-/// Evaluates standard Kubernetes equality and set-based label selector clauses
-/// (`app=api,tier!=db,canary,!debug,env in (prod,staging),zone notin (us-west)`).
-fn eval_label_selector(selector: &str, record: &ResourceRecord) -> bool {
-    for raw_clause in split_selector_clauses(selector) {
+#[derive(Clone, Debug)]
+enum CompiledLabelClause {
+    Eq { key: String, value: String },
+    Neq { key: String, value: String },
+    Exists { key: String },
+    NotExists { key: String },
+    In { key: String, values: Vec<String> },
+    NotIn { key: String, values: Vec<String> },
+}
+
+impl CompiledLabelClause {
+    fn parse(raw_clause: &str) -> Option<Self> {
         let clause = raw_clause.trim();
         if clause.is_empty() {
-            continue;
+            return None;
         }
         if let Some(paren_idx) = clause.find('(')
             && clause.ends_with(')')
@@ -466,42 +550,428 @@ fn eval_label_selector(selector: &str, record: &ResourceRecord) -> bool {
             if let (Some(key), Some(op), None) = (parts.next(), parts.next(), parts.next())
                 && (op == "in" || op == "notin")
             {
-                let values: Vec<&str> = inner
+                let values: Vec<String> = inner
                     .split(',')
                     .map(str::trim)
                     .filter(|v| !v.is_empty())
+                    .map(str::to_owned)
                     .collect();
-                let present_in_set = record
-                    .labels
-                    .get(key)
-                    .is_some_and(|actual| values.contains(&actual.as_str()));
-                if (op == "in" && !present_in_set) || (op == "notin" && present_in_set) {
-                    return false;
-                }
-                continue;
+                return Some(if op == "in" {
+                    Self::In {
+                        key: key.to_owned(),
+                        values,
+                    }
+                } else {
+                    Self::NotIn {
+                        key: key.to_owned(),
+                        values,
+                    }
+                });
             }
         }
         if let Some((k, v)) = clause.split_once("!=") {
-            let key = k.trim();
-            let expected = v.trim();
-            if record.labels.get(key).map(String::as_str) == Some(expected) {
-                return false;
-            }
+            Some(Self::Neq {
+                key: k.trim().to_owned(),
+                value: v.trim().to_owned(),
+            })
         } else if let Some((k, v)) = clause.split_once("==").or_else(|| clause.split_once('=')) {
-            let key = k.trim();
-            let expected = v.trim();
-            if record.labels.get(key).map(String::as_str) != Some(expected) {
-                return false;
-            }
+            Some(Self::Eq {
+                key: k.trim().to_owned(),
+                value: v.trim().to_owned(),
+            })
         } else if let Some(neg_key) = clause.strip_prefix('!') {
-            if record.labels.contains_key(neg_key.trim()) {
-                return false;
-            }
-        } else if !record.labels.contains_key(clause) {
-            return false;
+            Some(Self::NotExists {
+                key: neg_key.trim().to_owned(),
+            })
+        } else {
+            Some(Self::Exists {
+                key: clause.to_owned(),
+            })
         }
     }
-    true
+
+    fn matches(&self, record: &ResourceRecord) -> bool {
+        match self {
+            Self::Eq { key, value } => {
+                record.labels.get(key).map(String::as_str) == Some(value.as_str())
+            }
+            Self::Neq { key, value } => {
+                record.labels.get(key).map(String::as_str) != Some(value.as_str())
+            }
+            Self::Exists { key } => record.labels.contains_key(key),
+            Self::NotExists { key } => !record.labels.contains_key(key),
+            Self::In { key, values } => record
+                .labels
+                .get(key)
+                .is_some_and(|actual| values.iter().any(|v| v == actual)),
+            Self::NotIn { key, values } => !record
+                .labels
+                .get(key)
+                .is_some_and(|actual| values.iter().any(|v| v == actual)),
+        }
+    }
+}
+
+fn compile_label_selector(selector: &str) -> Vec<CompiledLabelClause> {
+    let mut clauses = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in selector.char_indices() {
+        match ch {
+            '(' => depth = depth.saturating_add(1),
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                if let Some(c) = CompiledLabelClause::parse(&selector[start..idx]) {
+                    clauses.push(c);
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if let Some(c) = CompiledLabelClause::parse(&selector[start..]) {
+        clauses.push(c);
+    }
+    clauses
+}
+
+#[derive(Clone, Debug)]
+enum CompiledPredicateTarget {
+    Name,
+    Namespace,
+    Status,
+    Kind,
+    Cluster,
+    Node,
+    Ip,
+    Health,
+    Ready,
+    ServiceAccount,
+    Image,
+    Labels,
+    Annotations,
+    LabelKey(String),
+    AnnotationKey(String),
+    Restarts(Option<u32>),
+    Age(Option<u64>),
+    Cpu(Option<u64>),
+    Memory(Option<u64>),
+    TextRestarts,
+    TextAge,
+    TextCpu,
+    TextMemory,
+    Extra { norm: String },
+}
+
+impl CompiledPredicateTarget {
+    fn compile(column: &str, op: FilterOp, value: &str) -> Self {
+        let norm = normalize_column_name(column);
+        if matches!(
+            op,
+            FilterOp::Gt
+                | FilterOp::Ge
+                | FilterOp::Lt
+                | FilterOp::Le
+                | FilterOp::Eq
+                | FilterOp::Neq
+        ) {
+            match norm.as_ref() {
+                "restarts" => return Self::Restarts(value.parse::<u32>().ok()),
+                "age" => return Self::Age(parse_duration_secs(value)),
+                "cpu" => {
+                    return Self::Cpu(
+                        CpuMillicores::parse_k8s(value)
+                            .ok()
+                            .map(CpuMillicores::as_millicores),
+                    );
+                }
+                "memory" => {
+                    return Self::Memory(
+                        MemoryBytes::parse_k8s(value)
+                            .ok()
+                            .map(MemoryBytes::as_bytes),
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(label_key) = column
+            .strip_prefix("label.")
+            .or_else(|| column.strip_prefix("labels."))
+        {
+            return Self::LabelKey(label_key.to_owned());
+        }
+        if let Some(ann_key) = column
+            .strip_prefix("annotation.")
+            .or_else(|| column.strip_prefix("annotations."))
+        {
+            return Self::AnnotationKey(ann_key.to_owned());
+        }
+
+        match norm.as_ref() {
+            "name" => Self::Name,
+            "namespace" => Self::Namespace,
+            "status" => Self::Status,
+            "kind" => Self::Kind,
+            "cluster" => Self::Cluster,
+            "node" => Self::Node,
+            "ip" => Self::Ip,
+            "health" => Self::Health,
+            "ready" => Self::Ready,
+            "serviceaccount" => Self::ServiceAccount,
+            "image" => Self::Image,
+            "labels" => Self::Labels,
+            "annotations" => Self::Annotations,
+            "restarts" => Self::TextRestarts,
+            "age" => Self::TextAge,
+            "cpu" => Self::TextCpu,
+            "memory" => Self::TextMemory,
+            other => Self::Extra {
+                norm: other.to_owned(),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum CompiledFilterNode {
+    MatchAll,
+    LabelSelector {
+        raw: String,
+        clauses: Vec<CompiledLabelClause>,
+    },
+    FreeText {
+        pattern: String,
+        negated: bool,
+    },
+    FreeRegex {
+        regex: Option<Regex>,
+        negated: bool,
+    },
+    Predicate {
+        column: String,
+        op: FilterOp,
+        value: String,
+        value_num: Option<f64>,
+        regex: Option<Regex>,
+        target: CompiledPredicateTarget,
+    },
+    And(Vec<CompiledFilterNode>),
+    Or(Vec<CompiledFilterNode>),
+}
+
+impl CompiledFilterNode {
+    fn compile(expr: &ColumnFilterExpr) -> Self {
+        match expr {
+            ColumnFilterExpr::MatchAll => Self::MatchAll,
+            ColumnFilterExpr::LabelSelector(raw) => Self::LabelSelector {
+                raw: raw.clone(),
+                clauses: compile_label_selector(raw),
+            },
+            ColumnFilterExpr::FreeText { pattern, negated } => Self::FreeText {
+                pattern: pattern.clone(),
+                negated: *negated,
+            },
+            ColumnFilterExpr::FreeRegex { pattern, negated } => Self::FreeRegex {
+                regex: get_or_compile_case_insensitive_regex(pattern).ok(),
+                negated: *negated,
+            },
+            ColumnFilterExpr::Predicate { column, op, value } => {
+                let value_num = if matches!(
+                    op,
+                    FilterOp::Gt | FilterOp::Ge | FilterOp::Lt | FilterOp::Le
+                ) {
+                    value.parse::<f64>().ok()
+                } else {
+                    None
+                };
+                let regex = if matches!(op, FilterOp::Regex | FilterOp::NotRegex) {
+                    get_or_compile_case_insensitive_regex(value).ok()
+                } else {
+                    None
+                };
+                Self::Predicate {
+                    column: column.clone(),
+                    op: *op,
+                    value: value.clone(),
+                    value_num,
+                    regex,
+                    target: CompiledPredicateTarget::compile(column, *op, value),
+                }
+            }
+            ColumnFilterExpr::And(items) => Self::And(items.iter().map(Self::compile).collect()),
+            ColumnFilterExpr::Or(items) => Self::Or(items.iter().map(Self::compile).collect()),
+        }
+    }
+
+    fn eval_inner(
+        &self,
+        record: &ResourceRecord,
+        visible_cols: &[&str],
+        now_epoch_ms: i64,
+        hidden: &mut Vec<(String, String)>,
+    ) -> bool {
+        match self {
+            Self::MatchAll => true,
+            Self::LabelSelector { raw, clauses } => {
+                let matched = clauses.iter().all(|c| c.matches(record));
+                if matched && !is_col_visible("labels", visible_cols) {
+                    push_unique_chip(hidden, "labels", raw);
+                }
+                matched
+            }
+            Self::FreeText { pattern, negated } => {
+                let found = find_free_text_match(record, pattern, visible_cols);
+                match (*negated, found) {
+                    (false, Some(hit)) => {
+                        if let Some((col, val)) = hit {
+                            push_unique_chip(hidden, &col, &val);
+                        }
+                        true
+                    }
+                    (false, None) => false,
+                    (true, Some(_)) => false,
+                    (true, None) => true,
+                }
+            }
+            Self::FreeRegex { regex, negated } => {
+                let Some(re) = regex.as_ref() else {
+                    return false;
+                };
+                let found = find_free_regex_match(record, re, visible_cols);
+                match (*negated, found) {
+                    (false, Some(hit)) => {
+                        if let Some((col, val)) = hit {
+                            push_unique_chip(hidden, &col, &val);
+                        }
+                        true
+                    }
+                    (false, None) => false,
+                    (true, Some(_)) => false,
+                    (true, None) => true,
+                }
+            }
+            Self::Predicate {
+                column,
+                op,
+                value,
+                value_num,
+                regex,
+                target,
+            } => {
+                let matched = eval_compiled_predicate(
+                    target,
+                    column,
+                    *op,
+                    value,
+                    *value_num,
+                    regex.as_ref(),
+                    record,
+                    now_epoch_ms,
+                );
+                if matched
+                    && !matches!(
+                        op,
+                        FilterOp::Neq | FilterOp::NotContains | FilterOp::NotRegex
+                    )
+                    && !is_col_visible(column, visible_cols)
+                    && let Some(actual) = extract_column_text(record, column, now_epoch_ms)
+                {
+                    push_unique_chip(hidden, column, &actual);
+                }
+                matched
+            }
+            Self::And(items) => {
+                let mut local_hidden = Vec::new();
+                for item in items {
+                    if !item.eval_inner(record, visible_cols, now_epoch_ms, &mut local_hidden) {
+                        return false;
+                    }
+                }
+                for (k, v) in local_hidden {
+                    push_unique_chip(hidden, &k, &v);
+                }
+                true
+            }
+            Self::Or(items) => {
+                for item in items {
+                    let mut branch_hidden = Vec::new();
+                    if item.eval_inner(record, visible_cols, now_epoch_ms, &mut branch_hidden) {
+                        for (k, v) in branch_hidden {
+                            push_unique_chip(hidden, &k, &v);
+                        }
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+}
+
+fn eval_label_selector_clause(clause: &str, record: &ResourceRecord) -> bool {
+    let clause = clause.trim();
+    if clause.is_empty() {
+        return true;
+    }
+    if let Some(paren_idx) = clause.find('(')
+        && clause.ends_with(')')
+    {
+        let prefix = clause[..paren_idx].trim();
+        let inner = &clause[paren_idx + 1..clause.len() - 1];
+        let mut parts = prefix.split_whitespace();
+        if let (Some(key), Some(op), None) = (parts.next(), parts.next(), parts.next())
+            && (op == "in" || op == "notin")
+        {
+            let present_in_set = record.labels.get(key).is_some_and(|actual| {
+                inner
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .any(|v| v == actual.as_str())
+            });
+            return if op == "in" {
+                present_in_set
+            } else {
+                !present_in_set
+            };
+        }
+    }
+    if let Some((k, v)) = clause.split_once("!=") {
+        let key = k.trim();
+        let expected = v.trim();
+        record.labels.get(key).map(String::as_str) != Some(expected)
+    } else if let Some((k, v)) = clause.split_once("==").or_else(|| clause.split_once('=')) {
+        let key = k.trim();
+        let expected = v.trim();
+        record.labels.get(key).map(String::as_str) == Some(expected)
+    } else if let Some(neg_key) = clause.strip_prefix('!') {
+        !record.labels.contains_key(neg_key.trim())
+    } else {
+        record.labels.contains_key(clause)
+    }
+}
+
+/// Evaluates standard Kubernetes equality and set-based label selector clauses
+/// (`app=api,tier!=db,canary,!debug,env in (prod,staging),zone notin (us-west)`).
+fn eval_label_selector(selector: &str, record: &ResourceRecord) -> bool {
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in selector.char_indices() {
+        match ch {
+            '(' => depth = depth.saturating_add(1),
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                if !eval_label_selector_clause(&selector[start..idx], record) {
+                    return false;
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    eval_label_selector_clause(&selector[start..], record)
 }
 
 /// Returns `Some(None)` if matched on a visible column, `Some(Some((col, val)))` if matched only on
@@ -623,17 +1093,18 @@ fn extract_pod_spec_from_summary(record: &ResourceRecord) -> Option<&serde_json:
     }
 }
 
-fn extract_record_images(record: &ResourceRecord) -> Vec<String> {
-    let mut images = Vec::new();
+fn for_each_record_image<'a>(
+    record: &'a ResourceRecord,
+    mut f: impl FnMut(&'a str) -> bool,
+) -> bool {
     if let Some(spec) = extract_pod_spec_from_summary(record) {
         for field in ["containers", "initContainers", "ephemeralContainers"] {
             if let Some(arr) = spec.get(field).and_then(serde_json::Value::as_array) {
                 for container in arr {
                     if let Some(img) = container.get("image").and_then(serde_json::Value::as_str) {
                         let trimmed = img.trim();
-                        if !trimmed.is_empty() && !images.iter().any(|existing| existing == trimmed)
-                        {
-                            images.push(trimmed.to_owned());
+                        if !trimmed.is_empty() && f(trimmed) {
+                            return true;
                         }
                     }
                 }
@@ -644,13 +1115,37 @@ fn extract_record_images(record: &ResourceRecord) -> Vec<String> {
         if k.eq_ignore_ascii_case("image") || k.eq_ignore_ascii_case("images") {
             for part in v.split(',') {
                 let trimmed = part.trim();
-                if !trimmed.is_empty() && !images.iter().any(|existing| existing == trimmed) {
-                    images.push(trimmed.to_owned());
+                if !trimmed.is_empty() && f(trimmed) {
+                    return true;
                 }
             }
         }
     }
-    images
+    false
+}
+
+fn eval_images_predicate(
+    record: &ResourceRecord,
+    op: FilterOp,
+    mut match_one: impl FnMut(&str) -> bool,
+) -> bool {
+    let is_negated = matches!(
+        op,
+        FilterOp::Neq | FilterOp::NotContains | FilterOp::NotRegex
+    );
+    let mut saw_any = false;
+    let hit = for_each_record_image(record, |img| {
+        saw_any = true;
+        if is_negated {
+            !match_one(img)
+        } else {
+            match_one(img)
+        }
+    });
+    if !saw_any {
+        return is_negated;
+    }
+    if is_negated { !hit } else { hit }
 }
 
 fn extract_record_service_account(record: &ResourceRecord) -> Option<String> {
@@ -706,7 +1201,13 @@ fn extract_column_text(record: &ResourceRecord, column: &str, now_epoch_ms: i64)
             .mem_usage_bytes
             .map(|b| MemoryBytes(b).format_binary()),
         "image" => {
-            let imgs = extract_record_images(record);
+            let mut imgs: Vec<&str> = Vec::new();
+            for_each_record_image(record, |img| {
+                if !imgs.contains(&img) {
+                    imgs.push(img);
+                }
+                false
+            });
             (!imgs.is_empty()).then(|| imgs.join(", "))
         }
         "serviceaccount" => extract_record_service_account(record),
@@ -742,26 +1243,37 @@ fn extract_column_text(record: &ResourceRecord, column: &str, now_epoch_ms: i64)
 }
 
 fn eval_str_predicate(actual: &str, op: FilterOp, value: &str) -> bool {
-    eval_str_predicate_with_num(actual, op, value, value.parse::<f64>().ok())
+    let value_num = if matches!(
+        op,
+        FilterOp::Gt | FilterOp::Ge | FilterOp::Lt | FilterOp::Le
+    ) {
+        value.parse::<f64>().ok()
+    } else {
+        None
+    };
+    if matches!(op, FilterOp::Regex | FilterOp::NotRegex) {
+        return with_case_insensitive_regex(value, |re| {
+            eval_str_predicate_compiled(actual, op, value, value_num, Some(re))
+        })
+        .unwrap_or(false);
+    }
+    eval_str_predicate_compiled(actual, op, value, value_num, None)
 }
 
-fn eval_str_predicate_with_num(
+fn eval_str_predicate_compiled(
     actual: &str,
     op: FilterOp,
     value: &str,
     value_num: Option<f64>,
+    regex: Option<&Regex>,
 ) -> bool {
     match op {
         FilterOp::Eq => actual.eq_ignore_ascii_case(value),
         FilterOp::Neq => !actual.eq_ignore_ascii_case(value),
         FilterOp::Contains => contains_ascii_ci(actual, value),
         FilterOp::NotContains => !contains_ascii_ci(actual, value),
-        FilterOp::Regex => get_or_compile_case_insensitive_regex(value)
-            .map(|re| re.is_match(actual))
-            .unwrap_or(false),
-        FilterOp::NotRegex => get_or_compile_case_insensitive_regex(value)
-            .map(|re| !re.is_match(actual))
-            .unwrap_or(false),
+        FilterOp::Regex => regex.is_some_and(|re| re.is_match(actual)),
+        FilterOp::NotRegex => regex.is_some_and(|re| !re.is_match(actual)),
         FilterOp::Gt | FilterOp::Ge | FilterOp::Lt | FilterOp::Le => {
             if let (Ok(a), Some(b)) = (actual.parse::<f64>(), value_num) {
                 match op {
@@ -804,6 +1316,28 @@ fn eval_map_predicate(
     } else {
         None
     };
+    if matches!(op, FilterOp::Regex | FilterOp::NotRegex) {
+        return with_case_insensitive_regex(value, |re| {
+            eval_map_predicate_compiled(map, op, value, value_num, Some(re))
+        })
+        .unwrap_or_else(|_| eval_map_predicate_compiled(map, op, value, value_num, None));
+    }
+    eval_map_predicate_compiled(map, op, value, value_num, None)
+}
+
+fn eval_map_predicate_compiled(
+    map: &std::collections::BTreeMap<String, String>,
+    op: FilterOp,
+    value: &str,
+    value_num: Option<f64>,
+    regex: Option<&Regex>,
+) -> bool {
+    if map.is_empty() {
+        return matches!(
+            op,
+            FilterOp::Neq | FilterOp::NotContains | FilterOp::NotRegex
+        );
+    }
     let mut kv_buf = String::new();
     let mut entry_matches = |k: &str, v: &str, pos_op: FilterOp| match pos_op {
         FilterOp::Eq => {
@@ -817,8 +1351,8 @@ fn eval_map_predicate(
                 || contains_concat_ascii_ci(k, b'=', v, value)
         }
         other => {
-            if eval_str_predicate_with_num(k, other, value, value_num)
-                || eval_str_predicate_with_num(v, other, value, value_num)
+            if eval_str_predicate_compiled(k, other, value, value_num, regex)
+                || eval_str_predicate_compiled(v, other, value, value_num, regex)
             {
                 return true;
             }
@@ -827,7 +1361,7 @@ fn eval_map_predicate(
             kv_buf.push_str(k);
             kv_buf.push('=');
             kv_buf.push_str(v);
-            eval_str_predicate_with_num(&kv_buf, other, value, value_num)
+            eval_str_predicate_compiled(&kv_buf, other, value, value_num, regex)
         }
     };
     match op {
@@ -839,6 +1373,123 @@ fn eval_map_predicate(
             .iter()
             .any(|(k, v)| entry_matches(k, v, FilterOp::Regex)),
         other => map.iter().any(|(k, v)| entry_matches(k, v, other)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_compiled_predicate(
+    target: &CompiledPredicateTarget,
+    column: &str,
+    op: FilterOp,
+    value: &str,
+    value_num: Option<f64>,
+    regex: Option<&Regex>,
+    record: &ResourceRecord,
+    now_epoch_ms: i64,
+) -> bool {
+    let neg_default = matches!(
+        op,
+        FilterOp::Neq | FilterOp::NotContains | FilterOp::NotRegex
+    );
+    match target {
+        CompiledPredicateTarget::Restarts(target_opt) => {
+            let Some(target_val) = *target_opt else {
+                return false;
+            };
+            match record.restarts {
+                Some(actual) => compare_ord(actual, target_val, op),
+                None => op == FilterOp::Neq,
+            }
+        }
+        CompiledPredicateTarget::Age(target_opt) => {
+            let Some(target_secs) = *target_opt else {
+                return false;
+            };
+            let actual_secs = now_epoch_ms
+                .saturating_sub(record.created_at_epoch_ms)
+                .max(0) as u64
+                / 1000;
+            compare_ord(actual_secs, target_secs, op)
+        }
+        CompiledPredicateTarget::Cpu(target_opt) => {
+            let Some(target_m) = *target_opt else {
+                return false;
+            };
+            match record.cpu_usage_m {
+                Some(actual) => compare_ord(actual, target_m, op),
+                None => op == FilterOp::Neq,
+            }
+        }
+        CompiledPredicateTarget::Memory(target_opt) => {
+            let Some(target_b) = *target_opt else {
+                return false;
+            };
+            match record.mem_usage_bytes {
+                Some(actual) => compare_ord(actual, target_b, op),
+                None => op == FilterOp::Neq,
+            }
+        }
+        CompiledPredicateTarget::Image => eval_images_predicate(record, op, |img| {
+            eval_str_predicate_compiled(img, op, value, value_num, regex)
+        }),
+        CompiledPredicateTarget::Labels => {
+            eval_map_predicate_compiled(&record.labels, op, value, value_num, regex)
+        }
+        CompiledPredicateTarget::Annotations => {
+            eval_map_predicate_compiled(&record.annotations, op, value, value_num, regex)
+        }
+        CompiledPredicateTarget::LabelKey(label_key) => match record.labels.get(label_key) {
+            Some(actual) => eval_str_predicate_compiled(actual, op, value, value_num, regex),
+            None => neg_default,
+        },
+        CompiledPredicateTarget::AnnotationKey(ann_key) => match record.annotations.get(ann_key) {
+            Some(actual) => eval_str_predicate_compiled(actual, op, value, value_num, regex),
+            None => neg_default,
+        },
+        CompiledPredicateTarget::Name => {
+            eval_str_predicate_compiled(&record.key.name, op, value, value_num, regex)
+        }
+        CompiledPredicateTarget::Namespace => match record.key.namespace.as_deref() {
+            Some(actual) => eval_str_predicate_compiled(actual, op, value, value_num, regex),
+            None => neg_default,
+        },
+        CompiledPredicateTarget::Status => {
+            eval_str_predicate_compiled(effective_status(record), op, value, value_num, regex)
+        }
+        CompiledPredicateTarget::Kind => {
+            eval_str_predicate_compiled(&record.key.kind.kind, op, value, value_num, regex)
+        }
+        CompiledPredicateTarget::Cluster => {
+            eval_str_predicate_compiled(&record.key.cluster_id.0, op, value, value_num, regex)
+        }
+        CompiledPredicateTarget::Node => match record.node_name.as_deref() {
+            Some(actual) => eval_str_predicate_compiled(actual, op, value, value_num, regex),
+            None => neg_default,
+        },
+        CompiledPredicateTarget::Ip => match record.pod_ip.as_deref() {
+            Some(actual) => eval_str_predicate_compiled(actual, op, value, value_num, regex),
+            None => neg_default,
+        },
+        CompiledPredicateTarget::Extra { norm } => match record
+            .extra_columns
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(norm) || k.eq_ignore_ascii_case(column))
+        {
+            Some((_, actual)) => eval_str_predicate_compiled(actual, op, value, value_num, regex),
+            None => neg_default,
+        },
+        CompiledPredicateTarget::Health
+        | CompiledPredicateTarget::Ready
+        | CompiledPredicateTarget::ServiceAccount
+        | CompiledPredicateTarget::TextRestarts
+        | CompiledPredicateTarget::TextAge
+        | CompiledPredicateTarget::TextCpu
+        | CompiledPredicateTarget::TextMemory => {
+            let Some(actual) = extract_column_text(record, column, now_epoch_ms) else {
+                return neg_default;
+            };
+            eval_str_predicate_compiled(&actual, op, value, value_num, regex)
+        }
     }
 }
 
@@ -907,21 +1558,25 @@ fn eval_predicate(
     if !is_prefixed_meta {
         match norm.as_ref() {
             "image" => {
-                let imgs = extract_record_images(record);
-                if imgs.is_empty() {
-                    return matches!(
-                        op,
-                        FilterOp::Neq | FilterOp::NotContains | FilterOp::NotRegex
-                    );
+                if matches!(op, FilterOp::Regex | FilterOp::NotRegex) {
+                    return with_case_insensitive_regex(value, |re| {
+                        eval_images_predicate(record, op, |img| {
+                            eval_str_predicate_compiled(img, op, value, None, Some(re))
+                        })
+                    })
+                    .unwrap_or_else(|_| eval_images_predicate(record, op, |_| false));
                 }
-                return if matches!(
+                let value_num = if matches!(
                     op,
-                    FilterOp::Neq | FilterOp::NotContains | FilterOp::NotRegex
+                    FilterOp::Gt | FilterOp::Ge | FilterOp::Lt | FilterOp::Le
                 ) {
-                    imgs.iter().all(|img| eval_str_predicate(img, op, value))
+                    value.parse::<f64>().ok()
                 } else {
-                    imgs.iter().any(|img| eval_str_predicate(img, op, value))
+                    None
                 };
+                return eval_images_predicate(record, op, |img| {
+                    eval_str_predicate_compiled(img, op, value, value_num, None)
+                });
             }
             "labels" => return eval_map_predicate(&record.labels, op, value),
             "annotations" => return eval_map_predicate(&record.annotations, op, value),
@@ -1919,5 +2574,112 @@ mod tests {
                 .iter()
                 .any(|(c, v)| c == "label.tier" && v == "backend")
         );
+    }
+
+    #[test]
+    fn bounded_regex_cache_handles_multiple_limits_and_eviction() {
+        assert_eq!(
+            is_regex_match_bounded("^api-\\d+$", "api-42", 1 << 16),
+            Ok(true)
+        );
+        assert_eq!(
+            is_regex_match_bounded("^api-\\d+$", "api-42", 1 << 16),
+            Ok(true)
+        );
+        assert_eq!(
+            is_regex_match_bounded("^api-\\d+$", "web-42", 1 << 16),
+            Ok(false)
+        );
+        assert_eq!(
+            is_regex_match_bounded("^api-\\d+$", "api-9", 1 << 15),
+            Ok(true)
+        );
+        assert!(is_regex_match_bounded("[unclosed", "abc", 1 << 16).is_err());
+
+        // Populate beyond cache capacity to verify bounded eviction keeps working.
+        for i in 0..(MAX_REGEX_CACHE_ENTRIES + 8) {
+            let pat = format!("^item-{i}$");
+            let text = format!("item-{i}");
+            assert_eq!(is_regex_match_bounded(&pat, &text, 1 << 15), Ok(true));
+        }
+        BOUNDED_REGEX_CACHE.with(|cache| {
+            assert!(cache.borrow().total_entries <= MAX_REGEX_CACHE_ENTRIES);
+        });
+    }
+
+    #[test]
+    fn compiled_filter_matches_interpreted_evaluation_and_chips() {
+        let now = 1_750_000_000_000;
+        let mut pod = sample_pod(now);
+        pod.labels.insert("env".to_owned(), "prod".to_owned());
+        pod.annotations
+            .insert("owner".to_owned(), "platform".to_owned());
+        pod.summary_json = Some(std::sync::Arc::new(serde_json::json!({
+            "spec": {
+                "containers": [
+                    { "name": "api", "image": "ghcr.io/clustivo/api:v1.2.3" },
+                    { "name": "sidecar", "image": "envoyproxy/envoy:v1.30" }
+                ]
+            }
+        })));
+        let vis = ["name", "status"];
+
+        let queries = [
+            "",
+            "status = Running restarts > 0 age < 1h cpu >= 500m mem < 1Gi",
+            "status = Pending || restarts >= 3",
+            "-l 'env in (prod,staging),tier notin (db,cache),app=api,tier!=web,app,!missing'",
+            "-l 'env notin (prod)'",
+            "image ~ /clustivo\\/api:v1/",
+            "image !: envoy",
+            "image !: redis",
+            "labels : 'app=api'",
+            "labels ~ /tier=back/",
+            "annotations : platform",
+            "label.app = api",
+            "annotation.owner = platform",
+            "node : worker-node",
+            "/^api-server-[0-9a-f]+$/ !kube-system",
+            "!/api-server/",
+            "restarts ~ /^3$/",
+            "age : 30m",
+            "cpu : 750m",
+            "memory : 512Mi",
+        ];
+
+        for q in queries {
+            let expr = ColumnFilterExpr::parse(q).unwrap_or_else(|e| panic!("{q}: {e}"));
+            let compiled = expr.compile();
+            assert_eq!(
+                compiled.evaluate(&pod, &vis, now),
+                expr.evaluate(&pod, &vis, now),
+                "mismatch for query `{q}`"
+            );
+        }
+
+        // Invalid typed literal in manually constructed Predicate must fail closed.
+        let bad = ColumnFilterExpr::Predicate {
+            column: "age".to_owned(),
+            op: FilterOp::Gt,
+            value: "2D".to_owned(),
+        };
+        assert_eq!(bad.compile().evaluate(&pod, &vis, now), None);
+
+        // Invalid regex in manually constructed Predicate on labels must match interpreted behavior.
+        let bad_re = ColumnFilterExpr::Predicate {
+            column: "labels".to_owned(),
+            op: FilterOp::NotRegex,
+            value: "[unclosed".to_owned(),
+        };
+        assert_eq!(
+            bad_re.compile().evaluate(&pod, &vis, now),
+            bad_re.evaluate(&pod, &vis, now)
+        );
+
+        // serde round-trip for ColumnFilterExpr stays unchanged.
+        let expr = ColumnFilterExpr::parse("status = Running && cpu >= 500m").unwrap();
+        let json = serde_json::to_string(&expr).unwrap();
+        let back: ColumnFilterExpr = serde_json::from_str(&json).unwrap();
+        assert_eq!(expr, back);
     }
 }

@@ -92,6 +92,7 @@ pub fn analyze_stranded_capacity(
 
     // 2. Pod-level eviction / disruption blockers + Pending Pod fit reports
     let mut pending_fits = Vec::new();
+    let mut node_summaries: Option<Vec<NodeCapacitySummary<'_>>> = None;
 
     for pod in &pods {
         if namespace.is_some_and(|ns| pod.key.namespace.as_deref() != Some(ns)) {
@@ -219,23 +220,38 @@ pub fn analyze_stranded_capacity(
                 .and_then(|j| json_at(j, &["spec", "tolerations"]))
                 .and_then(Value::as_array);
 
-            let nodes_checked = nodes.len();
+            let summaries = node_summaries.get_or_insert_with(|| {
+                nodes
+                    .iter()
+                    .map(|&node| {
+                        let (alloc_cpu_m, alloc_mem_b, _alloc_pods, alloc_gpu) =
+                            extract_node_allocatable(node);
+                        let nn = node.key.name.as_str();
+                        NodeCapacitySummary {
+                            node,
+                            avail_cpu_m: alloc_cpu_m
+                                .saturating_sub(*node_used_cpu_m.get(nn).unwrap_or(&0)),
+                            avail_mem_b: alloc_mem_b
+                                .saturating_sub(*node_used_mem_b.get(nn).unwrap_or(&0)),
+                            avail_gpu: u64::from(alloc_gpu)
+                                .saturating_sub(*node_used_gpu.get(nn).unwrap_or(&0)),
+                        }
+                    })
+                    .collect()
+            });
+
+            let nodes_checked = summaries.len();
             let mut nodes_matching_taints = 0usize;
             let mut nodes_with_cpu_mem = 0usize;
 
-            for node in &nodes {
-                let taints_ok = node_taints_tolerated(node, tolerations);
-                if taints_ok {
+            for summary in summaries.iter() {
+                if node_taints_tolerated(summary.node, tolerations) {
                     nodes_matching_taints += 1;
                 }
-                let (alloc_cpu_m, alloc_mem_b, _alloc_pods, alloc_gpu) =
-                    extract_node_allocatable(node);
-                let nn = node.key.name.as_str();
-                let avail_cpu = alloc_cpu_m.saturating_sub(*node_used_cpu_m.get(nn).unwrap_or(&0));
-                let avail_mem = alloc_mem_b.saturating_sub(*node_used_mem_b.get(nn).unwrap_or(&0));
-                let avail_gpu =
-                    u64::from(alloc_gpu).saturating_sub(*node_used_gpu.get(nn).unwrap_or(&0));
-                if avail_cpu >= pod_cpu_m && avail_mem >= pod_mem_b && avail_gpu >= req_gpu {
+                if summary.avail_cpu_m >= pod_cpu_m
+                    && summary.avail_mem_b >= pod_mem_b
+                    && summary.avail_gpu >= req_gpu
+                {
                     nodes_with_cpu_mem += 1;
                 }
             }
@@ -284,6 +300,13 @@ pub fn analyze_stranded_capacity(
         findings,
         pending_fits,
     }
+}
+
+struct NodeCapacitySummary<'a> {
+    node: &'a ResourceRecord,
+    avail_cpu_m: u64,
+    avail_mem_b: u64,
+    avail_gpu: u64,
 }
 
 fn find_unbound_pvcs(

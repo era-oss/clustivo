@@ -2,7 +2,7 @@
 //!
 //! Zero I/O, zero `tokio`, zero external crates beyond `clustivo-types` and `serde_json`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use clustivo_types::{ClusterSnapshot, ObjectKey, ResourceRecord};
 use serde_json::Value;
@@ -179,6 +179,77 @@ impl LabelSelectorSpec {
             }
         }
         true
+    }
+}
+
+/// Inverted `(label_key, label_value) -> Vec<item_index>` index for fast Kubernetes
+/// [`LabelSelectorSpec`] matching across large resource sets.
+pub(crate) struct LabelSelectorIndex<'a> {
+    by_label: HashMap<&'a str, HashMap<&'a str, Vec<usize>>>,
+}
+
+impl<'a> LabelSelectorIndex<'a> {
+    pub(crate) fn new() -> Self {
+        Self {
+            by_label: HashMap::new(),
+        }
+    }
+
+    /// Indexes all `(key, value)` pairs for `idx`. Callers must insert in ascending `idx`
+    /// order so posting lists stay sorted and deduplicated.
+    pub(crate) fn insert_labels(&mut self, idx: usize, labels: &'a BTreeMap<String, String>) {
+        for (k, v) in labels {
+            let list = self
+                .by_label
+                .entry(k.as_str())
+                .or_default()
+                .entry(v.as_str())
+                .or_default();
+            if list.last().copied() != Some(idx) {
+                list.push(idx);
+            }
+        }
+    }
+
+    /// Returns a sorted, deduplicated candidate slice when `sel` constrains at least one
+    /// exact `(key, value)` pair, `Some(&[])` when `sel` can provably match nothing, or
+    /// `None` when callers should fall back to scanning all items.
+    pub(crate) fn candidates<'b>(&'b self, sel: &LabelSelectorSpec) -> Option<&'b [usize]> {
+        let mut best: Option<&'b [usize]> = None;
+        for (k, v) in &sel.match_labels {
+            let Some(list) = self
+                .by_label
+                .get(k.as_str())
+                .and_then(|inner| inner.get(v.as_str()))
+            else {
+                return Some(&[]);
+            };
+            let slice = list.as_slice();
+            if best.is_none_or(|cur| slice.len() < cur.len()) {
+                best = Some(slice);
+            }
+        }
+        for expr in &sel.match_expressions {
+            if expr.operator == "In" {
+                if expr.values.is_empty() {
+                    return Some(&[]);
+                }
+                if expr.values.len() == 1 {
+                    let Some(list) = self
+                        .by_label
+                        .get(expr.key.as_str())
+                        .and_then(|inner| inner.get(expr.values[0].as_str()))
+                    else {
+                        return Some(&[]);
+                    };
+                    let slice = list.as_slice();
+                    if best.is_none_or(|cur| slice.len() < cur.len()) {
+                        best = Some(slice);
+                    }
+                }
+            }
+        }
+        best
     }
 }
 
@@ -809,5 +880,77 @@ mod tests {
         assert!(parse_rfc3339_epoch_ms("2024-02-29T23:59:59Z").is_some());
         assert_eq!(parse_rfc3339_epoch_ms("2025-02-29T23:59:59Z"), None);
         assert!(parse_rfc3339_epoch_ms("2026-04-12T10:20:30+02:00").is_some());
+    }
+
+    #[test]
+    fn label_selector_index_matches_full_scan_and_preserves_order() {
+        let items = [
+            BTreeMap::from([
+                ("app".to_owned(), "api".to_owned()),
+                ("tier".to_owned(), "backend".to_owned()),
+                ("env".to_owned(), "prod".to_owned()),
+            ]),
+            BTreeMap::from([
+                ("app".to_owned(), "web".to_owned()),
+                ("tier".to_owned(), "frontend".to_owned()),
+                ("env".to_owned(), "prod".to_owned()),
+            ]),
+            BTreeMap::from([
+                ("app".to_owned(), "api".to_owned()),
+                ("tier".to_owned(), "backend".to_owned()),
+                ("env".to_owned(), "staging".to_owned()),
+            ]),
+        ];
+        let mut index = LabelSelectorIndex::new();
+        for (idx, labels) in items.iter().enumerate() {
+            index.insert_labels(idx, labels);
+        }
+        // Duplicate insert for same idx must not duplicate entry.
+        index.insert_labels(2, &items[2]);
+
+        let match_api_prod = LabelSelectorSpec {
+            match_labels: BTreeMap::from([
+                ("app".to_owned(), "api".to_owned()),
+                ("env".to_owned(), "prod".to_owned()),
+            ]),
+            match_expressions: Vec::new(),
+        };
+        assert_eq!(index.candidates(&match_api_prod), Some(&[0, 2][..]));
+
+        let miss = LabelSelectorSpec {
+            match_labels: BTreeMap::from([("app".to_owned(), "missing".to_owned())]),
+            match_expressions: Vec::new(),
+        };
+        assert_eq!(index.candidates(&miss), Some(&[][..]));
+
+        let single_in = LabelSelectorSpec {
+            match_labels: BTreeMap::new(),
+            match_expressions: vec![LabelExpression {
+                key: "tier".to_owned(),
+                operator: "In".to_owned(),
+                values: vec!["backend".to_owned()],
+            }],
+        };
+        assert_eq!(index.candidates(&single_in), Some(&[0, 2][..]));
+
+        let empty_in = LabelSelectorSpec {
+            match_labels: BTreeMap::new(),
+            match_expressions: vec![LabelExpression {
+                key: "tier".to_owned(),
+                operator: "In".to_owned(),
+                values: Vec::new(),
+            }],
+        };
+        assert_eq!(index.candidates(&empty_in), Some(&[][..]));
+
+        let exists_only = LabelSelectorSpec {
+            match_labels: BTreeMap::new(),
+            match_expressions: vec![LabelExpression {
+                key: "app".to_owned(),
+                operator: "Exists".to_owned(),
+                values: Vec::new(),
+            }],
+        };
+        assert_eq!(index.candidates(&exists_only), None);
     }
 }

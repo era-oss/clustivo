@@ -3,6 +3,14 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::rc::Rc;
+
+type TimelineFilteredCacheKey = (Option<String>, u64, usize, u64, Option<ChangeTimelineKind>);
+
+thread_local! {
+    static TIMELINE_FILTERED_CACHE: RefCell<Option<(TimelineFilteredCacheKey, Rc<Vec<usize>>)>> =
+        const { RefCell::new(None) };
+}
 
 use clustivo_i18n::{tr, tr_fmt};
 use clustivo_types::{
@@ -343,11 +351,47 @@ fn render_live_timeline<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
     filter_bar = filter_bar.child(spacer());
     content = content.child(filter_bar);
 
-    let mut filtered: Vec<&ChangeTimelineEntry> = entries
+    let filtered_indices: Rc<Vec<usize>> = {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        if let Some(first) = entries.first() {
+            first.id.hash(&mut h);
+            first.timestamp_epoch_ms.hash(&mut h);
+        }
+        if let Some(last) = entries.last() {
+            last.id.hash(&mut h);
+            last.timestamp_epoch_ms.hash(&mut h);
+        }
+        let cache_key: TimelineFilteredCacheKey = (
+            gui.active_cluster_state()
+                .map(|c| c.entry.cluster_id.0.clone()),
+            gui.active_cluster_state()
+                .map_or(0, |c| c.resources_revision),
+            entries.len(),
+            h.finish(),
+            gui.timeline_kind_filter,
+        );
+        TIMELINE_FILTERED_CACHE.with(|slot| {
+            if let Some((ref cached_key, ref cached)) = *slot.borrow()
+                && *cached_key == cache_key
+            {
+                return Rc::clone(cached);
+            }
+            let mut idxs: Vec<usize> = entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| gui.timeline_kind_filter.is_none_or(|k| e.kind == k))
+                .map(|(i, _)| i)
+                .collect();
+            idxs.sort_by_key(|&i| std::cmp::Reverse(entries[i].timestamp_epoch_ms));
+            let built = Rc::new(idxs);
+            *slot.borrow_mut() = Some((cache_key, Rc::clone(&built)));
+            built
+        })
+    };
+    let filtered: Vec<&ChangeTimelineEntry> = filtered_indices
         .iter()
-        .filter(|e| gui.timeline_kind_filter.is_none_or(|k| e.kind == k))
+        .filter_map(|&i| entries.get(i))
         .collect();
-    filtered.sort_by_key(|a| std::cmp::Reverse(a.timestamp_epoch_ms));
 
     if filtered.is_empty() {
         let is_connecting = gui.active_cluster_state().is_some_and(|c| {

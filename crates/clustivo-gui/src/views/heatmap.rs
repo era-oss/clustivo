@@ -4,8 +4,10 @@
 //! - Shows `"n/a"` (neutral) when CPU/Memory metrics are absent — never fake green `0%`
 //! - Paginated `+N more` expansion instead of silent 120-tile truncation
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 
 use clustivo_i18n::{tr, tr_fmt};
 use clustivo_types::{HealthLevel, NamespaceScope, ObjectKey, ResourceRecord};
@@ -21,8 +23,20 @@ use crate::theme::{ClustivoTheme, chrome};
 use crate::view_state::DEFAULT_HEATMAP_TILE_PAGE_SIZE;
 use crate::views::{ViewRenderCtx, card_shell, chip_pill, h_divider};
 
+type HeatmapGroupsCacheKey = (
+    Option<String>,
+    u64,
+    bool,
+    HeatmapGroupBy,
+    HeatmapColorBy,
+    u64,
+    String,
+);
+
 thread_local! {
     static HEATMAP_TABLE_VIEW: Cell<bool> = const { Cell::new(false) };
+    static HEATMAP_GROUPS_CACHE: RefCell<Option<(HeatmapGroupsCacheKey, Rc<Vec<HeatmapGroup>>)>> =
+        const { RefCell::new(None) };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -71,22 +85,44 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     let tile_limit = gui.view_states.heatmap.effective_tile_limit();
     let custom_label_key = gui.widgets.custom_label_col_edit.text.trim().to_owned();
 
-    let groups = if nodes_mode {
-        build_node_heatmap_groups(
-            nodes,
+    let groups: Rc<Vec<HeatmapGroup>> = {
+        let mut ns_hasher = std::collections::hash_map::DefaultHasher::new();
+        gui.namespace_scope.hash(&mut ns_hasher);
+        let cache_key: HeatmapGroupsCacheKey = (
+            cs.map(|c| c.entry.cluster_id.0.clone()),
+            cs.map_or(0, |c| c.resources_revision),
+            nodes_mode,
             gui.heatmap_group_by,
             gui.heatmap_color_by,
-            &custom_label_key,
-        )
-    } else {
-        build_pod_heatmap_groups(
-            pods,
-            nodes,
-            gui.heatmap_group_by,
-            gui.heatmap_color_by,
-            &gui.namespace_scope,
-            &custom_label_key,
-        )
+            ns_hasher.finish(),
+            custom_label_key.clone(),
+        );
+        HEATMAP_GROUPS_CACHE.with(|slot| {
+            if let Some((ref cached_key, ref cached_groups)) = *slot.borrow()
+                && *cached_key == cache_key
+            {
+                return Rc::clone(cached_groups);
+            }
+            let built = Rc::new(if nodes_mode {
+                build_node_heatmap_groups(
+                    nodes,
+                    gui.heatmap_group_by,
+                    gui.heatmap_color_by,
+                    &custom_label_key,
+                )
+            } else {
+                build_pod_heatmap_groups(
+                    pods,
+                    nodes,
+                    gui.heatmap_group_by,
+                    gui.heatmap_color_by,
+                    &gui.namespace_scope,
+                    &custom_label_key,
+                )
+            });
+            *slot.borrow_mut() = Some((cache_key, Rc::clone(&built)));
+            built
+        })
     };
     let total_tiles: usize = groups.iter().map(|g| g.tiles.len()).sum();
     let total_unhealthy: usize = groups.iter().map(|g| g.unhealthy_count).sum();
@@ -373,7 +409,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             .truncate(),
                     ),
             );
-        for grp in groups {
+        for grp in groups.iter() {
             for tile in grp.tiles.iter().take(tile_limit) {
                 let (glyph, colors) = severity_glyph_and_colors(tile.severity, theme);
                 let key_click = tile.key.clone();
@@ -428,7 +464,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         table_card
     } else {
         let mut stack = col().w_full().min_w(0.0).gap(10.0);
-        for grp in groups {
+        for grp in groups.iter() {
             let group_total = grp.tiles.len();
             let hidden_count = group_total.saturating_sub(tile_limit);
             let mut tiles = row().w_full().min_w(0.0).gap(6.0).flex_wrap().shrink();

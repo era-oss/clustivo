@@ -685,6 +685,7 @@ async fn run_reflector_loop(
     let mut known_rvs: HashMap<ResourceUid, String> = HashMap::new();
     let mut init_buffer: Vec<ResourceRecord> = Vec::new();
     let mut has_completed_initial_load = false;
+    let mut sent_first_init_chunk = false;
     let mut backoff_ms: u64 = 500;
     let mut consecutive_transient_errors: u32 = 0;
     let mut fallback_target_namespaces: Option<Vec<String>> = None;
@@ -703,31 +704,57 @@ async fn run_reflector_loop(
         match event_result {
             Ok(WatcherEvent::Init) => {
                 init_buffer.clear();
+                if !has_completed_initial_load {
+                    known_rvs.clear();
+                    sent_first_init_chunk = false;
+                }
                 backoff_ms = 500;
             }
             Ok(WatcherEvent::InitApply(obj)) => {
                 let mut rec = project_dynamic_object(&cluster_id, &kind, &obj, &printer_columns);
                 strip_summary_managed_fields(&mut rec);
-                init_buffer.push(rec);
+                if !has_completed_initial_load {
+                    known_rvs.insert(rec.key.uid.clone(), rec.resource_version.clone());
+                    init_buffer.push(rec);
+                    if init_buffer.len() >= INITIAL_CHUNK_SIZE {
+                        let chunk = std::mem::take(&mut init_buffer);
+                        let is_reset = !sent_first_init_chunk;
+                        sent_first_init_chunk = true;
+                        if !send_watch_item(
+                            &tx,
+                            Ok(WatchBatch {
+                                cluster_id: cluster_id.clone(),
+                                kind: kind.clone(),
+                                is_reset,
+                                upserts: chunk,
+                                deletes: Vec::new(),
+                            }),
+                            &cancel,
+                        )
+                        .await
+                        {
+                            return;
+                        }
+                    }
+                } else {
+                    init_buffer.push(rec);
+                }
             }
             Ok(WatcherEvent::InitDone) => {
                 backoff_ms = 500;
                 consecutive_transient_errors = 0;
                 if !has_completed_initial_load {
                     has_completed_initial_load = true;
-                    known_rvs.clear();
-                    for rec in &init_buffer {
-                        known_rvs.insert(rec.key.uid.clone(), rec.resource_version.clone());
-                    }
-
-                    if init_buffer.is_empty() {
+                    if !init_buffer.is_empty() || !sent_first_init_chunk {
+                        let chunk = std::mem::take(&mut init_buffer);
+                        let is_reset = !sent_first_init_chunk;
                         if !send_watch_item(
                             &tx,
                             Ok(WatchBatch {
                                 cluster_id: cluster_id.clone(),
                                 kind: kind.clone(),
-                                is_reset: true,
-                                upserts: Vec::new(),
+                                is_reset,
+                                upserts: chunk,
                                 deletes: Vec::new(),
                             }),
                             &cancel,
@@ -735,28 +762,6 @@ async fn run_reflector_loop(
                         .await
                         {
                             break;
-                        }
-                    } else {
-                        let mut idx = 0usize;
-                        while !init_buffer.is_empty() {
-                            let take = init_buffer.len().min(INITIAL_CHUNK_SIZE);
-                            let chunk: Vec<ResourceRecord> = init_buffer.drain(..take).collect();
-                            if !send_watch_item(
-                                &tx,
-                                Ok(WatchBatch {
-                                    cluster_id: cluster_id.clone(),
-                                    kind: kind.clone(),
-                                    is_reset: idx == 0,
-                                    upserts: chunk,
-                                    deletes: Vec::new(),
-                                }),
-                                &cancel,
-                            )
-                            .await
-                            {
-                                return;
-                            }
-                            idx += 1;
                         }
                     }
                 } else {
@@ -1376,6 +1381,7 @@ async fn run_namespaced_fallback_loop(
         let mut init_buffer: Vec<ResourceRecord> = Vec::new();
         let mut known_rvs: HashMap<ResourceUid, String> = HashMap::new();
         let mut has_completed_initial_load = false;
+        let mut sent_first_init_chunk = false;
         let mut backoff_ms: u64 = 500;
         let mut consecutive_transient_errors: u32 = 0;
 
@@ -1391,31 +1397,58 @@ async fn run_namespaced_fallback_loop(
             match event_result {
                 Ok(WatcherEvent::Init) => {
                     init_buffer.clear();
+                    if !has_completed_initial_load {
+                        known_rvs.clear();
+                        sent_first_init_chunk = false;
+                    }
                     backoff_ms = 500;
                 }
                 Ok(WatcherEvent::InitApply(obj)) => {
                     let mut rec =
                         project_dynamic_object(&cluster_id, &kind, &obj, &printer_columns);
                     strip_summary_managed_fields(&mut rec);
-                    init_buffer.push(rec);
+                    if !has_completed_initial_load {
+                        known_rvs.insert(rec.key.uid.clone(), rec.resource_version.clone());
+                        init_buffer.push(rec);
+                        if init_buffer.len() >= INITIAL_CHUNK_SIZE {
+                            let chunk = std::mem::take(&mut init_buffer);
+                            let is_reset = !sent_first_init_chunk;
+                            sent_first_init_chunk = true;
+                            if !send_watch_item(
+                                &tx,
+                                Ok(WatchBatch {
+                                    cluster_id: cluster_id.clone(),
+                                    kind: kind.clone(),
+                                    is_reset,
+                                    upserts: chunk,
+                                    deletes: Vec::new(),
+                                }),
+                                &cancel,
+                            )
+                            .await
+                            {
+                                return;
+                            }
+                        }
+                    } else {
+                        init_buffer.push(rec);
+                    }
                 }
                 Ok(WatcherEvent::InitDone) => {
                     backoff_ms = 500;
                     consecutive_transient_errors = 0;
                     if !has_completed_initial_load {
                         has_completed_initial_load = true;
-                        known_rvs.clear();
-                        for rec in &init_buffer {
-                            known_rvs.insert(rec.key.uid.clone(), rec.resource_version.clone());
-                        }
-                        if init_buffer.is_empty() {
+                        if !init_buffer.is_empty() || !sent_first_init_chunk {
+                            let chunk = std::mem::take(&mut init_buffer);
+                            let is_reset = !sent_first_init_chunk;
                             if !send_watch_item(
                                 &tx,
                                 Ok(WatchBatch {
                                     cluster_id: cluster_id.clone(),
                                     kind: kind.clone(),
-                                    is_reset: true,
-                                    upserts: Vec::new(),
+                                    is_reset,
+                                    upserts: chunk,
                                     deletes: Vec::new(),
                                 }),
                                 &cancel,
@@ -1423,29 +1456,6 @@ async fn run_namespaced_fallback_loop(
                             .await
                             {
                                 break;
-                            }
-                        } else {
-                            let mut idx = 0usize;
-                            while !init_buffer.is_empty() {
-                                let take = init_buffer.len().min(INITIAL_CHUNK_SIZE);
-                                let chunk: Vec<ResourceRecord> =
-                                    init_buffer.drain(..take).collect();
-                                if !send_watch_item(
-                                    &tx,
-                                    Ok(WatchBatch {
-                                        cluster_id: cluster_id.clone(),
-                                        kind: kind.clone(),
-                                        is_reset: idx == 0,
-                                        upserts: chunk,
-                                        deletes: Vec::new(),
-                                    }),
-                                    &cancel,
-                                )
-                                .await
-                                {
-                                    return;
-                                }
-                                idx += 1;
                             }
                         }
                     } else {

@@ -1961,7 +1961,10 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
                 };
                 ns_ok
                     && al.pod_name.as_deref().is_some_and(|pod| {
-                        pod == key.name || pod.starts_with(&format!("{}-", key.name))
+                        pod == key.name
+                            || pod
+                                .strip_prefix(&key.name)
+                                .is_some_and(|r| r.starts_with('-'))
                     })
             })
             .collect();

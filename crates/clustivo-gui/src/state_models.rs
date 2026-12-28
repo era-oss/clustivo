@@ -973,12 +973,13 @@ pub fn collect_dynamic_extra_columns(records: &[&ResourceRecord], max_cols: usiz
                     key.as_str(),
                     "message" | "reason" | "containers" | "container"
                 )
+                && !seen.contains(key.as_str())
             {
-                seen.insert(key.clone());
+                seen.insert(key.as_str());
             }
         }
     }
-    seen.into_iter().take(max_cols).collect()
+    seen.into_iter().take(max_cols).map(str::to_owned).collect()
 }
 
 /// Strips distro build suffixes (e.g. `v1.31.4-eks-a1b2c3` -> `v1.31.4`) for clean header badges (`F-02.1`).

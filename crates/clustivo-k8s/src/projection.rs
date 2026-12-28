@@ -91,26 +91,51 @@ pub fn project_dynamic_object(
 
     populate_kind_specific_fields(kind, obj, &mut record);
 
-    // Evaluate CRD additionalPrinterColumns, avoiding full DynamicObject serialization when
-    // paths only touch `obj.data`.
+    // Evaluate CRD additionalPrinterColumns, avoiding full DynamicObject serialization (and
+    // cloning `managedFields` / `obj.data`) by lazily serializing only `metadata` without
+    // `managedFields` when a printer column explicitly targets `metadata.*`.
     if !printer_columns.is_empty() && !is_secret {
-        let needs_metadata = printer_columns.iter().any(|c| {
-            let p = c
+        let mut light_meta_val: Option<Value> = None;
+        let now_ms = current_epoch_ms();
+        for col in printer_columns {
+            let p = col
                 .json_path
                 .trim()
                 .trim_start_matches('$')
                 .trim_start_matches('.');
-            p == "apiVersion" || p == "kind" || p.contains("metadata")
-        });
-        let full_value = if needs_metadata {
-            Some(serde_json::to_value(obj).unwrap_or(Value::Null))
-        } else {
-            None
-        };
-        let target_value = full_value.as_ref().unwrap_or(&obj.data);
-        let now_ms = current_epoch_ms();
-        for col in printer_columns {
-            if let Some(rendered) = eval_simple_jsonpath(target_value, &col.json_path) {
+            let rendered = if p == "apiVersion" {
+                Some(
+                    obj.types
+                        .as_ref()
+                        .map(|t| t.api_version.clone())
+                        .unwrap_or_else(|| {
+                            if kind.group.is_empty() {
+                                kind.version.clone()
+                            } else {
+                                format!("{}/{}", kind.group, kind.version)
+                            }
+                        }),
+                )
+            } else if p == "kind" {
+                Some(
+                    obj.types
+                        .as_ref()
+                        .map(|t| t.kind.clone())
+                        .unwrap_or_else(|| kind.kind.clone()),
+                )
+            } else if p == "metadata" || p.starts_with("metadata.") || p.starts_with("metadata[") {
+                let meta_wrapper = light_meta_val.get_or_insert_with(|| {
+                    let mut meta = obj.metadata.clone();
+                    meta.managed_fields = None;
+                    let meta_json = serde_json::to_value(meta).unwrap_or(Value::Null);
+                    serde_json::json!({ "metadata": meta_json })
+                });
+                eval_simple_jsonpath(meta_wrapper, &col.json_path)
+                    .or_else(|| eval_simple_jsonpath(&obj.data, &col.json_path))
+            } else {
+                eval_simple_jsonpath(&obj.data, &col.json_path)
+            };
+            if let Some(rendered) = rendered {
                 let formatted = if col.column_type.eq_ignore_ascii_case("date") {
                     parse_rfc3339_to_epoch_ms(&rendered)
                         .map(|ts| format_relative_age(ts, now_ms))
@@ -565,6 +590,12 @@ fn value_to_column_string(val: &Value) -> Option<String> {
 
 pub(crate) const REDACTED_ANNOTATION_VALUE: &str = "[REDACTED]";
 
+pub(crate) fn is_last_applied_configuration_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower == "kubectl.kubernetes.io/last-applied-configuration"
+        || lower.ends_with("/last-applied-configuration")
+}
+
 pub(crate) fn is_sensitive_secret_annotation_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
     lower == "kubectl.kubernetes.io/last-applied-configuration"
@@ -592,6 +623,8 @@ fn sanitize_record_annotations(
                 *v = REDACTED_ANNOTATION_VALUE.to_owned();
             }
         }
+    } else {
+        annotations.retain(|k, _| !is_last_applied_configuration_key(k));
     }
     annotations
 }
@@ -670,6 +703,7 @@ fn extract_public_cert_payload(key: &str, raw_val: &str, is_base64: bool) -> Opt
 
 fn build_thin_summary_json(kind: &ResourceKindRef, obj: &DynamicObject) -> Value {
     let is_secret = kind.group.is_empty() && kind.kind == "Secret";
+    let is_configmap = kind.group.is_empty() && kind.kind == "ConfigMap";
     let mut data = if let Some(root) = obj.data.as_object() {
         let mut out = serde_json::Map::with_capacity(root.len());
         for (k, v) in root {
@@ -677,6 +711,9 @@ fn build_thin_summary_json(kind: &ResourceKindRef, obj: &DynamicObject) -> Value
                 continue;
             }
             if is_secret && (k == "data" || k == "stringData") {
+                continue;
+            }
+            if is_configmap && (k == "data" || k == "binaryData") {
                 continue;
             }
             if k == "metadata"
@@ -687,18 +724,21 @@ fn build_thin_summary_json(kind: &ResourceKindRef, obj: &DynamicObject) -> Value
                     if mk == "managedFields" {
                         continue;
                     }
-                    if is_secret
-                        && mk == "annotations"
+                    if mk == "annotations"
                         && let Some(anns) = mv.as_object()
                     {
                         let mut clean_anns = serde_json::Map::with_capacity(anns.len());
                         for (ak, av) in anns {
-                            if is_sensitive_secret_annotation_key(ak) {
-                                clean_anns.insert(
-                                    ak.clone(),
-                                    Value::String(REDACTED_ANNOTATION_VALUE.to_owned()),
-                                );
-                            } else {
+                            if is_secret {
+                                if is_sensitive_secret_annotation_key(ak) {
+                                    clean_anns.insert(
+                                        ak.clone(),
+                                        Value::String(REDACTED_ANNOTATION_VALUE.to_owned()),
+                                    );
+                                } else {
+                                    clean_anns.insert(ak.clone(), av.clone());
+                                }
+                            } else if !is_last_applied_configuration_key(ak) {
                                 clean_anns.insert(ak.clone(), av.clone());
                             }
                         }
@@ -716,6 +756,21 @@ fn build_thin_summary_json(kind: &ResourceKindRef, obj: &DynamicObject) -> Value
     } else {
         obj.data.clone()
     };
+
+    if is_configmap && let (Some(src), Some(dst)) = (obj.data.as_object(), data.as_object_mut()) {
+        // Omit raw ConfigMap payloads from list cache; retain key names for key-only diffs/counts.
+        let mut key_names = BTreeSet::new();
+        if let Some(Value::Object(cm_data)) = src.get("data") {
+            key_names.extend(cm_data.keys().cloned());
+        }
+        if let Some(Value::Object(cm_bin)) = src.get("binaryData") {
+            key_names.extend(cm_bin.keys().cloned());
+        }
+        if !key_names.is_empty() {
+            let keys: Vec<Value> = key_names.into_iter().map(Value::String).collect();
+            dst.insert("dataKeys".to_owned(), Value::Array(keys));
+        }
+    }
 
     if is_secret {
         // Never keep decoded/raw Secret payload values, private keys, or sensitive annotations
@@ -2094,13 +2149,17 @@ fn project_secret(data: &Value, record: &mut ResourceRecord) {
 }
 
 fn project_configmap(data: &Value, record: &mut ResourceRecord) {
-    let count = data
+    let data_count = data
         .get("data")
+        .and_then(Value::as_object)
+        .map_or(0, serde_json::Map::len);
+    let bin_count = data
+        .get("binaryData")
         .and_then(Value::as_object)
         .map_or(0, serde_json::Map::len);
     record
         .extra_columns
-        .insert("Keys".to_owned(), count.to_string());
+        .insert("Keys".to_owned(), (data_count + bin_count).to_string());
     record.status_phase = "Active".to_owned();
     record.health = HealthLevel::Healthy;
 }
@@ -2499,6 +2558,70 @@ mod tests {
                 .pointer("/metadata/annotations/kubectl.kubernetes.io~1last-applied-configuration")
                 .and_then(Value::as_str),
             Some("[REDACTED]")
+        );
+    }
+
+    #[test]
+    fn project_configmap_strips_payload_and_last_applied_configuration() {
+        let mut annotations = BTreeMap::new();
+        annotations.insert(
+            "kubectl.kubernetes.io/last-applied-configuration".to_owned(),
+            r#"{"apiVersion":"v1","kind":"ConfigMap","data":{"huge":"x"}}"#.to_owned(),
+        );
+        annotations.insert("app.kubernetes.io/name".to_owned(), "web".to_owned());
+        let cm_obj = DynamicObject {
+            types: None,
+            metadata: ObjectMeta {
+                name: Some("app-cfg".to_owned()),
+                namespace: Some("default".to_owned()),
+                uid: Some("uid-cm-1".to_owned()),
+                annotations: Some(annotations),
+                ..ObjectMeta::default()
+            },
+            data: serde_json::json!({
+                "metadata": {
+                    "annotations": {
+                        "kubectl.kubernetes.io/last-applied-configuration": "{\"data\":{\"huge\":\"x\"}}",
+                        "app.kubernetes.io/name": "web"
+                    }
+                },
+                "data": { "config.yaml": "very-large-payload" },
+                "binaryData": { "blob.bin": "AAECAw==" }
+            }),
+        };
+        let cm_kind = ResourceKindRef {
+            group: String::new(),
+            version: "v1".to_owned(),
+            kind: "ConfigMap".to_owned(),
+            plural: "configmaps".to_owned(),
+            namespaced: true,
+            ..ResourceKindRef::default()
+        };
+
+        let rec = project_dynamic_object(&ClusterId::from("c1"), &cm_kind, &cm_obj, &[]);
+        assert!(
+            !rec.annotations
+                .contains_key("kubectl.kubernetes.io/last-applied-configuration")
+        );
+        assert_eq!(
+            rec.annotations
+                .get("app.kubernetes.io/name")
+                .map(String::as_str),
+            Some("web")
+        );
+        assert_eq!(rec.extra_columns.get("Keys").map(String::as_str), Some("2"));
+
+        let summary = rec.summary_json.as_ref().unwrap();
+        assert!(summary.get("data").is_none());
+        assert!(summary.get("binaryData").is_none());
+        assert!(
+            summary
+                .pointer("/metadata/annotations/kubectl.kubernetes.io~1last-applied-configuration")
+                .is_none()
+        );
+        assert_eq!(
+            summary.get("dataKeys"),
+            Some(&serde_json::json!(["blob.bin", "config.yaml"]))
         );
     }
 

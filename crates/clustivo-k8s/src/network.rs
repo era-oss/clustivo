@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use clustivo_platform::command_no_window;
+use clustivo_platform::{command_no_window, read_bounded_local_file};
 use clustivo_types::{AppError, ErrorKind, NetworkProfile, NetworkTransport};
 use http::Uri;
 use kube::config::AuthInfo;
@@ -21,7 +21,8 @@ use url::Url;
 use crate::codec::base64_decode;
 use crate::error::{detect_encrypted_client_key, encrypted_client_key_error, parse_pem_ca_bundle};
 
-/// Endpoint resolution result produced when applying a [`NetworkProfile`] to a target cluster URL.
+const MAX_LOCAL_TLS_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_RATE_LIMIT_WAIT_SECS: f64 = 30.0;
 #[derive(Clone, PartialEq, Eq)]
 pub struct ResolvedNetworkEndpoint {
     /// Proxy URI to configure on `kube::Config::proxy_url` (`None` for Direct or `NO_PROXY` bypass).
@@ -151,7 +152,7 @@ pub fn validate_client_key_not_encrypted_with_base_dir(
             } else {
                 candidate.to_path_buf()
             };
-            if let Ok(bytes) = std::fs::read(&resolved)
+            if let Ok(bytes) = read_bounded_local_file(&resolved, MAX_LOCAL_TLS_FILE_BYTES)
                 && detect_encrypted_client_key(&bytes)
             {
                 return Err(encrypted_client_key_error(&format!(
@@ -177,12 +178,13 @@ pub fn apply_tls_override_to_kube_config(
     let pem_bytes = if let Some(ref pem) = tls.custom_ca_pem {
         Some(pem.clone())
     } else if let Some(path) = tls.effective_ca_path() {
-        let bytes = std::fs::read(path).map_err(|err| {
+        let bytes = read_bounded_local_file(path, MAX_LOCAL_TLS_FILE_BYTES).map_err(|err| {
             AppError::new(
                 ErrorKind::Kubeconfig,
                 format!(
-                    "failed to read custom CA bundle `{}`: {err}",
-                    path.display()
+                    "failed to read custom CA bundle `{}`: {}",
+                    path.display(),
+                    err.message
                 ),
             )
         })?;
@@ -289,8 +291,11 @@ impl ApiRateLimiter {
     }
 
     /// Asynchronously waits until one token is available and consumes it.
+    ///
+    /// Caps negative token debt consistently with [`MAX_RATE_LIMIT_WAIT_SECS`] and refunds the
+    /// reserved token if the future is cancelled while waiting.
     pub async fn acquire(&self) {
-        let wait_duration = {
+        let (wait_duration, reserved) = {
             let Ok(mut guard) = self.state.lock() else {
                 return;
             };
@@ -302,20 +307,48 @@ impl ApiRateLimiter {
             if guard.tokens >= 1.0 {
                 guard.tokens -= 1.0;
                 self.acquired_count.fetch_add(1, Ordering::Relaxed);
-                Duration::ZERO
+                (Duration::ZERO, 0.0)
             } else {
-                // Reserve token debt smoothly so concurrent callers serialize cleanly without thundering herds.
-                guard.tokens -= 1.0;
+                // Reserve token debt smoothly while capping debt at MAX_RATE_LIMIT_WAIT_SECS worth
+                // of tokens so debt stays consistent with the sleep ceiling.
+                let min_tokens = -(guard.qps * MAX_RATE_LIMIT_WAIT_SECS);
+                let prev_tokens = guard.tokens;
+                let next_tokens = (prev_tokens - 1.0).max(min_tokens);
+                let reserved = (prev_tokens - next_tokens).max(0.0);
+                guard.tokens = next_tokens;
                 let deficit = -guard.tokens;
-                let secs = (deficit / guard.qps).clamp(0.001, 30.0);
-                self.acquired_count.fetch_add(1, Ordering::Relaxed);
+                let secs = (deficit / guard.qps).clamp(0.001, MAX_RATE_LIMIT_WAIT_SECS);
                 self.throttled_count.fetch_add(1, Ordering::Relaxed);
-                Duration::from_secs_f64(secs)
+                (Duration::from_secs_f64(secs), reserved)
             }
         };
 
         if !wait_duration.is_zero() {
+            struct TokenRefundGuard<'a> {
+                limiter: &'a ApiRateLimiter,
+                amount: f64,
+                armed: bool,
+            }
+            impl Drop for TokenRefundGuard<'_> {
+                fn drop(&mut self) {
+                    if self.armed
+                        && self.amount > 0.0
+                        && let Ok(mut guard) = self.limiter.state.lock()
+                    {
+                        refill_bucket(&mut guard, Instant::now());
+                        guard.tokens = (guard.tokens + self.amount).min(guard.burst);
+                    }
+                }
+            }
+
+            let mut refund = TokenRefundGuard {
+                limiter: self,
+                amount: reserved,
+                armed: true,
+            };
             tokio::time::sleep(wait_duration).await;
+            refund.armed = false;
+            self.acquired_count.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -1146,6 +1179,36 @@ mod tests {
         limiter.acquire().await;
         assert_eq!(limiter.total_acquired(), 3);
         assert_eq!(limiter.total_throttled(), 1);
+    }
+
+    #[tokio::test]
+    async fn api_rate_limiter_refunds_token_on_cancel_and_caps_debt() {
+        let limiter = ApiRateLimiter::new(1.0, 1);
+        assert!(limiter.try_acquire());
+
+        // Cancel a waiter mid-sleep; reserved token must be refunded.
+        let cancelled = tokio::time::timeout(Duration::from_millis(10), limiter.acquire()).await;
+        assert!(cancelled.is_err());
+        assert_eq!(limiter.total_acquired(), 1);
+        let tokens_after_cancel = limiter.state.lock().unwrap().tokens;
+        assert!(
+            tokens_after_cancel > -0.5,
+            "expected cancelled token to be refunded, got {tokens_after_cancel}"
+        );
+
+        // Debt must never go below -(qps * MAX_RATE_LIMIT_WAIT_SECS).
+        {
+            let mut guard = limiter.state.lock().unwrap();
+            guard.tokens = -(guard.qps * MAX_RATE_LIMIT_WAIT_SECS);
+        }
+        let cancelled_capped =
+            tokio::time::timeout(Duration::from_millis(10), limiter.acquire()).await;
+        assert!(cancelled_capped.is_err());
+        let tokens_after_cap = limiter.state.lock().unwrap().tokens;
+        assert!(
+            tokens_after_cap >= -(MAX_RATE_LIMIT_WAIT_SECS + 1e-6),
+            "expected debt capped at -30 tokens, got {tokens_after_cap}"
+        );
     }
 
     #[test]

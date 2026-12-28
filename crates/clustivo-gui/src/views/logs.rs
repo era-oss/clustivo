@@ -1099,6 +1099,7 @@ pub fn render_with_mode<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, mode: LogsRender
             let mut sev_err = 0usize;
             let mut sev_warn = 0usize;
             let mut matched: Vec<(usize, Option<i64>, bool)> = Vec::new();
+            let mut regex_scratch = String::new();
             for (idx, line) in logs.lines.iter().enumerate() {
                 match line.severity {
                     LogSeverity::Error | LogSeverity::Fatal => sev_err += 1,
@@ -1146,13 +1147,13 @@ pub fn render_with_mode<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, mode: LogsRender
                 }
                 if let Ok(ref inc) = include_matcher
                     && !inc.is_empty()
-                    && !inc.matches_line(line)
+                    && !inc.matches_line_with_buf(line, &mut regex_scratch)
                 {
                     continue;
                 }
                 if let Ok(ref exc) = exclude_matcher
                     && !exc.is_empty()
-                    && exc.matches_line(line)
+                    && exc.matches_line_with_buf(line, &mut regex_scratch)
                 {
                     continue;
                 }
@@ -1864,9 +1865,11 @@ fn render_ansi_line(line: &LogLine, wrap: bool, theme: &crate::theme::ClustivoTh
 #[derive(Clone, Debug)]
 enum CompiledLogFilter {
     Empty,
-    Substring(String),
+    SubstringCi(String),
+    SubstringCs(String),
     Regex(Regex),
-    Fuzzy(String),
+    FuzzyCi(String),
+    FuzzyCs(String),
 }
 
 impl CompiledLogFilter {
@@ -1876,18 +1879,26 @@ impl CompiledLogFilter {
             return Ok(Self::Empty);
         }
         match mode {
-            LogSearchMode::Substring => Ok(Self::Substring(if case_insensitive {
-                trimmed.to_ascii_lowercase()
-            } else {
-                trimmed.to_owned()
-            })),
+            LogSearchMode::Substring => {
+                if case_insensitive {
+                    Ok(Self::SubstringCi(trimmed.to_ascii_lowercase()))
+                } else {
+                    Ok(Self::SubstringCs(trimmed.to_owned()))
+                }
+            }
             LogSearchMode::Regex => RegexBuilder::new(trimmed)
                 .case_insensitive(case_insensitive)
                 .size_limit(1 << 20)
                 .build()
                 .map(Self::Regex)
                 .map_err(|e| e.to_string()),
-            LogSearchMode::Fuzzy => Ok(Self::Fuzzy(trimmed.to_ascii_lowercase())),
+            LogSearchMode::Fuzzy => {
+                if case_insensitive {
+                    Ok(Self::FuzzyCi(trimmed.to_ascii_lowercase()))
+                } else {
+                    Ok(Self::FuzzyCs(trimmed.to_owned()))
+                }
+            }
         }
     }
 
@@ -1895,27 +1906,40 @@ impl CompiledLogFilter {
         matches!(self, Self::Empty)
     }
 
+    #[cfg(test)]
     fn matches_line(&self, line: &LogLine) -> bool {
+        let mut scratch = String::new();
+        self.matches_line_with_buf(line, &mut scratch)
+    }
+
+    fn matches_line_with_buf(&self, line: &LogLine, scratch: &mut String) -> bool {
         match self {
             Self::Empty => true,
-            Self::Substring(needle_lower) => {
+            Self::SubstringCi(needle_lower) => {
                 contains_ascii_ci(&line.pod_name, needle_lower)
                     || contains_ascii_ci(&line.container_name, needle_lower)
                     || contains_ascii_ci(&line.plain_text, needle_lower)
+            }
+            Self::SubstringCs(needle) => {
+                line.pod_name.contains(needle.as_str())
+                    || line.container_name.contains(needle.as_str())
+                    || line.plain_text.contains(needle.as_str())
             }
             Self::Regex(re) => {
                 re.is_match(&line.pod_name)
                     || re.is_match(&line.container_name)
                     || re.is_match(&line.plain_text)
                     || {
-                        let combined = format!(
-                            "{} {} {}",
-                            line.pod_name, line.container_name, line.plain_text
-                        );
-                        re.is_match(&combined)
+                        scratch.clear();
+                        scratch.push_str(&line.pod_name);
+                        scratch.push(' ');
+                        scratch.push_str(&line.container_name);
+                        scratch.push(' ');
+                        scratch.push_str(&line.plain_text);
+                        re.is_match(scratch.as_str())
                     }
             }
-            Self::Fuzzy(needle_lower) => {
+            Self::FuzzyCi(needle_lower) => {
                 let mut needle_iter = needle_lower.bytes().peekable();
                 for field in [
                     line.pod_name.as_ref(),
@@ -1925,6 +1949,26 @@ impl CompiledLogFilter {
                     for b in field.bytes() {
                         if let Some(&want) = needle_iter.peek()
                             && b.to_ascii_lowercase() == want
+                        {
+                            needle_iter.next();
+                            if needle_iter.peek().is_none() {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                needle_iter.peek().is_none()
+            }
+            Self::FuzzyCs(needle) => {
+                let mut needle_iter = needle.chars().peekable();
+                for field in [
+                    line.pod_name.as_ref(),
+                    line.container_name.as_ref(),
+                    line.plain_text.as_str(),
+                ] {
+                    for ch in field.chars() {
+                        if let Some(&want) = needle_iter.peek()
+                            && ch == want
                         {
                             needle_iter.next();
                             if needle_iter.peek().is_none() {
@@ -2012,5 +2056,53 @@ mod tests {
     fn invalid_regex_returns_graceful_error_instead_of_panicking() {
         let res = CompiledLogFilter::compile(r"[unclosed(", LogSearchMode::Regex, true);
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn substring_search_respects_case_sensitivity() {
+        let line = sample_line("api-0", "Error: Upstream Timeout");
+        let ci = CompiledLogFilter::compile("error: upstream", LogSearchMode::Substring, true)
+            .expect("valid ci substring");
+        assert!(ci.matches_line(&line));
+
+        let cs_match =
+            CompiledLogFilter::compile("Error: Upstream", LogSearchMode::Substring, false)
+                .expect("valid cs substring");
+        assert!(cs_match.matches_line(&line));
+
+        let cs_miss =
+            CompiledLogFilter::compile("error: upstream", LogSearchMode::Substring, false)
+                .expect("valid cs substring");
+        assert!(!cs_miss.matches_line(&line));
+    }
+
+    #[test]
+    fn fuzzy_search_respects_case_sensitivity() {
+        let line = sample_line("api-0", "CrashLoopBackOff");
+        let ci =
+            CompiledLogFilter::compile("clbo", LogSearchMode::Fuzzy, true).expect("valid ci fuzzy");
+        assert!(ci.matches_line(&line));
+
+        let cs_match = CompiledLogFilter::compile("CLBO", LogSearchMode::Fuzzy, false)
+            .expect("valid cs fuzzy");
+        assert!(cs_match.matches_line(&line));
+
+        let cs_miss = CompiledLogFilter::compile("clbo", LogSearchMode::Fuzzy, false)
+            .expect("valid cs fuzzy");
+        assert!(!cs_miss.matches_line(&line));
+    }
+
+    #[test]
+    fn regex_cross_field_fallback_reuses_scratch_buffer() {
+        let line = sample_line("payments-0", "upstream timeout");
+        let re =
+            CompiledLogFilter::compile(r"payments-0 app upstream", LogSearchMode::Regex, false)
+                .expect("valid regex");
+        let mut scratch = String::with_capacity(8);
+        assert!(re.matches_line_with_buf(&line, &mut scratch));
+        assert!(!scratch.is_empty());
+        let other = sample_line("auth-1", "ok");
+        assert!(!re.matches_line_with_buf(&other, &mut scratch));
+        assert_eq!(scratch, "auth-1 app ok");
     }
 }

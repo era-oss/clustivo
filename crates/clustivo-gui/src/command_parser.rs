@@ -618,6 +618,8 @@ pub struct PaletteHistoryState {
     pub history_cursor: Option<usize>,
     /// Most-recent-first ring buffer of executed palette item IDs (capped at `MAX_MRU_PALETTE_IDS`).
     pub mru_palette_ids: VecDeque<String>,
+    /// Monotonic counter bumped whenever `mru_palette_ids` changes.
+    pub mru_revision: u64,
     /// Most-recent-first ring buffer of recently inspected resources (capped at `MAX_RECENT_INSPECTED`).
     pub recent_inspected_keys: VecDeque<ObjectKey>,
 }
@@ -649,6 +651,7 @@ impl PaletteHistoryState {
         while self.mru_palette_ids.len() > MAX_MRU_PALETTE_IDS {
             self.mru_palette_ids.pop_back();
         }
+        self.mru_revision = self.mru_revision.wrapping_add(1).max(1);
     }
 
     /// Records a recently inspected `ObjectKey`.
