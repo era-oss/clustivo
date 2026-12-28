@@ -51,6 +51,23 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.4.2" date="2026-12-28">
+      <description>
+        <p>
+          Clustivo 0.4.2 overhauls in-process CEL admission policy auditing
+          (ValidatingAdmissionPolicy, MutatingAdmissionPolicy, and
+          MutatingAdmissionPolicyBinding) to eliminate namespace-only false
+          positives, distinguish Webhook Fail vs Policy Fail counts, inspect
+          bindings per action, and differentiate Flux Kustomization vs
+          HelmRelease remediation. It also hardens Web Console and case-replay
+          secret redaction, propagates RBAC impersonation and air-gapped guards
+          to Helm CLI operations, improves metrics cache freshness and watch
+          pagination, fixes stale async GUI event guards and narrow modal
+          sizing, expands EN/VI localization, and injects Windows MSI
+          ProductCodes into the WinGet manifest during release packaging.
+        </p>
+      </description>
+    </release>
     <release version="0.4.1" date="2026-12-28">
       <description>
         <p>

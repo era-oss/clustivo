@@ -37,6 +37,10 @@ pub const MAX_CONCURRENT_NAMESPACE_LISTS: usize = 16;
 pub const NAMESPACE_FALLBACK_PAGE_LIMIT: u32 = 500;
 /// Safety ceiling preventing infinite loops if an apiserver repeatedly emits a continue token.
 const MAX_NAMESPACE_FALLBACK_PAGES: usize = 1_000;
+/// Upper bound on buffered multi-namespace delta batches prior to initial snapshot flush.
+const MAX_DEFERRED_DELTAS: usize = 4_096;
+/// Upper bound on total buffered delta items (upserts + deletes) prior to initial snapshot flush.
+const MAX_DEFERRED_DELTA_ITEMS: usize = 16_384;
 
 /// Returns Clustivo's default [`watcher::Config`] configured with `any_semantic()`
 /// (`resourceVersion=0`, `resourceVersionMatch=NotOlderThan`) and `page_size = None` so initial
@@ -525,50 +529,7 @@ impl WatchManager {
                     .acquire_owned()
                     .await
                     .map_err(|_| AppError::cancelled())?;
-                let api: Api<DynamicObject> = Api::namespaced_with(client, &ns, &ar);
-                let mut items = Vec::new();
-                let mut continue_token: Option<String> = None;
-                let mut seen_tokens = std::collections::HashSet::<String>::new();
-                let mut pages = 0usize;
-                loop {
-                    let mut lp = ListParams::default().limit(NAMESPACE_FALLBACK_PAGE_LIMIT);
-                    if let Some(ref tok) = continue_token {
-                        lp = lp.continue_token(tok);
-                    }
-                    match api.list(&lp).await {
-                        Ok(list) => {
-                            items.extend(list.items.iter().map(|obj| {
-                                project_dynamic_object(&cluster_id, &kind_cloned, obj, &cols)
-                            }));
-                            match list.metadata.continue_.filter(|t| !t.is_empty()) {
-                                Some(next) if pages + 1 < MAX_NAMESPACE_FALLBACK_PAGES => {
-                                    if !seen_tokens.insert(next.clone()) {
-                                        return Err(AppError::internal(format!(
-                                            "list {ns}/{}: repeated pagination continue token",
-                                            ar.plural
-                                        )));
-                                    }
-                                    continue_token = Some(next);
-                                    pages += 1;
-                                }
-                                Some(_) => {
-                                    return Err(AppError::internal(format!(
-                                        "list {ns}/{}: exceeded maximum pagination limit ({MAX_NAMESPACE_FALLBACK_PAGES} pages)",
-                                        ar.plural
-                                    )));
-                                }
-                                None => return Ok(items),
-                            }
-                        }
-                        Err(kube::Error::Api(status)) if status.code == 403 => {
-                            // Skip individually forbidden namespaces gracefully.
-                            return Ok(Vec::new());
-                        }
-                        Err(err) => {
-                            return Err(map_kube_error(&format!("list {ns}/{}", ar.plural), &err));
-                        }
-                    }
-                }
+                list_namespace_paginated(client, ar, ns, cluster_id, kind_cloned, cols, false).await
             });
         }
 
@@ -580,6 +541,65 @@ impl WatchManager {
             all.extend(chunk);
         }
         Ok(all)
+    }
+}
+
+async fn list_namespace_paginated(
+    client: Client,
+    ar: ApiResource,
+    ns: String,
+    cluster_id: ClusterId,
+    kind: ResourceKindRef,
+    cols: Vec<PrinterColumnSpec>,
+    strip_managed_fields: bool,
+) -> Result<Vec<ResourceRecord>, AppError> {
+    let api: Api<DynamicObject> = Api::namespaced_with(client, &ns, &ar);
+    let mut items = Vec::new();
+    let mut continue_token: Option<String> = None;
+    let mut seen_tokens = std::collections::HashSet::<String>::new();
+    let mut pages = 0usize;
+    loop {
+        let mut lp = ListParams::default().limit(NAMESPACE_FALLBACK_PAGE_LIMIT);
+        if let Some(ref tok) = continue_token {
+            lp = lp.continue_token(tok);
+        }
+        match api.list(&lp).await {
+            Ok(list) => {
+                items.extend(list.items.iter().map(|obj| {
+                    let mut rec = project_dynamic_object(&cluster_id, &kind, obj, &cols);
+                    if strip_managed_fields {
+                        strip_summary_managed_fields(&mut rec);
+                    }
+                    rec
+                }));
+                match list.metadata.continue_.filter(|t| !t.is_empty()) {
+                    Some(next) if pages + 1 < MAX_NAMESPACE_FALLBACK_PAGES => {
+                        if !seen_tokens.insert(next.clone()) {
+                            return Err(AppError::internal(format!(
+                                "list {ns}/{}: repeated pagination continue token",
+                                ar.plural
+                            )));
+                        }
+                        continue_token = Some(next);
+                        pages += 1;
+                    }
+                    Some(_) => {
+                        return Err(AppError::internal(format!(
+                            "list {ns}/{}: exceeded maximum pagination limit ({MAX_NAMESPACE_FALLBACK_PAGES} pages)",
+                            ar.plural
+                        )));
+                    }
+                    None => return Ok(items),
+                }
+            }
+            Err(kube::Error::Api(status)) if status.code == 403 => {
+                // Skip individually forbidden namespaces gracefully.
+                return Ok(Vec::new());
+            }
+            Err(err) => {
+                return Err(map_kube_error(&format!("list {ns}/{}", ar.plural), &err));
+            }
+        }
     }
 }
 
@@ -984,6 +1004,8 @@ async fn flush_multi_ns_initial(
             return false;
         }
     }
+    initial_records.shrink_to(0);
+    deferred_deltas.shrink_to(0);
     true
 }
 
@@ -1162,6 +1184,7 @@ async fn run_multi_namespace_watch_loop(
                                 "skipping forbidden namespace in multi-namespace watch"
                             );
                             if !sent_init_settled {
+                                sent_init_settled = true;
                                 drop(sub_tx.send(SubMsg::InitSettled { ns: ns.clone() }).await);
                             }
                             break;
@@ -1169,26 +1192,21 @@ async fn run_multi_namespace_watch_loop(
                         let halt = is_sign_in_error(&app_err);
                         let suppress_transient = is_transient_transport_error(&app_err)
                             && !(is_timeout_error(&app_err) && !has_completed_initial_load);
+                        if !sent_init_settled {
+                            sent_init_settled = true;
+                            drop(sub_tx.send(SubMsg::InitSettled { ns: ns.clone() }).await);
+                        }
                         if suppress_transient {
                             consecutive_transient_errors =
                                 consecutive_transient_errors.saturating_add(1);
                             if consecutive_transient_errors
                                 >= TRANSIENT_WATCH_ERROR_REPORT_THRESHOLD
+                                && sub_tx.send(SubMsg::Err(app_err)).await.is_err()
                             {
-                                if !sent_init_settled {
-                                    sent_init_settled = true;
-                                    drop(sub_tx.send(SubMsg::InitSettled { ns: ns.clone() }).await);
-                                }
-                                if sub_tx.send(SubMsg::Err(app_err)).await.is_err() {
-                                    break;
-                                }
+                                break;
                             }
                         } else {
                             consecutive_transient_errors = 0;
-                            if !sent_init_settled {
-                                sent_init_settled = true;
-                                drop(sub_tx.send(SubMsg::InitSettled { ns: ns.clone() }).await);
-                            }
                             if sub_tx.send(SubMsg::Err(app_err)).await.is_err() || halt {
                                 break;
                             }
@@ -1212,6 +1230,7 @@ async fn run_multi_namespace_watch_loop(
 
     let mut initial_records: Vec<ResourceRecord> = Vec::new();
     let mut deferred_deltas: Vec<WatchBatch> = Vec::new();
+    let mut deferred_delta_items: usize = 0;
     let mut flushed_initial = false;
 
     loop {
@@ -1286,7 +1305,39 @@ async fn run_multi_namespace_watch_loop(
             }
             SubMsg::Delta(batch) => {
                 if !flushed_initial {
+                    deferred_delta_items = deferred_delta_items
+                        .saturating_add(batch.upserts.len())
+                        .saturating_add(batch.deletes.len());
                     deferred_deltas.push(batch);
+                    if deferred_deltas.len() >= MAX_DEFERRED_DELTAS
+                        || deferred_delta_items >= MAX_DEFERRED_DELTA_ITEMS
+                    {
+                        tracing::debug!(
+                            cluster = %cluster_id,
+                            resource = %ar.plural,
+                            buffered_batches = deferred_deltas.len(),
+                            buffered_items = deferred_delta_items,
+                            pending_namespaces = pending_init.len(),
+                            "multi-namespace watch deferred delta buffer reached cap; flushing initial snapshot early"
+                        );
+                        flushed_initial = true;
+                        pending_init.clear();
+                        deferred_delta_items = 0;
+                        if !flush_multi_ns_initial(
+                            &cluster_id,
+                            &kind,
+                            &mut initial_records,
+                            &mut deferred_deltas,
+                            &tx,
+                            &cancel,
+                        )
+                        .await
+                        {
+                            cancel.cancel();
+                            join_set.abort_all();
+                            return;
+                        }
+                    }
                 } else if !send_watch_item(&tx, Ok(batch), &cancel).await {
                     break;
                 }
@@ -1374,14 +1425,18 @@ async fn run_namespaced_fallback_loop(
                                 break;
                             }
                         } else {
-                            for (idx, chunk) in init_buffer.chunks(INITIAL_CHUNK_SIZE).enumerate() {
+                            let mut idx = 0usize;
+                            while !init_buffer.is_empty() {
+                                let take = init_buffer.len().min(INITIAL_CHUNK_SIZE);
+                                let chunk: Vec<ResourceRecord> =
+                                    init_buffer.drain(..take).collect();
                                 if !send_watch_item(
                                     &tx,
                                     Ok(WatchBatch {
                                         cluster_id: cluster_id.clone(),
                                         kind: kind.clone(),
                                         is_reset: idx == 0,
-                                        upserts: chunk.to_vec(),
+                                        upserts: chunk,
                                         deletes: Vec::new(),
                                     }),
                                     &cancel,
@@ -1390,6 +1445,7 @@ async fn run_namespaced_fallback_loop(
                                 {
                                     return;
                                 }
+                                idx += 1;
                             }
                         }
                     } else {
@@ -1428,6 +1484,7 @@ async fn run_namespaced_fallback_loop(
                         }
                     }
                     init_buffer.clear();
+                    init_buffer.shrink_to(0);
                 }
                 Ok(WatcherEvent::Apply(obj)) => {
                     backoff_ms = 500;
@@ -1550,21 +1607,7 @@ async fn run_namespaced_fallback_loop(
                     .acquire_owned()
                     .await
                     .map_err(|_| AppError::cancelled())?;
-                let api: Api<DynamicObject> = Api::namespaced_with(client, &ns, &ar);
-                match api.list(&ListParams::default()).await {
-                    Ok(list) => Ok(list
-                        .items
-                        .iter()
-                        .map(|obj| {
-                            let mut rec =
-                                project_dynamic_object(&cluster_id, &kind_cloned, obj, &cols);
-                            strip_summary_managed_fields(&mut rec);
-                            rec
-                        })
-                        .collect::<Vec<_>>()),
-                    Err(kube::Error::Api(status)) if status.code == 403 => Ok(Vec::new()),
-                    Err(err) => Err(map_kube_error(&format!("list {ns}/{}", ar.plural), &err)),
-                }
+                list_namespace_paginated(client, ar, ns, cluster_id, kind_cloned, cols, true).await
             });
         }
 

@@ -369,6 +369,20 @@ pub enum WebhookKind {
     MutatingAdmissionPolicyBinding,
 }
 
+impl WebhookKind {
+    /// Returns `true` for in-process CEL admission policies and their bindings
+    /// (executed inside `kube-apiserver`, with no backing `Service` or network endpoint).
+    #[must_use]
+    pub const fn is_in_process_policy(self) -> bool {
+        matches!(
+            self,
+            Self::ValidatingAdmissionPolicy
+                | Self::MutatingAdmissionPolicy
+                | Self::MutatingAdmissionPolicyBinding
+        )
+    }
+}
+
 /// Operational risk classification for an admission webhook or policy (`F-05.8`).
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
@@ -555,6 +569,12 @@ pub struct WebhookAuditEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub object_selector_summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding_selector_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_conditions_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation_actions_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub existing_objects_in_kube_system: Option<WebhookNamespaceObjectProbe>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cluster_scoped_note: Option<String>,
@@ -581,6 +601,10 @@ pub struct WebhookAuditReport {
     #[serde(default)]
     pub fail_policy_count: usize,
     #[serde(default)]
+    pub webhook_fail_count: usize,
+    #[serde(default)]
+    pub policy_fail_count: usize,
+    #[serde(default)]
     pub ignore_policy_count: usize,
     pub scanned_at_epoch_ms: i64,
 }
@@ -604,17 +628,33 @@ impl WebhookAuditReport {
     }
 
     /// Formats a summary line showing severity and failure-policy counts.
+    ///
+    /// Distinguishes external webhook `Fail` risk from in-process CEL policy `Fail` whenever
+    /// any in-process policy has `failurePolicy: Fail`.
     #[must_use]
     pub fn summary_line(&self) -> String {
-        format!(
-            "CRITICAL: {} | WARNING: {} | INFO: {} | PASS: {} (Fail: {} / Ignore: {})",
-            self.critical_count,
-            self.warning_count,
-            self.info_count,
-            self.healthy_count,
-            self.fail_policy_count,
-            self.ignore_policy_count,
-        )
+        if self.policy_fail_count > 0 {
+            format!(
+                "CRITICAL: {} | WARNING: {} | INFO: {} | PASS: {} (Webhook Fail: {} / Policy Fail: {} / Ignore: {})",
+                self.critical_count,
+                self.warning_count,
+                self.info_count,
+                self.healthy_count,
+                self.webhook_fail_count,
+                self.policy_fail_count,
+                self.ignore_policy_count,
+            )
+        } else {
+            format!(
+                "CRITICAL: {} | WARNING: {} | INFO: {} | PASS: {} (Fail: {} / Ignore: {})",
+                self.critical_count,
+                self.warning_count,
+                self.info_count,
+                self.healthy_count,
+                self.fail_policy_count,
+                self.ignore_policy_count,
+            )
+        }
     }
 }
 
@@ -916,6 +956,7 @@ mod tests {
             fail_policy_count: 6,
             ignore_policy_count: 4,
             scanned_at_epoch_ms: 1_750_000_000,
+            ..Default::default()
         };
 
         let compact: Vec<&str> = report

@@ -60,6 +60,9 @@ const PROTECTED_OPERATOR_NAMESPACES: &[&str] = &[
     "node-ops",
 ];
 
+const NAMESPACE_OBJECT_SCOPED_NOTE: &str = "On kind: Namespace, namespaceSelector evaluates against the Namespace object's own labels; excluding kube-system/kube-node-lease would bypass UPDATE handling on those system namespaces' labels.";
+const NAMESPACE_OBJECT_REMEDIATION: &str = "Do NOT blindly add namespaceSelector NotIn [\"kube-system\", \"kube-node-lease\"]: it would skip UPDATE handling of those namespaces' own labels.";
+
 struct WebhookObjRef<'a> {
     json: &'a Value,
     kind: &'a str,
@@ -480,10 +483,15 @@ fn analyze_webhook_refs(
         .iter()
         .filter(|e| e.risk == WebhookRiskLevel::Healthy)
         .count();
-    let fail_policy_count = entries
+    let webhook_fail_count = entries
         .iter()
-        .filter(|e| e.failure_policy.eq_ignore_ascii_case("Fail"))
+        .filter(|e| !e.kind.is_in_process_policy() && e.failure_policy.eq_ignore_ascii_case("Fail"))
         .count();
+    let policy_fail_count = entries
+        .iter()
+        .filter(|e| e.kind.is_in_process_policy() && e.failure_policy.eq_ignore_ascii_case("Fail"))
+        .count();
+    let fail_policy_count = webhook_fail_count + policy_fail_count;
     let ignore_policy_count = entries
         .iter()
         .filter(|e| e.failure_policy.eq_ignore_ascii_case("Ignore"))
@@ -497,6 +505,8 @@ fn analyze_webhook_refs(
         info_count,
         healthy_count,
         fail_policy_count,
+        webhook_fail_count,
+        policy_fail_count,
         ignore_policy_count,
         scanned_at_epoch_ms: now_epoch_ms,
     }
@@ -650,11 +660,25 @@ fn audit_webhook_config(
 
         let rules = parse_webhook_rules(wh.get("rules").and_then(Value::as_array));
         let scope_info = classify_rules_scope(&rules, context);
+        let ns_only_rules = is_namespace_object_only_rules(&rules);
         let ns_selector = wh.get("namespaceSelector");
         let namespace_selector_summary = format_label_selector(ns_selector);
         let object_selector_summary = format_label_selector(wh.get("objectSelector"));
-        let existing_objects_in_kube_system =
-            probe_existing_objects_in_namespace("kube-system", &scope_info, context);
+        let existing_objects_in_kube_system = if ns_only_rules {
+            None
+        } else {
+            probe_existing_objects_in_namespace("kube-system", &scope_info, context)
+        };
+        let cluster_scoped_note = if ns_only_rules {
+            Some(NAMESPACE_OBJECT_SCOPED_NOTE.to_owned())
+        } else {
+            scope_info.cluster_scoped_note.clone()
+        };
+        let scope_summary = if ns_only_rules {
+            format_explicit_rules_scope(&rules)
+        } else {
+            scope_info.scope_summary.clone()
+        };
 
         let missing_critical_ns = find_missing_critical_namespaces(
             ns_selector,
@@ -709,10 +733,17 @@ fn audit_webhook_config(
             }
         }
 
-        // 2. Wildcard */* rules check.
+        // 2. Wildcard rules check.
         if has_wildcard_rule(&rules) {
             escalate(&mut risk, WebhookRiskLevel::Warning);
-            findings.push("Wildcard */* rule intercepts all API groups and resources".to_owned());
+            if is_full_wildcard_rule(&rules) {
+                findings
+                    .push("Wildcard */* rule intercepts all API groups and resources".to_owned());
+            } else {
+                findings.push(
+                    "Wildcard rule intercepts broad or subresource wildcard targets".to_owned(),
+                );
+            }
             remediations.push(
                 "Scope webhook rules to explicit apiGroups, apiVersions, and resources".to_owned(),
             );
@@ -736,7 +767,16 @@ fn audit_webhook_config(
             && (!service_exists || (!is_external_name && ready_endpoints == 0)))
             || service_namespace.as_deref() == Some("kube-system");
 
-        if scope_info.scope_class != WebhookScopeClass::CrdOnlyClusterScoped
+        if ns_only_rules {
+            if !missing_critical_ns.is_empty() {
+                escalate(&mut risk, WebhookRiskLevel::Info);
+                findings.push(
+                    "Admission webhook targets only Namespace objects (cannot block pods, daemonsets, or leases inside kube-system/kube-node-lease)"
+                        .to_owned(),
+                );
+                remediations.push(NAMESPACE_OBJECT_REMEDIATION.to_owned());
+            }
+        } else if scope_info.scope_class != WebhookScopeClass::CrdOnlyClusterScoped
             && !missing_critical_ns.is_empty()
         {
             let missing_label = missing_critical_ns.join(", ");
@@ -882,9 +922,7 @@ fn audit_webhook_config(
         if let Some(hint) = &managed_by_hint
             && !remediations.is_empty()
         {
-            remediations.push(format!(
-                "Managed by {hint}: patch via Helm postRenderers or Kustomize rather than hand-editing live objects"
-            ));
+            remediations.push(managed_by_remediation_note(hint));
         }
 
         let finding = if findings.is_empty() {
@@ -913,11 +951,16 @@ fn audit_webhook_config(
             rules,
             risk,
             scope_class: scope_info.scope_class,
-            scope_summary: scope_info.scope_summary,
+            scope_summary,
             namespace_selector_summary,
             object_selector_summary,
+            binding_selector_summary: None,
+            match_conditions_summary: format_match_conditions(
+                json_at(wh, &["matchConditions"]).and_then(Value::as_array),
+            ),
+            validation_actions_summary: None,
             existing_objects_in_kube_system,
-            cluster_scoped_note: scope_info.cluster_scoped_note,
+            cluster_scoped_note,
             managed_by_hint: managed_by_hint.clone(),
             finding,
             remediation,
@@ -945,24 +988,78 @@ fn audit_validating_admission_policy(
         json_at(obj, &["spec", "matchConstraints", "resourceRules"]).and_then(Value::as_array);
     let rules = parse_webhook_rules(raw_rules);
     let scope_info = classify_rules_scope(&rules, context);
+    let ns_only_rules = is_namespace_object_only_rules(&rules);
     let ns_selector = json_at(obj, &["spec", "matchConstraints", "namespaceSelector"]);
     let obj_selector = json_at(obj, &["spec", "matchConstraints", "objectSelector"]);
     let namespace_selector_summary = format_label_selector(ns_selector);
     let object_selector_summary = format_label_selector(obj_selector);
-    let existing_objects_in_kube_system =
-        probe_existing_objects_in_namespace("kube-system", &scope_info, context);
+    let match_conditions = json_at(obj, &["spec", "matchConditions"]).and_then(Value::as_array);
+    let match_conditions_summary = format_match_conditions(match_conditions);
+    let binding_selector_summary = format_binding_selectors(bindings);
+    let (validation_actions_summary, can_deny) = collect_validation_actions(bindings);
+    let existing_objects_in_kube_system = if ns_only_rules {
+        None
+    } else {
+        probe_existing_objects_in_namespace("kube-system", &scope_info, context)
+    };
+    let cluster_scoped_note = if ns_only_rules {
+        Some(NAMESPACE_OBJECT_SCOPED_NOTE.to_owned())
+    } else {
+        scope_info.cluster_scoped_note.clone()
+    };
+
+    let scope_summary = format_scope_summary_for_policy(&rules, &scope_info);
 
     let mut risk = WebhookRiskLevel::Healthy;
     let mut findings = Vec::new();
     let mut remediations = Vec::new();
+    let block_risk = if can_deny {
+        WebhookRiskLevel::Warning
+    } else {
+        WebhookRiskLevel::Info
+    };
 
     if has_wildcard_rule(&rules) {
-        escalate(&mut risk, WebhookRiskLevel::Warning);
-        findings.push("Wildcard */* resourceRule matches all API groups and resources".to_owned());
+        escalate(&mut risk, block_risk);
+        if is_full_wildcard_rule(&rules) {
+            findings
+                .push("Wildcard */* resourceRule matches all API groups and resources".to_owned());
+        } else {
+            findings.push(
+                "Wildcard resourceRule matches broad or subresource wildcard targets".to_owned(),
+            );
+        }
         remediations.push(
             "Restrict spec.matchConstraints.resourceRules to explicit groups and resources"
                 .to_owned(),
         );
+    }
+
+    if let Some(tc_warn) = type_checking_warning_summary(obj) {
+        escalate(&mut risk, block_risk);
+        findings.push(tc_warn);
+        remediations.push(
+            "Fix CEL type-checking warnings reported in status.typeChecking.expressionWarnings"
+                .to_owned(),
+        );
+    }
+
+    audit_param_kind_and_ref(
+        obj,
+        bindings,
+        true,
+        &mut risk,
+        &mut findings,
+        &mut remediations,
+    );
+
+    let validations_empty = json_at(obj, &["spec", "validations"])
+        .and_then(Value::as_array)
+        .is_none_or(Vec::is_empty);
+    if validations_empty {
+        escalate(&mut risk, block_risk);
+        findings.push("ValidatingAdmissionPolicy defines no CEL validations".to_owned());
+        remediations.push("Add at least one expression under spec.validations".to_owned());
     }
 
     let missing_critical_ns = find_missing_critical_namespaces(
@@ -972,42 +1069,101 @@ fn audit_validating_admission_policy(
         context,
         effective_critical_ns,
     );
-    if scope_info.scope_class != WebhookScopeClass::CrdOnlyClusterScoped
+    if ns_only_rules {
+        // Policy targets only core/v1 Namespace objects themselves — never warn or advise
+        // excluding kube-system/kube-node-lease via namespaceSelector (would bypass UPDATE guards).
+        let cel_mentions_system = cel_expressions_mention_system_namespaces(obj);
+        if risk == WebhookRiskLevel::Healthy {
+            escalate(&mut risk, WebhookRiskLevel::Info);
+        }
+        let mut msg = "In-process CEL policy targets only Namespace objects (cannot block pods, daemonsets, or leases inside kube-system/kube-node-lease)".to_owned();
+        if cel_mentions_system {
+            msg.push_str("; CEL validations reference built-in system namespaces");
+        }
+        findings.push(msg);
+        remediations.push(NAMESPACE_OBJECT_REMEDIATION.to_owned());
+    } else if scope_info.scope_class != WebhookScopeClass::CrdOnlyClusterScoped
         && !missing_critical_ns.is_empty()
-        && !all_bindings_exclude_critical(
-            bindings,
-            &rules,
-            &scope_info,
-            context,
-            effective_critical_ns,
-        )
+        && rules_require_critical_ns_audit(&rules)
     {
-        escalate(&mut risk, WebhookRiskLevel::Warning);
-        findings.push(format!(
-            "May evaluate against {} without explicit namespaceSelector exclusion",
-            missing_critical_ns.join(", ")
-        ));
-        remediations.push(
-            "Add matchConstraints.namespaceSelector excluding kubernetes.io/metadata.name NotIn [\"kube-system\", \"kube-node-lease\"]"
-                .to_owned(),
-        );
-    }
+        if bindings.is_empty() {
+            escalate(&mut risk, WebhookRiskLevel::Info);
+            findings.push(format!(
+                "In-process CEL policy targets sensitive resource(s) and does not exclude {}, but no ValidatingAdmissionPolicyBinding currently attaches this policy (not enforcing Deny)",
+                missing_critical_ns.join(", ")
+            ));
+        } else {
+            let mut deny_missing_ns: Vec<String> = Vec::new();
+            let mut non_deny_missing_ns: Vec<String> = Vec::new();
+            for b in bindings {
+                let b_ns_sel = json_at(b, &["spec", "matchResources", "namespaceSelector"]);
+                let b_raw_rules = json_at(b, &["spec", "matchResources", "resourceRules"])
+                    .and_then(Value::as_array);
+                let b_rules = parse_webhook_rules(b_raw_rules);
+                let b_scope = if b_rules.is_empty() {
+                    None
+                } else {
+                    Some(classify_rules_scope(&b_rules, context))
+                };
+                let eff_rules = if b_rules.is_empty() { &rules } else { &b_rules };
+                let eff_scope = b_scope.as_ref().unwrap_or(&scope_info);
+                if eff_scope.scope_class == WebhookScopeClass::CrdOnlyClusterScoped
+                    || is_namespace_object_only_rules(eff_rules)
+                    || !rules_require_critical_ns_audit(eff_rules)
+                {
+                    continue;
+                }
+                let b_missing = find_missing_critical_namespaces(
+                    b_ns_sel,
+                    eff_rules,
+                    eff_scope,
+                    context,
+                    effective_critical_ns,
+                );
+                if b_missing.is_empty() {
+                    continue;
+                }
+                let target = if binding_can_deny(b) {
+                    &mut deny_missing_ns
+                } else {
+                    &mut non_deny_missing_ns
+                };
+                for ns in b_missing {
+                    if !target.contains(&ns) {
+                        target.push(ns);
+                    }
+                }
+            }
 
-    let validations_empty = json_at(obj, &["spec", "validations"])
-        .and_then(Value::as_array)
-        .is_none_or(Vec::is_empty);
-    if validations_empty {
-        escalate(&mut risk, WebhookRiskLevel::Warning);
-        findings.push("ValidatingAdmissionPolicy defines no CEL validations".to_owned());
-        remediations.push("Add at least one expression under spec.validations".to_owned());
+            if !deny_missing_ns.is_empty() {
+                escalate(&mut risk, WebhookRiskLevel::Warning);
+                findings.push(format!(
+                    "In-process CEL policy targets sensitive resource(s) and may evaluate against {} without explicit namespaceSelector exclusion on a Deny-capable binding",
+                    deny_missing_ns.join(", ")
+                ));
+                if let Some(advice) = build_exclusion_remediation(
+                    &deny_missing_ns,
+                    &scope_info,
+                    None,
+                    existing_objects_in_kube_system.as_ref(),
+                    context,
+                ) {
+                    remediations.push(advice);
+                }
+            } else if !non_deny_missing_ns.is_empty() {
+                escalate(&mut risk, WebhookRiskLevel::Info);
+                findings.push(format!(
+                    "Non-enforcing (Audit/Warn) binding(s) evaluate sensitive resource(s) in {} without explicit namespaceSelector exclusion (no Deny-capable binding exposes these namespaces)",
+                    non_deny_missing_ns.join(", ")
+                ));
+            }
+        }
     }
 
     if let Some(hint) = &managed_by_hint
         && !remediations.is_empty()
     {
-        remediations.push(format!(
-            "Managed by {hint}: patch via Helm postRenderers or Kustomize rather than hand-editing live objects"
-        ));
+        remediations.push(managed_by_remediation_note(hint));
     }
 
     let finding = if findings.is_empty() {
@@ -1030,11 +1186,14 @@ fn audit_validating_admission_policy(
         rules,
         risk,
         scope_class: scope_info.scope_class,
-        scope_summary: scope_info.scope_summary,
+        scope_summary,
         namespace_selector_summary,
         object_selector_summary,
+        binding_selector_summary,
+        match_conditions_summary,
+        validation_actions_summary,
         existing_objects_in_kube_system,
-        cluster_scoped_note: scope_info.cluster_scoped_note,
+        cluster_scoped_note,
         managed_by_hint,
         finding,
         remediation: remediations.join("; "),
@@ -1062,12 +1221,25 @@ fn audit_mutating_admission_policy(
         json_at(obj, &["spec", "matchConstraints", "resourceRules"]).and_then(Value::as_array);
     let rules = parse_webhook_rules(raw_rules);
     let scope_info = classify_rules_scope(&rules, context);
+    let ns_only_rules = is_namespace_object_only_rules(&rules);
     let ns_selector = json_at(obj, &["spec", "matchConstraints", "namespaceSelector"]);
     let obj_selector = json_at(obj, &["spec", "matchConstraints", "objectSelector"]);
     let namespace_selector_summary = format_label_selector(ns_selector);
     let object_selector_summary = format_label_selector(obj_selector);
-    let existing_objects_in_kube_system =
-        probe_existing_objects_in_namespace("kube-system", &scope_info, context);
+    let match_conditions = json_at(obj, &["spec", "matchConditions"]).and_then(Value::as_array);
+    let match_conditions_summary = format_match_conditions(match_conditions);
+    let binding_selector_summary = format_binding_selectors(bindings);
+    let existing_objects_in_kube_system = if ns_only_rules {
+        None
+    } else {
+        probe_existing_objects_in_namespace("kube-system", &scope_info, context)
+    };
+    let cluster_scoped_note = if ns_only_rules {
+        Some(NAMESPACE_OBJECT_SCOPED_NOTE.to_owned())
+    } else {
+        scope_info.cluster_scoped_note.clone()
+    };
+    let scope_summary = format_scope_summary_for_policy(&rules, &scope_info);
 
     let mut risk = WebhookRiskLevel::Healthy;
     let mut findings = Vec::new();
@@ -1075,12 +1247,37 @@ fn audit_mutating_admission_policy(
 
     if has_wildcard_rule(&rules) {
         escalate(&mut risk, WebhookRiskLevel::Warning);
-        findings.push("Wildcard */* resourceRule mutates all API groups and resources".to_owned());
+        if is_full_wildcard_rule(&rules) {
+            findings
+                .push("Wildcard */* resourceRule mutates all API groups and resources".to_owned());
+        } else {
+            findings.push(
+                "Wildcard resourceRule mutates broad or subresource wildcard targets".to_owned(),
+            );
+        }
         remediations.push(
             "Restrict spec.matchConstraints.resourceRules to explicit groups and resources"
                 .to_owned(),
         );
     }
+
+    if let Some(tc_warn) = type_checking_warning_summary(obj) {
+        escalate(&mut risk, WebhookRiskLevel::Warning);
+        findings.push(tc_warn);
+        remediations.push(
+            "Fix CEL type-checking warnings reported in status.typeChecking.expressionWarnings"
+                .to_owned(),
+        );
+    }
+
+    audit_param_kind_and_ref(
+        obj,
+        bindings,
+        false,
+        &mut risk,
+        &mut findings,
+        &mut remediations,
+    );
 
     let missing_critical_ns = find_missing_critical_namespaces(
         ns_selector,
@@ -1089,25 +1286,41 @@ fn audit_mutating_admission_policy(
         context,
         effective_critical_ns,
     );
-    if scope_info.scope_class != WebhookScopeClass::CrdOnlyClusterScoped
+    let binding_excludes_critical = all_bindings_exclude_critical(
+        bindings,
+        &rules,
+        &scope_info,
+        context,
+        effective_critical_ns,
+    );
+    if ns_only_rules {
+        if risk == WebhookRiskLevel::Healthy {
+            escalate(&mut risk, WebhookRiskLevel::Info);
+        }
+        findings.push(
+            "In-process CEL policy targets only Namespace objects (cannot mutate pods, daemonsets, or leases inside kube-system/kube-node-lease)"
+                .to_owned(),
+        );
+        remediations.push(NAMESPACE_OBJECT_REMEDIATION.to_owned());
+    } else if scope_info.scope_class != WebhookScopeClass::CrdOnlyClusterScoped
         && !missing_critical_ns.is_empty()
-        && !all_bindings_exclude_critical(
-            bindings,
-            &rules,
-            &scope_info,
-            context,
-            effective_critical_ns,
-        )
+        && !binding_excludes_critical
+        && rules_require_critical_ns_audit(&rules)
     {
         escalate(&mut risk, WebhookRiskLevel::Warning);
         findings.push(format!(
-            "May mutate {} resources without explicit namespaceSelector exclusion",
+            "In-process CEL policy may mutate sensitive resource(s) in {} without explicit namespaceSelector exclusion",
             missing_critical_ns.join(", ")
         ));
-        remediations.push(
-            "Add matchConstraints.namespaceSelector excluding kubernetes.io/metadata.name NotIn [\"kube-system\", \"kube-node-lease\"]"
-                .to_owned(),
-        );
+        if let Some(advice) = build_exclusion_remediation(
+            &missing_critical_ns,
+            &scope_info,
+            None,
+            existing_objects_in_kube_system.as_ref(),
+            context,
+        ) {
+            remediations.push(advice);
+        }
     }
 
     let mutations = json_at(obj, &["spec", "mutations"]).and_then(Value::as_array);
@@ -1153,7 +1366,6 @@ fn audit_mutating_admission_policy(
         );
     }
 
-    let match_conditions = json_at(obj, &["spec", "matchConditions"]).and_then(Value::as_array);
     let match_cond_count = match_conditions.map_or(0, Vec::len);
     if let Some(conds) = match_conditions {
         let has_empty_cond = conds.iter().any(|c| {
@@ -1183,9 +1395,7 @@ fn audit_mutating_admission_policy(
     if let Some(hint) = &managed_by_hint
         && !remediations.is_empty()
     {
-        remediations.push(format!(
-            "Managed by {hint}: patch via Helm postRenderers or Kustomize rather than hand-editing live objects"
-        ));
+        remediations.push(managed_by_remediation_note(hint));
     }
 
     let mut summary_parts = Vec::new();
@@ -1220,11 +1430,14 @@ fn audit_mutating_admission_policy(
         rules,
         risk,
         scope_class: scope_info.scope_class,
-        scope_summary: scope_info.scope_summary,
+        scope_summary,
         namespace_selector_summary,
         object_selector_summary,
+        binding_selector_summary,
+        match_conditions_summary,
+        validation_actions_summary: None,
         existing_objects_in_kube_system,
-        cluster_scoped_note: scope_info.cluster_scoped_note,
+        cluster_scoped_note,
         managed_by_hint,
         finding,
         remediation: remediations.join("; "),
@@ -1266,12 +1479,22 @@ fn audit_mutating_admission_policy_binding(
         rules = parse_webhook_rules(p_raw_rules);
     }
     let scope_info = classify_rules_scope(&rules, context);
+    let ns_only_rules = is_namespace_object_only_rules(&rules);
     let ns_selector = json_at(obj, &["spec", "matchResources", "namespaceSelector"]);
     let obj_selector = json_at(obj, &["spec", "matchResources", "objectSelector"]);
     let namespace_selector_summary = format_label_selector(ns_selector);
     let object_selector_summary = format_label_selector(obj_selector);
-    let existing_objects_in_kube_system =
-        probe_existing_objects_in_namespace("kube-system", &scope_info, context);
+    let existing_objects_in_kube_system = if ns_only_rules {
+        None
+    } else {
+        probe_existing_objects_in_namespace("kube-system", &scope_info, context)
+    };
+    let cluster_scoped_note = if ns_only_rules {
+        Some(NAMESPACE_OBJECT_SCOPED_NOTE.to_owned())
+    } else {
+        scope_info.cluster_scoped_note.clone()
+    };
+    let scope_summary = format_scope_summary_for_policy(&rules, &scope_info);
 
     let mut risk = WebhookRiskLevel::Healthy;
     let mut findings = Vec::new();
@@ -1291,9 +1514,25 @@ fn audit_mutating_admission_policy_binding(
         ));
     }
 
+    if let Some(policy) = referenced_policy
+        && json_at(policy, &["spec", "paramKind"]).is_some_and(|v| !v.is_null())
+        && json_at(obj, &["spec", "paramRef"]).is_none_or(Value::is_null)
+    {
+        escalate(&mut risk, WebhookRiskLevel::Warning);
+        findings.push(format!(
+            "Referenced MutatingAdmissionPolicy '{policy_name}' defines spec.paramKind but binding omits spec.paramRef"
+        ));
+        remediations.push("Configure spec.paramRef on this binding".to_owned());
+    }
+
     if has_wildcard_rule(&rules) {
         escalate(&mut risk, WebhookRiskLevel::Warning);
-        findings.push("Binding matchResources uses wildcard */* rules".to_owned());
+        if is_full_wildcard_rule(&rules) {
+            findings.push("Binding matchResources uses wildcard */* rules".to_owned());
+        } else {
+            findings
+                .push("Binding matchResources uses broad or subresource wildcard rules".to_owned());
+        }
         remediations
             .push("Scope spec.matchResources.resourceRules to explicit resources".to_owned());
     }
@@ -1321,9 +1560,19 @@ fn audit_mutating_admission_policy_binding(
         context,
         effective_critical_ns,
     );
-    if !policy_excludes_critical
+    if ns_only_rules {
+        if risk == WebhookRiskLevel::Healthy {
+            escalate(&mut risk, WebhookRiskLevel::Info);
+        }
+        findings.push(
+            "In-process CEL policy binding targets only Namespace objects (cannot mutate pods, daemonsets, or leases inside kube-system/kube-node-lease)"
+                .to_owned(),
+        );
+        remediations.push(NAMESPACE_OBJECT_REMEDIATION.to_owned());
+    } else if !policy_excludes_critical
         && scope_info.scope_class != WebhookScopeClass::CrdOnlyClusterScoped
         && !missing_critical_ns.is_empty()
+        && rules_require_critical_ns_audit(&rules)
     {
         escalate(&mut risk, WebhookRiskLevel::Warning);
         findings.push(format!(
@@ -1351,9 +1600,7 @@ fn audit_mutating_admission_policy_binding(
     if let Some(hint) = &managed_by_hint
         && !remediations.is_empty()
     {
-        remediations.push(format!(
-            "Managed by {hint}: patch via Helm postRenderers or Kustomize rather than hand-editing live objects"
-        ));
+        remediations.push(managed_by_remediation_note(hint));
     }
 
     let webhook_name = if policy_name.is_empty() {
@@ -1381,11 +1628,14 @@ fn audit_mutating_admission_policy_binding(
         rules,
         risk,
         scope_class: scope_info.scope_class,
-        scope_summary: scope_info.scope_summary,
+        scope_summary,
         namespace_selector_summary,
         object_selector_summary,
+        binding_selector_summary: None,
+        match_conditions_summary: None,
+        validation_actions_summary: None,
         existing_objects_in_kube_system,
-        cluster_scoped_note: scope_info.cluster_scoped_note,
+        cluster_scoped_note,
         managed_by_hint,
         finding,
         remediation: remediations.join("; "),
@@ -1493,6 +1743,7 @@ fn classify_rules_scope(
     let mut matched: Vec<ResolvedRuleResource> = Vec::new();
     let mut seen_keys: BTreeSet<(String, String, bool)> = BTreeSet::new();
     let mut has_core_or_wildcard = false;
+    let mut core_or_wild_has_wildcard = false;
     let mut has_namespaced_crd = false;
     let mut has_cluster_crd = false;
     let mut requires_node_lease = false;
@@ -1503,6 +1754,7 @@ fn classify_rules_scope(
         } else {
             rule.api_groups.iter().map(String::as_str).collect()
         };
+        let rule_version_is_wild = rule.api_versions.iter().any(|v| v.contains('*'));
         let resources: Vec<&str> = rule.resources.iter().map(String::as_str).collect();
         let fallback_namespaced = !rule
             .scope
@@ -1512,10 +1764,12 @@ fn classify_rules_scope(
         for &group in &groups {
             let group_lower = group.to_ascii_lowercase();
             let group_is_core_or_wild = group_lower.is_empty() || group_lower == "*";
+            let group_contains_wild = group_lower.contains('*');
             for &res in &resources {
                 let res_trimmed = res.trim();
                 let res_lower = res_trimmed.to_ascii_lowercase();
                 let res_is_wild = res_lower == "*" || res_lower == "*/*";
+                let res_contains_wild = res_lower.contains('*');
                 let base = if res_is_wild {
                     res_lower.clone()
                 } else {
@@ -1545,6 +1799,9 @@ fn classify_rules_scope(
                 };
                 if is_core_or_wild {
                     has_core_or_wildcard = true;
+                    if group_contains_wild || rule_version_is_wild || res_contains_wild {
+                        core_or_wild_has_wildcard = true;
+                    }
                 } else if namespaced {
                     has_namespaced_crd = true;
                 } else {
@@ -1584,10 +1841,15 @@ fn classify_rules_scope(
             .filter(|r| r.is_core_or_wildcard)
             .map(format_target)
             .collect();
-        let display = if targets.is_empty() {
-            "Core/Wildcard".to_owned()
+        let prefix = if core_or_wild_has_wildcard {
+            "Core/Wildcard"
         } else {
-            format!("Core/Wildcard: {}", targets.join(", "))
+            "Core"
+        };
+        let display = if targets.is_empty() {
+            prefix.to_owned()
+        } else {
+            format!("{prefix}: {}", targets.join(", "))
         };
         let note = if all_cluster_scoped_non_namespace {
             Some(format!(
@@ -1702,12 +1964,42 @@ fn string_array(obj: &Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn is_full_wildcard_rule(rules: &[WebhookRuleSummary]) -> bool {
+    rules.iter().any(|r| {
+        let all_groups = r.api_groups.iter().any(|g| g.trim() == "*");
+        let all_resources = r.resources.iter().any(|res| {
+            let t = res.trim();
+            t == "*" || t == "*/*"
+        });
+        (all_groups && all_resources) || r.resources.iter().any(|res| res.trim() == "*/*")
+    })
+}
+
 fn has_wildcard_rule(rules: &[WebhookRuleSummary]) -> bool {
     rules.iter().any(|r| {
-        let all_groups = r.api_groups.iter().any(|g| g == "*");
-        let all_resources = r.resources.iter().any(|res| res == "*" || res == "*/*");
-        (all_groups && all_resources) || r.resources.iter().any(|res| res == "*/*")
+        let all_groups = r.api_groups.iter().any(|g| g.trim() == "*");
+        let has_resource_wildcard = r.resources.iter().any(|res| res.trim().contains('*'));
+        let targets_core_res = r.resources.iter().any(|res| {
+            let base = base_resource_name(res.trim());
+            is_critical_core_resource("*", &base)
+        });
+        has_resource_wildcard || (all_groups && targets_core_res)
     })
+}
+
+fn rules_require_critical_ns_audit(rules: &[WebhookRuleSummary]) -> bool {
+    has_wildcard_rule(rules) || touches_sensitive_in_process_resource(rules)
+}
+
+fn format_scope_summary_for_policy(
+    rules: &[WebhookRuleSummary],
+    scope_info: &ScopeClassification,
+) -> String {
+    if !rules.is_empty() && !has_wildcard_rule(rules) {
+        format_explicit_rules_scope(rules)
+    } else {
+        scope_info.scope_summary.clone()
+    }
 }
 
 fn all_bindings_exclude_critical(
@@ -1817,19 +2109,20 @@ fn excludes_namespace(
         let targets_this_ns = ml.iter().any(|(k, v)| {
             (k == "kubernetes.io/metadata.name" || k == "name") && v.as_str() == Some(target_ns)
         });
-        if targets_this_ns {
-            return false;
-        }
-        for (k, v) in ml {
-            let Some(val) = v.as_str() else {
-                continue;
-            };
-            if k == "kubernetes.io/metadata.name" || k == "name" {
-                if val != target_ns {
+        // Do NOT return false early when matchLabels names target_ns: Kubernetes ANDs
+        // matchLabels with matchExpressions, so a NotIn/In clause can still exclude target_ns.
+        if !targets_this_ns {
+            for (k, v) in ml {
+                let Some(val) = v.as_str() else {
+                    continue;
+                };
+                if k == "kubernetes.io/metadata.name" || k == "name" {
+                    if val != target_ns {
+                        return true;
+                    }
+                } else if target_ns != "kube-system" || !is_known_kube_system_label(k, val) {
                     return true;
                 }
-            } else if target_ns != "kube-system" || !is_known_kube_system_label(k, val) {
-                return true;
             }
         }
     }
@@ -2103,12 +2396,30 @@ fn detect_managed_by_hint(
         record_labels
             .and_then(|m| m.get(key).map(String::as_str))
             .or_else(|| json_str(obj, &["metadata", "labels", key]))
+            .filter(|s| !s.trim().is_empty())
     };
     let annotation = |key: &str| -> Option<&str> {
         record_annotations
             .and_then(|m| m.get(key).map(String::as_str))
             .or_else(|| json_str(obj, &["metadata", "annotations", key]))
+            .filter(|s| !s.trim().is_empty())
     };
+
+    // Check Flux labels before generic Helm labels: Flux HelmRelease always stamps standard
+    // Helm labels too, which would otherwise shadow the more specific Flux hint.
+    if let Some(helm_name) = label("helm.toolkit.fluxcd.io/name") {
+        if let Some(helm_ns) = label("helm.toolkit.fluxcd.io/namespace") {
+            return Some(format!("Flux (HelmRelease: {helm_ns}/{helm_name})"));
+        }
+        return Some(format!("Flux (HelmRelease: {helm_name})"));
+    }
+
+    if let Some(kust_name) = label("kustomize.toolkit.fluxcd.io/name") {
+        if let Some(kust_ns) = label("kustomize.toolkit.fluxcd.io/namespace") {
+            return Some(format!("Flux (Kustomization: {kust_ns}/{kust_name})"));
+        }
+        return Some(format!("Flux (Kustomization: {kust_name})"));
+    }
 
     let is_helm = label("app.kubernetes.io/managed-by")
         .is_some_and(|v| v.eq_ignore_ascii_case("helm"))
@@ -2122,12 +2433,6 @@ fn detect_managed_by_hint(
             return Some(format!("Helm (chart: {chart})"));
         }
         return Some("Helm".to_owned());
-    }
-
-    if label("kustomize.toolkit.fluxcd.io/name").is_some()
-        || label("helm.toolkit.fluxcd.io/name").is_some()
-    {
-        return Some("Flux".to_owned());
     }
 
     if annotation("argocd.argoproj.io/tracking-id").is_some() {
@@ -2172,6 +2477,349 @@ fn escalate(current: &mut WebhookRiskLevel, next: WebhookRiskLevel) {
     if next > *current {
         *current = next;
     }
+}
+
+fn managed_by_remediation_note(hint: &str) -> String {
+    if hint.starts_with("Flux (Kustomization") {
+        format!(
+            "Managed by {hint}: patch via Flux Kustomization / Kustomize overlay rather than hand-editing live objects"
+        )
+    } else if hint.starts_with("Flux (HelmRelease") {
+        format!(
+            "Managed by {hint}: patch via Helm values / postRenderers in the Flux HelmRelease rather than hand-editing live objects"
+        )
+    } else if hint.starts_with("Helm") {
+        format!(
+            "Managed by {hint}: patch via Helm postRenderers or Kustomize rather than hand-editing live objects"
+        )
+    } else {
+        format!(
+            "Managed by {hint}: patch via GitOps / Kustomize overlay rather than hand-editing live objects"
+        )
+    }
+}
+
+fn is_namespace_object_only_rules(rules: &[WebhookRuleSummary]) -> bool {
+    !rules.is_empty()
+        && rules.iter().all(|rule| {
+            let groups_core_only =
+                rule.api_groups.is_empty() || rule.api_groups.iter().all(String::is_empty);
+            let resources_ns_only = !rule.resources.is_empty()
+                && rule
+                    .resources
+                    .iter()
+                    .all(|r| r.trim().eq_ignore_ascii_case("namespaces"));
+            groups_core_only && resources_ns_only
+        })
+}
+
+fn touches_sensitive_in_process_resource(rules: &[WebhookRuleSummary]) -> bool {
+    rules.iter().any(|rule| {
+        let groups: Vec<&str> = if rule.api_groups.is_empty() {
+            vec![""]
+        } else {
+            rule.api_groups.iter().map(String::as_str).collect()
+        };
+        groups.iter().any(|g| {
+            let gl = g.to_ascii_lowercase();
+            rule.resources.iter().any(|r| {
+                let rl = r.trim().to_ascii_lowercase();
+                if gl == "*" || rl.contains('*') {
+                    return true;
+                }
+                let base = base_resource_name(&rl);
+                is_critical_core_resource(&gl, &base)
+            })
+        })
+    })
+}
+
+fn format_explicit_rules_scope(rules: &[WebhookRuleSummary]) -> String {
+    let parts: Vec<String> = rules
+        .iter()
+        .map(|r| {
+            let groups = if r.api_groups.is_empty() {
+                "core".to_owned()
+            } else {
+                r.api_groups
+                    .iter()
+                    .map(|g| if g.is_empty() { "core" } else { g.as_str() })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            let gv = if r.api_versions.is_empty() {
+                groups
+            } else {
+                format!("{groups}/{}", r.api_versions.join(","))
+            };
+            let res = if r.resources.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", r.resources.join(", "))
+            };
+            let ops = if r.operations.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", r.operations.join(", "))
+            };
+            let scope = match r.scope.as_deref() {
+                Some(s) if !s.is_empty() && s != "*" => format!(" ({s})"),
+                _ => String::new(),
+            };
+            format!("{gv}{res}{ops}{scope}")
+        })
+        .collect();
+    parts.join("; ")
+}
+
+fn format_match_conditions(conds: Option<&Vec<Value>>) -> Option<String> {
+    let arr = conds?;
+    if arr.is_empty() {
+        return None;
+    }
+    let exprs: Vec<String> = arr
+        .iter()
+        .filter_map(|c| {
+            let expr = c.get("expression").and_then(Value::as_str)?.trim();
+            if expr.is_empty() {
+                return None;
+            }
+            let preview = truncate_cel_preview(expr, 96);
+            match c.get("name").and_then(Value::as_str).map(str::trim) {
+                Some(name) if !name.is_empty() => Some(format!("{name}: {preview}")),
+                _ => Some(preview),
+            }
+        })
+        .collect();
+    (!exprs.is_empty()).then(|| exprs.join("; "))
+}
+
+fn format_binding_selectors(bindings: &[&Value]) -> Option<String> {
+    if bindings.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = bindings
+        .iter()
+        .map(|b| {
+            let name = json_str(b, &["metadata", "name"]).unwrap_or("<binding>");
+            let mr = json_at(b, &["spec", "matchResources"]);
+            let ns_sel = mr.and_then(|m| m.get("namespaceSelector"));
+            let obj_sel = mr.and_then(|m| m.get("objectSelector"));
+            let res_rules = mr
+                .and_then(|m| m.get("resourceRules"))
+                .and_then(Value::as_array)
+                .filter(|a| !a.is_empty());
+            let excl_rules = mr
+                .and_then(|m| m.get("excludeResourceRules"))
+                .and_then(Value::as_array)
+                .filter(|a| !a.is_empty());
+            let match_policy = mr
+                .and_then(|m| m.get("matchPolicy"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("Equivalent"));
+
+            let mut fields: Vec<String> = Vec::new();
+            if let Some(ns_txt) = format_label_selector(ns_sel) {
+                fields.push(format!("namespaceSelector={ns_txt}"));
+            }
+            if let Some(obj_txt) = format_label_selector(obj_sel) {
+                fields.push(format!("objectSelector={obj_txt}"));
+            }
+            if let Some(arr) = res_rules {
+                let parsed = parse_webhook_rules(Some(arr));
+                fields.push(format!(
+                    "resourceRules=[{}]",
+                    format_explicit_rules_scope(&parsed)
+                ));
+            }
+            if let Some(arr) = excl_rules {
+                let parsed = parse_webhook_rules(Some(arr));
+                fields.push(format!(
+                    "excludeResourceRules=[{}]",
+                    format_explicit_rules_scope(&parsed)
+                ));
+            }
+            if let Some(mp) = match_policy {
+                fields.push(format!("matchPolicy={mp}"));
+            }
+
+            if fields.is_empty() {
+                format!("{name}: matchResources={{}}")
+            } else {
+                format!("{name}: {}", fields.join(", "))
+            }
+        })
+        .collect();
+    Some(parts.join("; "))
+}
+
+fn binding_can_deny(binding: &Value) -> bool {
+    match json_at(binding, &["spec", "validationActions"]).and_then(Value::as_array) {
+        Some(arr) if !arr.is_empty() => {
+            let mut saw_valid_str = false;
+            let mut has_deny = false;
+            for item in arr {
+                if let Some(a) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    saw_valid_str = true;
+                    if a.eq_ignore_ascii_case("Deny") {
+                        has_deny = true;
+                    }
+                }
+            }
+            !saw_valid_str || has_deny
+        }
+        // Omitted or explicit empty `spec.validationActions: []` is treated as invalid/default Deny.
+        _ => true,
+    }
+}
+
+fn audit_param_kind_and_ref(
+    obj: &Value,
+    bindings: &[&Value],
+    is_validating: bool,
+    risk: &mut WebhookRiskLevel,
+    findings: &mut Vec<String>,
+    remediations: &mut Vec<String>,
+) {
+    let has_param_kind = json_at(obj, &["spec", "paramKind"]).is_some_and(|v| !v.is_null());
+    if !has_param_kind || bindings.is_empty() {
+        return;
+    }
+    let missing_param_ref_any = bindings
+        .iter()
+        .any(|b| json_at(b, &["spec", "paramRef"]).is_none_or(Value::is_null));
+    let missing_param_ref_enforcing = bindings.iter().any(|b| {
+        json_at(b, &["spec", "paramRef"]).is_none_or(Value::is_null)
+            && (!is_validating || binding_can_deny(b))
+    });
+    let deny_param_not_found = bindings.iter().any(|b| {
+        (!is_validating || binding_can_deny(b))
+            && json_str(b, &["spec", "paramRef", "parameterNotFoundAction"])
+                .is_some_and(|a| a.eq_ignore_ascii_case("Deny"))
+    });
+    if missing_param_ref_any {
+        escalate(
+            risk,
+            if missing_param_ref_enforcing {
+                WebhookRiskLevel::Warning
+            } else {
+                WebhookRiskLevel::Info
+            },
+        );
+        findings.push("Policy defines spec.paramKind but a binding omits spec.paramRef".to_owned());
+        remediations.push("Configure spec.paramRef on every binding".to_owned());
+    }
+    if deny_param_not_found {
+        escalate(risk, WebhookRiskLevel::Warning);
+        findings.push(
+            "Binding sets parameterNotFoundAction: Deny (missing param CR blocks admissions)"
+                .to_owned(),
+        );
+        remediations.push(
+            "Verify parameter resource exists or switch parameterNotFoundAction to Allow"
+                .to_owned(),
+        );
+    }
+}
+
+fn collect_validation_actions(bindings: &[&Value]) -> (Option<String>, bool) {
+    if bindings.is_empty() {
+        return (None, false);
+    }
+    let mut actions: Vec<String> = Vec::new();
+    let mut can_deny = false;
+    let mut saw_invalid_empty = false;
+    for b in bindings {
+        match json_at(b, &["spec", "validationActions"]).and_then(Value::as_array) {
+            Some(arr) if !arr.is_empty() => {
+                let mut saw_valid_str = false;
+                for item in arr {
+                    if let Some(a) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        saw_valid_str = true;
+                        if a.eq_ignore_ascii_case("Deny") {
+                            can_deny = true;
+                        }
+                        if !actions
+                            .iter()
+                            .any(|existing| existing.eq_ignore_ascii_case(a))
+                        {
+                            actions.push(a.to_owned());
+                        }
+                    }
+                }
+                if !saw_valid_str {
+                    can_deny = true;
+                    saw_invalid_empty = true;
+                    if !actions.iter().any(|e| e.eq_ignore_ascii_case("Deny")) {
+                        actions.push("Deny".to_owned());
+                    }
+                }
+            }
+            Some(_) => {
+                // Explicit empty `spec.validationActions: []` is invalid; treat as default Deny.
+                can_deny = true;
+                saw_invalid_empty = true;
+                if !actions.iter().any(|e| e.eq_ignore_ascii_case("Deny")) {
+                    actions.push("Deny".to_owned());
+                }
+            }
+            None => {
+                // Default Kubernetes validationAction when omitted is Deny.
+                can_deny = true;
+                if !actions.iter().any(|e| e.eq_ignore_ascii_case("Deny")) {
+                    actions.push("Deny".to_owned());
+                }
+            }
+        }
+    }
+    let summary = if actions.is_empty() {
+        None
+    } else if saw_invalid_empty {
+        Some(format!(
+            "{} (empty validationActions invalid)",
+            actions.join(", ")
+        ))
+    } else {
+        Some(actions.join(", "))
+    };
+    (summary, can_deny)
+}
+
+fn type_checking_warning_summary(obj: &Value) -> Option<String> {
+    let warnings = json_at(obj, &["status", "typeChecking", "expressionWarnings"])
+        .and_then(Value::as_array)?;
+    if warnings.is_empty() {
+        return None;
+    }
+    let first = warnings
+        .first()
+        .and_then(|w| w.get("warning").and_then(Value::as_str))
+        .unwrap_or("CEL type-checking warning");
+    Some(format!(
+        "status.typeChecking reports {} expression warning(s): {}",
+        warnings.len(),
+        truncate_cel_preview(first, 96)
+    ))
+}
+
+fn cel_expressions_mention_system_namespaces(obj: &Value) -> bool {
+    let mentions = |arr_path: &[&str]| -> bool {
+        json_at(obj, arr_path)
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter().any(|item| {
+                    item.get("expression")
+                        .and_then(Value::as_str)
+                        .is_some_and(|expr| {
+                            expr.contains("kube-system") || expr.contains("kube-node-lease")
+                        })
+                })
+            })
+    };
+    mentions(&["spec", "validations"])
+        || mentions(&["spec", "matchConditions"])
+        || mentions(&["spec", "variables"])
 }
 
 /// Counts webhooks grouped by `(config_name, risk)` for compact summaries.
@@ -2388,6 +3036,13 @@ mod tests {
                         }]
                     },
                     "validations": [{ "expression": "true" }]
+                }
+            }),
+            json!({
+                "kind": "ValidatingAdmissionPolicyBinding",
+                "metadata": { "name": "vap-explicit-ks-binding" },
+                "spec": {
+                    "policyName": "vap-explicit-ks"
                 }
             }),
         ];

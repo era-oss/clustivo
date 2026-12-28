@@ -2,7 +2,7 @@
 //! Production Typed-Name Confirmation Modal (`SafetyGuard`), Keyboard Shortcuts Cheat Sheet (`?`),
 //! Toast Notifications Stack, and Linux in-window menu fallbacks.
 
-use clustivo_i18n::{format_bytes, tr, tr_fmt};
+use clustivo_i18n::{MsgKey, format_bytes, tr, tr_fmt, tr_key, tr_key_fmt};
 use clustivo_types::{ClusterConnectionState, UpdateChannel, UpdateStage, UpdateState};
 use rune::{
     El, FieldMenuRequest, PopupEntry, PopupMenuRequest, ScrollSpec, Tx, col, el, row, spacer, text,
@@ -1110,9 +1110,9 @@ fn mount_update_modal<S: GuiHost>(
                     .child(chip_pill(&format!("v{current_version}"), theme))
                     .child(chip_pill(
                         if *from_cache {
-                            "12h ETag Cache"
+                            tr_key(lang, MsgKey::UpdateEtagCacheBadge)
                         } else {
-                            "Fresh"
+                            tr_key(lang, MsgKey::UpdateFreshBadge)
                         },
                         theme,
                     )),
@@ -1122,7 +1122,7 @@ fn mount_update_modal<S: GuiHost>(
             let size_str = info
                 .asset_size
                 .map(|b| format_bytes(lang, b))
-                .unwrap_or_else(|| "Verified archive".to_owned());
+                .unwrap_or_else(|| tr_key(lang, MsgKey::UpdateVerifiedArchive).to_owned());
             let notes = info
                 .notes_excerpt
                 .as_deref()
@@ -1258,6 +1258,8 @@ fn mount_update_modal<S: GuiHost>(
                         .w_full()
                         .min_w(0.0)
                         .gap(8.0)
+                        .flex_wrap()
+                        .shrink()
                         .center_y()
                         .child(status_pill(stage_label, k.c.info, theme))
                         .child(chip_pill(&bytes_info, theme)),
@@ -1407,16 +1409,20 @@ fn mount_update_modal<S: GuiHost>(
                         .child(chip_pill(tr(lang, "update.smoke_probe_passed"), theme)),
                 )
                 .child(
-                    text(format!("Verified SHA-256: {sha256_verified}"))
-                        .font(theme.ty_mono_num)
-                        .color(k.c.text_muted)
-                        .wrap()
-                        .w_full()
-                        .min_w(0.0),
+                    text(tr_key_fmt(
+                        lang,
+                        MsgKey::UpdateVerifiedSha256,
+                        &[("hash", sha256_verified)],
+                    ))
+                    .font(theme.ty_mono_num)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
                 );
             if gui.update_restart_confirm_armed {
                 body_col = body_col.child(
-                    text("Active Kubernetes terminals, port-forwards, or unsaved YAML edits will be interrupted. Click 'Confirm Restart Anyway' to proceed.")
+                    text(tr_key(lang, MsgKey::UpdateRestartInterruptWarning))
                         .font(k.ty.small_medium)
                         .color(theme.k8s.failed.fg)
                         .wrap()
@@ -1432,7 +1438,7 @@ fn mount_update_modal<S: GuiHost>(
                 .unwrap_or_else(|| tr(lang, "update.package_manager_fallback"));
             let cmd_text = origin
                 .guided_upgrade_command()
-                .unwrap_or_else(|| "Upgrade via your package manager".to_owned());
+                .unwrap_or_else(|| tr_key(lang, MsgKey::UpdateUpgradeViaPkgMgr).to_owned());
             let release_url = release
                 .as_ref()
                 .map(|r| r.release_url.clone())
@@ -1473,15 +1479,6 @@ fn mount_update_modal<S: GuiHost>(
                                 .wrap()
                                 .grow(1.0)
                                 .min_w(0.0),
-                        )
-                        .child(
-                            Button::new(tr(lang, "update.copy_command_btn"))
-                                .variant(ButtonVariant::Outline)
-                                .control_size(ControlSize::Small)
-                                .on_press(move |s: &mut S, tx: &mut Tx| {
-                                    dispatch(s, tx, GuiAction::CopyExternalUpgradeCommand);
-                                })
-                                .build(k),
                         ),
                 );
             if let Some(notes) = release
@@ -1512,14 +1509,33 @@ fn mount_update_modal<S: GuiHost>(
                             .scroll_bar(k),
                     );
             }
-            body_col = body_col.child(
-                Button::new(tr(lang, "update.open_release_btn"))
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::OpenExternalUrl(release_url.clone()));
-                    })
-                    .build(k),
+            pinned_state_actions = Some(
+                row()
+                    .key("update-modal-pinned-actions")
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .flex_wrap()
+                    .shrink()
+                    .center_y()
+                    .child(
+                        Button::new(tr(lang, "update.copy_command_btn"))
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::CopyExternalUpgradeCommand);
+                            })
+                            .build(k),
+                    )
+                    .child(
+                        Button::new(tr(lang, "update.open_release_btn"))
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::OpenExternalUrl(release_url.clone()));
+                            })
+                            .build(k),
+                    ),
             );
         }
         UpdateState::Unavailable { reason } => {

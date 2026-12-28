@@ -194,14 +194,22 @@ pub fn status_pill(label: &str, colors: StateColors, theme: &ClustivoTheme) -> E
 pub fn chip_pill(label: &str, theme: &ClustivoTheme) -> El {
     let k = &theme.kit;
     row()
-        .shrink_by(0.0)
+        .shrink()
+        .min_w(0.0)
         .center_y()
         .px(6.0)
         .py(2.0)
         .radius(4.0)
         .fill(k.c.layer_02)
         .border(1.0, k.c.border_weak)
-        .child(text(label).font(theme.ty_mono_num).color(k.c.text_muted))
+        .child(
+            text(label)
+                .font(theme.ty_mono_num)
+                .color(k.c.text_muted)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        )
 }
 
 /// Clickable cross-view resource jump chip (`U-01`) opening the Inspector on `tab`.

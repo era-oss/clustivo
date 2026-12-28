@@ -43,6 +43,9 @@ pub struct HelmCliScope {
     pub kubeconfig: Option<PathBuf>,
     pub kube_context: Option<String>,
     pub namespace: Option<String>,
+    pub kube_as_user: Option<String>,
+    pub kube_as_groups: Vec<String>,
+    pub kube_as_uid: Option<String>,
 }
 
 /// Options shared across `helm install`, `helm upgrade`, and `helm template`.
@@ -1084,6 +1087,15 @@ fn validate_helm_scope(scope: &HelmCliScope) -> Result<(), HelmCliError> {
     if let Some(ns) = &scope.namespace {
         validate_helm_arg("namespace", ns)?;
     }
+    if let Some(user) = &scope.kube_as_user {
+        validate_helm_arg("kube_as_user", user)?;
+    }
+    for group in &scope.kube_as_groups {
+        validate_helm_arg("kube_as_group", group)?;
+    }
+    if let Some(uid) = &scope.kube_as_uid {
+        validate_helm_arg("kube_as_uid", uid)?;
+    }
     Ok(())
 }
 
@@ -1667,6 +1679,36 @@ fn append_scope_args(args: &mut Vec<String>, scope: &HelmCliScope) {
         args.push("--namespace".to_owned());
         args.push(ns.clone());
     }
+    if let Some(user) = &scope.kube_as_user
+        && !user.is_empty()
+    {
+        args.push("--kube-as".to_owned());
+        args.push(user.clone());
+    }
+    for group in &scope.kube_as_groups {
+        if !group.is_empty() {
+            args.push("--kube-as-group".to_owned());
+            args.push(group.clone());
+        }
+    }
+    if let Some(uid) = &scope.kube_as_uid
+        && !uid.is_empty()
+    {
+        args.push("--kube-as-uid".to_owned());
+        args.push(uid.clone());
+    }
+}
+
+/// Escapes Helm `--set` value metacharacters (`\`, `,`, `{`, `}`).
+fn escape_helm_set_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if matches!(ch, '\\' | ',' | '{' | '}') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn append_chart_options_with_major(
@@ -1687,7 +1729,7 @@ fn append_chart_options_with_major(
     }
     for (k, v) in &opts.set_values {
         args.push("--set".to_owned());
-        args.push(format!("{k}={v}"));
+        args.push(format!("{k}={}", escape_helm_set_value(v)));
     }
     if is_template {
         args.push("--dry-run=client".to_owned());

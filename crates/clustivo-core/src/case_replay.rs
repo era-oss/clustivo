@@ -696,6 +696,15 @@ fn redact_webhook_audit(audit: &mut WebhookAuditReport, redacted_count: &mut usi
         if let Some(ref mut s) = entry.object_selector_summary {
             *s = redact_text_counting(s, redacted_count);
         }
+        if let Some(ref mut s) = entry.binding_selector_summary {
+            *s = redact_text_counting(s, redacted_count);
+        }
+        if let Some(ref mut s) = entry.match_conditions_summary {
+            *s = redact_text_counting(s, redacted_count);
+        }
+        if let Some(ref mut s) = entry.validation_actions_summary {
+            *s = redact_text_counting(s, redacted_count);
+        }
         if let Some(ref mut s) = entry.cluster_scoped_note {
             *s = redact_text_counting(s, redacted_count);
         }
@@ -905,4 +914,53 @@ fn count_marker_delta(before: &str, after: &str) -> usize {
     let before_n = before.matches(REDACTED_MARKER).count();
     let after_n = after.matches(REDACTED_MARKER).count();
     after_n.saturating_sub(before_n).max(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use clustivo_types::{WebhookAuditEntry, WebhookAuditReport};
+
+    use super::*;
+
+    #[test]
+    fn redact_webhook_audit_scrubs_policy_summaries() {
+        let secret_token = "sk-live-supersecret123456";
+        let bearer_token = "my-secret-bearer-token";
+        let mut audit = WebhookAuditReport {
+            entries: vec![WebhookAuditEntry {
+                binding_selector_summary: Some(format!("Authorization: Bearer {bearer_token}")),
+                match_conditions_summary: Some(format!(
+                    "request.headers['x-api-key'] == '{secret_token}'"
+                )),
+                validation_actions_summary: Some(format!("Deny token={secret_token}")),
+                ..WebhookAuditEntry::default()
+            }],
+            ..WebhookAuditReport::default()
+        };
+        let mut count = 0_usize;
+        redact_webhook_audit(&mut audit, &mut count);
+        let entry = &audit.entries[0];
+        assert!(
+            !entry
+                .binding_selector_summary
+                .as_deref()
+                .unwrap_or("")
+                .contains(bearer_token)
+        );
+        assert!(
+            !entry
+                .match_conditions_summary
+                .as_deref()
+                .unwrap_or("")
+                .contains(secret_token)
+        );
+        assert!(
+            !entry
+                .validation_actions_summary
+                .as_deref()
+                .unwrap_or("")
+                .contains(secret_token)
+        );
+        assert!(count >= 3, "expected at least 3 redactions, got {count}");
+    }
 }

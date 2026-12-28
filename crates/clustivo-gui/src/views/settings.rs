@@ -3176,6 +3176,8 @@ fn render_keymaps<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     text(tr(lang, "settings.section.cli_overrides"))
                         .font(theme.ty_section)
                         .color(k.c.text_base)
+                        .wrap()
+                        .w_full()
                         .grow(1.0)
                         .min_w(0.0),
                 )

@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Backfills real SHA-256 digests from a consolidated SHA256SUMS file into Clustivo's
-# package-manager manifests (Scoop, Homebrew Cask, Winget, Flatpak).
+# Backfills real SHA-256 digests (and optional Windows MSI ProductCodes) from a consolidated
+# SHA256SUMS file into Clustivo's package-manager manifests (Scoop, Homebrew Cask, Winget, Flatpak).
 #
 # Usage:
-#   scripts/backfill-release-checksums.sh <tag> <sha256sums-file> [output-dir] [source-tarball]
+#   scripts/backfill-release-checksums.sh <tag> <sha256sums-file> [output-dir] [source-tarball] [msi-meta-dir]
 #
 # If [output-dir] is omitted, manifests are updated in place under packaging/.
 
 if [ "$#" -lt 2 ]; then
-  echo "usage: $0 <tag> <sha256sums-file> [output-dir] [source-tarball]" >&2
+  echo "usage: $0 <tag> <sha256sums-file> [output-dir] [source-tarball] [msi-meta-dir]" >&2
   exit 2
 fi
 
@@ -18,20 +18,21 @@ TAG="$1"
 CHECKSUMS_FILE="$2"
 OUT_DIR="${3:-}"
 SOURCE_TARBALL="${4:-}"
+MSI_META_DIR="${5:-}"
 
 if [ ! -f "$CHECKSUMS_FILE" ]; then
   echo "error: checksums file not found: $CHECKSUMS_FILE" >&2
   exit 1
 fi
 
-python3 - "$TAG" "$CHECKSUMS_FILE" "$OUT_DIR" "$SOURCE_TARBALL" <<'PY'
+python3 - "$TAG" "$CHECKSUMS_FILE" "$OUT_DIR" "$SOURCE_TARBALL" "$MSI_META_DIR" <<'PY'
 import hashlib
 import pathlib
 import re
 import shutil
 import sys
 
-tag, checksums_path, out_dir_arg, source_tarball = sys.argv[1:5]
+tag, checksums_path, out_dir_arg, source_tarball, msi_meta_dir = sys.argv[1:6]
 
 hashes: dict[str, str] = {}
 for raw_line in pathlib.Path(checksums_path).read_text(encoding="utf-8").splitlines():
@@ -132,6 +133,34 @@ winget, n2 = re.subn(
 )
 if n1 != 1 or n2 != 1:
     sys.exit("error: failed to update Winget installer manifest hashes")
+
+meta_root = pathlib.Path(msi_meta_dir) if msi_meta_dir else pathlib.Path(checksums_path).parent
+for arch_label, target_triple in [
+    ("x64", "x86_64-pc-windows-msvc"),
+    ("arm64", "aarch64-pc-windows-msvc"),
+]:
+    pc_file = meta_root / f"msi-product-code-{target_triple}.txt"
+    if pc_file.is_file():
+        product_code = pc_file.read_text(encoding="utf-8").strip()
+        if not re.fullmatch(r"\{[0-9A-Fa-f]{8}-([0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}\}", product_code):
+            sys.exit(f"error: invalid MSI ProductCode '{product_code}' in {pc_file}")
+        winget = re.sub(
+            rf'(Architecture:\s*{arch_label}\b.*?\n)\s+ProductCode:\s*"?[^\n"]+"?\n',
+            r'\1',
+            winget,
+            count=1,
+            flags=re.S,
+        )
+        winget, n_pc = re.subn(
+            rf'(Architecture:\s*{arch_label}\b.*?\n(\s+)InstallerSha256:\s*[0-9A-Fa-f]{{64}})',
+            rf'\1\n\2ProductCode: "{product_code}"',
+            winget,
+            count=1,
+            flags=re.S,
+        )
+        if n_pc != 1:
+            sys.exit(f"error: failed to inject ProductCode for {arch_label} in Winget manifest")
+
 winget_path.write_text(winget, encoding="utf-8")
 
 # 4. Flatpak manifest

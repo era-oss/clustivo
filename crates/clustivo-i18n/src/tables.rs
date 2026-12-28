@@ -839,6 +839,61 @@ define_i18n_catalog! {
         "Object Selector",
         "Bộ Lọc Đối Tượng"
     ),
+    WebhooksFailPolicySplit => (
+        "webhooks.fail_policy_split",
+        "Webhook Fail: {webhook_fail} / Policy Fail: {policy_fail} / Ignore: {ignore}",
+        "Webhook Fail: {webhook_fail} / Policy Fail: {policy_fail} / Bỏ qua: {ignore}"
+    ),
+    WebhooksFailIgnoreSummary => (
+        "webhooks.fail_ignore_summary",
+        "Fail: {fail} / Ignore: {ignore}",
+        "Fail: {fail} / Bỏ qua: {ignore}"
+    ),
+    WebhooksAuditedCount => (
+        "webhooks.audited_count",
+        "{count} audited",
+        "{count} đã kiểm toán"
+    ),
+    WebhooksCritical => (
+        "webhooks.critical",
+        "CRITICAL",
+        "NGHIÊM TRỌNG"
+    ),
+    WebhooksWarning => (
+        "webhooks.warning",
+        "WARNING",
+        "CẢNH BÁO"
+    ),
+    WebhooksCelInProcess => (
+        "webhooks.cel_in_process",
+        "CEL (in-process)",
+        "CEL (nội tiến trình)"
+    ),
+    WebhooksReadyEpCount => (
+        "webhooks.ready_ep_count",
+        "{count} ready ep",
+        "{count} ep sẵn sàng"
+    ),
+    WebhooksNamespaceSelector => (
+        "webhooks.namespace_selector",
+        "Namespace Selector",
+        "Bộ Chọn Namespace"
+    ),
+    WebhooksBindingSelector => (
+        "webhooks.binding_selector",
+        "Binding Selector",
+        "Bộ Chọn Binding"
+    ),
+    WebhooksMatchConditions => (
+        "webhooks.match_conditions",
+        "Match Conditions",
+        "Điều Kiện Khớp"
+    ),
+    WebhooksValidationActions => (
+        "webhooks.validation_actions",
+        "Validation Actions",
+        "Hành Động Kiểm Tra"
+    ),
 
     // Ecosystem Operator Micro-Views (F-05.6)
     NavOperators => ("nav.operators", "Ecosystem Operators", "Operator Hệ Sinh Thái"),
@@ -857,6 +912,11 @@ define_i18n_catalog! {
         "operators.crds_detected",
         "{count} CRDs detected",
         "Phát hiện {count} CRD"
+    ),
+    OperatorsEmptyScanHint => (
+        "operators.empty_scan_hint",
+        "Scanning or no ecosystem operators detected on this cluster (Cert-Manager, Istio, Cilium, Prometheus, Kyverno, etc.). Click Rescan to check again.",
+        "Đang quét hoặc chưa phát hiện operator hệ sinh thái nào trên cụm này (Cert-Manager, Istio, Cilium, Prometheus, Kyverno, v.v.). Nhấn Quét lại để kiểm tra."
     ),
 
     // Bidirectional Form <-> YAML & Local Drift Diff (F-06.9)
@@ -1206,6 +1266,26 @@ define_i18n_catalog! {
     TableSuggestions => ("table.suggestions", "Suggestions:", "Gợi Ý:"),
     TableExclude => ("table.exclude", "Exclude:", "Loại Trừ:"),
     TableRun => ("table.run", "Run", "Chạy"),
+    TableFilterDslError => (
+        "table.filter_dsl_error",
+        "Filter DSL error: {err}",
+        "Lỗi Filter DSL: {err}"
+    ),
+    TableHoverChildPods => (
+        "table.hover_child_pods",
+        "{name} — Child Pods",
+        "{name} — Pod Con"
+    ),
+    TableBulkAndMore => (
+        "table.bulk_and_more",
+        "… and {count} more",
+        "… và {count} mục khác"
+    ),
+    TableBulkTypeToConfirm => (
+        "table.bulk_type_to_confirm",
+        "Type `{expected}` to confirm:",
+        "Nhập `{expected}` để xác nhận:"
+    ),
     PromQlChartView => ("promql.chart_view", "Chart View", "Chế Độ Biểu Đồ"),
     PromQlRefreshAlerts => ("promql.refresh_alerts", "Refresh Alerts", "Làm Mới Cảnh Báo"),
     CatalogOpen => ("catalog.open", "Open", "Mở"),
@@ -2409,6 +2489,46 @@ define_i18n_catalog! {
         "Smoke probe passed",
         "Kiểm tra khởi chạy đạt"
     ),
+    UpdateEtagCacheBadge => (
+        "update.etag_cache_badge",
+        "12h ETag Cache",
+        "Đệm ETag 12h"
+    ),
+    UpdateFreshBadge => (
+        "update.fresh_badge",
+        "Fresh",
+        "Mới"
+    ),
+    UpdateVerifiedArchive => (
+        "update.verified_archive",
+        "Verified archive",
+        "Gói đã xác minh"
+    ),
+    UpdateVerifiedSha256 => (
+        "update.verified_sha256",
+        "Verified SHA-256: {hash}",
+        "SHA-256 đã xác minh: {hash}"
+    ),
+    UpdateRestartInterruptWarning => (
+        "update.restart_interrupt_warning",
+        "Active Kubernetes terminals, port-forwards, or unsaved YAML edits will be interrupted. Click 'Confirm Restart Anyway' to proceed.",
+        "Các terminal Kubernetes, chuyển tiếp cổng hoặc bản sửa YAML chưa lưu sẽ bị gián đoạn. Nhấn 'Xác Nhận Khởi Động Lại' để tiếp tục."
+    ),
+    UpdateUpgradeViaPkgMgr => (
+        "update.upgrade_via_pkg_mgr",
+        "Upgrade via your package manager",
+        "Nâng cấp qua trình quản lý gói của bạn"
+    ),
+    InspectorPodTemplate => (
+        "inspector.pod_template",
+        "Pod Template",
+        "Mẫu Pod"
+    ),
+    InspectorContainerCount => (
+        "inspector.container_count",
+        "{count} container(s)",
+        "{count} container"
+    ),
 
     // Wave 1B: Inspector Declutter, Resizable Dock, Multi-Mode Logs & Port-Forward UX
     InspectorExpandModal => (
@@ -2610,7 +2730,7 @@ define_i18n_catalog! {
     // Argo CD (+ Rollouts & Settings)
     ArgoTabDashboard => ("argo.tab_dashboard", "Dashboard", "Tổng quan"),
     ArgoTabApplications => ("argo.tab_applications", "Applications", "Applications"),
-    ArgoTabAppSets => ("argo.tab_app_sets", "Application Sets", "Application Sets"),
+    ArgoTabAppSets => ("argo.tab_app_sets", "Application Sets", "Bộ Ứng Dụng"),
     ArgoTabProjects => ("argo.tab_projects", "Projects", "Projects"),
     ArgoTabRollouts => ("argo.tab_rollouts", "Rollouts", "Rollouts"),
     ArgoTabSettings => ("argo.tab_settings", "Settings", "Cài đặt"),
@@ -6387,7 +6507,7 @@ define_i18n_catalog! {
     FluxNotificationsSummary => (
         "flux.notifications_summary",
         "Alerts, Providers & Receivers",
-        "Alerts, Providers & Receivers"
+        "Cảnh báo, Nhà cung cấp & Bộ nhận"
     ),
     FluxTriageTitle => (
         "flux.triage_title",
@@ -6854,7 +6974,7 @@ define_i18n_catalog! {
     CrossplaneLanePipeline => (
         "crossplane.lane_pipeline",
         "PIPELINE & FUNCTIONS",
-        "PIPELINE & FUNCTIONS"
+        "ĐƯỜNG ỐNG & HÀM"
     ),
     CrossplaneLaneManaged => (
         "crossplane.lane_managed",
@@ -6864,7 +6984,7 @@ define_i18n_catalog! {
     CrossplaneLaneProviders => (
         "crossplane.lane_providers",
         "PROVIDER CONFIG & PROVIDERS",
-        "PROVIDER CONFIG & PROVIDERS"
+        "CẤU HÌNH PROVIDER & NHÀ CUNG CẤP"
     ),
     CrossplaneTagOrphan => ("crossplane.tag_orphan", "ORPHAN", "MỒ CÔI"),
     CrossplaneTagPaused => ("crossplane.tag_paused", "PAUSED", "TẠM DỪNG"),
@@ -6954,7 +7074,7 @@ define_i18n_catalog! {
     EsoKpiExternalSecrets => (
         "eso.kpi_external_secrets",
         "EXTERNAL SECRETS",
-        "EXTERNAL SECRETS"
+        "SECRET NGOÀI"
     ),
     EsoKpiSecretStores => ("eso.kpi_secret_stores", "SECRET STORES", "SECRET STORES"),
     EsoKpiClusterEs => ("eso.kpi_cluster_es", "CLUSTER ES", "CLUSTER ES"),
@@ -7177,7 +7297,7 @@ define_i18n_catalog! {
     EverestDashInstances => (
         "everest.dash_instances",
         "Database Instances",
-        "Database Instances"
+        "Phiên Bản Cơ Sở Dữ Liệu"
     ),
     EverestBackupsTitle => ("everest.backups_title", "Backups", "Sao Lưu"),
     EverestNoInstancesTitle => (

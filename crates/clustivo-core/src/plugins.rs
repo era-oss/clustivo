@@ -341,15 +341,17 @@ async fn read_bounded_stream<R: tokio::io::AsyncRead + Unpin>(
 
 /// Executes a validated declarative action plugin with explicit argv and environment variables.
 ///
-/// Enforces [`SafetyGuard`] global and per-cluster Read-Only locks on ALL plugins unless
-/// `def.read_only_safe == true`, and requires explicit caller-supplied `confirmation_name` for
-/// Production `confirm = true` plugins (`SEC-06`).
+/// Enforces [`SafetyGuard`] global and per-cluster Read-Only locks (honoring an explicit
+/// Break-Glass unlock flag for per-cluster Read-Only while NEVER bypassing Global Read-Only or
+/// `replay:*` locks) on ALL plugins unless `def.read_only_safe == true`, and requires explicit
+/// caller-supplied `confirmation_name` for Production `confirm = true` plugins (`SEC-06`).
 pub async fn execute_plugin_action(
     def: &PluginActionDef,
     ctx: &PluginContext,
     config: &AppConfig,
     cluster_id: Option<&ClusterId>,
     confirmation_name: Option<&str>,
+    is_break_glass_unlocked: bool,
     timeout: Duration,
 ) -> Result<PluginExecutionResult, AppError> {
     validate_plugin(def)?;
@@ -361,13 +363,30 @@ pub async fn execute_plugin_action(
                 def.id
             )));
         }
-        if let Some(cid) = cluster_id
-            && SafetyGuard::is_effective_read_only(cid, config)
-        {
-            return Err(AppError::read_only_blocked(format!(
-                "plugin `{}` blocked: cluster `{cid}` is in read-only mode",
-                def.id
-            )));
+        if let Some(cid) = cluster_id {
+            let now_ms = crate::real_helpers::current_epoch_ms();
+            let bg_store = crate::safety::BreakGlassStore::new();
+            if is_break_glass_unlocked
+                && !config.global_read_only
+                && !SafetyGuard::is_replay_cluster_id(cid)
+            {
+                drop(bg_store.unlock(
+                    cid,
+                    cid.as_str(),
+                    cid.as_str(),
+                    clustivo_types::BreakGlassDuration::Minutes15,
+                    None,
+                    config,
+                    now_ms,
+                ));
+            }
+            if SafetyGuard::is_effective_read_only_with_break_glass(cid, config, &bg_store, now_ms)
+            {
+                return Err(AppError::read_only_blocked(format!(
+                    "plugin `{}` blocked: cluster `{cid}` is in read-only mode",
+                    def.id
+                )));
+            }
         }
     }
 

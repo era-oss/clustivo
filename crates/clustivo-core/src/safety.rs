@@ -2144,7 +2144,7 @@ fn redact_yaml_doc_lines(doc_lines: &[&str], is_secret_doc: bool, out: &mut Vec<
 
 fn scrub_all_http_auth_schemes(line: &str) -> String {
     let mut out = line.to_owned();
-    for scheme in ["bearer ", "basic "] {
+    for scheme in ["bearer", "basic"] {
         let mut search_from = 0_usize;
         loop {
             let lower = out.to_ascii_lowercase();
@@ -2152,7 +2152,19 @@ fn scrub_all_http_auth_schemes(line: &str) -> String {
                 break;
             };
             let idx = search_from + rel_idx;
-            let after = idx + scheme.len();
+            let after_scheme = idx + scheme.len();
+            if after_scheme >= out.len() {
+                break;
+            }
+            let ws_len = out[after_scheme..]
+                .bytes()
+                .take_while(|b| matches!(*b, b' ' | b'\t'))
+                .count();
+            if ws_len == 0 {
+                search_from = after_scheme;
+                continue;
+            }
+            let after = after_scheme + ws_len;
             if after >= out.len() {
                 break;
             }
@@ -2254,7 +2266,33 @@ fn scrub_delimited_secret_tokens(line: &str) -> String {
     out
 }
 
+fn is_multi_document_yaml(yaml: &str) -> bool {
+    let mut resource_docs = 0_usize;
+    let mut cur_has_resource = false;
+    for line in yaml.lines() {
+        let trimmed = line.trim();
+        if trimmed == "---" || trimmed == "..." {
+            if cur_has_resource {
+                resource_docs += 1;
+                cur_has_resource = false;
+            }
+            continue;
+        }
+        let indent = line.len().saturating_sub(line.trim_start().len());
+        if indent == 0 && (trimmed.starts_with("kind:") || trimmed == "metadata:") {
+            cur_has_resource = true;
+        }
+    }
+    if cur_has_resource {
+        resource_docs += 1;
+    }
+    resource_docs > 1
+}
+
 fn extract_yaml_object_name(yaml: &str) -> Option<String> {
+    if is_multi_document_yaml(yaml) {
+        return None;
+    }
     let mut in_metadata = false;
     for line in yaml.lines() {
         let trimmed = line.trim();
@@ -2331,4 +2369,88 @@ fn looks_like_inline_secret_token(tok: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use clustivo_types::{ClusterEnvironment, ClusterUserSettings};
+
+    use super::*;
+
+    #[test]
+    fn scrub_http_auth_schemes_handles_repeated_spaces_and_tabs() {
+        let double_space = scrub_all_http_auth_schemes("Authorization: Bearer  tok_secret_123");
+        assert!(!double_space.contains("tok_secret_123"));
+        assert!(double_space.contains(REDACTED_MARKER));
+
+        let tab_sep = scrub_all_http_auth_schemes("Authorization: Bearer\ttok_secret_456");
+        assert!(!tab_sep.contains("tok_secret_456"));
+        assert!(tab_sep.contains(REDACTED_MARKER));
+
+        let basic_mixed = scrub_all_http_auth_schemes("Authorization: Basic \t dXNlcjpwYXNz");
+        assert!(!basic_mixed.contains("dXNlcjpwYXNz"));
+        assert!(basic_mixed.contains(REDACTED_MARKER));
+    }
+
+    #[test]
+    fn apply_yaml_multi_document_requires_cluster_id_or_alias() {
+        let prod = ClusterId::from("prod-us-east");
+        let mut cfg = AppConfig::default();
+        cfg.cluster_overrides.insert(
+            prod.clone(),
+            ClusterUserSettings {
+                environment: ClusterEnvironment::Production,
+                read_only: false,
+                display_name: Some("Prod East".to_owned()),
+                ..ClusterUserSettings::default()
+            },
+        );
+        let multi_yaml = "\
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: harmless-cm
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: dangerous-crb
+";
+        let err = SafetyGuard::check_command(
+            &CoreCommand::ApplyYaml {
+                cluster_id: prod.clone(),
+                yaml: multi_yaml.to_owned(),
+                force_conflicts: true,
+                confirmation_name: Some("harmless-cm".to_owned()),
+            },
+            &cfg,
+        )
+        .expect_err("first doc name must not confirm multi-document ApplyYaml");
+        assert_eq!(err.kind, ErrorKind::ConfirmationRequired);
+
+        assert!(
+            SafetyGuard::check_command(
+                &CoreCommand::ApplyYaml {
+                    cluster_id: prod.clone(),
+                    yaml: multi_yaml.to_owned(),
+                    force_conflicts: true,
+                    confirmation_name: Some("prod-us-east".to_owned()),
+                },
+                &cfg,
+            )
+            .is_ok()
+        );
+        assert!(
+            SafetyGuard::check_command(
+                &CoreCommand::ApplyYaml {
+                    cluster_id: prod,
+                    yaml: multi_yaml.to_owned(),
+                    force_conflicts: true,
+                    confirmation_name: Some("Prod East".to_owned()),
+                },
+                &cfg,
+            )
+            .is_ok()
+        );
+    }
 }

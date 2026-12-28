@@ -2036,7 +2036,8 @@ pub fn format_webhook_entries_markdown(
     let mut warning_count = 0usize;
     let mut info_count = 0usize;
     let mut healthy_count = 0usize;
-    let mut fail_policy_count = 0usize;
+    let mut webhook_fail_count = 0usize;
+    let mut policy_fail_count = 0usize;
     let mut ignore_policy_count = 0usize;
     for entry in entries {
         match entry.risk {
@@ -2046,7 +2047,11 @@ pub fn format_webhook_entries_markdown(
             clustivo_types::WebhookRiskLevel::Healthy => healthy_count += 1,
         }
         if entry.failure_policy.eq_ignore_ascii_case("Fail") {
-            fail_policy_count += 1;
+            if entry.kind.is_in_process_policy() {
+                policy_fail_count += 1;
+            } else {
+                webhook_fail_count += 1;
+            }
         } else if entry.failure_policy.eq_ignore_ascii_case("Ignore") {
             ignore_policy_count += 1;
         }
@@ -2057,7 +2062,9 @@ pub fn format_webhook_entries_markdown(
         warning_count,
         info_count,
         healthy_count,
-        fail_policy_count,
+        fail_policy_count: webhook_fail_count + policy_fail_count,
+        webhook_fail_count,
+        policy_fail_count,
         ignore_policy_count,
         ..Default::default()
     }
@@ -2087,21 +2094,30 @@ pub fn format_webhook_entries_markdown(
             clustivo_types::WebhookRiskLevel::Info => "INFO",
             clustivo_types::WebhookRiskLevel::Healthy => "HEALTHY",
         };
-        let svc = match (&entry.service_namespace, &entry.service_name) {
-            (Some(ns), Some(name)) => format!("{ns}/{name}"),
-            (None, Some(name)) => name.clone(),
-            _ => "—".to_owned(),
-        };
-        raw.push_str(&format!(
-            "\n#### [{risk_label}] {kind_label} `{}` / `{}`\n\
-             - **Failure Policy:** `{}`\n\
-             - **Service:** `{svc}` (exists: {}, ready endpoints: {})\n",
-            entry.config_name,
-            entry.webhook_name,
-            entry.failure_policy,
-            entry.service_exists,
-            entry.ready_endpoints
-        ));
+        if entry.kind.is_in_process_policy() {
+            raw.push_str(&format!(
+                "\n#### [{risk_label}] {kind_label} `{}` / `{}`\n\
+                 - **Failure Policy:** `{}`\n\
+                 - **Execution:** In-process (CEL)\n",
+                entry.config_name, entry.webhook_name, entry.failure_policy
+            ));
+        } else {
+            let svc = match (&entry.service_namespace, &entry.service_name) {
+                (Some(ns), Some(name)) => format!("{ns}/{name}"),
+                (None, Some(name)) => name.clone(),
+                _ => "—".to_owned(),
+            };
+            raw.push_str(&format!(
+                "\n#### [{risk_label}] {kind_label} `{}` / `{}`\n\
+                 - **Failure Policy:** `{}`\n\
+                 - **Service:** `{svc}` (exists: {}, ready endpoints: {})\n",
+                entry.config_name,
+                entry.webhook_name,
+                entry.failure_policy,
+                entry.service_exists,
+                entry.ready_endpoints
+            ));
+        }
         if let Some(t) = entry.timeout_seconds {
             raw.push_str(&format!("- **Timeout:** `{t}s`\n"));
         }
@@ -2126,6 +2142,30 @@ pub fn format_webhook_entries_markdown(
             .filter(|s| !s.is_empty())
         {
             raw.push_str(&format!("- **Object Selector:** `{obj_sel}`\n"));
+        }
+        if let Some(b_sel) = entry
+            .binding_selector_summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            raw.push_str(&format!("- **Binding Selector:** `{b_sel}`\n"));
+        }
+        if let Some(mc) = entry
+            .match_conditions_summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            raw.push_str(&format!("- **Match Conditions:** `{mc}`\n"));
+        }
+        if let Some(va) = entry
+            .validation_actions_summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            raw.push_str(&format!("- **Validation Actions:** `{va}`\n"));
         }
         if let Some(probe) = &entry.existing_objects_in_kube_system {
             raw.push_str(&format!(
@@ -3484,6 +3524,14 @@ pub struct GuiState {
     pub argo_sync_target: Option<ObjectKey>,
     pub argo_sync_options: ArgoSyncOptions,
     pub pending_promql_cluster: Option<ClusterId>,
+    pub pending_capacity_clusters: Option<Vec<ClusterId>>,
+    pub pending_sweep_all_clusters: Option<Vec<ClusterId>>,
+    pub pending_jsonpath_cluster: Option<ClusterId>,
+    pub pending_orphan_delete_cluster: Option<ClusterId>,
+    pub pending_incidents_cluster: Option<ClusterId>,
+    pub pending_pvc_disk_cluster: Option<ClusterId>,
+    pub pending_gitops_pr_clusters: VecDeque<ClusterId>,
+    pub pending_sliced_export_cluster: Option<ClusterId>,
     pub pending_ego_map_key: Option<ObjectKey>,
     pub pending_apply_yaml_key: Option<ObjectKey>,
     pub pending_conflict_refetch: Option<ObjectKey>,
@@ -3937,6 +3985,14 @@ impl GuiState {
             argo_sync_target: None,
             argo_sync_options: ArgoSyncOptions::default(),
             pending_promql_cluster: None,
+            pending_capacity_clusters: None,
+            pending_sweep_all_clusters: None,
+            pending_jsonpath_cluster: None,
+            pending_orphan_delete_cluster: None,
+            pending_incidents_cluster: None,
+            pending_pvc_disk_cluster: None,
+            pending_gitops_pr_clusters: VecDeque::new(),
+            pending_sliced_export_cluster: None,
             pending_ego_map_key: None,
             pending_apply_yaml_key: None,
             pending_conflict_refetch: None,
@@ -6862,6 +6918,7 @@ impl GuiState {
                     self.active_view = ActiveView::Capacity;
                     let ids = self.active_table_clusters();
                     if !ids.is_empty() {
+                        self.pending_capacity_clusters = Some(ids.clone());
                         cmds.push(CoreCommand::ComputeCapacityMatrix { cluster_ids: ids });
                     }
                 }
@@ -6946,9 +7003,11 @@ impl GuiState {
                 "all" | "ketall" => {
                     self.active_view = ActiveView::Workloads;
                     self.sweep_all.active = true;
+                    let ids = self.active_table_clusters();
+                    self.pending_sweep_all_clusters = Some(ids.clone());
                     cmds.push(CoreCommand::SweepAllResources {
                         filter: clustivo_types::SweepAllFilter {
-                            cluster_ids: self.active_table_clusters(),
+                            cluster_ids: ids,
                             namespace: self.selected_single_namespace(),
                             exclude_kinds: self.sweep_all.exclude_kinds.clone(),
                             label_selector: None,
@@ -7038,6 +7097,7 @@ impl GuiState {
                 "dfpv" => {
                     self.active_view = ActiveView::PvcDisk;
                     if let Some(cid) = active_cid {
+                        self.pending_pvc_disk_cluster = Some(cid.clone());
                         cmds.push(CoreCommand::ComputePvcDiskUsage {
                             cluster_id: cid,
                             namespace: self.selected_single_namespace(),
@@ -7486,6 +7546,10 @@ impl GuiState {
             self.table_pending_scroll_top = true;
             self.table_scroll_y = 0.0;
             self.orphan_selected_keys.clear();
+            self.selected_webhook_entries.clear();
+            self.selected_operator_kind = None;
+            self.snapshot_left_id = None;
+            self.snapshot_right_id = None;
             self.snapshot_active_diff_idx = None;
             self.argo_sync_dialog_open = false;
             self.argo_sync_target = None;
@@ -9087,6 +9151,16 @@ impl GuiState {
                     if self.table_pinned_top {
                         self.table_pending_scroll_top = true;
                     }
+                    if is_reset && !self.table_selected_keys.is_empty() {
+                        let kind_key = kind.canonical_key();
+                        if let Some(valid_uids) = cs.resource_uid_index.get(&kind_key) {
+                            self.table_selected_keys.retain(|sel| {
+                                sel.cluster_id != cluster_id
+                                    || sel.kind.canonical_key() != kind_key
+                                    || valid_uids.contains_key(&sel.uid)
+                            });
+                        }
+                    }
                     if !deletes.is_empty() && !self.table_selected_keys.is_empty() {
                         if deletes.len() > 8 && self.table_selected_keys.len() > 8 {
                             let del_set: HashSet<&ResourceUid> = deletes.iter().collect();
@@ -9111,7 +9185,7 @@ impl GuiState {
                 let key = *key;
                 let triage = triage.map(|t| *t);
                 let is_current = self.inspector.key.as_ref() == Some(&key);
-                if is_current || !self.inspector.open {
+                if self.inspector.open && is_current {
                     self.inspector.key = Some(key);
                     self.inspector.yaml = yaml.clone();
                     if let Some(cm) = &mut self.inspector.conflict_merge {
@@ -9284,17 +9358,30 @@ impl GuiState {
                     } else {
                         snapshot.title.clone()
                     };
+                    let inferred_cluster = {
+                        let mut parts = session_id.0.split(':');
+                        let candidate = match parts.next() {
+                            Some("exec" | "debug" | "local") => parts.next(),
+                            Some("ai") => {
+                                let _agent = parts.next();
+                                parts.next()
+                            }
+                            _ => None,
+                        };
+                        candidate
+                            .map(ClusterId::from)
+                            .filter(|cid| self.clusters.contains_key(cid))
+                    };
                     self.terminal.sessions.push(TerminalTabMeta {
                         session_id: session_id.clone(),
                         title,
                         kind_badge,
-                        context_label: self
-                            .active_cluster
+                        context_label: inferred_cluster
                             .as_ref()
                             .map(|c| c.0.clone())
                             .unwrap_or_default(),
-                        cluster_id: self.active_cluster.clone(),
-                        namespace: self.selected_single_namespace(),
+                        cluster_id: inferred_cluster,
+                        namespace: None,
                         closed_reason: None,
                     });
                 }
@@ -9451,6 +9538,11 @@ impl GuiState {
                 cs.xray_roots = roots;
             }
             CoreEvent::CapacityMatrixReady { rows } => {
+                if let Some(origin) = self.pending_capacity_clusters.take()
+                    && origin != self.active_table_clusters()
+                {
+                    return true;
+                }
                 let valid: HashSet<&str> = rows.iter().map(|r| r.id.as_str()).collect();
                 self.capacity_collapsed_ids
                     .retain(|id| valid.contains(id.as_str()));
@@ -9479,9 +9571,19 @@ impl GuiState {
                 }
             }
             CoreEvent::SweepAllResourcesReady(result) => {
+                if let Some(origin) = self.pending_sweep_all_clusters.take()
+                    && origin != self.active_table_clusters()
+                {
+                    return true;
+                }
                 self.sweep_all.result = Some(result);
             }
             CoreEvent::JsonPathQueryReady(result) => {
+                if let Some(origin) = self.pending_jsonpath_cluster.take()
+                    && self.active_cluster.as_ref() != Some(&origin)
+                {
+                    return true;
+                }
                 self.jsonpath_bar.result = Some(result);
                 self.jsonpath_bar.error = None;
             }
@@ -9788,23 +9890,29 @@ impl GuiState {
                 cluster_id,
                 snapshots,
             } => {
+                let is_active = self.active_cluster.as_ref() == Some(&cluster_id);
                 let cs = self.clusters.entry(cluster_id).or_default();
-                if self.snapshot_left_id.is_none() && snapshots.len() >= 2 {
-                    self.snapshot_left_id = Some(snapshots[1].id.clone());
-                    self.snapshot_right_id = Some(snapshots[0].id.clone());
-                } else if self.snapshot_right_id.is_none()
-                    && let Some(first) = snapshots.first()
-                {
-                    self.snapshot_right_id = Some(first.id.clone());
+                if is_active {
+                    if self.snapshot_left_id.is_none() && snapshots.len() >= 2 {
+                        self.snapshot_left_id = Some(snapshots[1].id.clone());
+                        self.snapshot_right_id = Some(snapshots[0].id.clone());
+                    } else if self.snapshot_right_id.is_none()
+                        && let Some(first) = snapshots.first()
+                    {
+                        self.snapshot_right_id = Some(first.id.clone());
+                    }
                 }
                 cs.config_snapshots = snapshots;
             }
             CoreEvent::ConfigSnapshotDiffReady(diff) => {
                 let diff = *diff;
                 let cid = diff.left.cluster_id.clone();
+                let is_active = self.active_cluster.as_ref() == Some(&cid);
                 let cs = self.clusters.entry(cid).or_default();
                 cs.config_snapshot_diff = Some(diff);
-                self.snapshot_active_diff_idx = None;
+                if is_active {
+                    self.snapshot_active_diff_idx = None;
+                }
             }
             CoreEvent::CloudClustersDiscovered { clusters, .. } => {
                 self.discovered_cloud_clusters = clusters;
@@ -9973,17 +10081,21 @@ impl GuiState {
                     )
                 });
                 let count = entries.len();
+                let is_active = self.active_cluster.as_ref() == Some(&cluster_id);
                 let cs = self.clusters.entry(cluster_id).or_default();
                 cs.local_drift_entries = entries;
-                self.inspector.local_drift_selected_idx = if count > 0 { Some(0) } else { None };
-                if let Some((live, local, name)) = first_pair {
-                    self.inspector.diff_title = format!("Local Drift: {name}");
-                    self.inspector.diff_left_label = "Live Cluster".to_owned();
-                    self.inspector.diff_right_label = "Local Manifest".to_owned();
-                    self.inspector.diff_left = live.clone();
-                    self.inspector.diff_right = local.clone();
-                    #[cfg(feature = "rune-ui")]
-                    self.set_yaml_diff_cached(format!("drift-{name}.yaml"), &live, &local);
+                if is_active {
+                    self.inspector.local_drift_selected_idx =
+                        if count > 0 { Some(0) } else { None };
+                    if let Some((live, local, name)) = first_pair {
+                        self.inspector.diff_title = format!("Local Drift: {name}");
+                        self.inspector.diff_left_label = "Live Cluster".to_owned();
+                        self.inspector.diff_right_label = "Local Manifest".to_owned();
+                        self.inspector.diff_left = live.clone();
+                        self.inspector.diff_right = local.clone();
+                        #[cfg(feature = "rune-ui")]
+                        self.set_yaml_diff_cached(format!("drift-{name}.yaml"), &live, &local);
+                    }
                 }
             }
             CoreEvent::WebhooksReady { cluster_id, report } => {
@@ -10055,7 +10167,7 @@ impl GuiState {
             }
             CoreEvent::YamlBlameReady(report) => {
                 let report = *report;
-                if self.inspector.key.as_ref() == Some(&report.key) || !self.inspector.open {
+                if self.inspector.open && self.inspector.key.as_ref() == Some(&report.key) {
                     self.inspector.blame_report = Some(report);
                     self.inspector.blame_enabled = true;
                 }
@@ -10063,23 +10175,35 @@ impl GuiState {
             CoreEvent::OrphanedResourcesReady(report) => {
                 let cid = report.cluster_id.clone();
                 let count = report.entries.len();
+                let is_active = self.active_cluster.as_ref() == Some(&cid);
                 let cs = self.clusters.entry(cid).or_default();
                 cs.orphan_report = Some(report);
-                self.orphan_selected_keys.clear();
-                self.status_message = format!("Orphan sweep found {count} unused resources");
+                if is_active {
+                    self.orphan_selected_keys.clear();
+                    self.status_message = format!("Orphan sweep found {count} unused resources");
+                }
             }
             CoreEvent::OrphanedResourcesDeleted(res) => {
                 let deleted = res.deleted_keys.len();
                 let failed = res.failed.len();
-                if let Some(cid) = self.active_cluster.clone() {
+                let pending_cid = self.pending_orphan_delete_cluster.take();
+                let target_cid = res
+                    .deleted_keys
+                    .first()
+                    .map(|k| k.cluster_id.clone())
+                    .or(pending_cid);
+                if let Some(cid) = target_cid {
+                    let is_active = self.active_cluster.as_ref() == Some(&cid);
                     let cs = self.clusters.entry(cid).or_default();
                     if let Some(rep) = &mut cs.orphan_report {
                         rep.entries.retain(|e| !res.deleted_keys.contains(&e.key));
                     }
                     cs.last_orphan_delete = Some(res.clone());
+                    if is_active {
+                        self.orphan_selected_keys
+                            .retain(|k| !res.deleted_keys.contains(k));
+                    }
                 }
-                self.orphan_selected_keys
-                    .retain(|k| !res.deleted_keys.contains(k));
                 let level = if failed > 0 {
                     GuiToastLevel::Warn
                 } else {
@@ -10106,9 +10230,12 @@ impl GuiState {
             }
             CoreEvent::PodResizePreviewReady(preview) => {
                 let preview = *preview;
-                self.pod_resize_modal.loading = false;
-                self.pod_resize_modal.key = Some(preview.key.clone());
-                self.pod_resize_modal.preview = Some(preview);
+                if self.pod_resize_modal.open
+                    && self.pod_resize_modal.key.as_ref() == Some(&preview.key)
+                {
+                    self.pod_resize_modal.loading = false;
+                    self.pod_resize_modal.preview = Some(preview);
+                }
             }
             CoreEvent::PodResizeApplied(status) => {
                 let status = *status;
@@ -10126,21 +10253,26 @@ impl GuiState {
             }
             CoreEvent::PodStartupWaterfallReady(waterfall) => {
                 let waterfall = *waterfall;
-                if self.inspector.key.as_ref() == Some(&waterfall.key) || !self.inspector.open {
+                if self.inspector.open && self.inspector.key.as_ref() == Some(&waterfall.key) {
                     self.inspector.startup_waterfall = Some(waterfall);
                 }
             }
             CoreEvent::IncidentsReady(incidents) => {
-                if let Some(cid) = self.active_cluster.clone() {
+                let target_cid = self
+                    .pending_incidents_cluster
+                    .take()
+                    .or_else(|| self.active_cluster.clone());
+                if let Some(cid) = target_cid {
                     let cs = self.clusters.entry(cid).or_default();
                     cs.incidents = incidents;
                 }
             }
             CoreEvent::PvcDiskUsageReady(rows) => {
+                let pending_cid = self.pending_pvc_disk_cluster.take();
                 let cid = rows
                     .first()
                     .map(|r| r.pvc_key.cluster_id.clone())
-                    .or_else(|| self.active_cluster.clone());
+                    .or(pending_cid);
                 if let Some(cid) = cid {
                     let cs = self.clusters.entry(cid).or_default();
                     cs.pvc_disk_usage = rows;
@@ -10193,7 +10325,11 @@ impl GuiState {
             }
             CoreEvent::GitOpsPrCompleted(res) => {
                 let summary = res.summary.clone();
-                if let Some(cid) = self.active_cluster.clone() {
+                let target_cid = self
+                    .pending_gitops_pr_clusters
+                    .pop_front()
+                    .or_else(|| self.active_cluster.clone());
+                if let Some(cid) = target_cid {
                     let cs = self.clusters.entry(cid).or_default();
                     cs.last_gitops_pr = Some(res);
                 }
@@ -10235,7 +10371,9 @@ impl GuiState {
             CoreEvent::RuntimeSecurityReady(report) => {
                 let report = *report;
                 let cid = report.cluster_id.clone();
-                self.falco_webhook_state = report.webhook_state.clone();
+                if self.active_cluster.as_ref() == Some(&cid) {
+                    self.falco_webhook_state = report.webhook_state.clone();
+                }
                 let cs = self.clusters.entry(cid).or_default();
                 cs.runtime_security = Some(report);
             }
@@ -10313,12 +10451,12 @@ impl GuiState {
                 cs.dns_probe = Some(report);
             }
             CoreEvent::AuthHealthReportReady(report) => {
-                if !report.permission_findings.is_empty() {
-                    if self.kubeconfig_permission_findings != report.permission_findings {
-                        self.kubeconfig_perms_banner_dismissed = false;
-                    }
-                    self.kubeconfig_permission_findings = report.permission_findings.clone();
+                if self.kubeconfig_permission_findings != report.permission_findings
+                    && !report.permission_findings.is_empty()
+                {
+                    self.kubeconfig_perms_banner_dismissed = false;
                 }
+                self.kubeconfig_permission_findings = report.permission_findings.clone();
                 self.auth_health = Some(report);
             }
             CoreEvent::SessionImpersonationUpdated(state) => {
@@ -10360,9 +10498,11 @@ impl GuiState {
                 self.compare_matrix = Some(*matrix);
             }
             CoreEvent::RcaDossierReady(dossier) => {
-                self.rca_loading = false;
-                self.rca_error = None;
-                self.rca_dossier = Some(*dossier);
+                if self.active_cluster.as_ref() == Some(&dossier.cluster_id) {
+                    self.rca_loading = false;
+                    self.rca_error = None;
+                    self.rca_dossier = Some(*dossier);
+                }
             }
             CoreEvent::RcaDossierExported {
                 path,
@@ -10398,20 +10538,19 @@ impl GuiState {
                 self.kueue_report_by_cluster.insert(cid, *report);
             }
             CoreEvent::HelmLiveDriftReady(report) => {
-                self.helm_live_drift_loading = false;
-                self.helm_live_drift_error = None;
-                if self
-                    .helm_live_drift_target
-                    .as_ref()
-                    .is_some_and(|(c, ns, r)| {
-                        c != &report.cluster_id
-                            || ns != &report.namespace
-                            || r != &report.release_name
-                    })
-                {
-                    self.helm_live_drift_target = None;
+                let target_matches =
+                    self.helm_live_drift_target
+                        .as_ref()
+                        .is_none_or(|(c, ns, r)| {
+                            c == &report.cluster_id
+                                && ns == &report.namespace
+                                && r == &report.release_name
+                        });
+                if self.active_cluster.as_ref() == Some(&report.cluster_id) && target_matches {
+                    self.helm_live_drift_loading = false;
+                    self.helm_live_drift_error = None;
+                    self.helm_live_drift_report = Some(*report);
                 }
-                self.helm_live_drift_report = Some(*report);
             }
             CoreEvent::AiRoProxyAuditUpdated(summary) => {
                 self.ro_proxy_audit = Some(summary);
@@ -10558,7 +10697,11 @@ impl GuiState {
                     "Sliced {} file(s) to {} ({} skipped)",
                     result.files_written, result.output_dir, result.documents_skipped
                 );
-                if let Some(cid) = self.active_cluster.clone() {
+                let target_cid = self
+                    .pending_sliced_export_cluster
+                    .take()
+                    .or_else(|| self.active_cluster.clone());
+                if let Some(cid) = target_cid {
                     let cs = self.clusters.entry(cid).or_default();
                     cs.last_slice_export = Some(result);
                 }
@@ -14751,5 +14894,156 @@ status:
                 ..
             } if namespaces.is_empty()
         )));
+    }
+
+    #[test]
+    fn auth_health_clears_stale_permission_findings() {
+        let mut gui = GuiState::new(PlatformProfile::default(), default_mock_config());
+        let finding = KubeconfigPermissionFinding {
+            path: "/home/u/.kube/config".to_owned(),
+            display_path: "~/.kube/config".to_owned(),
+            status: clustivo_types::KubeconfigPermissionStatus::OverlyPermissive,
+            mode_octal: Some("0644".to_owned()),
+            reasons: vec!["group/world readable".to_owned()],
+            remediation_command: Some("chmod 600 ~/.kube/config".to_owned()),
+        };
+        gui.kubeconfig_perms_banner_dismissed = true;
+        gui.apply_core_event(CoreEvent::AuthHealthReportReady(
+            KubeconfigAuthHealthReport {
+                permission_findings: vec![finding],
+                ..Default::default()
+            },
+        ));
+        assert_eq!(gui.kubeconfig_permission_findings.len(), 1);
+        assert!(
+            !gui.kubeconfig_perms_banner_dismissed,
+            "new non-empty findings must resurface banner"
+        );
+
+        gui.kubeconfig_perms_banner_dismissed = true;
+        gui.apply_core_event(CoreEvent::AuthHealthReportReady(
+            KubeconfigAuthHealthReport::default(),
+        ));
+        assert!(
+            gui.kubeconfig_permission_findings.is_empty(),
+            "empty report after chmod 600 must clear stale permission findings"
+        );
+        assert!(
+            gui.kubeconfig_perms_banner_dismissed,
+            "clearing findings must not flip dismissed flag unnecessarily"
+        );
+    }
+
+    #[test]
+    fn resource_batch_reset_prunes_stale_table_selections() {
+        let mut gui = GuiState::new(PlatformProfile::default(), default_mock_config());
+        let cid = ClusterId::from(STAGING_CLUSTER_ID);
+        gui.select_cluster_local(cid.clone());
+        gui.active_view = ActiveView::Workloads;
+        gui.active_kind = ResourceKindRef::pod();
+
+        let p1 = sample_pod(
+            STAGING_CLUSTER_ID,
+            "default",
+            "pod-keep",
+            "Running",
+            HealthLevel::Healthy,
+            0,
+        );
+        let p2 = sample_pod(
+            STAGING_CLUSTER_ID,
+            "default",
+            "pod-gone",
+            "Running",
+            HealthLevel::Healthy,
+            0,
+        );
+        gui.table_selected_keys = vec![p1.key.clone(), p2.key.clone()];
+        gui.apply_core_event(CoreEvent::ResourceBatch {
+            cluster_id: cid,
+            kind: ResourceKindRef::pod(),
+            is_reset: true,
+            upserts: vec![p1.clone()],
+            deletes: Vec::new(),
+        });
+        assert_eq!(gui.table_selected_keys, vec![p1.key]);
+    }
+
+    #[test]
+    fn late_inspector_responses_do_not_repopulate_closed_inspector() {
+        let mut gui = GuiState::new(PlatformProfile::default(), default_mock_config());
+        let key = ObjectKey {
+            cluster_id: ClusterId::from(STAGING_CLUSTER_ID),
+            kind: ResourceKindRef::pod(),
+            namespace: Some("default".to_owned()),
+            name: "late-pod".to_owned(),
+            uid: ResourceUid::from("uid-late"),
+        };
+        gui.inspector.open = false;
+        gui.inspector.key = None;
+
+        gui.apply_core_event(CoreEvent::ResourceFullLoaded {
+            key: Box::new(key.clone()),
+            yaml: "kind: Pod\n".to_owned(),
+            triage: None,
+            used_by: Vec::new(),
+            raw_json: serde_json::json!({}),
+        });
+        assert!(gui.inspector.key.is_none());
+        assert!(gui.inspector.yaml.is_empty());
+
+        gui.apply_core_event(CoreEvent::YamlBlameReady(Box::new(
+            clustivo_types::YamlBlameReport {
+                key: key.clone(),
+                ..Default::default()
+            },
+        )));
+        assert!(gui.inspector.blame_report.is_none());
+
+        gui.apply_core_event(CoreEvent::PodStartupWaterfallReady(Box::new(
+            clustivo_types::PodStartupWaterfall {
+                key,
+                ..Default::default()
+            },
+        )));
+        assert!(gui.inspector.startup_waterfall.is_none());
+    }
+
+    #[test]
+    fn select_cluster_local_and_stale_async_cluster_guards() {
+        let mut gui = GuiState::new(PlatformProfile::default(), default_mock_config());
+        let c1 = ClusterId::from("cluster-a");
+        let c2 = ClusterId::from("cluster-b");
+        gui.select_cluster_local(c1.clone());
+        gui.selected_webhook_entries.insert("wh-1".to_owned());
+        gui.selected_operator_kind = Some(clustivo_types::OperatorKind::CertManager);
+        gui.snapshot_left_id = Some("s1".to_owned());
+        gui.snapshot_right_id = Some("s2".to_owned());
+
+        gui.select_cluster_local(c2);
+        assert!(gui.selected_webhook_entries.is_empty());
+        assert!(gui.selected_operator_kind.is_none());
+        assert!(gui.snapshot_left_id.is_none());
+        assert!(gui.snapshot_right_id.is_none());
+
+        gui.helm_live_drift_loading = true;
+        gui.apply_core_event(CoreEvent::HelmLiveDriftReady(Box::new(
+            HelmLiveDriftReport {
+                cluster_id: c1.clone(),
+                namespace: "default".to_owned(),
+                release_name: "app".to_owned(),
+                ..Default::default()
+            },
+        )));
+        assert!(gui.helm_live_drift_loading);
+        assert!(gui.helm_live_drift_report.is_none());
+
+        gui.rca_loading = true;
+        gui.apply_core_event(CoreEvent::RcaDossierReady(Box::new(RcaDossier {
+            cluster_id: c1,
+            ..Default::default()
+        })));
+        assert!(gui.rca_loading);
+        assert!(gui.rca_dossier.is_none());
     }
 }

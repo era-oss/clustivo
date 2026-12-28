@@ -23,7 +23,7 @@
 
 ## 1. Exact Toolchain & Workspace Root Configuration
 
-Broomie pins **Rust Edition 2024**, Cargo **`resolver = "3"`**, and **`rust-version = "1.100"`** (toolchain `1.100.1`).
+Clustivo follows Broomie's baseline conventions: **Rust Edition 2024**, Cargo **`resolver = "3"`**, and **`rust-version = "1.100"`** (toolchain `1.100.1`).
 
 ### 1.1 `rust-toolchain.toml`
 
@@ -181,8 +181,8 @@ rustflags = ["-C", "link-arg=/STACK:8388608"]
   - Defines `[profile.ci]` with `fail-fast = false`, `failure-output = "immediate-final"`, `slow-timeout = { period = "60s", terminate-after = 3 }`, `status-level = "pass"`, `final-status-level = "slow"`.
   - Uses `[test-groups]` (`max-threads = 1` or `2`) for heavy E2E / live-probe tests, and `threads-required = "num-cpus"` for performance benchmark binaries.
 - **`mise.toml`**:
-  - Pins `rust = "1.100.1"`, `cargo:cargo-nextest = "0.9.154"`, `cargo:cargo-deny = "0.22.3"`, `cargo:cargo-audit = "0.23.0"`, `cargo:cargo-machete = "0.10.1"`, `cargo:cargo-dist = "0.34.0"`, `cargo:typos-cli = "1.53.0"`, `cargo:bacon = "3.27.0"`, `taplo = "0.10.0"`, `zig = "0.17.1"`, `just = "1.59.0"`, `git-cliff = "2.14.2"`, `lefthook = "2.3.3"`, `shellcheck = "0.12.0"`, `minisign = "2.0.1"`, `aqua:rhysd/actionlint = "1.7.12"`.
-  - Sets `RUST_BACKTRACE = "1"` and `RUST_LOG = "<app>=debug"`.
+  - Pins `rust = "1.100.1"`, `cargo:cargo-nextest = "0.9.154"`, `cargo:cargo-deny = "0.22.3"`, `cargo:cargo-audit = "0.23.0"`, `cargo:cargo-machete = "0.10.1"`, `cargo:cargo-dist = "0.34.0"`, `cargo:typos-cli = "1.53.0"`, `cargo:bacon = "3.27.0"`, `taplo = "0.10.0"`, `zig = "0.17.1"`, `just = "1.60.0"`, `git-cliff = "2.14.2"`, `lefthook = "2.3.3"`, `shellcheck = "0.12.0"`, `helm = "4.3.3"`, `k3d = "5.9.0"`, `minisign = "2.0.1"`.
+  - Sets `RUST_BACKTRACE = "1"` and `RUST_LOG = "clustivo=debug"`.
 - **`lefthook.yml`**:
   - `pre-commit`: runs `mise run verify` (`NEXTEST_SHOW_PROGRESS: counter`).
   - `pre-push`: runs `mise run audit:update-db`, then `mise run verify -- --reuse-verified-tree` (reuses a verified Git tree stamp within 24h on a clean tree while still running fresh `cargo audit`).
@@ -713,13 +713,13 @@ pixels.with_rgba(|w, h, rgba| {
 Every Rune binary in debug mode (or release mode with `rune/tooling`) automatically supports:
 ```bash
 # List registered AppSpec::scenes
-./target/debug/clustivo-gui --list-scenes
+./target/debug/clustivo --list-scenes
 
 # Export accessibility/element tree JSON + GPU-rendered PNG (uses Vulkan / Lavapipe on Linux)
-./target/debug/clustivo-gui --scene default --tree /tmp/tree.json --snap /tmp/snap.png
+./target/debug/clustivo --scene default --tree /tmp/tree.json --snap /tmp/snap.png
 
 # Live window smoke under Xvfb
-xvfb-run -a timeout 4s ./target/debug/clustivo-gui --standalone
+xvfb-run -a timeout 4s ./target/debug/clustivo --standalone
 ```
 If no hardware GPU is present on Linux, point `VK_DRIVER_FILES` and `VK_ICD_FILENAMES` to a Mesa Lavapipe software Vulkan ICD JSON (`libvulkan_lvp.so`).
 
@@ -758,7 +758,7 @@ Verified via read-only commands on this host (`Linux omarchy 7.3.6-17-omarchy x8
 
 ### 11.1 Rust & `mise` Toolchain
 
-> **Important**: `rustc`, `cargo`, `rustup`, `helm`, `cargo-nextest`, `cargo-deny`, `zig`, etc. are managed by **`mise` 2026.12.8** (`/usr/bin/mise`). No global `rust` version is currently set in `~/.config/mise/config.toml`, so bare `cargo` fails in `/home/oo00spy00oo/Work/Sources/clustivo` until Clustivo has its own `mise.toml` (with `rust = "1.100.1"` + `mise trust`) or commands are run via `mise x rust@1.100.1 -- <cmd>`.
+> **Note**: `rustc`, `cargo`, `rustup`, `helm`, `cargo-nextest`, `cargo-deny`, `zig`, etc. are managed by **`mise` 2026.12.8** (`/usr/bin/mise`). Run `mise trust` once in `/home/oo00spy00oo/Work/Sources/clustivo` so `mise exec -- <cmd>` uses the pinned versions from `mise.toml`.
 
 | Tool | Status | Exact Version / Location |
 | :--- | :--- | :--- |
@@ -799,7 +799,7 @@ Verified via read-only commands on this host (`Linux omarchy 7.3.6-17-omarchy x8
 
 ### 11.4 Immediate First-Step Checklist for Clustivo Scaffolding
 
-1. Create `rust-toolchain.toml` (`1.100.1`), `mise.toml` (pinning `rust = "1.100.1"`, `cargo:cargo-nextest = "0.9.154"`, `cargo:cargo-deny = "0.22.3"`, `taplo = "0.10.0"`, `zig = "0.17.1"`, `helm = "4.3.2"`, `k3d = "5.9.0"`), and run `mise trust` in `/home/oo00spy00oo/Work/Sources/clustivo`.
+1. Create `rust-toolchain.toml` (`1.100.1`), `mise.toml` (pinning `rust = "1.100.1"`, `cargo:cargo-nextest = "0.9.154"`, `cargo:cargo-deny = "0.22.3"`, `taplo = "0.10.0"`, `zig = "0.17.1"`, `helm = "4.3.3"`, `k3d = "5.9.0"`), and run `mise trust` in `/home/oo00spy00oo/Work/Sources/clustivo`.
 2. Add root `Cargo.toml` with `edition = "2024"`, `resolver = "3"`, and `rune` + `rune-kit` pinned to `fe9b5cfd5409a32d66958d3ecad4645197ae2c75` (no `[patch.crates-io]` entries needed).
 3. Add `.cargo/config.toml` with the 8 MiB Windows MSVC stack flag (`/STACK:8388608`).
 4. Scaffold layered crates (`clustivo-platform` -> `clustivo-kube` / `clustivo-core` -> `clustivo-i18n` -> `clustivo-gui` with optional `rune-ui` feature + `MockCoreBackend` under `test-support`).

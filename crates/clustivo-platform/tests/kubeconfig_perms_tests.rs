@@ -26,6 +26,18 @@ fn format_display_path_shortens_home_prefix_cleanly() {
         format_display_path(Path::new("/home/alice/.kube/config"), None),
         "/home/alice/.kube/config"
     );
+    assert_eq!(
+        format_display_path(Path::new(r"/home/alice/.kube\config"), Some(home)),
+        "~/.kube/config"
+    );
+    #[cfg(windows)]
+    assert_eq!(
+        format_display_path(
+            Path::new(r"C:\Users\alice\.kube\config"),
+            Some(Path::new(r"C:\Users\alice")),
+        ),
+        "~/.kube/config"
+    );
 }
 
 #[test]
@@ -90,6 +102,32 @@ mod unix_tests {
         let cache_json = kube.join("cluster.json");
         std::fs::write(&cache_json, r#"{"kind":"Config","apiVersion":"v1"}"#).expect("write json");
 
+        let oidc_cache_json = kube.join("oidc-cache.json");
+        std::fs::write(
+            &oidc_cache_json,
+            r#"{"token":"secret","expires_at":"2026-01-01T00:00:00Z"}"#,
+        )
+        .expect("write oidc cache json");
+
+        let deploy_json = kube.join("deployment.json");
+        std::fs::write(
+            &deploy_json,
+            r#"{"apiVersion":"apps/v1","kind":"Deployment","clusters":[]}"#,
+        )
+        .expect("write deployment json");
+
+        let array_json = kube.join("list.json");
+        std::fs::write(&array_json, r#"[{"name":"item"}]"#).expect("write array json");
+
+        let json_kubeconfig = kube.join("kubeconfig.json");
+        std::fs::write(
+            &json_kubeconfig,
+            r#"{"apiVersion":"v1","kind":"Config","clusters":[{"name":"dev"}],"contexts":[{"name":"dev"}],"current-context":"dev"}"#,
+        )
+        .expect("write json kubeconfig");
+        std::fs::set_permissions(&json_kubeconfig, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod");
+
         let deploy_yaml = kube.join("deployment.yaml");
         std::fs::write(
             &deploy_yaml,
@@ -147,9 +185,13 @@ mod unix_tests {
         assert!(!is_kubeconfig_yaml_file(&dot_hidden));
         assert!(!is_kubeconfig_yaml_file(&notes_txt));
         assert!(!is_kubeconfig_yaml_file(&cache_json));
+        assert!(!is_kubeconfig_yaml_file(&oidc_cache_json));
+        assert!(!is_kubeconfig_yaml_file(&deploy_json));
+        assert!(!is_kubeconfig_yaml_file(&array_json));
         assert!(!is_kubeconfig_yaml_file(&deploy_yaml));
         assert!(!is_kubeconfig_yaml_file(&misc_yaml));
         assert!(!is_kubeconfig_yaml_file(&binary_no_ext));
+        assert!(is_kubeconfig_yaml_file(&json_kubeconfig));
         assert!(is_kubeconfig_yaml_file(&cfg_default));
         assert!(is_kubeconfig_yaml_file(&cfg_no_kind));
         assert!(is_kubeconfig_yaml_file(&cfg_partial));
@@ -161,12 +203,29 @@ mod unix_tests {
             discovered,
             vec![
                 cfg_default,
+                json_kubeconfig,
                 cfg_partial,
                 cfg_no_kind,
                 cfg_quoted,
                 cfg_utf8_boundary,
             ]
         );
+    }
+
+    #[test]
+    fn skips_fifo_without_blocking() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let fifo_path = tmp.path().join("kubeconfig-pipe");
+        let c_path = CString::new(fifo_path.as_os_str().as_bytes()).expect("cstr");
+        // SAFETY: `c_path` is a valid NUL-terminated path in a freshly created tempdir.
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo should succeed");
+
+        assert!(!is_kubeconfig_yaml_file(&fifo_path));
+        assert!(!is_kubeconfig_yaml_file(tmp.path()));
     }
 
     #[allow(clippy::expect_used)]

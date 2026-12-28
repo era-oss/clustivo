@@ -2122,6 +2122,7 @@ async fn layer2_plugins_validation_shell_injection_block_and_safety_guard() {
         &prod_cfg,
         Some(&ClusterId::from(PROD_CLUSTER_ID)),
         None,
+        false,
         Duration::from_secs(5),
     )
     .await
@@ -3653,6 +3654,7 @@ async fn plugin_action_blocked_in_read_only_even_when_confirm_false() {
         &prod_cfg,
         Some(&ClusterId::from(PROD_CLUSTER_ID)),
         None,
+        false,
         Duration::from_secs(5),
     )
     .await
@@ -3674,6 +3676,7 @@ async fn plugin_action_blocked_in_read_only_even_when_confirm_false() {
         &unlocked_prod_cfg,
         Some(&ClusterId::from(PROD_CLUSTER_ID)),
         None,
+        false,
         Duration::from_secs(5),
     )
     .await

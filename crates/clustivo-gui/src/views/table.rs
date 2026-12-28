@@ -948,12 +948,16 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                 .fill(k.c.danger.bg)
                 .border(1.0, k.c.danger.border)
                 .child(
-                    text(format!("Filter DSL error: {err}"))
-                        .font(k.ty.small)
-                        .color(k.c.danger.fg)
-                        .wrap()
-                        .w_full()
-                        .min_w(0.0),
+                    text(tr_key_fmt(
+                        lang,
+                        MsgKey::TableFilterDslError,
+                        &[("err", err)],
+                    ))
+                    .font(k.ty.small)
+                    .color(k.c.danger.fg)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
                 ),
         );
     }
@@ -1218,12 +1222,16 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
             .fill(k.c.layer_01)
             .border(1.0, k.c.border_strong)
             .child(
-                text(format!("{} — Child Pods", found.record.key.name))
-                    .font(theme.ty_section)
-                    .color(k.c.text_base)
-                    .truncate()
-                    .w_full()
-                    .min_w(0.0),
+                text(tr_key_fmt(
+                    lang,
+                    MsgKey::TableHoverChildPods,
+                    &[("name", &found.record.key.name)],
+                ))
+                .font(theme.ty_section)
+                .color(k.c.text_base)
+                .truncate()
+                .w_full()
+                .min_w(0.0),
             )
             .child(
                 text(format!(
@@ -2559,7 +2567,11 @@ fn render_webhooks_audit_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option
     if let Some(r) = report {
         if r.critical_count > 0 {
             header = header.child(dual_pill(
-                &format!("{} CRITICAL", r.critical_count),
+                &format!(
+                    "{} {}",
+                    r.critical_count,
+                    tr_key(lang, MsgKey::WebhooksCritical)
+                ),
                 StatusGlyph::Diamond,
                 theme.k8s.failed,
                 theme,
@@ -2567,7 +2579,11 @@ fn render_webhooks_audit_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option
         }
         if r.warning_count > 0 {
             header = header.child(dual_pill(
-                &format!("{} WARNING", r.warning_count),
+                &format!(
+                    "{} {}",
+                    r.warning_count,
+                    tr_key(lang, MsgKey::WebhooksWarning)
+                ),
                 StatusGlyph::Triangle,
                 theme.k8s.pending,
                 theme,
@@ -2582,15 +2598,31 @@ fn render_webhooks_audit_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option
             ));
         }
         if r.fail_policy_count > 0 || r.ignore_policy_count > 0 {
-            header = header.child(chip_pill(
-                &format!(
-                    "Fail: {} / Ignore: {}",
-                    r.fail_policy_count, r.ignore_policy_count
-                ),
-                theme,
-            ));
+            let policy_pill = if r.policy_fail_count > 0 {
+                let wf = r.webhook_fail_count.to_string();
+                let pf = r.policy_fail_count.to_string();
+                let ig = r.ignore_policy_count.to_string();
+                tr_key_fmt(
+                    lang,
+                    MsgKey::WebhooksFailPolicySplit,
+                    &[("webhook_fail", &wf), ("policy_fail", &pf), ("ignore", &ig)],
+                )
+            } else {
+                let fail = r.fail_policy_count.to_string();
+                let ig = r.ignore_policy_count.to_string();
+                tr_key_fmt(
+                    lang,
+                    MsgKey::WebhooksFailIgnoreSummary,
+                    &[("fail", &fail), ("ignore", &ig)],
+                )
+            };
+            header = header.child(chip_pill(&policy_pill, theme));
         }
-        header = header.child(chip_pill(&format!("{} audited", r.entries.len()), theme));
+        let audited = r.entries.len().to_string();
+        header = header.child(chip_pill(
+            &tr_key_fmt(lang, MsgKey::WebhooksAuditedCount, &[("count", &audited)]),
+            theme,
+        ));
     }
 
     header = header
@@ -2797,7 +2829,9 @@ fn render_webhooks_audit_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option
                 WebhookRiskLevel::Info => (theme.k8s.creating, StatusGlyph::CirclePartial),
                 WebhookRiskLevel::Healthy => (theme.k8s.running, StatusGlyph::CircleFilled),
             };
-            let ep_badge = if !entry.service_exists && entry.service_name.is_some() {
+            let ep_badge = if entry.kind.is_in_process_policy() {
+                tr_key(lang, MsgKey::WebhooksCelInProcess).to_owned()
+            } else if !entry.service_exists && entry.service_name.is_some() {
                 tr(lang, "webhooks.missing_service").to_owned()
             } else if entry.ready_endpoints == 0 && entry.service_name.is_some() {
                 tr(lang, "webhooks.zero_endpoints").to_owned()
@@ -2814,7 +2848,8 @@ fn render_webhooks_audit_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option
                     entry.ready_endpoints
                 )
             } else {
-                format!("{} ready ep", entry.ready_endpoints)
+                let cnt = entry.ready_endpoints.to_string();
+                tr_key_fmt(lang, MsgKey::WebhooksReadyEpCount, &[("count", &cnt)])
             };
             let checkbox = k.interactive(
                 row()
@@ -2915,6 +2950,24 @@ fn render_webhooks_audit_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option
                     .min_w(0.0),
                 );
             }
+            if let Some(ns_sel) = entry
+                .namespace_selector_summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                row_el = row_el.child(
+                    text(format!(
+                        "{}: {ns_sel}",
+                        tr_key(lang, MsgKey::WebhooksNamespaceSelector)
+                    ))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+                );
+            }
             if let Some(obj_sel) = entry
                 .object_selector_summary
                 .as_deref()
@@ -2925,6 +2978,60 @@ fn render_webhooks_audit_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option
                     text(format!(
                         "{}: {obj_sel}",
                         tr(lang, "webhooks.object_selector")
+                    ))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+                );
+            }
+            if let Some(b_sel) = entry
+                .binding_selector_summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                row_el = row_el.child(
+                    text(format!(
+                        "{}: {b_sel}",
+                        tr_key(lang, MsgKey::WebhooksBindingSelector)
+                    ))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+                );
+            }
+            if let Some(mc) = entry
+                .match_conditions_summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                row_el = row_el.child(
+                    text(format!(
+                        "{}: {mc}",
+                        tr_key(lang, MsgKey::WebhooksMatchConditions)
+                    ))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+                );
+            }
+            if let Some(va) = entry
+                .validation_actions_summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                row_el = row_el.child(
+                    text(format!(
+                        "{}: {va}",
+                        tr_key(lang, MsgKey::WebhooksValidationActions)
                     ))
                     .font(k.ty.small)
                     .color(k.c.text_muted)
@@ -3116,7 +3223,7 @@ fn render_operators_microview_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> O
 
     if summaries.is_empty() {
         wrapper = wrapper.child(
-            text("Scanning or no ecosystem operators detected on this cluster (Cert-Manager, Istio, Cilium, Prometheus, Kyverno, etc.). Click Rescan to check again.")
+            text(tr_key(lang, MsgKey::OperatorsEmptyScanHint))
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .wrap()
@@ -3666,10 +3773,15 @@ fn mount_bulk_table_modal<S: GuiHost>(
         );
     }
     if count > 6 {
+        let rem = (count - 6).to_string();
         target_list = target_list.child(
-            text(format!("… and {} more", count - 6))
-                .font(k.ty.small)
-                .color(k.c.text_muted),
+            text(tr_key_fmt(
+                lang,
+                MsgKey::TableBulkAndMore,
+                &[("count", &rem)],
+            ))
+            .font(k.ty.small)
+            .color(k.c.text_muted),
         );
     }
 
@@ -3786,12 +3898,16 @@ fn mount_bulk_table_modal<S: GuiHost>(
     } else if let Some(expected) = single_expected {
         body = body
             .child(
-                text(format!("Type `{expected}` to confirm:"))
-                    .font(k.ty.small_medium)
-                    .color(k.c.text_base)
-                    .wrap()
-                    .w_full()
-                    .min_w(0.0),
+                text(tr_key_fmt(
+                    lang,
+                    MsgKey::TableBulkTypeToConfirm,
+                    &[("expected", expected)],
+                ))
+                .font(k.ty.small_medium)
+                .color(k.c.text_base)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
             )
             .child(
                 TextInput::new(&gui.widgets.bulk_confirm_input_edit)

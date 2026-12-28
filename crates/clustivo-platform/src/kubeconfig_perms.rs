@@ -28,10 +28,10 @@ const SKIP_EXACT_NAMES: &[&str] = &[
 ];
 const SKIP_SUFFIXES: &[&str] = &[
     ".bak", ".backup", ".orig", ".swp", ".swo", ".swn", ".tmp", ".temp", ".lock", ".lck", ".log",
-    ".txt", ".md", ".json", ".toml", ".ini", ".sh", ".ps1", ".bat", ".png", ".jpg", ".jpeg",
-    ".gif", ".webp", ".svg", ".ico", ".pdf", ".zip", ".tar", ".gz", ".xz", ".bz2", ".zst", ".exe",
-    ".dll", ".so", ".dylib", ".dmg", ".bin", ".db", ".sqlite", ".sqlite3", ".crt", ".cer", ".der",
-    ".key", ".pem", ".p12", ".pfx", ".jks", ".pub",
+    ".txt", ".md", ".toml", ".ini", ".sh", ".ps1", ".bat", ".png", ".jpg", ".jpeg", ".gif",
+    ".webp", ".svg", ".ico", ".pdf", ".zip", ".tar", ".gz", ".xz", ".bz2", ".zst", ".exe", ".dll",
+    ".so", ".dylib", ".dmg", ".bin", ".db", ".sqlite", ".sqlite3", ".crt", ".cer", ".der", ".key",
+    ".pem", ".p12", ".pfx", ".jks", ".pub",
 ];
 
 fn is_skipped_kube_entry_name(path: &Path) -> bool {
@@ -50,15 +50,52 @@ fn is_skipped_kube_entry_name(path: &Path) -> bool {
         || SKIP_SUFFIXES.iter().any(|suffix| lower.ends_with(suffix))
 }
 
-/// Returns `true` when `path` is a non-hidden, non-excluded file whose content looks like a
-/// YAML Kubernetes kubeconfig document.
+fn looks_like_kubeconfig_json(text: &str) -> bool {
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    if !trimmed.starts_with('{') {
+        return false;
+    }
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(trimmed)
+    else {
+        return false;
+    };
+    let kind = map.get("kind").and_then(serde_json::Value::as_str);
+    let has_other_kind = kind.is_some_and(|k| !k.is_empty() && k != "Config");
+    if has_other_kind {
+        return false;
+    }
+    let has_kind_config = kind == Some("Config");
+    let has_api_version = map
+        .get("apiVersion")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|v| !v.is_empty());
+    let has_clusters = map.contains_key("clusters");
+    let has_contexts = map.contains_key("contexts");
+    let has_users = map.contains_key("users");
+    let has_current_context = map.contains_key("current-context");
+    let kube_sections = u8::from(has_clusters)
+        + u8::from(has_contexts)
+        + u8::from(has_users)
+        + u8::from(has_current_context);
+
+    (has_kind_config && (has_clusters || has_contexts || has_current_context))
+        || (has_api_version && kube_sections >= 1)
+        || kube_sections >= 2
+}
+
+/// Returns `true` when `path` is a non-hidden, non-excluded regular file (or symlink to one)
+/// whose content looks like a YAML or JSON Kubernetes kubeconfig document.
 ///
-/// Inspects up to 256 KiB of text strictly read-only, rejecting binary files (NUL byte or invalid
-/// UTF-8), non-`Config` Kubernetes manifests (e.g. `kind: Deployment`), and OS metadata files such
-/// as macOS `.DS_Store`.
+/// Inspects up to 256 KiB of text strictly read-only, rejecting non-regular files (such as FIFOs)
+/// before opening, binary files (NUL byte or invalid UTF-8), non-`Config` Kubernetes manifests
+/// (e.g. `kind: Deployment`), non-kubeconfig JSON files (such as caches), and OS metadata files
+/// such as macOS `.DS_Store`.
 #[must_use]
 pub fn is_kubeconfig_yaml_file(path: &Path) -> bool {
     if is_skipped_kube_entry_name(path) {
+        return false;
+    }
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
         return false;
     }
     let Ok(file) = std::fs::File::open(path) else {
@@ -85,6 +122,15 @@ pub fn is_kubeconfig_yaml_file(path: &Path) -> bool {
         }
         Err(_) => return false,
     };
+
+    let is_json_ext = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+    let trimmed_doc = text.trim_start_matches('\u{feff}').trim_start();
+    if is_json_ext || trimmed_doc.starts_with('{') {
+        return looks_like_kubeconfig_json(text);
+    }
 
     let mut has_api_version = false;
     let mut has_kind_config = false;
@@ -242,7 +288,7 @@ pub fn format_display_path(path: &Path, home_dir: Option<&Path>) -> String {
         if rel.as_os_str().is_empty() {
             return "~".to_owned();
         }
-        return format!("~/{}", rel.to_string_lossy());
+        return format!("~/{}", rel.to_string_lossy().replace('\\', "/"));
     }
     path.to_string_lossy().into_owned()
 }
