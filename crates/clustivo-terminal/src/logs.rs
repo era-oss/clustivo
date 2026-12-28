@@ -1,8 +1,8 @@
 //! Stern-style multi-pod streaming log ring buffer, ANSI SGR parser, severity detector,
 //! fast SIMD/regex/fuzzy filter engine, and plain-text/NDJSON exporter.
 
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{BinaryHeap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anstyle_parse::{Params, Parser, Perform};
@@ -20,6 +20,12 @@ pub const DEFAULT_MAX_LOG_LINES: usize = 100_000;
 
 /// Default maximum buffered raw+plain bytes per log stream (`64 MiB`).
 pub const DEFAULT_MAX_LOG_BYTES: usize = 64 * 1024 * 1024;
+
+/// Soft global cap on simultaneously tracked log streams before evicting oldest streams.
+pub const MAX_GLOBAL_STREAMS: usize = 64;
+
+/// Soft global cap on total buffered bytes across all streams (`256 MiB`).
+pub const MAX_TOTAL_LOG_BYTES: usize = 256 * 1024 * 1024;
 
 /// Maximum compiled NFA/DFA size (`1 MiB`) for user-supplied log regex filters.
 const MAX_LOG_REGEX_SIZE_BYTES: usize = 1 << 20;
@@ -140,6 +146,7 @@ struct StreamBuffer {
     lines: VecDeque<LogLine>,
     timestamp_ns: VecDeque<Option<i128>>,
     total_bytes: usize,
+    last_touch_seq: u64,
     options: LogViewOptions,
     include_pattern: Option<String>,
     include_regex: Option<Regex>,
@@ -149,7 +156,13 @@ struct StreamBuffer {
 }
 
 impl StreamBuffer {
-    fn push(&mut self, line: LogLine, max_lines: usize, max_bytes: usize) {
+    fn push(
+        &mut self,
+        line: LogLine,
+        max_lines: usize,
+        max_bytes: usize,
+        touch_seq: u64,
+    ) -> (usize, usize) {
         let approx_bytes = line_byte_size(&line);
         let ts_ns = line
             .timestamp_rfc3339
@@ -158,16 +171,73 @@ impl StreamBuffer {
         self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
         self.lines.push_back(line);
         self.timestamp_ns.push_back(ts_ns);
+        self.last_touch_seq = touch_seq;
 
+        let mut evicted_bytes = 0usize;
         while self.lines.len() > max_lines || (self.total_bytes > max_bytes && self.lines.len() > 1)
         {
             if let Some(evicted) = self.lines.pop_front() {
                 let _ = self.timestamp_ns.pop_front();
-                self.total_bytes = self.total_bytes.saturating_sub(line_byte_size(&evicted));
+                let sz = line_byte_size(&evicted);
+                self.total_bytes = self.total_bytes.saturating_sub(sz);
+                evicted_bytes = evicted_bytes.saturating_add(sz);
             } else {
                 break;
             }
         }
+        (approx_bytes, evicted_bytes)
+    }
+}
+
+struct HeapLineRef<'a> {
+    ts_ns: Option<i128>,
+    raw_ts: Option<&'a str>,
+    seq: u64,
+    idx: usize,
+}
+
+impl HeapLineRef<'_> {
+    fn cmp_chrono(&self, other: &Self) -> std::cmp::Ordering {
+        self.ts_ns
+            .cmp(&other.ts_ns)
+            .then_with(|| {
+                if self.ts_ns.is_none() {
+                    self.raw_ts.cmp(&other.raw_ts)
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .then_with(|| self.seq.cmp(&other.seq))
+            .then_with(|| self.idx.cmp(&other.idx))
+    }
+}
+
+// Reversed ordering so `BinaryHeap` pops the chronologically oldest item.
+impl Ord for HeapLineRef<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other.cmp_chrono(self)
+    }
+}
+
+impl PartialOrd for HeapLineRef<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for HeapLineRef<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp_chrono(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for HeapLineRef<'_> {}
+
+struct EvictGuard<'a>(&'a AtomicBool);
+
+impl Drop for EvictGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -189,8 +259,13 @@ pub struct LogEngine {
     streams: DashMap<LogStreamId, StreamBuffer>,
     regex_cache: std::sync::Mutex<VecDeque<((String, bool), Regex)>>,
     next_seq: AtomicU64,
+    touch_clock: AtomicU64,
+    global_bytes: AtomicUsize,
+    evicting: AtomicBool,
     max_lines: usize,
     max_bytes: usize,
+    max_global_streams: usize,
+    max_total_bytes: usize,
 }
 
 impl std::fmt::Debug for LogEngine {
@@ -199,6 +274,9 @@ impl std::fmt::Debug for LogEngine {
             .field("stream_count", &self.streams.len())
             .field("max_lines", &self.max_lines)
             .field("max_bytes", &self.max_bytes)
+            .field("global_bytes", &self.global_bytes.load(Ordering::Relaxed))
+            .field("max_global_streams", &self.max_global_streams)
+            .field("max_total_bytes", &self.max_total_bytes)
             .finish()
     }
 }
@@ -219,12 +297,78 @@ impl LogEngine {
     /// Creates a [`LogEngine`] with custom per-stream line and byte limits.
     #[must_use]
     pub fn with_limits(max_lines: usize, max_bytes: usize) -> Self {
+        let clamped_bytes = max_bytes.max(1);
         Self {
             streams: DashMap::new(),
             regex_cache: std::sync::Mutex::new(VecDeque::new()),
             next_seq: AtomicU64::new(1),
+            touch_clock: AtomicU64::new(1),
+            global_bytes: AtomicUsize::new(0),
+            evicting: AtomicBool::new(false),
             max_lines: max_lines.max(1),
-            max_bytes: max_bytes.max(1),
+            max_bytes: clamped_bytes,
+            max_global_streams: MAX_GLOBAL_STREAMS,
+            max_total_bytes: MAX_TOTAL_LOG_BYTES.max(clamped_bytes),
+        }
+    }
+
+    fn adjust_global_bytes(&self, added: usize, removed: usize) {
+        if added >= removed {
+            let delta = added - removed;
+            if delta > 0 {
+                self.global_bytes.fetch_add(delta, Ordering::Relaxed);
+            }
+        } else {
+            let delta = removed - added;
+            let mut cur = self.global_bytes.load(Ordering::Relaxed);
+            while let Err(next) = self.global_bytes.compare_exchange_weak(
+                cur,
+                cur.saturating_sub(delta),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                cur = next;
+            }
+        }
+    }
+
+    fn evict_oldest_streams_if_needed(&self, protected: &LogStreamId) {
+        let over_streams = self.streams.len() > self.max_global_streams;
+        let over_bytes = self.global_bytes.load(Ordering::Relaxed) > self.max_total_bytes;
+        if !over_streams && !over_bytes {
+            return;
+        }
+        if self
+            .evicting
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let _guard = EvictGuard(&self.evicting);
+
+        let mut candidates: Vec<(LogStreamId, u64)> = self
+            .streams
+            .iter()
+            .filter_map(|entry| {
+                if entry.key() == protected {
+                    None
+                } else {
+                    Some((entry.key().clone(), entry.value().last_touch_seq))
+                }
+            })
+            .collect();
+        candidates.sort_by_key(|(_, touch)| *touch);
+
+        for (victim_id, _) in candidates {
+            if self.streams.len() <= self.max_global_streams
+                && self.global_bytes.load(Ordering::Relaxed) <= self.max_total_bytes
+            {
+                break;
+            }
+            if let Some((_, removed)) = self.streams.remove(&victim_id) {
+                self.adjust_global_bytes(0, removed.total_bytes);
+            }
         }
     }
 
@@ -252,8 +396,13 @@ impl LogEngine {
 
     /// Pushes a pre-built [`LogLine`] into the bounded ring buffer for `stream_id`.
     pub fn push_line(&self, stream_id: &LogStreamId, line: LogLine) {
-        let mut entry = self.streams.entry(stream_id.clone()).or_default();
-        entry.push(line, self.max_lines, self.max_bytes);
+        let touch_seq = self.touch_clock.fetch_add(1, Ordering::Relaxed);
+        let (added, evicted) = {
+            let mut entry = self.streams.entry(stream_id.clone()).or_default();
+            entry.push(line, self.max_lines, self.max_bytes, touch_seq)
+        };
+        self.adjust_global_bytes(added, evicted);
+        self.evict_oldest_streams_if_needed(stream_id);
     }
 
     /// Parses a raw log line (ANSI escapes, JSON detection, severity, deterministic pod color),
@@ -330,6 +479,32 @@ impl LogEngine {
                     .map(|(idx, line)| {
                         let ns = buf.timestamp_ns.get(idx).copied().flatten();
                         (ns, line.clone())
+                    })
+                    .collect()
+            } else if limit.saturating_mul(4) < buf.lines.len() {
+                // Bounded min-heap avoids allocating a full `O(N)` indices vec when `limit << N`.
+                let mut heap: BinaryHeap<HeapLineRef<'_>> = BinaryHeap::with_capacity(limit);
+                for (idx, line) in buf.lines.iter().enumerate() {
+                    let entry = HeapLineRef {
+                        ts_ns: buf.timestamp_ns.get(idx).copied().flatten(),
+                        raw_ts: line.timestamp_rfc3339.as_deref(),
+                        seq: line.seq,
+                        idx,
+                    };
+                    if heap.len() < limit {
+                        heap.push(entry);
+                    } else if let Some(mut oldest) = heap.peek_mut()
+                        && entry.cmp_chrono(&oldest) == std::cmp::Ordering::Greater
+                    {
+                        *oldest = entry;
+                    }
+                }
+                heap.into_iter()
+                    .filter_map(|entry| {
+                        buf.lines
+                            .get(entry.idx)
+                            .cloned()
+                            .map(|line| (entry.ts_ns, line))
                     })
                     .collect()
             } else {
@@ -505,9 +680,9 @@ impl LogEngine {
             i128::from(now_ms.saturating_sub(window_ms)) * 1_000_000
         });
 
-        // Snapshot cheap pre-filtered candidates and release the DashMap shard read guard
-        // before running regex/fuzzy evaluation so slow filters never stall `push_line()`.
-        let candidates: Vec<(Option<i128>, LogLine)> = {
+        // Evaluate predicates directly against borrowed ring-buffer entries so only
+        // matching lines are cloned and sorted (avoids cloning up to 100k pre-filtered lines).
+        let mut matched: Vec<(Option<i128>, LogLine)> = {
             let Some(buf) = self.streams.get(stream_id) else {
                 return Vec::new();
             };
@@ -537,47 +712,42 @@ impl LogEngine {
                     {
                         return None;
                     }
-                    Some((line_ns, line.clone()))
+                    if let Some(re) = &include_re
+                        && !re.is_match(&line.plain_text)
+                    {
+                        return None;
+                    }
+                    if let Some(re) = &exclude_re
+                        && re.is_match(&line.plain_text)
+                    {
+                        return None;
+                    }
+                    let query_ok = match filter.mode {
+                        LogFilterMode::Substring => {
+                            if let Some(f) = &finder {
+                                f.find(line.plain_text.as_bytes()).is_some()
+                            } else if let Some(needle) = query_needle.as_deref() {
+                                contains_ascii_ci(line.plain_text.as_bytes(), needle)
+                            } else {
+                                true
+                            }
+                        }
+                        LogFilterMode::Regex => query_re
+                            .as_ref()
+                            .is_none_or(|re| re.is_match(&line.plain_text)),
+                        LogFilterMode::Fuzzy => {
+                            if let Some((matcher, pattern)) = &mut fuzzy_matcher {
+                                let haystack = Utf32Str::new(&line.plain_text, &mut fuzzy_buf);
+                                pattern.score(haystack, matcher).is_some()
+                            } else {
+                                true
+                            }
+                        }
+                    };
+                    query_ok.then(|| (line_ns, line.clone()))
                 })
                 .collect()
         };
-        let mut matched: Vec<(Option<i128>, LogLine)> = candidates
-            .into_iter()
-            .filter(|(_, line)| {
-                if let Some(re) = &include_re
-                    && !re.is_match(&line.plain_text)
-                {
-                    return false;
-                }
-                if let Some(re) = &exclude_re
-                    && re.is_match(&line.plain_text)
-                {
-                    return false;
-                }
-                match filter.mode {
-                    LogFilterMode::Substring => {
-                        if let Some(f) = &finder {
-                            f.find(line.plain_text.as_bytes()).is_some()
-                        } else if let Some(needle) = query_needle.as_deref() {
-                            contains_ascii_ci(line.plain_text.as_bytes(), needle)
-                        } else {
-                            true
-                        }
-                    }
-                    LogFilterMode::Regex => query_re
-                        .as_ref()
-                        .is_none_or(|re| re.is_match(&line.plain_text)),
-                    LogFilterMode::Fuzzy => {
-                        if let Some((matcher, pattern)) = &mut fuzzy_matcher {
-                            let haystack = Utf32Str::new(&line.plain_text, &mut fuzzy_buf);
-                            pattern.score(haystack, matcher).is_some()
-                        } else {
-                            true
-                        }
-                    }
-                }
-            })
-            .collect();
         sort_keyed_lines(&mut matched);
         matched.into_iter().map(|(_, line)| line).collect()
     }
@@ -730,18 +900,27 @@ impl LogEngine {
 
     /// Clears all buffered lines for `stream_id` and releases retained ring-buffer capacity.
     pub fn clear_stream(&self, stream_id: &LogStreamId) {
-        if let Some(mut entry) = self.streams.get_mut(stream_id) {
+        let removed = if let Some(mut entry) = self.streams.get_mut(stream_id) {
+            let prev = entry.total_bytes;
             entry.lines.clear();
             entry.lines.shrink_to_fit();
             entry.timestamp_ns.clear();
             entry.timestamp_ns.shrink_to_fit();
             entry.total_bytes = 0;
+            prev
+        } else {
+            0
+        };
+        if removed > 0 {
+            self.adjust_global_bytes(0, removed);
         }
     }
 
     /// Removes a stream and frees its buffer completely.
     pub fn remove_stream(&self, stream_id: &LogStreamId) {
-        self.streams.remove(stream_id);
+        if let Some((_, removed)) = self.streams.remove(stream_id) {
+            self.adjust_global_bytes(0, removed.total_bytes);
+        }
     }
 }
 
@@ -1983,5 +2162,60 @@ mod tests {
         reversed.reverse();
         let rev_buckets = compute_log_density_buckets(&reversed, 2);
         assert!(rev_buckets.iter().all(|b| b.start_seq <= b.end_seq));
+    }
+
+    #[test]
+    fn recent_lines_heap_path_matches_chronological_tail() {
+        let engine = LogEngine::new();
+        let stream = LogStreamId::new("heap-tail");
+        for i in 0..40_u32 {
+            let sec = 39 - i;
+            engine.ingest_raw(
+                &stream,
+                "pod-a",
+                "app",
+                &format!("msg-{sec:02}"),
+                Some(format!("2026-12-28T10:00:{sec:02}Z")),
+                false,
+            );
+        }
+        // `limit = 5` satisfies `limit * 4 < 40`, exercising the bounded min-heap branch.
+        let tail = engine.recent_lines(&stream, 5);
+        assert_eq!(tail.len(), 5);
+        let texts: Vec<&str> = tail.iter().map(|l| l.plain_text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec!["msg-35", "msg-36", "msg-37", "msg-38", "msg-39"]
+        );
+    }
+
+    #[test]
+    fn global_stream_cap_evicts_oldest_streams_and_keeps_active() {
+        let engine = LogEngine::new();
+        let first = LogStreamId::new("stream-0");
+        for i in 0..=MAX_GLOBAL_STREAMS {
+            let sid = LogStreamId::new(format!("stream-{i}"));
+            engine.ingest_raw(&sid, "p", "c", "hello", None, false);
+        }
+        let newest = LogStreamId::new(format!("stream-{MAX_GLOBAL_STREAMS}"));
+        assert_eq!(engine.streams.len(), MAX_GLOBAL_STREAMS);
+        assert_eq!(engine.line_count(&first), 0);
+        assert_eq!(engine.line_count(&newest), 1);
+    }
+
+    #[test]
+    fn global_byte_cap_evicts_oldest_streams() {
+        let mut engine = LogEngine::with_limits(100, 1024);
+        engine.max_total_bytes = 500;
+        let s1 = LogStreamId::new("byte-1");
+        let s2 = LogStreamId::new("byte-2");
+        let s3 = LogStreamId::new("byte-3");
+        let payload = "x".repeat(200);
+        engine.ingest_raw(&s1, "p", "c", &payload, None, false);
+        engine.ingest_raw(&s2, "p", "c", &payload, None, false);
+        engine.ingest_raw(&s3, "p", "c", &payload, None, false);
+        assert_eq!(engine.line_count(&s1), 0);
+        assert_eq!(engine.line_count(&s3), 1);
+        assert!(engine.global_bytes.load(Ordering::Relaxed) <= 500);
     }
 }

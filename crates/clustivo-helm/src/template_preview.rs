@@ -22,8 +22,8 @@ use crate::cli::{
 };
 use crate::local_drift::{
     LocalDriftOptions, MAX_LOCAL_DRIFT_YAML_BYTES, compute_local_drift,
-    detect_kustomization_filename, parse_yaml_documents, read_plain_yaml_files,
-    run_external_binary_with_limits, validate_local_dir,
+    detect_kustomization_filename, parse_yaml_documents, run_external_binary_with_limits,
+    validate_local_dir,
 };
 
 /// Maximum recursion depth when collecting raw template source files.
@@ -654,8 +654,20 @@ pub async fn render_template_preview(
                 parse_cli_warnings(&stderr),
             )
         }
-        LocalManifestSource::PlainYamlDir(path) => {
-            let docs = read_plain_yaml_files(&path)?;
+        LocalManifestSource::PlainYamlDir(_path) => {
+            let docs: Vec<(String, String)> = source_files
+                .iter()
+                .filter(|(rel, _)| {
+                    !rel.contains('/')
+                        && Path::new(rel)
+                            .extension()
+                            .and_then(OsStr::to_str)
+                            .is_some_and(|ext| {
+                                ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml")
+                            })
+                })
+                .cloned()
+                .collect();
             (LocalManifestSourceKind::RawYaml, docs, Vec::new())
         }
     };

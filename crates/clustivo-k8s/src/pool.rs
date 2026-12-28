@@ -87,10 +87,10 @@ pub struct ClusterSession {
     /// Base [`kube::Config`] cloned before constructing `self.client` so ephemeral RBAC
     /// impersonation can clone clients inheriting exact TLS/proxy/SSH tunnel/exec settings.
     base_kube_config: RwLock<Option<kube::Config>>,
-    /// Currently active ephemeral RBAC impersonation spec (`P0-1`, RAM-only).
-    active_impersonation: RwLock<Option<ImpersonationSpec>>,
-    /// Active impersonated [`kube::Client`] derived from `base_kube_config`.
-    impersonated_client: RwLock<Option<Client>>,
+    /// Currently active ephemeral RBAC impersonation client and spec (`P0-1`, RAM-only),
+    /// stored together under one lock so `effective_client()` and `active_impersonation()`
+    /// never observe split-brain state.
+    impersonation: RwLock<Option<(Client, ImpersonationSpec)>>,
 }
 
 impl std::fmt::Debug for ClusterSession {
@@ -158,8 +158,7 @@ impl ClusterSession {
             ca_data_base64: RwLock::new(None),
             fallback_namespaces: RwLock::new(initial_fallbacks),
             base_kube_config: RwLock::new(None),
-            active_impersonation: RwLock::new(None),
-            impersonated_client: RwLock::new(None),
+            impersonation: RwLock::new(None),
         }
     }
 
@@ -181,8 +180,8 @@ impl ClusterSession {
     /// otherwise clones `self.client` (O(1) `Arc` clone).
     #[must_use]
     pub fn effective_client(&self) -> Client {
-        if let Ok(guard) = self.impersonated_client.read()
-            && let Some(imp) = guard.as_ref()
+        if let Ok(guard) = self.impersonation.read()
+            && let Some((imp, _)) = guard.as_ref()
         {
             return imp.clone();
         }
@@ -192,10 +191,10 @@ impl ClusterSession {
     /// Returns the active ephemeral [`ImpersonationSpec`], if any.
     #[must_use]
     pub fn active_impersonation(&self) -> Option<ImpersonationSpec> {
-        self.active_impersonation
+        self.impersonation
             .read()
             .ok()
-            .and_then(|guard| guard.clone())
+            .and_then(|guard| guard.as_ref().map(|(_, spec)| spec.clone()))
     }
 
     /// Applies ephemeral RBAC impersonation (`P0-1`) onto this session by cloning
@@ -232,11 +231,8 @@ impl ClusterSession {
         let imp_client = Client::try_from(cfg)
             .map_err(|err| map_kube_error("build impersonated kube client", &err))?;
 
-        if let Ok(mut client_guard) = self.impersonated_client.write() {
-            *client_guard = Some(imp_client);
-        }
-        if let Ok(mut spec_guard) = self.active_impersonation.write() {
-            *spec_guard = Some(normalized);
+        if let Ok(mut guard) = self.impersonation.write() {
+            *guard = Some((imp_client, normalized));
         }
         self.rbac.clear_cache();
         Ok(())
@@ -245,11 +241,8 @@ impl ClusterSession {
     /// Clears any active RBAC impersonation on this session, immediately reverting
     /// [`Self::effective_client`] back to the authentic base identity.
     pub fn clear_impersonation(&self) {
-        if let Ok(mut client_guard) = self.impersonated_client.write() {
-            *client_guard = None;
-        }
-        if let Ok(mut spec_guard) = self.active_impersonation.write() {
-            *spec_guard = None;
+        if let Ok(mut guard) = self.impersonation.write() {
+            *guard = None;
         }
         self.rbac.clear_cache();
     }
@@ -295,9 +288,12 @@ impl ClusterSession {
     /// Attaches a managed [`SshTunnelHandle`] whose lifetime is bound to this session.
     /// Any previously attached tunnel is terminated immediately.
     pub fn attach_ssh_tunnel(&self, handle: SshTunnelHandle) {
-        if let Ok(mut guard) = self.ssh_tunnel.lock()
-            && let Some(prev) = guard.replace(handle)
-        {
+        let prev = self
+            .ssh_tunnel
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.replace(handle));
+        if let Some(prev) = prev {
             prev.stop_sync();
         }
     }
@@ -369,9 +365,12 @@ impl ClusterSession {
         self.cancel.cancel();
         self.watches.stop_all();
         self.port_forwards.stop_all();
-        if let Ok(mut guard) = self.ssh_tunnel.lock()
-            && let Some(handle) = guard.take()
-        {
+        let tunnel = self
+            .ssh_tunnel
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(handle) = tunnel {
             handle.stop_sync();
         }
     }
@@ -891,14 +890,36 @@ impl ClusterPool {
         }
     }
 
-    /// Refreshes registered contexts from a [`KubeconfigCatalog`].
+    /// Refreshes registered contexts from a [`KubeconfigCatalog`], pruning disconnected removed
+    /// catalog entries so stale metadata does not accumulate across reloads.
     pub fn reload_from_catalog(
         &self,
         catalog: &KubeconfigCatalog,
     ) -> Result<Vec<ResolvedKubeContext>, AppError> {
         let contexts = catalog.load_resolved_contexts()?;
+        let active_ids: std::collections::HashSet<ClusterId> = contexts
+            .iter()
+            .map(|c| c.entry.cluster_id.clone())
+            .collect();
         self.register_contexts(contexts.clone());
+        self.prune_removed_catalog_entries(&active_ids);
         Ok(contexts)
+    }
+
+    /// Removes catalog and per-cluster metadata entries for contexts no longer present in
+    /// `active_ids` that are neither connected nor mid-connect.
+    pub fn prune_removed_catalog_entries(&self, active_ids: &std::collections::HashSet<ClusterId>) {
+        self.catalog_contexts
+            .retain(|cid, _| active_ids.contains(cid));
+        let keep = |cid: &ClusterId| {
+            active_ids.contains(cid)
+                || self.sessions.contains_key(cid)
+                || self.connect_cancels.contains_key(cid)
+        };
+        self.states.retain(|cid, _| keep(cid));
+        self.connect_epochs.retain(|cid, _| keep(cid));
+        self.tls_overrides.retain(|cid, _| keep(cid));
+        self.cluster_rate_limits.retain(|cid, _| keep(cid));
     }
 
     fn begin_connect_attempt(
@@ -1237,10 +1258,11 @@ impl ClusterPool {
     /// attempt, all active watches, port-forwards, and cleanly terminating any managed SSH bastion
     /// tunnel process.
     pub async fn disconnect(&self, cluster_id: &ClusterId) -> Result<(), AppError> {
-        {
+        let disconnect_epoch = {
             let mut entry = self.connect_epochs.entry(cluster_id.clone()).or_insert(0);
             *entry = entry.wrapping_add(1).max(1);
-        }
+            *entry
+        };
         if let Some((_, (_, cancel))) = self.connect_cancels.remove(cluster_id) {
             cancel.cancel();
         }
@@ -1248,8 +1270,11 @@ impl ClusterPool {
             session.clear_impersonation();
             session.shutdown_async().await;
         }
-        self.states
-            .insert(cluster_id.clone(), ClusterConnectionState::Disconnected);
+        self.set_state_if_epoch_current(
+            cluster_id,
+            disconnect_epoch,
+            ClusterConnectionState::Disconnected,
+        );
         Ok(())
     }
 
@@ -1315,7 +1340,7 @@ impl ClusterPool {
         session.rate_limiter.acquire().await;
         let client = session.effective_client();
         let api: Api<Namespace> = Api::all(client);
-        match api.list(&ListParams::default()).await {
+        match api.list(&ListParams::default().match_any()).await {
             Ok(list) => {
                 let mut names: Vec<String> = list
                     .items
@@ -2300,23 +2325,46 @@ impl ClusterPool {
         namespace: Option<&str>,
         pod: Option<&str>,
     ) -> Result<DcgmGpuMetrics, AppError> {
+        self.query_dcgm_gpu_utilization_with_service(cluster_id, None, node, namespace, pod)
+            .await
+    }
+
+    /// Queries NVIDIA `dcgm-exporter` GPU utilization and framebuffer memory metrics using an
+    /// optional pre-discovered in-cluster [`DiscoveredPrometheusService`] to avoid a duplicate
+    /// Prometheus service discovery lookup (`F-04.4`).
+    pub async fn query_dcgm_gpu_utilization_with_service(
+        &self,
+        cluster_id: &ClusterId,
+        service: Option<&DiscoveredPrometheusService>,
+        node: Option<&str>,
+        namespace: Option<&str>,
+        pod: Option<&str>,
+    ) -> Result<DcgmGpuMetrics, AppError> {
         let session = self.session(cluster_id)?;
         session.rate_limiter.acquire().await;
         if let Some(ext) = session.external_prometheus() {
             return ext.query_dcgm_gpu_utilization(node, namespace, pod).await;
         }
-        let cfg = session.prometheus_config();
         let client = session.effective_client();
-        let Some(svc) = session
-            .metrics
-            .discover_prometheus_service(&client, cfg.as_ref())
-            .await?
-        else {
-            return Ok(DcgmGpuMetrics::default());
+        let discovered_owned;
+        let svc = match service {
+            Some(s) => s,
+            None => {
+                let cfg = session.prometheus_config();
+                let Some(found) = session
+                    .metrics
+                    .discover_prometheus_service(&client, cfg.as_ref())
+                    .await?
+                else {
+                    return Ok(DcgmGpuMetrics::default());
+                };
+                discovered_owned = found;
+                &discovered_owned
+            }
         };
         session
             .metrics
-            .query_dcgm_gpu_utilization(&client, &svc, node, namespace, pod)
+            .query_dcgm_gpu_utilization(&client, svc, node, namespace, pod)
             .await
     }
 
@@ -2724,5 +2772,67 @@ mod tests {
         assert!(validate_readonly_http_path("/api/v1/secrets#frag").is_err());
         assert!(validate_readonly_http_path("/api/v1/secrets%23frag").is_err());
         assert!(validate_readonly_http_path("/api/v1/pods#frag").is_err());
+    }
+
+    #[test]
+    fn prune_removed_catalog_entries_keeps_active_and_connected_clusters() {
+        let pool = ClusterPool::new();
+        let keep_id = ClusterId::from("keep");
+        let stale_id = ClusterId::from("stale");
+        let connected_id = ClusterId::from("connected");
+
+        for cid in [&keep_id, &stale_id, &connected_id] {
+            pool.states
+                .insert(cid.clone(), ClusterConnectionState::Disconnected);
+            pool.connect_epochs.insert(cid.clone(), 1);
+            pool.tls_overrides
+                .insert(cid.clone(), TlsOverrideOptions::default());
+            pool.cluster_rate_limits
+                .insert(cid.clone(), (Some(10.0), Some(20)));
+        }
+
+        // Simulate an in-flight connect on `connected_id` so it must be retained even if absent
+        // from `active_ids`.
+        pool.connect_cancels
+            .insert(connected_id.clone(), (1, CancellationToken::new()));
+
+        let mut active = std::collections::HashSet::new();
+        active.insert(keep_id.clone());
+        pool.prune_removed_catalog_entries(&active);
+
+        assert!(pool.states.contains_key(&keep_id));
+        assert!(pool.connect_epochs.contains_key(&keep_id));
+        assert!(pool.tls_overrides.contains_key(&keep_id));
+        assert!(pool.cluster_rate_limits.contains_key(&keep_id));
+
+        assert!(pool.states.contains_key(&connected_id));
+        assert!(pool.connect_epochs.contains_key(&connected_id));
+
+        assert!(!pool.states.contains_key(&stale_id));
+        assert!(!pool.connect_epochs.contains_key(&stale_id));
+        assert!(!pool.tls_overrides.contains_key(&stale_id));
+        assert!(!pool.cluster_rate_limits.contains_key(&stale_id));
+    }
+
+    #[tokio::test]
+    async fn disconnect_does_not_overwrite_newer_epoch_state() {
+        let pool = ClusterPool::new();
+        let cid = ClusterId::from("epoch-race");
+        pool.connect_epochs.insert(cid.clone(), 5);
+        pool.states
+            .insert(cid.clone(), ClusterConnectionState::Connected);
+        pool.disconnect(&cid).await.unwrap();
+        assert_eq!(
+            pool.connection_state(&cid),
+            ClusterConnectionState::Disconnected
+        );
+        assert_eq!(*pool.connect_epochs.get(&cid).unwrap(), 6);
+
+        // Stale epoch 5 must not overwrite Disconnected at epoch 6.
+        pool.set_state_if_epoch_current(&cid, 5, ClusterConnectionState::Connected);
+        assert_eq!(
+            pool.connection_state(&cid),
+            ClusterConnectionState::Disconnected
+        );
     }
 }

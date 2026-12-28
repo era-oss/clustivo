@@ -721,12 +721,12 @@ pub fn hydrate_gui_from_mock(backend: &MockCoreBackend) -> GuiState {
     // Fetch full YAML & triage for the first failing deployment so inspector is populated
     state.select_cluster_local(prod.clone());
     state.active_kind = ResourceKindRef::deployment();
-    let sample_key = state
-        .filtered_resources(now_epoch_ms())
-        .into_iter()
+    let filtered = state.filtered_resources(now_epoch_ms());
+    let sample_key = filtered
+        .iter()
         .find(|r| r.record.derived_pod_health.is_some())
-        .or_else(|| state.filtered_resources(now_epoch_ms()).into_iter().next())
-        .map(|r| r.record.key);
+        .or_else(|| filtered.first())
+        .map(|r| r.record.key.clone());
 
     if let Some(key) = sample_key {
         let full_events: Vec<CoreEvent> = rt.block_on(async {

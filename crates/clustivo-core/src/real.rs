@@ -4,9 +4,9 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
 use clustivo_analysis::{
@@ -58,21 +58,27 @@ use crate::real_helpers::{
     catalog_for_config, compute_used_by_refs, current_epoch_ms,
     decoded_secret_entries_to_event_fields, escape_promql_label_value,
     extract_ephemeral_kubeconfig_details_from_paths, format_resource_export, format_rfc3339_utc,
-    hydrate_metrics_onto_snapshot, link_cancellation, load_helm_releases_for_cluster,
-    load_sanitizer_suppressions, merge_metrics_series_with_scope_in_place,
-    redact_helm_release_detail, refresh_service_ready_ratios, strip_leading_rfc3339_timestamp,
-    strip_volatile_yaml_fields,
+    hydrate_metrics_onto_snapshot, is_core_retained_kind, link_cancellation,
+    load_helm_releases_for_cluster, load_sanitizer_suppressions,
+    merge_metrics_series_with_scope_in_place, prune_helm_cache_entries, redact_helm_release_detail,
+    refresh_service_ready_ratios, strip_leading_rfc3339_timestamp, strip_volatile_yaml_fields,
 };
 use crate::runtime_sec::{FalcoWebhookReceiver, RuntimeAlertRing};
 use crate::safety::{
     BreakGlassStore, ImpersonationStore, MutationAction, ReplayStore, SafetyGuard,
 };
-use crate::updater::{UpdateEngine, resolve_updater_proxy_url};
+use crate::updater::{UpdateEngine, resolve_updater_proxy_url, sweep_stale_update_stage_dirs};
 use crate::web_server::WebConsoleServer;
 
 type HelmCacheKey = (String, String, u32);
+type CliVersionCacheKey = (PathBuf, Option<SystemTime>, u64);
+type ClusterLogStreamMap = Arc<RwLock<BTreeMap<ClusterId, HashSet<LogStreamId>>>>;
 type ScopedCancelEntry = (u64, Option<ClusterId>, CancellationToken);
 pub(crate) type EventObserverCallback = Arc<dyn Fn(&CoreEvent) + Send + Sync>;
+
+const MAX_SECURITY_REPORTS_PER_CLUSTER: usize = 50;
+const SQLITE_MAINTENANCE_INTERVAL_MS: i64 = 6 * 60 * 60 * 1000;
+const TIMELINE_EVENT_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
 struct DebugPodCleanup {
     gen_id: u64,
@@ -101,6 +107,7 @@ pub struct RealCoreBackend {
     logs: Arc<LogEngine>,
     snapshots: SnapshotShardMap,
     log_streams: LogStreamIndex,
+    cluster_log_streams: ClusterLogStreamMap,
     last_catalog: Arc<RwLock<Vec<ClusterCatalogEntry>>>,
     connected_clusters: RwLock<HashSet<ClusterId>>,
     kubeconfig_watcher: RwLock<Option<(Option<KubeconfigWatcher>, CancellationToken)>>,
@@ -108,8 +115,11 @@ pub struct RealCoreBackend {
     hermetic_kubeconfig_paths: AtomicBool,
     explicit_kubeconfig_override: Arc<RwLock<Option<Vec<PathBuf>>>>,
     helm_cache: RwLock<BTreeMap<ClusterId, BTreeMap<HelmCacheKey, HelmReleaseDetail>>>,
+    helm_cli_cache: RwLock<BTreeMap<Option<PathBuf>, HelmCli>>,
+    cli_version_cache: RwLock<BTreeMap<CliVersionCacheKey, String>>,
     security_cache: RwLock<BTreeMap<ClusterId, Vec<SecurityReportSummary>>>,
     metrics_cache: RwLock<BTreeMap<ClusterId, Vec<MetricsSeries>>>,
+    last_sqlite_maintenance_epoch_ms: AtomicI64,
     ai_approvals: AiApprovalStore,
     ro_proxy_audit: Arc<crate::k8s_ro_proxy::SharedRoProxyAuditSink>,
     mcp_server: LocalMcpServer,
@@ -397,6 +407,13 @@ impl RealCoreBackend {
     ) -> Result<Self, AppError> {
         let config = load_config_or_default(&paths)?;
         let store = Arc::new(LocalStore::open(&paths)?);
+        let init_now_ms = current_epoch_ms();
+        drop(
+            store.prune_timeline_events_before(
+                init_now_ms.saturating_sub(TIMELINE_EVENT_RETENTION_MS),
+            ),
+        );
+        sweep_stale_update_stage_dirs(&paths);
         let profile = detect_platform_profile();
         let updater = Arc::new(UpdateEngine::new(&profile));
         let pool = Arc::new(ClusterPool::with_rate_limit(
@@ -420,6 +437,7 @@ impl RealCoreBackend {
             logs: Arc::new(LogEngine::new()),
             snapshots: Arc::new(RwLock::new(BTreeMap::new())),
             log_streams: Arc::new(RwLock::new(BTreeMap::new())),
+            cluster_log_streams: Arc::new(RwLock::new(BTreeMap::new())),
             last_catalog: Arc::new(RwLock::new(Vec::new())),
             connected_clusters: RwLock::new(HashSet::new()),
             kubeconfig_watcher: RwLock::new(None),
@@ -427,8 +445,11 @@ impl RealCoreBackend {
             hermetic_kubeconfig_paths: AtomicBool::new(hermetic_kubeconfig_paths),
             explicit_kubeconfig_override: Arc::new(RwLock::new(None)),
             helm_cache: RwLock::new(BTreeMap::new()),
+            helm_cli_cache: RwLock::new(BTreeMap::new()),
+            cli_version_cache: RwLock::new(BTreeMap::new()),
             security_cache: RwLock::new(BTreeMap::new()),
             metrics_cache: RwLock::new(BTreeMap::new()),
+            last_sqlite_maintenance_epoch_ms: AtomicI64::new(init_now_ms),
             ai_approvals: AiApprovalStore::new(),
             ro_proxy_audit: crate::k8s_ro_proxy::SharedRoProxyAuditSink::new(),
             mcp_server: LocalMcpServer::new(),
@@ -803,6 +824,7 @@ impl RealCoreBackend {
             snapshots: Arc::clone(&self.snapshots),
             logs: Arc::clone(&self.logs),
             log_streams: Arc::clone(&self.log_streams),
+            cluster_log_streams: Arc::clone(&self.cluster_log_streams),
             last_catalog: Arc::clone(&self.last_catalog),
             break_glass: Arc::clone(&self.break_glass),
             impersonation: Arc::clone(&self.impersonation),
@@ -983,6 +1005,10 @@ impl RealCoreBackend {
                 list[pos] = report;
             } else {
                 list.push(report);
+            }
+            if list.len() > MAX_SECURITY_REPORTS_PER_CLUSTER {
+                let excess = list.len() - MAX_SECURITY_REPORTS_PER_CLUSTER;
+                list.drain(0..excess);
             }
         }
     }
@@ -1243,6 +1269,188 @@ impl RealCoreBackend {
         )
     }
 
+    /// Runs [`Self::audit_mutation`] on `tokio::task::spawn_blocking` so SQLite `busy_timeout`
+    /// cannot stall Tokio worker threads.
+    pub(crate) async fn audit_mutation_async(
+        &self,
+        cmd: &CoreCommand,
+        summary: &str,
+    ) -> Result<Option<i64>, AppError> {
+        let store = Arc::clone(&self.store);
+        let cmd_owned = cmd.clone();
+        let summary_owned = summary.to_owned();
+        let now_ms = current_epoch_ms();
+        let impersonated_as = cmd
+            .target_cluster_id()
+            .and_then(|cid| self.impersonation.impersonated_as_label(cid));
+        tokio::task::spawn_blocking(move || {
+            SafetyGuard::record_mutation_audit_with_impersonation(
+                &store,
+                &cmd_owned,
+                &summary_owned,
+                now_ms,
+                impersonated_as.as_deref(),
+            )
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("audit_mutation task failed: {e}")))?
+    }
+
+    /// Runs [`SafetyGuard::record_mutation_audit_with_diff_and_impersonation`] on
+    /// `tokio::task::spawn_blocking` so SQLite writes never block Tokio worker threads.
+    pub(crate) async fn audit_mutation_with_diff_async(
+        &self,
+        cmd: &CoreCommand,
+        summary: &str,
+        before_yaml: Option<&str>,
+        after_yaml: Option<&str>,
+    ) -> Result<Option<i64>, AppError> {
+        let store = Arc::clone(&self.store);
+        let cmd_owned = cmd.clone();
+        let summary_owned = summary.to_owned();
+        let before_owned = before_yaml.map(str::to_owned);
+        let after_owned = after_yaml.map(str::to_owned);
+        let now_ms = current_epoch_ms();
+        let impersonated_as = cmd
+            .target_cluster_id()
+            .and_then(|cid| self.impersonation.impersonated_as_label(cid));
+        tokio::task::spawn_blocking(move || {
+            SafetyGuard::record_mutation_audit_with_diff_and_impersonation(
+                &store,
+                &cmd_owned,
+                &summary_owned,
+                before_owned.as_deref(),
+                after_owned.as_deref(),
+                now_ms,
+                impersonated_as.as_deref(),
+            )
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("audit_mutation_with_diff task failed: {e}")))?
+    }
+
+    /// Runs [`SafetyGuard::record_action_audit_with_impersonation`] on
+    /// `tokio::task::spawn_blocking` so SQLite writes never block Tokio worker threads.
+    pub(crate) async fn audit_action_async(
+        &self,
+        cluster_id: &ClusterId,
+        action: MutationAction,
+        object_ref: &str,
+        summary: &str,
+        impersonated_as: Option<String>,
+    ) -> Result<Option<i64>, AppError> {
+        let store = Arc::clone(&self.store);
+        let cid_owned = cluster_id.clone();
+        let obj_owned = object_ref.to_owned();
+        let summary_owned = summary.to_owned();
+        let now_ms = current_epoch_ms();
+        tokio::task::spawn_blocking(move || {
+            SafetyGuard::record_action_audit_with_impersonation(
+                &store,
+                &cid_owned,
+                action,
+                &obj_owned,
+                &summary_owned,
+                now_ms,
+                impersonated_as.as_deref(),
+            )
+            .map(Some)
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("audit_action task failed: {e}")))?
+    }
+
+    /// Returns a cached [`HelmCli`] instance keyed by optional binary override path.
+    pub(crate) fn cached_helm_cli(&self, binary_override: Option<PathBuf>) -> HelmCli {
+        if let Ok(guard) = self.helm_cli_cache.read()
+            && let Some(cli) = guard.get(&binary_override)
+        {
+            return cli.clone();
+        }
+        let cli = match binary_override.as_ref() {
+            Some(path) => HelmCli::with_binary(path.clone()),
+            None => HelmCli::new(),
+        };
+        if let Ok(mut guard) = self.helm_cli_cache.write() {
+            guard.insert(binary_override, cli.clone());
+        }
+        cli
+    }
+
+    pub(crate) fn cached_cli_version(
+        &self,
+        path: &std::path::Path,
+        mtime: Option<SystemTime>,
+        len: u64,
+    ) -> Option<String> {
+        self.cli_version_cache
+            .read()
+            .ok()
+            .and_then(|g| g.get(&(path.to_path_buf(), mtime, len)).cloned())
+    }
+
+    pub(crate) fn store_cli_version(
+        &self,
+        path: PathBuf,
+        mtime: Option<SystemTime>,
+        len: u64,
+        raw_version: String,
+    ) {
+        if let Ok(mut guard) = self.cli_version_cache.write() {
+            // Drop stale metadata entries for the same binary path before inserting.
+            guard.retain(|(p, _, _), _| p != &path);
+            if guard.len() >= 64
+                && let Some(oldest) = guard.keys().next().cloned()
+            {
+                guard.remove(&oldest);
+            }
+            guard.insert((path, mtime, len), raw_version);
+        }
+    }
+
+    fn maybe_run_sqlite_maintenance(&self) {
+        let now_ms = current_epoch_ms();
+        let last_ms = self
+            .last_sqlite_maintenance_epoch_ms
+            .load(Ordering::Relaxed);
+        if now_ms.saturating_sub(last_ms) < SQLITE_MAINTENANCE_INTERVAL_MS {
+            return;
+        }
+        if self
+            .last_sqlite_maintenance_epoch_ms
+            .compare_exchange(last_ms, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let store = Arc::clone(&self.store);
+        let cutoff = now_ms.saturating_sub(TIMELINE_EVENT_RETENTION_MS);
+        tokio::task::spawn_blocking(move || {
+            drop(store.prune_timeline_events_before(cutoff));
+        });
+    }
+
+    fn register_cluster_log_stream(&self, cluster_id: &ClusterId, stream_id: &LogStreamId) {
+        if let Ok(mut map) = self.cluster_log_streams.write() {
+            map.entry(cluster_id.clone())
+                .or_default()
+                .insert(stream_id.clone());
+        }
+    }
+
+    fn unregister_log_stream(&self, stream_id: &LogStreamId) {
+        self.logs.remove_stream(stream_id);
+        if let Ok(mut map) = self.log_streams.write() {
+            map.retain(|_, sid| sid != stream_id);
+        }
+        if let Ok(mut map) = self.cluster_log_streams.write() {
+            for set in map.values_mut() {
+                set.remove(stream_id);
+            }
+            map.retain(|_, set| !set.is_empty());
+        }
+    }
+
     /// Cordons a Node (enforcing [`SafetyGuard`] and writing a SQLite audit record).
     pub async fn cordon_node(
         &self,
@@ -1262,15 +1470,16 @@ impl RealCoreBackend {
         )?;
         let imp = self.impersonation.impersonated_as_label(cluster_id);
         self.pool.cordon_node(cluster_id, node_name).await?;
-        drop(SafetyGuard::record_action_audit_with_impersonation(
-            &self.store,
-            cluster_id,
-            MutationAction::CordonNode,
-            &format!("Node/{node_name}"),
-            "Marked node unschedulable",
-            current_epoch_ms(),
-            imp.as_deref(),
-        ));
+        drop(
+            self.audit_action_async(
+                cluster_id,
+                MutationAction::CordonNode,
+                &format!("Node/{node_name}"),
+                "Marked node unschedulable",
+                imp,
+            )
+            .await,
+        );
         Ok(())
     }
 
@@ -1293,15 +1502,16 @@ impl RealCoreBackend {
         )?;
         let imp = self.impersonation.impersonated_as_label(cluster_id);
         self.pool.uncordon_node(cluster_id, node_name).await?;
-        drop(SafetyGuard::record_action_audit_with_impersonation(
-            &self.store,
-            cluster_id,
-            MutationAction::CordonNode,
-            &format!("Node/{node_name}"),
-            "Marked node schedulable",
-            current_epoch_ms(),
-            imp.as_deref(),
-        ));
+        drop(
+            self.audit_action_async(
+                cluster_id,
+                MutationAction::CordonNode,
+                &format!("Node/{node_name}"),
+                "Marked node schedulable",
+                imp,
+            )
+            .await,
+        );
         Ok(())
     }
 
@@ -1326,20 +1536,21 @@ impl RealCoreBackend {
         )?;
         let imp = self.impersonation.impersonated_as_label(cluster_id);
         let report = self.pool.drain_node(cluster_id, node_name, options).await?;
-        drop(SafetyGuard::record_action_audit_with_impersonation(
-            &self.store,
-            cluster_id,
-            MutationAction::DrainNode,
-            &format!("Node/{node_name}"),
-            &format!(
-                "evicted={}, skipped={}, pdb_blocked={}",
-                report.evicted_pods.len(),
-                report.skipped_pods.len(),
-                report.pdb_blocked_pods.len()
-            ),
-            current_epoch_ms(),
-            imp.as_deref(),
-        ));
+        drop(
+            self.audit_action_async(
+                cluster_id,
+                MutationAction::DrainNode,
+                &format!("Node/{node_name}"),
+                &format!(
+                    "evicted={}, skipped={}, pdb_blocked={}",
+                    report.evicted_pods.len(),
+                    report.skipped_pods.len(),
+                    report.pdb_blocked_pods.len()
+                ),
+                imp,
+            )
+            .await,
+        );
         Ok(report)
     }
 
@@ -1367,18 +1578,19 @@ impl RealCoreBackend {
             .patch_secret_data(key, updates, remove_keys)
             .await?;
         let key_names: Vec<&str> = updates.keys().map(String::as_str).collect();
-        drop(SafetyGuard::record_action_audit_with_impersonation(
-            &self.store,
-            &key.cluster_id,
-            MutationAction::SecretEdit,
-            &format!("Secret/{}", key.display_qualified()),
-            &format!(
-                "updated keys={key_names:?}, removed_count={}",
-                remove_keys.len()
-            ),
-            current_epoch_ms(),
-            imp.as_deref(),
-        ));
+        drop(
+            self.audit_action_async(
+                &key.cluster_id,
+                MutationAction::SecretEdit,
+                &format!("Secret/{}", key.display_qualified()),
+                &format!(
+                    "updated keys={key_names:?}, removed_count={}",
+                    remove_keys.len()
+                ),
+                imp,
+            )
+            .await,
+        );
         Ok(result)
     }
 
@@ -1405,18 +1617,19 @@ impl RealCoreBackend {
             )?;
         }
         let imp = self.impersonation.impersonated_as_label(cluster_id);
-        let cli = HelmCli::new();
+        let cli = self.cached_helm_cli(None);
         let output = cli.upgrade(scope, release_name, chart, options).await?;
         if !options.dry_run {
-            drop(SafetyGuard::record_action_audit_with_impersonation(
-                &self.store,
-                cluster_id,
-                MutationAction::HelmUpgrade,
-                &format!("HelmRelease/{release_name}"),
-                &format!("upgraded chart={chart}"),
-                current_epoch_ms(),
-                imp.as_deref(),
-            ));
+            drop(
+                self.audit_action_async(
+                    cluster_id,
+                    MutationAction::HelmUpgrade,
+                    &format!("HelmRelease/{release_name}"),
+                    &format!("upgraded chart={chart}"),
+                    imp,
+                )
+                .await,
+            );
         }
         Ok(output)
     }
@@ -1441,19 +1654,20 @@ impl RealCoreBackend {
             current_epoch_ms(),
         )?;
         let imp = self.impersonation.impersonated_as_label(cluster_id);
-        let cli = HelmCli::new();
+        let cli = self.cached_helm_cli(None);
         let output = cli
             .rollback(scope, release_name, revision, false, false)
             .await?;
-        drop(SafetyGuard::record_action_audit_with_impersonation(
-            &self.store,
-            cluster_id,
-            MutationAction::HelmRollback,
-            &format!("HelmRelease/{release_name}"),
-            &format!("rolled back to rev {revision}"),
-            current_epoch_ms(),
-            imp.as_deref(),
-        ));
+        drop(
+            self.audit_action_async(
+                cluster_id,
+                MutationAction::HelmRollback,
+                &format!("HelmRelease/{release_name}"),
+                &format!("rolled back to rev {revision}"),
+                imp,
+            )
+            .await,
+        );
         Ok(output)
     }
 
@@ -1478,19 +1692,20 @@ impl RealCoreBackend {
             current_epoch_ms(),
         )?;
         let imp = self.impersonation.impersonated_as_label(cluster_id);
-        let cli = HelmCli::new();
+        let cli = self.cached_helm_cli(None);
         let output = cli
             .uninstall(scope, release_name, keep_history, false)
             .await?;
-        drop(SafetyGuard::record_action_audit_with_impersonation(
-            &self.store,
-            cluster_id,
-            MutationAction::HelmUninstall,
-            &format!("HelmRelease/{release_name}"),
-            &format!("uninstalled keep_history={keep_history}"),
-            current_epoch_ms(),
-            imp.as_deref(),
-        ));
+        drop(
+            self.audit_action_async(
+                cluster_id,
+                MutationAction::HelmUninstall,
+                &format!("HelmRelease/{release_name}"),
+                &format!("uninstalled keep_history={keep_history}"),
+                imp,
+            )
+            .await,
+        );
         Ok(output)
     }
 
@@ -1846,11 +2061,11 @@ impl RealCoreBackend {
         (profile, secret)
     }
 
-    async fn ensure_helm_cache(
+    async fn refresh_helm_cache(
         &self,
         cluster_id: &ClusterId,
         namespace: Option<&str>,
-    ) -> Result<BTreeMap<HelmCacheKey, HelmReleaseDetail>, AppError> {
+    ) -> Result<(), AppError> {
         let loaded = load_helm_releases_for_cluster(&self.pool, cluster_id, namespace).await?;
         let ns_scope = namespace.map(str::trim).filter(|s| !s.is_empty());
         if let Ok(mut guard) = self.helm_cache.write() {
@@ -1861,12 +2076,108 @@ impl RealCoreBackend {
             } else {
                 entry.clear();
             }
-            for (k, v) in &loaded {
-                entry.insert(k.clone(), v.clone());
+            for (k, v) in loaded {
+                entry.insert(k, v);
             }
-            return Ok(entry.clone());
+            prune_helm_cache_entries(entry);
         }
-        Ok(loaded)
+        Ok(())
+    }
+
+    async fn list_helm_release_summaries(
+        &self,
+        cluster_id: &ClusterId,
+        namespace: Option<&str>,
+    ) -> Result<Vec<HelmReleaseSummary>, AppError> {
+        self.refresh_helm_cache(cluster_id, namespace).await?;
+        let mut latest: BTreeMap<(String, String), HelmReleaseSummary> = BTreeMap::new();
+        if let Ok(guard) = self.helm_cache.read()
+            && let Some(map) = guard.get(cluster_id)
+        {
+            for detail in map.values() {
+                if let Some(ns) = namespace
+                    && detail.summary.namespace != ns
+                {
+                    continue;
+                }
+                let k = (
+                    detail.summary.namespace.clone(),
+                    detail.summary.name.clone(),
+                );
+                let replace = latest
+                    .get(&k)
+                    .is_none_or(|cur| detail.summary.revision > cur.revision);
+                if replace {
+                    latest.insert(k, detail.summary.clone());
+                }
+            }
+        }
+        Ok(latest.into_values().collect())
+    }
+
+    async fn get_helm_release_detail(
+        &self,
+        cluster_id: &ClusterId,
+        namespace: &str,
+        name: &str,
+        revision: u32,
+    ) -> Result<HelmReleaseDetail, AppError> {
+        self.refresh_helm_cache(cluster_id, Some(namespace)).await?;
+        let found = self.helm_cache.read().ok().and_then(|guard| {
+            guard
+                .get(cluster_id)?
+                .get(&(namespace.to_owned(), name.to_owned(), revision))
+                .map(redact_helm_release_detail)
+        });
+        found.ok_or_else(|| {
+            AppError::not_found(format!(
+                "helm release `{namespace}/{name}` rev {revision} not found"
+            ))
+        })
+    }
+
+    async fn get_helm_release_diff_pair(
+        &self,
+        cluster_id: &ClusterId,
+        namespace: &str,
+        name: &str,
+        from_rev: u32,
+        to_rev: u32,
+    ) -> Result<(HelmReleaseDetail, HelmReleaseDetail), AppError> {
+        self.refresh_helm_cache(cluster_id, Some(namespace)).await?;
+        let guard = self
+            .helm_cache
+            .read()
+            .map_err(|_| AppError::internal("helm cache lock poisoned"))?;
+        let map = guard.get(cluster_id).ok_or_else(|| {
+            AppError::not_found(format!(
+                "helm release `{namespace}/{name}` rev {to_rev} not found"
+            ))
+        })?;
+        let to = map
+            .get(&(namespace.to_owned(), name.to_owned(), to_rev))
+            .map(redact_helm_release_detail)
+            .ok_or_else(|| {
+                AppError::not_found(format!(
+                    "helm release `{namespace}/{name}` rev {to_rev} not found"
+                ))
+            })?;
+        let from = if let Some(exact) = map.get(&(namespace.to_owned(), name.to_owned(), from_rev))
+        {
+            redact_helm_release_detail(exact)
+        } else if from_rev < to_rev {
+            let nearest_earlier = map
+                .iter()
+                .filter(|((ns, rel, rev), _)| ns == namespace && rel == name && *rev < to_rev)
+                .max_by_key(|((_, _, rev), _)| *rev)
+                .map(|(_, detail)| redact_helm_release_detail(detail));
+            nearest_earlier.unwrap_or_else(|| to.clone())
+        } else {
+            return Err(AppError::not_found(format!(
+                "helm release `{namespace}/{name}` rev {from_rev} not found"
+            )));
+        };
+        Ok((from, to))
     }
 
     pub(crate) async fn handle_reload_kubeconfigs(
@@ -3936,6 +4247,15 @@ impl RealCoreBackend {
             }
             map.retain(|(cid, _, _), sid| cid != cluster_id && !log_ids.contains(sid));
         }
+        if let Ok(mut cmap) = self.cluster_log_streams.write() {
+            if let Some(extra_sids) = cmap.remove(cluster_id) {
+                log_ids.extend(extra_sids);
+            }
+            for set in cmap.values_mut() {
+                set.retain(|sid| !log_ids.contains(sid));
+            }
+            cmap.retain(|_, set| !set.is_empty());
+        }
         for sid in &log_ids {
             self.logs.remove_stream(sid);
         }
@@ -4025,6 +4345,7 @@ impl RealCoreBackend {
         events: mpsc::Sender<CoreEvent>,
         cancel: CancellationToken,
     ) -> Result<(), AppError> {
+        self.maybe_run_sqlite_maintenance();
         self.prune_and_audit_expired_break_glass(Some(&events))
             .await;
         let current_cfg = self.config();
@@ -4041,7 +4362,10 @@ impl RealCoreBackend {
             current_epoch_ms(),
             &alias_refs,
         ) {
-            drop(self.audit_mutation(&cmd, &format!("BLOCKED: {}", err.message)));
+            drop(
+                self.audit_mutation_async(&cmd, &format!("BLOCKED: {}", err.message))
+                    .await,
+            );
             return Err(err);
         }
 
@@ -4160,13 +4484,26 @@ impl RealCoreBackend {
                 .await
             }
             CoreCommand::UnwatchResourceKind { cluster_id, kind } => {
+                let kind_key = kind.canonical_key();
                 if let Ok(mut guard) = self.watch_cancels.write()
-                    && let Some((_, tok)) =
-                        guard.remove(&(cluster_id.clone(), kind.canonical_key()))
+                    && let Some((_, tok)) = guard.remove(&(cluster_id.clone(), kind_key.clone()))
                 {
                     tok.cancel();
                 }
                 self.pool.unwatch_resource_kind(&cluster_id, &kind, None)?;
+                if !is_core_retained_kind(&kind) {
+                    let shard = self
+                        .snapshots
+                        .read()
+                        .ok()
+                        .and_then(|g| g.get(&cluster_id).cloned());
+                    if let Some(shard) = shard
+                        && let Ok(mut entry) = shard.write()
+                    {
+                        entry.snapshot.resources_by_kind.remove(&kind_key);
+                        entry.uid_index.remove(&kind_key);
+                    }
+                }
                 Ok(())
             }
             CoreCommand::FetchResourceFull {
@@ -4345,17 +4682,14 @@ impl RealCoreBackend {
                 } else {
                     outcome.resulting_yaml.as_str()
                 };
-                let imp = self.impersonation.impersonated_as_label(cluster_id);
                 drop(
-                    SafetyGuard::record_mutation_audit_with_diff_and_impersonation(
-                        &self.store,
+                    self.audit_mutation_with_diff_async(
                         apply_cmd,
                         &summary,
                         before_yaml.as_deref(),
                         Some(after_yaml),
-                        current_epoch_ms(),
-                        imp.as_deref(),
-                    ),
+                    )
+                    .await,
                 );
                 drop(
                     events
@@ -4376,17 +4710,14 @@ impl RealCoreBackend {
                     prev_replicas.map_or_else(|| "unknown".to_owned(), |r| r.to_string())
                 );
                 let after_str = format!("spec:\n  replicas: {applied}\n");
-                let imp = self.impersonation.impersonated_as_label(&key.cluster_id);
                 drop(
-                    SafetyGuard::record_mutation_audit_with_diff_and_impersonation(
-                        &self.store,
+                    self.audit_mutation_with_diff_async(
                         scale_cmd,
                         &summary,
                         Some(&before_str),
                         Some(&after_str),
-                        current_epoch_ms(),
-                        imp.as_deref(),
-                    ),
+                    )
+                    .await,
                 );
                 drop(
                     events
@@ -4404,7 +4735,7 @@ impl RealCoreBackend {
                     "Rollout restart triggered on {} ({ts})",
                     key.display_qualified()
                 );
-                drop(self.audit_mutation(restart_cmd, &summary));
+                drop(self.audit_mutation_async(restart_cmd, &summary).await);
                 drop(
                     events
                         .send(CoreEvent::MutationCompleted {
@@ -4423,7 +4754,7 @@ impl RealCoreBackend {
                     key.kind.kind,
                     key.display_qualified()
                 );
-                drop(self.audit_mutation(del_cmd, &summary));
+                drop(self.audit_mutation_async(del_cmd, &summary).await);
                 drop(
                     events
                         .send(CoreEvent::MutationCompleted {
@@ -4442,7 +4773,7 @@ impl RealCoreBackend {
             ref fin_cmd @ CoreCommand::ForceFinalize { ref key, .. } => {
                 self.pool.force_finalize(key).await?;
                 let summary = format!("Stripped finalizers on {}", key.display_qualified());
-                drop(self.audit_mutation(fin_cmd, &summary));
+                drop(self.audit_mutation_async(fin_cmd, &summary).await);
                 drop(
                     events
                         .send(CoreEvent::MutationCompleted {
@@ -4487,16 +4818,22 @@ impl RealCoreBackend {
                 {
                     prev.cancel();
                 }
+                self.register_cluster_log_stream(&spec.cluster_id, &stream_id);
+                for extra_cid in &spec.additional_cluster_ids {
+                    self.register_cluster_log_stream(extra_cid, &stream_id);
+                }
                 let (log_tx, mut log_rx) = mpsc::channel::<LogChunk>(64);
                 let forward_tx = events.clone();
                 let stream_id_fwd = stream_id.clone();
                 let cancel_fwd = child_cancel.clone();
                 let logs_fwd = Arc::clone(&self.logs);
                 let log_streams_fwd = Arc::clone(&self.log_streams);
+                let cluster_log_streams_fwd = Arc::clone(&self.cluster_log_streams);
                 let log_cluster_id = spec.cluster_id.clone();
                 let log_namespace = spec.namespace.clone();
                 let mut fwd = tokio::spawn(async move {
                     let mut registered_pods: HashSet<String> = HashSet::new();
+                    let mut terminated_pods: HashSet<String> = HashSet::new();
                     while let Some(mut chunk) = tokio::select! {
                         biased;
                         () = cancel_fwd.cancelled() => None,
@@ -4530,10 +4867,13 @@ impl RealCoreBackend {
                             line.pod_color_index =
                                 color_index_for_pod(&line.pod_name, &line.container_name);
 
+                            if line.pod_terminated {
+                                terminated_pods.insert(line.pod_name.to_string());
+                            }
                             if !registered_pods.contains(line.pod_name.as_ref()) {
                                 registered_pods.insert(line.pod_name.to_string());
-                                if let Ok(mut map) = log_streams_fwd.write() {
-                                    map.insert(
+                                let displaced = log_streams_fwd.write().ok().and_then(|mut map| {
+                                    let prev = map.insert(
                                         (
                                             log_cluster_id.clone(),
                                             log_namespace.clone(),
@@ -4541,6 +4881,18 @@ impl RealCoreBackend {
                                         ),
                                         stream_id_fwd.clone(),
                                     );
+                                    prev.filter(|old| {
+                                        old != &stream_id_fwd && !map.values().any(|s| s == old)
+                                    })
+                                });
+                                if let Some(old_sid) = displaced {
+                                    logs_fwd.remove_stream(&old_sid);
+                                    if let Ok(mut cmap) = cluster_log_streams_fwd.write() {
+                                        for set in cmap.values_mut() {
+                                            set.remove(&old_sid);
+                                        }
+                                        cmap.retain(|_, set| !set.is_empty());
+                                    }
                                 }
                             }
                             logs_fwd.push_line(&stream_id_fwd, line.clone());
@@ -4552,6 +4904,17 @@ impl RealCoreBackend {
                         };
                         if !sent {
                             break;
+                        }
+                    }
+                    // Prune stale `log_streams` entries for terminated pods once streaming ends.
+                    if !terminated_pods.is_empty()
+                        && let Ok(mut map) = log_streams_fwd.write()
+                    {
+                        for pod in &terminated_pods {
+                            let key = (log_cluster_id.clone(), log_namespace.clone(), pod.clone());
+                            if matches!(map.get(&key), Some(sid) if sid == &stream_id_fwd) {
+                                map.remove(&key);
+                            }
                         }
                     }
                 });
@@ -4612,10 +4975,7 @@ impl RealCoreBackend {
                 {
                     tok.cancel();
                 }
-                self.logs.remove_stream(&stream_id);
-                if let Ok(mut map) = self.log_streams.write() {
-                    map.retain(|_, sid| sid != &stream_id);
-                }
+                self.unregister_log_stream(&stream_id);
                 Ok(())
             }
             CoreCommand::OpenTerminal {
@@ -4893,32 +5253,14 @@ impl RealCoreBackend {
                 cluster_id,
                 namespace,
             } => {
-                let map = self
-                    .ensure_helm_cache(&cluster_id, namespace.as_deref())
+                let releases = self
+                    .list_helm_release_summaries(&cluster_id, namespace.as_deref())
                     .await?;
-                let mut latest: BTreeMap<(String, String), HelmReleaseSummary> = BTreeMap::new();
-                for detail in map.values() {
-                    if let Some(ns) = &namespace
-                        && &detail.summary.namespace != ns
-                    {
-                        continue;
-                    }
-                    let k = (
-                        detail.summary.namespace.clone(),
-                        detail.summary.name.clone(),
-                    );
-                    let replace = latest
-                        .get(&k)
-                        .is_none_or(|cur| detail.summary.revision > cur.revision);
-                    if replace {
-                        latest.insert(k, detail.summary.clone());
-                    }
-                }
                 drop(
                     events
                         .send(CoreEvent::HelmReleasesUpdated {
                             cluster_id,
-                            releases: latest.into_values().collect(),
+                            releases,
                         })
                         .await,
                 );
@@ -4930,17 +5272,9 @@ impl RealCoreBackend {
                 name,
                 revision,
             } => {
-                let map = self
-                    .ensure_helm_cache(&cluster_id, Some(&namespace))
+                let detail = self
+                    .get_helm_release_detail(&cluster_id, &namespace, &name, revision)
                     .await?;
-                let detail = map
-                    .get(&(namespace.clone(), name.clone(), revision))
-                    .map(redact_helm_release_detail)
-                    .ok_or_else(|| {
-                        AppError::not_found(format!(
-                            "helm release `{namespace}/{name}` rev {revision} not found"
-                        ))
-                    })?;
                 drop(
                     events
                         .send(CoreEvent::HelmReleaseDetailLoaded(Box::new(detail)))
@@ -4955,38 +5289,9 @@ impl RealCoreBackend {
                 from_rev,
                 to_rev,
             } => {
-                let map = self
-                    .ensure_helm_cache(&cluster_id, Some(&namespace))
+                let (from, to) = self
+                    .get_helm_release_diff_pair(&cluster_id, &namespace, &name, from_rev, to_rev)
                     .await?;
-                let to = map
-                    .get(&(namespace.clone(), name.clone(), to_rev))
-                    .map(redact_helm_release_detail)
-                    .ok_or_else(|| {
-                        AppError::not_found(format!(
-                            "helm release `{namespace}/{name}` rev {to_rev} not found"
-                        ))
-                    })?;
-                let from =
-                    if let Some(exact) = map.get(&(namespace.clone(), name.clone(), from_rev)) {
-                        redact_helm_release_detail(exact)
-                    } else if from_rev < to_rev {
-                        // Helm `maxHistory` frequently prunes older release Secrets (e.g. rev 104
-                        // deleted while rev 105 remains). Fall back to the nearest existing earlier
-                        // revision, or diff `to` against itself cleanly when `to_rev` is the sole
-                        // remaining revision in the cluster.
-                        let nearest_earlier = map
-                            .iter()
-                            .filter(|((ns, rel, rev), _)| {
-                                ns == &namespace && rel == &name && *rev < to_rev
-                            })
-                            .max_by_key(|((_, _, rev), _)| *rev)
-                            .map(|(_, detail)| redact_helm_release_detail(detail));
-                        nearest_earlier.unwrap_or_else(|| to.clone())
-                    } else {
-                        return Err(AppError::not_found(format!(
-                            "helm release `{namespace}/{name}` rev {from_rev} not found"
-                        )));
-                    };
                 let diff = diff_helm_revisions(&from, &to);
                 drop(
                     events
@@ -6786,6 +7091,7 @@ struct SharedRealWebBackend {
     snapshots: SnapshotShardMap,
     logs: Arc<LogEngine>,
     log_streams: LogStreamIndex,
+    cluster_log_streams: ClusterLogStreamMap,
     last_catalog: Arc<RwLock<Vec<ClusterCatalogEntry>>>,
     break_glass: Arc<BreakGlassStore>,
     impersonation: Arc<ImpersonationStore>,
@@ -7042,19 +7348,14 @@ impl CoreBackend for SharedRealWebBackend {
                     tokio::task::spawn_blocking(move || -> Result<_, AppError> {
                         let current_sess = clustivo_platform::current_session_id();
                         let cleared_after = clustivo_platform::load_logs_cleared_after(&paths);
-                        let (db_entries, total_stored) = store.list_app_error_logs(
-                            &clustivo_types::AppErrorLogFilter {
-                                limit: clustivo_platform::MAX_STORED_APP_ERROR_LOGS,
-                                ..clustivo_types::AppErrorLogFilter::default()
-                            },
-                            current_sess,
-                        )?;
+                        let (db_entries, total_stored) =
+                            store.list_app_error_logs(&filter, current_sess)?;
                         let live_entries = clustivo_platform::global_diagnostic_ring().snapshot();
                         let log_path = paths.clustivo_log_file();
-                        let file_entries = clustivo_platform::read_recent_log_file_after(
-                            &log_path,
+                        let daemon_log_path = paths.clustivo_daemon_log_file();
+                        let file_entries = clustivo_platform::read_recent_log_files_after(
+                            &[log_path.clone(), daemon_log_path],
                             cleared_after,
-                            500,
                         );
                         let merged = crate::diagnostics::merge_error_log_sources(
                             db_entries,
@@ -7090,13 +7391,22 @@ impl CoreBackend for SharedRealWebBackend {
                     key.display_qualified()
                 );
                 let imp = self.impersonation.impersonated_as_label(&key.cluster_id);
-                drop(SafetyGuard::record_mutation_audit_with_impersonation(
-                    &self.store,
-                    restart_cmd,
-                    &summary,
-                    current_epoch_ms(),
-                    imp.as_deref(),
-                ));
+                let store = Arc::clone(&self.store);
+                let cmd_owned = restart_cmd.clone();
+                let sum_owned = summary.clone();
+                let now_ms = current_epoch_ms();
+                drop(
+                    tokio::task::spawn_blocking(move || {
+                        SafetyGuard::record_mutation_audit_with_impersonation(
+                            &store,
+                            &cmd_owned,
+                            &sum_owned,
+                            now_ms,
+                            imp.as_deref(),
+                        )
+                    })
+                    .await,
+                );
                 drop(
                     events
                         .send(CoreEvent::MutationCompleted {
@@ -7111,13 +7421,22 @@ impl CoreBackend for SharedRealWebBackend {
                 let applied = self.pool.scale_workload(key, replicas).await?;
                 let summary = format!("Scaled {} to {applied} replicas", key.display_qualified());
                 let imp = self.impersonation.impersonated_as_label(&key.cluster_id);
-                drop(SafetyGuard::record_mutation_audit_with_impersonation(
-                    &self.store,
-                    scale_cmd,
-                    &summary,
-                    current_epoch_ms(),
-                    imp.as_deref(),
-                ));
+                let store = Arc::clone(&self.store);
+                let cmd_owned = scale_cmd.clone();
+                let sum_owned = summary.clone();
+                let now_ms = current_epoch_ms();
+                drop(
+                    tokio::task::spawn_blocking(move || {
+                        SafetyGuard::record_mutation_audit_with_impersonation(
+                            &store,
+                            &cmd_owned,
+                            &sum_owned,
+                            now_ms,
+                            imp.as_deref(),
+                        )
+                    })
+                    .await,
+                );
                 drop(
                     events
                         .send(CoreEvent::MutationCompleted {
@@ -7131,15 +7450,27 @@ impl CoreBackend for SharedRealWebBackend {
             CoreCommand::StartLogStream(spec) => {
                 let spec = *spec;
                 let stream_id = spec.stream_id.clone();
+                if let Ok(mut cmap) = self.cluster_log_streams.write() {
+                    cmap.entry(spec.cluster_id.clone())
+                        .or_default()
+                        .insert(stream_id.clone());
+                    for extra_cid in &spec.additional_cluster_ids {
+                        cmap.entry(extra_cid.clone())
+                            .or_default()
+                            .insert(stream_id.clone());
+                    }
+                }
                 let (log_tx, mut log_rx) = mpsc::channel::<LogChunk>(64);
                 let logs_fwd = Arc::clone(&self.logs);
                 let log_streams_fwd = Arc::clone(&self.log_streams);
+                let cluster_log_streams_fwd = Arc::clone(&self.cluster_log_streams);
                 let cid = spec.cluster_id.clone();
                 let ns = spec.namespace.clone();
                 let fwd_events = events.clone();
                 let fwd_cancel = cancel.clone();
                 let mut fwd = tokio::spawn(async move {
                     let mut registered_pods: HashSet<String> = HashSet::new();
+                    let mut terminated_pods: HashSet<String> = HashSet::new();
                     while let Some(mut chunk) = tokio::select! {
                         biased;
                         () = fwd_cancel.cancelled() => None,
@@ -7170,13 +7501,28 @@ impl CoreBackend for SharedRealWebBackend {
                             }
                             line.pod_color_index =
                                 color_index_for_pod(&line.pod_name, &line.container_name);
+                            if line.pod_terminated {
+                                terminated_pods.insert(line.pod_name.to_string());
+                            }
                             if !registered_pods.contains(line.pod_name.as_ref()) {
                                 registered_pods.insert(line.pod_name.to_string());
-                                if let Ok(mut map) = log_streams_fwd.write() {
-                                    map.insert(
+                                let displaced = log_streams_fwd.write().ok().and_then(|mut map| {
+                                    let prev = map.insert(
                                         (cid.clone(), ns.clone(), line.pod_name.to_string()),
                                         stream_id.clone(),
                                     );
+                                    prev.filter(|old| {
+                                        old != &stream_id && !map.values().any(|s| s == old)
+                                    })
+                                });
+                                if let Some(old_sid) = displaced {
+                                    logs_fwd.remove_stream(&old_sid);
+                                    if let Ok(mut cmap) = cluster_log_streams_fwd.write() {
+                                        for set in cmap.values_mut() {
+                                            set.remove(&old_sid);
+                                        }
+                                        cmap.retain(|_, set| !set.is_empty());
+                                    }
                                 }
                             }
                             logs_fwd.push_line(&stream_id, line.clone());
@@ -7187,6 +7533,16 @@ impl CoreBackend for SharedRealWebBackend {
                             .is_err()
                         {
                             break;
+                        }
+                    }
+                    if !terminated_pods.is_empty()
+                        && let Ok(mut map) = log_streams_fwd.write()
+                    {
+                        for pod in &terminated_pods {
+                            let key = (cid.clone(), ns.clone(), pod.clone());
+                            if matches!(map.get(&key), Some(sid) if sid == &stream_id) {
+                                map.remove(&key);
+                            }
                         }
                     }
                 });

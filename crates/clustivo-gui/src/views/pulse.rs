@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 
-type PulseEventsCacheKey = (String, u64, usize, u64, bool, i64);
+type PulseEventsCacheKey = (String, u64, usize, u64, bool, i64, usize);
 type PulseEventsCacheVal = (PulseEventBurst, Vec<OverviewEventRow>);
 
 thread_local! {
@@ -52,6 +52,7 @@ fn cached_pulse_events_and_burst(
         h.finish(),
         warnings_only,
         now_ms.div_euclid(15_000),
+        limit,
     );
     PULSE_EVENTS_CACHE.with(|slot| {
         if let Some((cached_key, cached_val)) = slot.borrow().as_ref()
@@ -3529,17 +3530,24 @@ fn collect_overview_events(
         .collect();
 
     if !k8s_events.is_empty() {
-        // Sort newest-first so most recent warning/error events surface immediately.
-        k8s_events.sort_by(|a, b| {
+        if limit == 0 {
+            return Vec::new();
+        }
+        // Pick and sort only the newest `limit` events instead of sorting the entire slice.
+        let cmp_newest_first = |a: &&ResourceRecord, b: &&ResourceRecord| {
             b.created_at_epoch_ms
                 .cmp(&a.created_at_epoch_ms)
                 .then_with(|| a.key.name.cmp(&b.key.name))
-        });
+        };
+        if k8s_events.len() > limit {
+            k8s_events.select_nth_unstable_by(limit - 1, cmp_newest_first);
+            k8s_events.truncate(limit);
+        }
+        k8s_events.sort_by(cmp_newest_first);
 
         let lookup_idx = EventLookupIndex::build(cs);
         return k8s_events
             .into_iter()
-            .take(limit)
             .map(|ev| {
                 let reason = ev
                     .extra_columns
@@ -3606,6 +3614,9 @@ fn collect_overview_events(
     }
 
     // Fallback to `timeline_entries` when raw Event objects haven't been hydrated yet.
+    if limit == 0 {
+        return Vec::new();
+    }
     let mut entries: Vec<_> = cs
         .timeline_entries
         .iter()
@@ -3614,11 +3625,16 @@ fn collect_overview_events(
             !warnings_only || matches!(ev.health, HealthLevel::Error | HealthLevel::Warning)
         })
         .collect();
+    if entries.len() > limit {
+        entries.select_nth_unstable_by(limit - 1, |a, b| {
+            b.timestamp_epoch_ms.cmp(&a.timestamp_epoch_ms)
+        });
+        entries.truncate(limit);
+    }
     entries.sort_by_key(|a| std::cmp::Reverse(a.timestamp_epoch_ms));
     let lookup_idx = EventLookupIndex::build(cs);
     entries
         .into_iter()
-        .take(limit)
         .map(|ev| {
             let reason = match ev.health {
                 HealthLevel::Error => "Error",

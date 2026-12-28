@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -43,6 +43,14 @@ pub const MAX_OTLP_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_OTLP_HEADER_BYTES: usize = 16 * 1024;
 /// Maximum concurrent HTTP/2 streams tracked per OTLP/gRPC connection.
 const MAX_H2_CONCURRENT_STREAMS: usize = 64;
+/// Maximum buffered HTTP/2 header+data bytes per connection (8 MiB).
+const MAX_H2_CONNECTION_BUFFERED_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum buffered HTTP/2 header+data bytes across all connections (32 MiB).
+const MAX_H2_GLOBAL_BUFFERED_BYTES: usize = 32 * 1024 * 1024;
+/// RFC 7541 default/maximum HPACK dynamic table size in octets (4 KiB).
+const HPACK_DEFAULT_MAX_TABLE_SIZE: usize = 4096;
+/// RFC 7541 §4.1 per-entry overhead added to `name.len() + value.len()`.
+const HPACK_ENTRY_OVERHEAD_BYTES: usize = 32;
 /// Maximum concurrent connections per listener.
 pub const MAX_OTLP_CONNECTIONS: usize = 32;
 /// Per-connection I/O timeout.
@@ -219,6 +227,15 @@ impl OtlpTraceRing {
                 self.generation.fetch_add(1, Ordering::Release);
             }
         }
+    }
+
+    /// Returns the configured maximum number of retained spans.
+    #[must_use]
+    pub fn max_spans(&self) -> usize {
+        self.inner
+            .read()
+            .map(|g| g.max_spans)
+            .unwrap_or_else(|_| OtlpReceiverConfig::default().max_spans)
     }
 
     /// Secret-redacts and ingests spans into the bounded ring buffer.
@@ -1007,6 +1024,7 @@ async fn run_grpc_accept_loop(
     cancel: CancellationToken,
 ) {
     let sem = Arc::new(Semaphore::new(MAX_OTLP_CONNECTIONS));
+    let global_buffered = Arc::new(AtomicUsize::new(0));
     loop {
         tokio::select! {
             () = cancel.cancelled() => break,
@@ -1021,14 +1039,90 @@ async fn run_grpc_accept_loop(
                 let conn_ring = Arc::clone(&ring);
                 let conn_notify = notify_tx.clone();
                 let conn_cancel = cancel.clone();
+                let conn_global_buffered = Arc::clone(&global_buffered);
                 tokio::spawn(async move {
                     let _permit = permit;
                     tokio::select! {
                         () = conn_cancel.cancelled() => {}
-                        () = handle_grpc_http2_connection(stream, conn_ring, conn_notify) => {}
+                        () = handle_grpc_http2_connection(
+                            stream,
+                            conn_ring,
+                            conn_notify,
+                            conn_global_buffered,
+                        ) => {}
                     }
                 });
             }
+        }
+    }
+}
+
+struct H2BufferedAccount {
+    conn_bytes: usize,
+    global_bytes: Arc<AtomicUsize>,
+}
+
+impl H2BufferedAccount {
+    fn new(global_bytes: Arc<AtomicUsize>) -> Self {
+        Self {
+            conn_bytes: 0,
+            global_bytes,
+        }
+    }
+
+    fn try_reserve(&mut self, amount: usize) -> bool {
+        if amount == 0 {
+            return true;
+        }
+        let Some(next_conn) = self.conn_bytes.checked_add(amount) else {
+            return false;
+        };
+        if next_conn > MAX_H2_CONNECTION_BUFFERED_BYTES {
+            return false;
+        }
+        let mut cur = self.global_bytes.load(Ordering::Relaxed);
+        loop {
+            let Some(next_global) = cur.checked_add(amount) else {
+                return false;
+            };
+            if next_global > MAX_H2_GLOBAL_BUFFERED_BYTES {
+                return false;
+            }
+            match self.global_bytes.compare_exchange_weak(
+                cur,
+                next_global,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    self.conn_bytes = next_conn;
+                    return true;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn release(&mut self, amount: usize) {
+        if amount == 0 {
+            return;
+        }
+        let actual = amount.min(self.conn_bytes);
+        self.conn_bytes -= actual;
+        self.global_bytes.fetch_sub(actual, Ordering::AcqRel);
+    }
+
+    fn release_stream(&mut self, st: &H2StreamState) {
+        self.release(st.buffered_bytes());
+    }
+}
+
+impl Drop for H2BufferedAccount {
+    fn drop(&mut self) {
+        if self.conn_bytes > 0 {
+            self.global_bytes
+                .fetch_sub(self.conn_bytes, Ordering::AcqRel);
+            self.conn_bytes = 0;
         }
     }
 }
@@ -1042,10 +1136,17 @@ struct H2StreamState {
     data: Vec<u8>,
 }
 
+impl H2StreamState {
+    fn buffered_bytes(&self) -> usize {
+        self.headers_block.len().saturating_add(self.data.len())
+    }
+}
+
 async fn handle_grpc_http2_connection(
     mut stream: TcpStream,
     ring: Arc<OtlpTraceRing>,
     notify_tx: Option<mpsc::Sender<()>>,
+    global_buffered: Arc<AtomicUsize>,
 ) {
     // 1. Verify 24-byte HTTP/2 cleartext preface (`PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n`).
     let mut preface = [0_u8; 24];
@@ -1070,7 +1171,9 @@ async fn handle_grpc_http2_connection(
     }
 
     let mut dyn_table: Vec<(String, String)> = Vec::new();
+    let mut dyn_max_size: usize = HPACK_DEFAULT_MAX_TABLE_SIZE;
     let mut streams: BTreeMap<u32, H2StreamState> = BTreeMap::new();
+    let mut buf_account = H2BufferedAccount::new(global_buffered);
 
     loop {
         let mut hdr = [0_u8; 9];
@@ -1125,7 +1228,9 @@ async fn handle_grpc_http2_connection(
             0x07 => break,
             // RST_STREAM
             0x03 => {
-                streams.remove(&stream_id);
+                if let Some(removed) = streams.remove(&stream_id) {
+                    buf_account.release_stream(&removed);
+                }
             }
             // WINDOW_UPDATE / PRIORITY
             0x08 | 0x02 => {}
@@ -1140,7 +1245,8 @@ async fn handle_grpc_http2_connection(
                     // Multi-frame CONTINUATION headers past the cap close the connection via
                     // `GOAWAY(ENHANCE_YOUR_CALM)` instead of corrupting dynamic table state.
                     if flags & 0x04 != 0 {
-                        let _ = decode_hpack_block(frag, &mut dyn_table);
+                        let _ =
+                            decode_hpack_block_with_limit(frag, &mut dyn_table, &mut dyn_max_size);
                         let err_code = 0x07_u32.to_be_bytes(); // REFUSED_STREAM
                         drop(write_h2_frame(&mut stream, 0x03, 0x00, stream_id, &err_code).await);
                         continue;
@@ -1151,16 +1257,30 @@ async fn handle_grpc_http2_connection(
                     drop(write_h2_frame(&mut stream, 0x07, 0x00, 0, &goaway).await);
                     break;
                 }
+                if !buf_account.try_reserve(frag.len()) {
+                    if let Some(removed) = streams.remove(&stream_id) {
+                        buf_account.release_stream(&removed);
+                    }
+                    drop(send_grpc_response(&mut stream, stream_id, 8, false).await);
+                    continue;
+                }
                 let st = streams.entry(stream_id).or_default();
                 if st.headers_block.len().saturating_add(frag.len()) > MAX_OTLP_HEADER_BYTES {
-                    streams.remove(&stream_id);
+                    buf_account.release(frag.len());
+                    if let Some(removed) = streams.remove(&stream_id) {
+                        buf_account.release_stream(&removed);
+                    }
                     continue;
                 }
                 st.headers_block.extend_from_slice(frag);
                 if flags & 0x04 != 0 {
                     // END_HEADERS
                     st.headers_complete = true;
-                    let decoded_hdrs = decode_hpack_block(&st.headers_block, &mut dyn_table);
+                    let decoded_hdrs = decode_hpack_block_with_limit(
+                        &st.headers_block,
+                        &mut dyn_table,
+                        &mut dyn_max_size,
+                    );
                     for (k, v) in decoded_hdrs {
                         if k == ":path" {
                             st.path = Some(v);
@@ -1171,12 +1291,14 @@ async fn handle_grpc_http2_connection(
                 }
                 if frame_type == 0x01 && flags & 0x01 != 0 {
                     // END_STREAM on HEADERS (empty body)
-                    if let Some(done) = streams.remove(&stream_id)
-                        && finish_grpc_stream(&mut stream, stream_id, done, &ring, &notify_tx)
+                    if let Some(done) = streams.remove(&stream_id) {
+                        buf_account.release_stream(&done);
+                        if finish_grpc_stream(&mut stream, stream_id, done, &ring, &notify_tx)
                             .await
                             .is_err()
-                    {
-                        break;
+                        {
+                            break;
+                        }
                     }
                 }
             }
@@ -1187,15 +1309,24 @@ async fn handle_grpc_http2_connection(
                 }
                 let data_slice = extract_h2_data_slice(flags, &payload);
                 let mut overflow = false;
-                if let Some(st) = streams.get_mut(&stream_id) {
-                    if st.data.len().saturating_add(data_slice.len()) > MAX_OTLP_BODY_BYTES {
+                if streams.contains_key(&stream_id) {
+                    if !buf_account.try_reserve(data_slice.len()) {
                         overflow = true;
+                    } else if let Some(st) = streams.get_mut(&stream_id) {
+                        if st.data.len().saturating_add(data_slice.len()) > MAX_OTLP_BODY_BYTES {
+                            buf_account.release(data_slice.len());
+                            overflow = true;
+                        } else {
+                            st.data.extend_from_slice(data_slice);
+                        }
                     } else {
-                        st.data.extend_from_slice(data_slice);
+                        buf_account.release(data_slice.len());
                     }
                 }
                 if overflow {
-                    streams.remove(&stream_id);
+                    if let Some(removed) = streams.remove(&stream_id) {
+                        buf_account.release_stream(&removed);
+                    }
                     drop(send_grpc_response(&mut stream, stream_id, 8, false).await); // RESOURCE_EXHAUSTED
                     continue;
                 }
@@ -1206,11 +1337,14 @@ async fn handle_grpc_http2_connection(
                 }
                 if flags & 0x01 != 0
                     && let Some(done) = streams.remove(&stream_id)
-                    && finish_grpc_stream(&mut stream, stream_id, done, &ring, &notify_tx)
+                {
+                    buf_account.release_stream(&done);
+                    if finish_grpc_stream(&mut stream, stream_id, done, &ring, &notify_tx)
                         .await
                         .is_err()
-                {
-                    break;
+                    {
+                        break;
+                    }
                 }
             }
             _ => {}
@@ -1246,10 +1380,17 @@ async fn finish_grpc_stream(
         }
     };
 
+    let max_spans = ring.max_spans();
     let mut all_spans = Vec::new();
     for msg in messages {
         match decode_otlp_trace_protobuf(&msg) {
-            Ok(spans) => all_spans.extend(spans),
+            Ok(spans) => {
+                if all_spans.len() >= max_spans {
+                    continue;
+                }
+                let remaining = max_spans - all_spans.len();
+                all_spans.extend(spans.into_iter().take(remaining));
+            }
             Err(_) => {
                 ring.record_grpc_error();
                 return send_grpc_response(stream, stream_id, 3, false).await;
@@ -1267,6 +1408,7 @@ async fn finish_grpc_stream(
 fn parse_grpc_frames(raw: &[u8], gzip_allowed: bool) -> Result<Vec<Vec<u8>>, String> {
     let mut out = Vec::new();
     let mut pos = 0_usize;
+    let mut remaining_budget = MAX_OTLP_BODY_BYTES;
     while pos < raw.len() {
         if pos + 5 > raw.len() {
             return Err("truncated gRPC frame header".to_owned());
@@ -1287,9 +1429,17 @@ fn parse_grpc_frames(raw: &[u8], gzip_allowed: bool) -> Result<Vec<Vec<u8>>, Str
             if !gzip_allowed {
                 return Err("compressed gRPC frame without gzip encoding".to_owned());
             }
-            let decompressed = gunzip_bounded(slice, MAX_OTLP_BODY_BYTES).map_err(|e| e.message)?;
+            let decompressed = gunzip_bounded(slice, remaining_budget).map_err(|e| e.message)?;
+            if decompressed.len() > remaining_budget {
+                return Err("cumulative decompressed gRPC payload exceeds limit".to_owned());
+            }
+            remaining_budget -= decompressed.len();
             out.push(decompressed);
         } else if compressed == 0 {
+            if slice.len() > remaining_budget {
+                return Err("cumulative gRPC payload exceeds limit".to_owned());
+            }
+            remaining_budget -= slice.len();
             out.push(slice.to_vec());
         } else {
             return Err("invalid gRPC compression flag".to_owned());
@@ -1414,9 +1564,37 @@ fn encode_hpack_int(out: &mut Vec<u8>, prefix_bits: u8, prefix_mask: u8, mut val
     }
 }
 
+fn hpack_entry_size(k: &str, v: &str) -> usize {
+    k.len()
+        .saturating_add(v.len())
+        .saturating_add(HPACK_ENTRY_OVERHEAD_BYTES)
+}
+
+fn hpack_evict_to_fit(dyn_table: &mut Vec<(String, String)>, max_bytes: usize) {
+    let mut total: usize = dyn_table.iter().fold(0_usize, |acc, (k, v)| {
+        acc.saturating_add(hpack_entry_size(k, v))
+    });
+    while total > max_bytes {
+        let Some((k, v)) = dyn_table.pop() else {
+            break;
+        };
+        total = total.saturating_sub(hpack_entry_size(&k, &v));
+    }
+}
+
+#[cfg(test)]
 fn decode_hpack_block(
     block: &[u8],
     dyn_table: &mut Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    let mut max_size = HPACK_DEFAULT_MAX_TABLE_SIZE;
+    decode_hpack_block_with_limit(block, dyn_table, &mut max_size)
+}
+
+fn decode_hpack_block_with_limit(
+    block: &[u8],
+    dyn_table: &mut Vec<(String, String)>,
+    dyn_max_size: &mut usize,
 ) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut pos = 0_usize;
@@ -1439,9 +1617,16 @@ fn decode_hpack_block(
             let Some((k, v)) = decode_hpack_name_val(block, &mut pos, name_idx, dyn_table) else {
                 break;
             };
-            dyn_table.insert(0, (k.clone(), v.clone()));
-            if dyn_table.len() > 128 {
-                dyn_table.truncate(128);
+            let entry_size = hpack_entry_size(&k, &v);
+            if entry_size > *dyn_max_size {
+                // RFC 7541 §4.4: entry larger than max table size clears the table.
+                dyn_table.clear();
+            } else {
+                dyn_table.insert(0, (k.clone(), v.clone()));
+                hpack_evict_to_fit(dyn_table, *dyn_max_size);
+                if dyn_table.len() > 128 {
+                    dyn_table.truncate(128);
+                }
             }
             out.push((k, v));
         } else if first & 0x20 != 0 {
@@ -1449,9 +1634,8 @@ fn decode_hpack_block(
             let Some(new_size) = decode_hpack_int(block, &mut pos, 5) else {
                 break;
             };
-            if new_size == 0 {
-                dyn_table.clear();
-            }
+            *dyn_max_size = new_size.min(HPACK_DEFAULT_MAX_TABLE_SIZE);
+            hpack_evict_to_fit(dyn_table, *dyn_max_size);
         } else {
             // Literal Header Field without Indexing (0x00) or Never Indexed (0x10)
             let Some(name_idx) = decode_hpack_int(block, &mut pos, 4) else {
@@ -2093,5 +2277,46 @@ mod tests {
         assert_eq!(evict_ring.pod_span_counts().get("old-pod"), None);
         assert_eq!(evict_ring.namespace_span_counts().get("keep-ns"), Some(&1));
         assert_eq!(evict_ring.namespace_span_counts().get("new-ns"), Some(&1));
+    }
+
+    #[test]
+    fn h2_account_hpack_eviction_and_grpc_budget_are_bounded() {
+        let global = Arc::new(AtomicUsize::new(0));
+        let mut acct = H2BufferedAccount::new(Arc::clone(&global));
+        assert!(acct.try_reserve(MAX_H2_CONNECTION_BUFFERED_BYTES));
+        assert!(!acct.try_reserve(1));
+        assert_eq!(
+            global.load(Ordering::Relaxed),
+            MAX_H2_CONNECTION_BUFFERED_BYTES
+        );
+        drop(acct);
+        assert_eq!(global.load(Ordering::Relaxed), 0);
+
+        // RFC 7541 dynamic table eviction at 4096 bytes.
+        let mut dyn_table = Vec::new();
+        let mut max_size = HPACK_DEFAULT_MAX_TABLE_SIZE;
+        let big_val = "x".repeat(2000);
+        for _ in 0..4 {
+            let mut block = Vec::new();
+            block.push(0x40); // literal with incremental indexing, new name
+            encode_hpack_int(&mut block, 7, 0x00, 1);
+            block.push(b'k');
+            encode_hpack_int(&mut block, 7, 0x00, big_val.len());
+            block.extend_from_slice(big_val.as_bytes());
+            let _ = decode_hpack_block_with_limit(&block, &mut dyn_table, &mut max_size);
+        }
+        let total_bytes: usize = dyn_table.iter().map(|(k, v)| hpack_entry_size(k, v)).sum();
+        assert!(total_bytes <= HPACK_DEFAULT_MAX_TABLE_SIZE);
+        assert_eq!(dyn_table.len(), 2);
+
+        // Cumulative uncompressed gRPC frame budget rejects > MAX_OTLP_BODY_BYTES total.
+        let half = MAX_OTLP_BODY_BYTES / 2 + 1;
+        let mut framed = Vec::with_capacity((half + 5) * 2);
+        for _ in 0..2 {
+            framed.push(0);
+            framed.extend_from_slice(&(half as u32).to_be_bytes());
+            framed.resize(framed.len() + half, b'a');
+        }
+        assert!(parse_grpc_frames(&framed, false).is_err());
     }
 }

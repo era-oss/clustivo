@@ -1,6 +1,6 @@
 //! Pure-Rust Popeye-style cluster sanitizer rule engine (`CLV-101`..`CLV-599`).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use clustivo_types::{
     ClusterSnapshot, HealthLevel, ObjectKey, SanitizerFinding, SanitizerReport, SanitizerSeverity,
@@ -789,15 +789,16 @@ impl SanitizerRule for WorkloadPdbAndReplicasRule {
         "resilience"
     }
     fn evaluate(&self, ctx: &SanitizerContext<'_>, out: &mut Vec<SanitizerFinding>) {
-        // Pre-parse PDB selectors
-        let pdb_selectors: Vec<(Option<&str>, LabelSelectorSpec)> = ctx
-            .pdbs
-            .iter()
-            .filter_map(|p| {
-                let sel = extract_workload_selector(p)?;
-                Some((p.key.namespace.as_deref(), sel))
-            })
-            .collect();
+        // Pre-parse and index PDB selectors by namespace so checks are O(W * P_ns).
+        let mut pdb_selectors_by_ns: HashMap<Option<&str>, Vec<LabelSelectorSpec>> = HashMap::new();
+        for p in &ctx.pdbs {
+            if let Some(sel) = extract_workload_selector(p) {
+                pdb_selectors_by_ns
+                    .entry(p.key.namespace.as_deref())
+                    .or_default()
+                    .push(sel);
+            }
+        }
 
         for kind in ["Deployment", "StatefulSet"] {
             for wl in resources_of_kind(ctx.snapshot, kind) {
@@ -827,7 +828,7 @@ impl SanitizerRule for WorkloadPdbAndReplicasRule {
                 }
 
                 // Check PDB coverage using pod template labels or workload labels
-                let pod_labels = wl
+                let owned_pod_labels = wl
                     .summary_json
                     .as_ref()
                     .and_then(|j| json_at(j, &["spec", "template", "metadata", "labels"]))
@@ -836,12 +837,12 @@ impl SanitizerRule for WorkloadPdbAndReplicasRule {
                         m.iter()
                             .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
                             .collect::<BTreeMap<_, _>>()
-                    })
-                    .unwrap_or_else(|| wl.labels.clone());
+                    });
+                let pod_labels = owned_pod_labels.as_ref().unwrap_or(&wl.labels);
 
-                let has_pdb = pdb_selectors.iter().any(|(ns, sel)| {
-                    *ns == wl.key.namespace.as_deref() && sel.matches(&pod_labels)
-                });
+                let has_pdb = pdb_selectors_by_ns
+                    .get(&wl.key.namespace.as_deref())
+                    .is_some_and(|sels| sels.iter().any(|sel| sel.matches(pod_labels)));
 
                 if !has_pdb && desired >= 1 {
                     let (sev, msg, rem) = if desired == 1 {

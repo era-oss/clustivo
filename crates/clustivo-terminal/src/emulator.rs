@@ -314,6 +314,9 @@ impl Dimensions for TermSizeDims {
     }
 }
 
+/// Maximum queued PTY write-back replies (e.g. DSR `\x1b[6n`) buffered per drain cycle.
+const MAX_PENDING_PTY_WRITES: usize = 64;
+
 #[derive(Clone, Default)]
 struct EventState {
     title: String,
@@ -335,7 +338,11 @@ impl EventListener for CapturingEventProxy {
         match event {
             AlacEvent::Title(title) => state.title = title,
             AlacEvent::ResetTitle => state.title.clear(),
-            AlacEvent::PtyWrite(text) => state.pty_writes.push(text.into_bytes()),
+            AlacEvent::PtyWrite(text) => {
+                if state.pty_writes.len() < MAX_PENDING_PTY_WRITES {
+                    state.pty_writes.push(text.into_bytes());
+                }
+            }
             AlacEvent::Bell => state.bell_count += 1,
             AlacEvent::Exit => state.exited = true,
             _ => {}
@@ -956,5 +963,17 @@ mod tests {
         assert_ne!(rev1, rev2);
         assert_eq!(snap2.cell(0, 0).expect("x").ch, 'x');
         assert!(session.vt_snapshot_if_changed(rev2).is_none());
+    }
+
+    #[test]
+    fn pty_writes_are_capped_per_drain_cycle() {
+        let session = TerminalSession::new(TerminalSize { cols: 20, rows: 4 });
+        let flood = b"\x1b[6n".repeat(MAX_PENDING_PTY_WRITES + 40);
+        session.process_bytes(&flood);
+        let first_drain = session.drain_pty_writes();
+        assert_eq!(first_drain.len(), MAX_PENDING_PTY_WRITES);
+        assert!(session.drain_pty_writes().is_empty());
+        session.process_bytes(b"\x1b[6n");
+        assert_eq!(session.drain_pty_writes().len(), 1);
     }
 }

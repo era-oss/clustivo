@@ -254,8 +254,78 @@ pub fn configmap_kind_ref() -> ResourceKindRef {
     }
 }
 
+/// Maximum number of Helm revisions cached/fetched per `(namespace, release_name)`.
+pub(crate) const MAX_HELM_REVISIONS_PER_RELEASE: usize = 10;
+/// Maximum total Helm release entries retained per cluster in `helm_cache`.
+pub(crate) const MAX_HELM_CACHE_ENTRIES_PER_CLUSTER: usize = 500;
+
+/// Prunes cached Helm release entries to keep at most [`MAX_HELM_REVISIONS_PER_RELEASE`] newest
+/// revisions per release and at most [`MAX_HELM_CACHE_ENTRIES_PER_CLUSTER`] total entries.
+pub(crate) fn prune_helm_cache_entries(
+    entries: &mut BTreeMap<(String, String, u32), HelmReleaseDetail>,
+) {
+    let mut revs_by_rel: BTreeMap<(String, String), Vec<u32>> = BTreeMap::new();
+    for (ns, name, rev) in entries.keys() {
+        revs_by_rel
+            .entry((ns.clone(), name.clone()))
+            .or_default()
+            .push(*rev);
+    }
+    let mut to_remove: Vec<(String, String, u32)> = Vec::new();
+    for ((ns, name), revs) in revs_by_rel {
+        if revs.len() > MAX_HELM_REVISIONS_PER_RELEASE {
+            // BTreeMap keys are sorted ascending by rev; drop the oldest excess revisions.
+            let drop_count = revs.len() - MAX_HELM_REVISIONS_PER_RELEASE;
+            for rev in revs.into_iter().take(drop_count) {
+                to_remove.push((ns.clone(), name.clone(), rev));
+            }
+        }
+    }
+    for k in to_remove {
+        entries.remove(&k);
+    }
+    if entries.len() > MAX_HELM_CACHE_ENTRIES_PER_CLUSTER {
+        let mut by_updated: Vec<(i64, (String, String, u32))> = entries
+            .iter()
+            .map(|(k, v)| (v.summary.updated_epoch_ms, k.clone()))
+            .collect();
+        by_updated.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.2.cmp(&b.1.2)));
+        let drop_count = entries.len() - MAX_HELM_CACHE_ENTRIES_PER_CLUSTER;
+        for (_, k) in by_updated.into_iter().take(drop_count) {
+            entries.remove(&k);
+        }
+    }
+}
+
+/// Returns `true` for core built-in kinds retained in snapshots even after `UnwatchResourceKind`
+/// because overview/topology/sanitizer views depend on them.
+pub(crate) fn is_core_retained_kind(kind: &ResourceKindRef) -> bool {
+    matches!(
+        (kind.group.as_str(), kind.kind.as_str()),
+        (
+            "",
+            "Pod"
+                | "Node"
+                | "Namespace"
+                | "Service"
+                | "Event"
+                | "PersistentVolumeClaim"
+                | "ConfigMap"
+                | "Secret"
+        ) | (
+            "apps",
+            "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet"
+        ) | ("batch", "Job" | "CronJob")
+            | ("events.k8s.io", "Event")
+    )
+}
+
 /// Lists and decodes Helm v3 release objects (`sh.helm.release.v1.*`) from Secrets (and
 /// ConfigMaps fallback) using pure-Rust [`clustivo_helm::decode_helm_storage_object`].
+///
+/// NOTE: Once `clustivo-k8s` exposes a label-selector overload for `list_namespaces_fallback`,
+/// pass `ListParams::default().labels("owner=helm")` so the API server filters out non-Helm
+/// Secrets/ConfigMaps before sending them over the wire.
 pub async fn load_helm_releases_for_cluster(
     pool: &ClusterPool,
     cluster_id: &ClusterId,
@@ -299,42 +369,60 @@ pub async fn load_helm_releases_for_cluster(
             }
         };
 
-        for rec in records.iter() {
-            if parse_helm_storage_name(&rec.key.name).is_none() {
+        // Group matching Helm storage objects by `(namespace, release_name)` so we only fetch
+        // the newest `MAX_HELM_REVISIONS_PER_RELEASE` revisions over the network.
+        let mut candidates: BTreeMap<(String, String), Vec<(u32, ObjectKey)>> = BTreeMap::new();
+        for rec in records.into_iter() {
+            let Some((rel_name, rev)) = parse_helm_storage_name(&rec.key.name) else {
                 continue;
-            }
-            let raw_json = match pool.fetch_resource_yaml(&rec.key, true).await {
-                Ok((_, json)) => json,
-                Err(err) => {
-                    tracing::debug!(
-                        cluster = %cluster_id,
-                        object = %rec.key.display_qualified(),
-                        error = %err,
-                        "failed fetching helm storage object"
-                    );
-                    continue;
-                }
             };
-            match decode_helm_storage_object(cluster_id, &raw_json) {
-                Ok(detail) => {
-                    let rel_key = (
-                        detail.summary.namespace.clone(),
-                        detail.summary.name.clone(),
-                    );
-                    let rev = detail.summary.revision;
-                    revs_by_release
-                        .entry(rel_key.clone())
-                        .or_default()
-                        .push(rev);
-                    releases.insert((rel_key.0, rel_key.1, rev), detail);
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        cluster = %cluster_id,
-                        object = %rec.key.display_qualified(),
-                        error = %err,
-                        "failed decoding helm v3 release payload"
-                    );
+            let ns = rec.key.namespace.clone().unwrap_or_default();
+            candidates
+                .entry((ns, rel_name))
+                .or_default()
+                .push((rev, rec.key));
+        }
+
+        for list in candidates.values_mut() {
+            list.sort_by_key(|a| std::cmp::Reverse(a.0));
+            list.truncate(MAX_HELM_REVISIONS_PER_RELEASE);
+        }
+
+        for (_rel_key, list) in candidates {
+            for (_rev, key) in list {
+                let raw_json = match pool.fetch_resource_yaml(&key, true).await {
+                    Ok((_, json)) => json,
+                    Err(err) => {
+                        tracing::debug!(
+                            cluster = %cluster_id,
+                            object = %key.display_qualified(),
+                            error = %err,
+                            "failed fetching helm storage object"
+                        );
+                        continue;
+                    }
+                };
+                match decode_helm_storage_object(cluster_id, &raw_json) {
+                    Ok(detail) => {
+                        let rel_key = (
+                            detail.summary.namespace.clone(),
+                            detail.summary.name.clone(),
+                        );
+                        let rev = detail.summary.revision;
+                        revs_by_release
+                            .entry(rel_key.clone())
+                            .or_default()
+                            .push(rev);
+                        releases.insert((rel_key.0, rel_key.1, rev), detail);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            cluster = %cluster_id,
+                            object = %key.display_qualified(),
+                            error = %err,
+                            "failed decoding helm v3 release payload"
+                        );
+                    }
                 }
             }
         }
@@ -349,6 +437,7 @@ pub async fn load_helm_releases_for_cluster(
             detail.available_revisions = revs.clone();
         }
     }
+    prune_helm_cache_entries(&mut releases);
 
     Ok(releases)
 }
@@ -2948,5 +3037,73 @@ users:
         assert!(ids.contains("pod:app/prom-only:cpu"));
         assert!(ids.contains("pod:app/alive:memory"));
         assert!(!ids.contains("pod:app/gone:cpu"));
+    }
+
+    #[test]
+    fn prune_helm_cache_entries_caps_revisions_per_release_and_retains_core_kinds() {
+        let mut entries = BTreeMap::new();
+        for rev in 1..=(MAX_HELM_REVISIONS_PER_RELEASE as u32 + 5) {
+            let detail = HelmReleaseDetail {
+                summary: clustivo_types::HelmReleaseSummary {
+                    cluster_id: ClusterId::from("dev"),
+                    namespace: "default".to_owned(),
+                    name: "api".to_owned(),
+                    revision: rev,
+                    status: "deployed".to_owned(),
+                    chart_name: "api".to_owned(),
+                    chart_version: "1.0.0".to_owned(),
+                    app_version: "1.0.0".to_owned(),
+                    updated_epoch_ms: i64::from(rev) * 1000,
+                    storage_driver: clustivo_types::HelmStorageDriver::Secret,
+                },
+                description: String::new(),
+                notes: String::new(),
+                first_deployed: String::new(),
+                last_deployed: String::new(),
+                user_values_yaml: String::new(),
+                default_values_yaml: String::new(),
+                computed_values_yaml: String::new(),
+                manifest_yaml: String::new(),
+                hooks: Vec::new(),
+                available_revisions: Vec::new(),
+            };
+            entries.insert(("default".to_owned(), "api".to_owned(), rev), detail);
+        }
+        prune_helm_cache_entries(&mut entries);
+        assert_eq!(entries.len(), MAX_HELM_REVISIONS_PER_RELEASE);
+        assert!(!entries.contains_key(&("default".to_owned(), "api".to_owned(), 1)));
+        assert!(entries.contains_key(&(
+            "default".to_owned(),
+            "api".to_owned(),
+            MAX_HELM_REVISIONS_PER_RELEASE as u32 + 5,
+        )));
+
+        assert!(is_core_retained_kind(&ResourceKindRef {
+            group: String::new(),
+            version: "v1".to_owned(),
+            kind: "Pod".to_owned(),
+            plural: "pods".to_owned(),
+            namespaced: true,
+            short_names: Vec::new(),
+            category: ResourceCategory::Workloads,
+        }));
+        assert!(!is_core_retained_kind(&ResourceKindRef {
+            group: "example.io".to_owned(),
+            version: "v1".to_owned(),
+            kind: "Widget".to_owned(),
+            plural: "widgets".to_owned(),
+            namespaced: true,
+            short_names: Vec::new(),
+            category: ResourceCategory::Custom,
+        }));
+        assert!(!is_core_retained_kind(&ResourceKindRef {
+            group: "example.io".to_owned(),
+            version: "v1".to_owned(),
+            kind: "Secret".to_owned(),
+            plural: "secrets".to_owned(),
+            namespaced: true,
+            short_names: Vec::new(),
+            category: ResourceCategory::Custom,
+        }));
     }
 }

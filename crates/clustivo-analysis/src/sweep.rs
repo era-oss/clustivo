@@ -59,6 +59,71 @@ pub fn matches_label_selector_str(selector: &str, labels: &BTreeMap<String, Stri
     true
 }
 
+enum LabelSelectorTerm<'a> {
+    Eq(&'a str, &'a str),
+    Neq(&'a str, &'a str),
+    Exists(&'a str),
+    NotExists(&'a str),
+}
+
+fn parse_label_selector_terms(selector: &str) -> Vec<LabelSelectorTerm<'_>> {
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    trimmed
+        .split(',')
+        .filter_map(|term| {
+            let t = term.trim();
+            if t.is_empty() {
+                return None;
+            }
+            if let Some((k, v)) = t.split_once("!=") {
+                Some(LabelSelectorTerm::Neq(k.trim(), v.trim()))
+            } else if let Some((k, v)) = t.split_once("==") {
+                Some(LabelSelectorTerm::Eq(k.trim(), v.trim()))
+            } else if let Some((k, v)) = t.split_once('=') {
+                Some(LabelSelectorTerm::Eq(k.trim(), v.trim()))
+            } else if let Some(key) = t.strip_prefix('!') {
+                Some(LabelSelectorTerm::NotExists(key.trim()))
+            } else {
+                Some(LabelSelectorTerm::Exists(t))
+            }
+        })
+        .collect()
+}
+
+fn matches_label_selector_terms(
+    terms: &[LabelSelectorTerm<'_>],
+    labels: &BTreeMap<String, String>,
+) -> bool {
+    for term in terms {
+        match *term {
+            LabelSelectorTerm::Neq(k, v) => {
+                if labels.get(k).map(String::as_str) == Some(v) {
+                    return false;
+                }
+            }
+            LabelSelectorTerm::Eq(k, v) => {
+                if labels.get(k).map(String::as_str) != Some(v) {
+                    return false;
+                }
+            }
+            LabelSelectorTerm::NotExists(k) => {
+                if labels.contains_key(k) {
+                    return false;
+                }
+            }
+            LabelSelectorTerm::Exists(k) => {
+                if !labels.contains_key(k) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Sweeps all resources across one or more [`ClusterSnapshot`]s using [`SweepAllFilter`].
 #[must_use]
 pub fn sweep_all_resources(
@@ -82,8 +147,13 @@ pub fn sweep_all_resources(
         .since_seconds
         .filter(|s| *s > 0)
         .map(|s| now_epoch_ms.saturating_sub(s.saturating_mul(1_000)));
+    let label_terms: Option<Vec<LabelSelectorTerm<'_>>> = filter
+        .label_selector
+        .as_deref()
+        .map(parse_label_selector_terms)
+        .filter(|terms| !terms.is_empty());
 
-    let mut scanned_kinds: HashSet<String> = HashSet::new();
+    let mut scanned_kinds: HashSet<(&str, &str, &str)> = HashSet::new();
     let mut records: Vec<ResourceRecord> = Vec::new();
     let mut truncated = false;
 
@@ -95,7 +165,11 @@ pub fn sweep_all_resources(
         }
 
         for rec in all_resources(snap) {
-            scanned_kinds.insert(rec.key.kind.canonical_key());
+            scanned_kinds.insert((
+                rec.key.kind.group.as_str(),
+                rec.key.kind.version.as_str(),
+                rec.key.kind.kind.as_str(),
+            ));
 
             if is_kind_excluded(&rec.key.kind, &excluded) {
                 continue;
@@ -106,8 +180,8 @@ pub fn sweep_all_resources(
             {
                 continue;
             }
-            if let Some(ref sel) = filter.label_selector
-                && !matches_label_selector_str(sel, &rec.labels)
+            if let Some(ref terms) = label_terms
+                && !matches_label_selector_terms(terms, &rec.labels)
             {
                 continue;
             }

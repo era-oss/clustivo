@@ -745,24 +745,25 @@ fn collect_what_if_targets<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Vec<Object
     let Some(cs) = ctx.gui.active_cluster_state() else {
         return Vec::new();
     };
+    const TARGET_KINDS: [&str; 5] = [
+        "Deployment",
+        "StatefulSet",
+        "NetworkPolicy",
+        "PodDisruptionBudget",
+        "Service",
+    ];
     let mut buckets: [Vec<ObjectKey>; 5] = Default::default();
-    for recs in cs.resources_by_kind.values() {
-        for r in recs {
-            let slot = if r.key.kind.kind.eq_ignore_ascii_case("Deployment") {
-                0
-            } else if r.key.kind.kind.eq_ignore_ascii_case("StatefulSet") {
-                1
-            } else if r.key.kind.kind.eq_ignore_ascii_case("NetworkPolicy") {
-                2
-            } else if r.key.kind.kind.eq_ignore_ascii_case("PodDisruptionBudget") {
-                3
-            } else if r.key.kind.kind.eq_ignore_ascii_case("Service") {
-                4
-            } else {
-                continue;
-            };
-            buckets[slot].push(r.key.clone());
-        }
+    for (k, recs) in &cs.resources_by_kind {
+        let Some(kind_part) = k.rsplit('/').next() else {
+            continue;
+        };
+        let Some(slot) = TARGET_KINDS
+            .iter()
+            .position(|t| kind_part.eq_ignore_ascii_case(t))
+        else {
+            continue;
+        };
+        buckets[slot].extend(recs.iter().map(|r| r.key.clone()));
     }
     let mut out = Vec::with_capacity(buckets.iter().map(Vec::len).sum());
     for b in buckets {

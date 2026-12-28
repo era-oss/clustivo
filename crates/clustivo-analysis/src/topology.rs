@@ -17,8 +17,8 @@ use petgraph::visit::{EdgeRef, IntoEdgeReferences};
 use serde_json::Value;
 
 use crate::helpers::{
-    all_resources, extract_pod_spec, extract_workload_selector, is_platform_namespace, json_at,
-    json_str, object_node_id, owner_ref_tuples,
+    LabelSelectorIndex, all_resources, extract_pod_spec, extract_workload_selector,
+    is_platform_namespace, json_at, json_str, object_node_id, owner_ref_tuples,
 };
 
 /// Automatic `Force` -> `Architecture` fallback threshold.
@@ -405,18 +405,23 @@ fn compute_blast_radius_indices(
     impacted
 }
 
-fn build_petgraph(
-    records: &[&ResourceRecord],
+fn build_petgraph<'a>(
+    records: &[&'a ResourceRecord],
 ) -> (
     StableDiGraph<NodeData, EdgeData>,
     HashMap<String, NodeIndex>,
 ) {
+    struct IndexedPods<'b> {
+        pods: Vec<(NodeIndex, &'b ResourceRecord)>,
+        index: LabelSelectorIndex<'b>,
+    }
+
     let mut graph = StableDiGraph::new();
     let mut id_to_idx: HashMap<String, NodeIndex> = HashMap::new();
     let mut uid_to_idx: HashMap<String, NodeIndex> = HashMap::new();
     let mut by_ns_kind_name: HashMap<(Option<String>, String, String), NodeIndex> = HashMap::new();
     let mut apps_by_name: HashMap<String, NodeIndex> = HashMap::new();
-    let mut pods_by_ns: HashMap<Option<String>, Vec<(NodeIndex, &ResourceRecord)>> = HashMap::new();
+    let mut pods_by_ns: HashMap<Option<&'a str>, IndexedPods<'a>> = HashMap::new();
 
     for rec in records {
         let id = object_node_id(&rec.key);
@@ -496,10 +501,15 @@ fn build_petgraph(
             idx,
         );
         if rec.key.kind.kind.eq_ignore_ascii_case("Pod") {
-            pods_by_ns
-                .entry(rec.key.namespace.clone())
-                .or_default()
-                .push((idx, *rec));
+            let entry = pods_by_ns
+                .entry(rec.key.namespace.as_deref())
+                .or_insert_with(|| IndexedPods {
+                    pods: Vec::new(),
+                    index: LabelSelectorIndex::new(),
+                });
+            let pos = entry.pods.len();
+            entry.pods.push((idx, *rec));
+            entry.index.insert_labels(pos, &rec.labels);
         }
     }
 
@@ -598,11 +608,23 @@ fn build_petgraph(
             };
             if let Some(sel) = selector
                 && (!sel.is_empty() || matches!(kind, "NetworkPolicy" | "CiliumNetworkPolicy"))
-                && let Some(ns_pods) = pods_by_ns.get(&ns)
+                && let Some(entry) = pods_by_ns.get(&ns.as_deref())
             {
-                for &(pod_idx, pod) in ns_pods {
-                    if sel.matches(&pod.labels) {
-                        add_edge(src_idx, pod_idx, rel, None);
+                match entry.index.candidates(&sel) {
+                    Some(cands) => {
+                        for &pos in cands {
+                            let (pod_idx, pod) = entry.pods[pos];
+                            if sel.matches(&pod.labels) {
+                                add_edge(src_idx, pod_idx, rel, None);
+                            }
+                        }
+                    }
+                    None => {
+                        for &(pod_idx, pod) in &entry.pods {
+                            if sel.matches(&pod.labels) {
+                                add_edge(src_idx, pod_idx, rel, None);
+                            }
+                        }
                     }
                 }
             }

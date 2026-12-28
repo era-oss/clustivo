@@ -2050,16 +2050,16 @@ fn apply_action_local_inner(
         GuiAction::ToggleTableRowSelection { key, shift, multi } => {
             let visible_keys: Vec<_> = gui
                 .filtered_resources(now_epoch_ms())
-                .into_iter()
-                .map(|r| r.record.key)
+                .iter()
+                .map(|r| r.record.key.clone())
                 .collect();
             gui.toggle_table_row_selection(key, shift, multi, &visible_keys);
         }
         GuiAction::ToggleTableSelectAllVisible => {
             let visible_keys: Vec<_> = gui
                 .filtered_resources(now_epoch_ms())
-                .into_iter()
-                .map(|r| r.record.key)
+                .iter()
+                .map(|r| r.record.key.clone())
                 .collect();
             gui.toggle_select_all_visible(&visible_keys);
         }
@@ -2406,6 +2406,7 @@ fn apply_action_local_inner(
         }
         GuiAction::ClearTerminalView => {
             if let Some(snap) = &mut gui.terminal.snapshot {
+                let snap = std::sync::Arc::make_mut(snap);
                 for cell in &mut snap.cells {
                     cell.ch = ' ';
                 }
@@ -2413,7 +2414,12 @@ fn apply_action_local_inner(
                 snap.cursor.col = 0;
             }
             if let Some(session_id) = gui.terminal.active_session_id.clone() {
-                if let Some(snap) = gui.terminal.snapshots_by_session.get_mut(&session_id) {
+                if let Some(snap) = gui.terminal.snapshot.as_ref() {
+                    gui.terminal
+                        .snapshots_by_session
+                        .insert(session_id.clone(), std::sync::Arc::clone(snap));
+                } else if let Some(snap) = gui.terminal.snapshots_by_session.get_mut(&session_id) {
+                    let snap = std::sync::Arc::make_mut(snap);
                     for cell in &mut snap.cells {
                         cell.ch = ' ';
                     }
@@ -9145,9 +9151,13 @@ fn apply_action_local_inner(
                 }
 
                 static QUEUE: OnceLock<Mutex<VecDeque<TearOutSnapshot>>> = OnceLock::new();
+                const MAX_TEAR_OUT_QUEUE: usize = 4;
                 let queue = QUEUE.get_or_init(|| Mutex::new(VecDeque::new()));
                 let dark = gui.config.theme != clustivo_types::ThemeKind::StudioLight;
                 if let Ok(mut guard) = queue.lock() {
+                    while guard.len() >= MAX_TEAR_OUT_QUEUE {
+                        guard.pop_front();
+                    }
                     guard.push_back(TearOutSnapshot {
                         title: resource_title.clone(),
                         cluster: cluster_label.clone(),
@@ -11333,7 +11343,10 @@ fn start_log_stream_for_key(
         .namespace
         .clone()
         .unwrap_or_else(|| "default".to_owned());
-    let stream_id = LogStreamId::new(format!("logs:{}:{}", key.cluster_id, key.name));
+    let stream_id = match container.as_deref().filter(|c| !c.is_empty()) {
+        Some(c) => LogStreamId::new(format!("logs:{}:{ns}:{}:{c}", key.cluster_id, key.name)),
+        None => LogStreamId::new(format!("logs:{}:{ns}:{}", key.cluster_id, key.name)),
+    };
     if let Some(prev_sid) = gui.logs.active_stream_id.take()
         && prev_sid != stream_id
     {

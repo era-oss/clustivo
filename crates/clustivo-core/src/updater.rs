@@ -36,7 +36,7 @@ use clustivo_platform::updater::trampoline::{
 };
 use clustivo_platform::{
     CLUSTIVO_KEYCHAIN_SERVICE, KeychainBackend, StandardPaths, ensure_private_dir,
-    write_export_file_atomic,
+    read_bounded_local_file, write_export_file_atomic,
 };
 use clustivo_types::{
     AppConfig, AppError, CLUSTIVO_NO_UPDATE_CHECK_ENV, DEFAULT_UPDATE_REPO, InstallOrigin,
@@ -47,6 +47,8 @@ use clustivo_types::{
 use tokio_util::sync::CancellationToken;
 
 const UPDATE_CHECK_CACHE_FILENAME: &str = "update_check_cache.json";
+const MAX_UPDATE_CACHE_BYTES: u64 = 1024 * 1024;
+const STALE_UPDATE_STAGE_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_NOTES_EXCERPT_CHARS: usize = 4096;
 const GITHUB_API_MAX_BYTES: u64 = 4 * 1024 * 1024;
 const CHECKSUM_DOC_MAX_BYTES: u64 = 1024 * 1024;
@@ -1020,13 +1022,17 @@ fn is_no_update_check_env_set() -> bool {
         })
 }
 
+fn read_update_cache_map(path: &Path) -> Option<UpdateCheckCacheMap> {
+    let bytes = read_bounded_local_file(path, MAX_UPDATE_CACHE_BYTES).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
 fn load_cached_entry_any_age(
     paths: &StandardPaths,
     repo: &str,
     channel: UpdateChannel,
 ) -> Option<UpdateReleaseInfo> {
-    let raw = std::fs::read_to_string(cache_path(paths)).ok()?;
-    let store: UpdateCheckCacheMap = serde_json::from_str(&raw).ok()?;
+    let store = read_update_cache_map(&cache_path(paths))?;
     store.get(&cache_key(repo, channel)).cloned()
 }
 
@@ -1037,13 +1043,42 @@ fn save_cached_entry(
     info: &UpdateReleaseInfo,
 ) -> Result<(), AppError> {
     let path = cache_path(paths);
-    let mut store: UpdateCheckCacheMap = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
+    let mut store: UpdateCheckCacheMap = read_update_cache_map(&path).unwrap_or_default();
     store.insert(cache_key(repo, channel), info.clone());
     let serialized = serde_json::to_vec_pretty(&store)?;
     write_export_file_atomic(&path, &serialized)
+}
+
+/// Best-effort cleanup of orphaned updater staging directories older than 24 hours.
+pub fn sweep_stale_update_stage_dirs(paths: &StandardPaths) {
+    let staging_root = paths.cache_dir.join("updates");
+    let Ok(entries) = std::fs::read_dir(&staging_root) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("clustivo-update-") {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        let is_stale = meta
+            .modified()
+            .ok()
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .is_some_and(|age| age > STALE_UPDATE_STAGE_MAX_AGE);
+        if is_stale {
+            drop(std::fs::remove_dir_all(&path));
+        }
+    }
 }
 
 /// Interprets HTTP status, headers, and body from GitHub Releases into [`ConditionalReleaseFetch`].
@@ -3727,5 +3762,22 @@ mod tests {
         let tail = super::read_trampoline_log_tail(&paths, 2).expect("expected trampoline tail");
         assert!(tail.contains("line-2"));
         assert!(tail.contains("line-3"));
+    }
+
+    #[test]
+    fn read_update_cache_map_rejects_oversized_files_and_sweep_ignores_non_stage_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let cache_file = super::cache_path(&paths);
+        std::fs::create_dir_all(cache_file.parent().unwrap()).unwrap();
+        let oversized = vec![b' '; (super::MAX_UPDATE_CACHE_BYTES as usize) + 16];
+        std::fs::write(&cache_file, &oversized).unwrap();
+        assert!(super::read_update_cache_map(&cache_file).is_none());
+
+        let updates_dir = paths.cache_dir.join("updates");
+        let keep_dir = updates_dir.join("unrelated-dir");
+        std::fs::create_dir_all(&keep_dir).unwrap();
+        super::sweep_stale_update_stage_dirs(&paths);
+        assert!(keep_dir.is_dir());
     }
 }

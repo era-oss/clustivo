@@ -6,7 +6,11 @@
 
 use std::path::PathBuf;
 
+use clustivo_platform::read_bounded_local_file;
+
 use crate::codec::base64_decode;
+
+const MAX_REGISTRY_AUTH_FILE_BYTES: u64 = 1024 * 1024;
 
 /// Parsed OCI / Docker container image reference (`F-21.1`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -189,8 +193,8 @@ fn load_docker_registry_auth_from_path(
     path: &std::path::Path,
     registry: &str,
 ) -> Option<DockerRegistryAuth> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    let json: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let raw_bytes = read_bounded_local_file(path, MAX_REGISTRY_AUTH_FILE_BYTES).ok()?;
+    let json: serde_json::Value = serde_json::from_slice(&raw_bytes).ok()?;
     let auths = json.get("auths")?.as_object()?;
     for (key, entry) in auths {
         if !registry_auth_keys_match(key, registry) {

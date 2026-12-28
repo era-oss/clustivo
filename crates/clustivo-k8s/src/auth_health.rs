@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-use clustivo_platform::find_binary_in_path;
+use clustivo_platform::{find_binary_in_path, read_bounded_local_file};
 use clustivo_types::{
     AuthContextHealthRow, AuthHealthSeverity, AuthHygieneIssue, AuthIssueKind,
     KubeconfigAuthHealthReport,
@@ -24,6 +24,7 @@ use crate::kubeconfig::{
 
 const MS_PER_DAY: i64 = 86_400_000;
 const MS_PER_HOUR: i64 = 3_600_000;
+const MAX_LOCAL_CERT_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const CERT_CRITICAL_DAYS: i64 = 7;
 const CERT_WARN_DAYS: i64 = 30;
 const OID_CN: &[u8] = &[0x55, 0x04, 0x03];
@@ -81,39 +82,38 @@ pub fn inspect_kubeconfig_files(
         let display_path = path.display().to_string();
         scanned_files.push(display_path.clone());
 
-        let meta = match std::fs::metadata(path) {
-            Ok(m) => m,
+        let raw_bytes = match read_bounded_local_file(path, MAX_KUBECONFIG_FILE_BYTES) {
+            Ok(b) => b,
             Err(err) => {
                 contexts.push(parse_error_row(
                     &display_path,
-                    format!("Cannot read kubeconfig metadata: {err}"),
+                    format!("Cannot read kubeconfig file: {}", err.message),
                 ));
                 continue;
             }
         };
-        if meta.len() > MAX_KUBECONFIG_FILE_BYTES {
-            contexts.push(parse_error_row(
-                &display_path,
-                format!(
-                    "Kubeconfig exceeds maximum safe read limit ({MAX_KUBECONFIG_FILE_BYTES} bytes)"
-                ),
-            ));
-            continue;
-        }
-        let raw = match std::fs::read_to_string(path) {
+        let raw = match String::from_utf8(raw_bytes) {
             Ok(s) => s,
             Err(err) => {
                 contexts.push(parse_error_row(
                     &display_path,
-                    format!("Cannot read kubeconfig file: {err}"),
+                    format!("Kubeconfig is not valid UTF-8: {err}"),
                 ));
                 continue;
             }
         };
-        let raw_yaml: serde_json::Value =
-            serde_saphyr::from_str(&raw).unwrap_or(serde_json::Value::Null);
+        let raw_yaml: serde_json::Value = match serde_saphyr::from_str(&raw) {
+            Ok(v) => v,
+            Err(err) => {
+                contexts.push(parse_error_row(
+                    &display_path,
+                    format!("YAML parse error: {err}"),
+                ));
+                continue;
+            }
+        };
         let raw_tokens_by_user = extract_raw_user_tokens(&raw_yaml);
-        let kc: Kubeconfig = match serde_saphyr::from_str(&raw) {
+        let kc: Kubeconfig = match serde_json::from_value(raw_yaml) {
             Ok(k) => k,
             Err(err) => {
                 contexts.push(parse_error_row(
@@ -364,7 +364,7 @@ fn analyze_single_context(
                         sanitize_shell_arg(&cluster_name)
                     )),
                 });
-            } else if let Ok(bytes) = std::fs::read(&resolved)
+            } else if let Ok(bytes) = read_bounded_local_file(&resolved, MAX_LOCAL_CERT_FILE_BYTES)
                 && let Ok(parsed) = parse_x509_validity_and_subject(&bytes)
             {
                 let days = parsed.days_remaining(now_epoch_ms);
@@ -467,7 +467,7 @@ fn analyze_single_context(
                     });
                     None
                 } else {
-                    std::fs::read(&resolved).ok()
+                    read_bounded_local_file(&resolved, MAX_LOCAL_CERT_FILE_BYTES).ok()
                 }
             } else {
                 None

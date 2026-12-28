@@ -222,13 +222,16 @@ impl LocalStore {
         self.readers.as_ref().map_or(0, |p| p.capacity)
     }
 
-    /// Flushes and truncates the SQLite WAL file (`PRAGMA wal_checkpoint(TRUNCATE)`) for
-    /// graceful application shutdown (`CONC-06`, `CONC-23`).
+    /// Flushes and truncates the SQLite WAL file (`PRAGMA wal_checkpoint(TRUNCATE)`) after
+    /// refreshing planner statistics (`PRAGMA optimize;`) for graceful application shutdown
+    /// (`CONC-06`, `CONC-23`).
     pub fn checkpoint_wal(&self) -> Result<(), AppError> {
         let conn = self
             .conn
             .lock()
             .map_err(|_| AppError::storage("sqlite connection mutex poisoned"))?;
+        conn.execute_batch("PRAGMA optimize;")
+            .map_err(|e| AppError::storage(format!("sqlite optimize failed: {e}")))?;
         let (busy, log_frames, checkpointed): (i64, i64, i64) = conn
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
@@ -242,6 +245,17 @@ impl LocalStore {
                 "sqlite wal_checkpoint(TRUNCATE) finished with busy readers"
             );
         }
+        Ok(())
+    }
+
+    /// Runs `PRAGMA optimize;` so SQLite updates planner statistics for hot indexes.
+    pub fn optimize(&self) -> Result<(), AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::storage("sqlite connection mutex poisoned"))?;
+        conn.execute_batch("PRAGMA optimize;")
+            .map_err(|e| AppError::storage(format!("sqlite optimize failed: {e}")))?;
         Ok(())
     }
 
@@ -272,6 +286,8 @@ impl LocalStore {
             PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
             PRAGMA busy_timeout = 5000;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA wal_autocheckpoint = 1000;
             ",
         )
         .map_err(|e| AppError::storage(format!("sqlite pragma setup failed: {e}")))?;
@@ -507,6 +523,12 @@ impl LocalStore {
             );
             CREATE INDEX IF NOT EXISTS idx_billing_imports_time
                 ON billing_imports (imported_at_epoch_ms DESC);
+            CREATE INDEX IF NOT EXISTS idx_app_error_logs_cluster_time
+                ON app_error_logs (cluster_id, timestamp_epoch_ms DESC);
+            CREATE INDEX IF NOT EXISTS idx_app_error_logs_time_sev
+                ON app_error_logs (timestamp_epoch_ms, severity);
+            CREATE INDEX IF NOT EXISTS idx_app_error_logs_time_cluster_nonnull
+                ON app_error_logs (timestamp_epoch_ms, cluster_id) WHERE cluster_id IS NOT NULL;
             ",
         )
         .map_err(|e| AppError::storage(format!("additive table setup failed: {e}")))?;
@@ -1448,18 +1470,29 @@ impl LocalStore {
             next.id = u64::try_from(tx.last_insert_rowid()).unwrap_or(0);
 
             let max_rows = i64::try_from(MAX_STORED_APP_ERROR_LOGS).unwrap_or(2_000);
-            tx.execute(
-                "DELETE FROM app_error_logs
-                 WHERE id IN (
-                     SELECT id FROM app_error_logs
-                     ORDER BY timestamp_epoch_ms DESC, id DESC
-                     LIMIT -1 OFFSET ?1
-                 )",
-                params![max_rows],
-            )
-            .map_err(|e| {
-                AppError::storage(format!("app_error_logs retention prune failed: {e}"))
-            })?;
+            // Check existence at OFFSET max_rows via rowid B-tree before running the full
+            // retention DELETE so inserts below the cap skip temp-table deletion while still
+            // enforcing the exact cap immediately even after direct SQL inserts.
+            let has_excess: bool = tx
+                .prepare_cached("SELECT EXISTS(SELECT 1 FROM app_error_logs LIMIT 1 OFFSET ?1)")
+                .and_then(|mut stmt| stmt.query_row(params![max_rows], |row| row.get(0)))
+                .map_err(|e| {
+                    AppError::storage(format!("app_error_logs retention check failed: {e}"))
+                })?;
+            if has_excess {
+                tx.prepare_cached(
+                    "DELETE FROM app_error_logs
+                     WHERE id IN (
+                         SELECT id FROM app_error_logs
+                         ORDER BY timestamp_epoch_ms DESC, id DESC
+                         LIMIT -1 OFFSET ?1
+                     )",
+                )
+                .and_then(|mut stmt| stmt.execute(params![max_rows]))
+                .map_err(|e| {
+                    AppError::storage(format!("app_error_logs retention prune failed: {e}"))
+                })?;
+            }
             next
         };
 
@@ -1487,6 +1520,23 @@ impl LocalStore {
                 clauses.push(format!("severity = ?{}", bind_values.len() + 1));
                 bind_values.push(rusqlite::types::Value::Text(exact.as_db_str().to_owned()));
             }
+            if let Some(min) = filter.min_severity {
+                match min {
+                    AppErrorSeverity::Info => {}
+                    AppErrorSeverity::Warn => {
+                        clauses.push(
+                            "severity IN ('warn', 'warning', 'error', 'err', 'panic', 'fatal')"
+                                .to_owned(),
+                        );
+                    }
+                    AppErrorSeverity::Error => {
+                        clauses.push("severity IN ('error', 'err', 'panic', 'fatal')".to_owned());
+                    }
+                    AppErrorSeverity::Panic => {
+                        clauses.push("severity IN ('panic', 'fatal')".to_owned());
+                    }
+                }
+            }
             if let Some(source) = filter.source {
                 clauses.push(format!("source = ?{}", bind_values.len() + 1));
                 bind_values.push(rusqlite::types::Value::Text(source.as_str().to_owned()));
@@ -1501,6 +1551,8 @@ impl LocalStore {
                     if let Some(cur) = current_session_id {
                         clauses.push(format!("session_id = ?{}", bind_values.len() + 1));
                         bind_values.push(rusqlite::types::Value::Text(cur.to_owned()));
+                    } else {
+                        clauses.push("origin = 'live'".to_owned());
                     }
                 }
                 AppErrorSessionFilter::History => {
@@ -1510,9 +1562,25 @@ impl LocalStore {
                             bind_values.len() + 1
                         ));
                         bind_values.push(rusqlite::types::Value::Text(cur.to_owned()));
+                    } else {
+                        clauses.push("origin != 'live'".to_owned());
                     }
                 }
             }
+            let has_search_query = filter
+                .search_query
+                .as_deref()
+                .is_some_and(|q| !q.trim().is_empty());
+            let limit = filter.limit.clamp(1, MAX_STORED_APP_ERROR_LOGS);
+            let limit_sql = if has_search_query {
+                String::new()
+            } else {
+                let placeholder = bind_values.len() + 1;
+                bind_values.push(rusqlite::types::Value::Integer(
+                    i64::try_from(limit).unwrap_or(2_000),
+                ));
+                format!(" LIMIT ?{placeholder}")
+            };
             let where_sql = if clauses.is_empty() {
                 String::new()
             } else {
@@ -1524,7 +1592,7 @@ impl LocalStore {
                         span_trace_json, session_id, app_version, schema_version, origin,
                         occurrence_count, first_seen_epoch_ms, last_seen_epoch_ms
                  FROM app_error_logs{where_sql}
-                 ORDER BY timestamp_epoch_ms DESC, id DESC"
+                 ORDER BY timestamp_epoch_ms DESC, id DESC{limit_sql}"
             );
 
             let mut stmt = conn.prepare_cached(&sql).map_err(|e| {
@@ -1537,7 +1605,6 @@ impl LocalStore {
                 )
                 .map_err(|e| AppError::storage(format!("app_error_logs query failed: {e}")))?;
 
-            let limit = filter.limit.clamp(1, MAX_STORED_APP_ERROR_LOGS);
             let mut out = Vec::new();
             for row in rows {
                 let mut entry = row.map_err(|e| {
@@ -1829,6 +1896,95 @@ impl LocalStore {
             )
             .map_err(|e| AppError::storage(format!("delete_billing_import failed: {e}")))?;
         Ok(deleted > 0)
+    }
+
+    /// Retains only the newest `max_rows` entries in `audit_log` (ordered by
+    /// `created_at_epoch_ms DESC, id DESC`) and returns the number of rows deleted.
+    pub fn prune_audit_log_excess(&self, max_rows: usize) -> Result<usize, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::storage("sqlite connection mutex poisoned"))?;
+        if max_rows == 0 {
+            return conn
+                .execute("DELETE FROM audit_log", [])
+                .map_err(|e| AppError::storage(format!("prune_audit_log_excess failed: {e}")));
+        }
+        let keep = i64::try_from(max_rows).unwrap_or(i64::MAX);
+        conn.execute(
+            "DELETE FROM audit_log
+             WHERE id IN (
+                 SELECT id FROM audit_log
+                 ORDER BY created_at_epoch_ms DESC, id DESC
+                 LIMIT -1 OFFSET ?1
+             )",
+            params![keep],
+        )
+        .map_err(|e| AppError::storage(format!("prune_audit_log_excess failed: {e}")))
+    }
+
+    /// Retains at most `keep_per_cluster` newest snapshots per `cluster_id` in
+    /// `config_snapshots` (ordered by `created_at_epoch_ms DESC, id DESC`) and returns
+    /// the number of rows deleted.
+    pub fn prune_config_snapshots_per_cluster(
+        &self,
+        keep_per_cluster: usize,
+    ) -> Result<usize, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::storage("sqlite connection mutex poisoned"))?;
+        if keep_per_cluster == 0 {
+            return conn
+                .execute("DELETE FROM config_snapshots", [])
+                .map_err(|e| {
+                    AppError::storage(format!("prune_config_snapshots_per_cluster failed: {e}"))
+                });
+        }
+        let keep = i64::try_from(keep_per_cluster).unwrap_or(i64::MAX);
+        conn.execute(
+            "DELETE FROM config_snapshots
+             WHERE id IN (
+                 SELECT id FROM (
+                     SELECT id,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY cluster_id
+                                ORDER BY created_at_epoch_ms DESC, id DESC
+                            ) AS rn
+                     FROM config_snapshots
+                 )
+                 WHERE rn > ?1
+             )",
+            params![keep],
+        )
+        .map_err(|e| AppError::storage(format!("prune_config_snapshots_per_cluster failed: {e}")))
+    }
+
+    /// Retains only the newest `max_rows` entries in `billing_imports` (ordered by
+    /// `imported_at_epoch_ms DESC, import_id ASC`) and returns the number of rows deleted.
+    pub fn prune_billing_imports_excess(&self, max_rows: usize) -> Result<usize, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::storage("sqlite connection mutex poisoned"))?;
+        if max_rows == 0 {
+            return conn
+                .execute("DELETE FROM billing_imports", [])
+                .map_err(|e| {
+                    AppError::storage(format!("prune_billing_imports_excess failed: {e}"))
+                });
+        }
+        let keep = i64::try_from(max_rows).unwrap_or(i64::MAX);
+        conn.execute(
+            "DELETE FROM billing_imports
+             WHERE import_id IN (
+                 SELECT import_id FROM billing_imports
+                 ORDER BY imported_at_epoch_ms DESC, import_id ASC
+                 LIMIT -1 OFFSET ?1
+             )",
+            params![keep],
+        )
+        .map_err(|e| AppError::storage(format!("prune_billing_imports_excess failed: {e}")))
     }
 }
 
@@ -2139,17 +2295,80 @@ fn map_audit_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AuditLogEntry> {
     })
 }
 
+/// Maximum TOML configuration file size accepted by [`read_toml_or_default`] (`4 MiB`).
+const MAX_TOML_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
 /// Loads a TOML file, returning `T::default()` if the file does not exist yet.
+///
+/// Rejects symlinks, non-regular files, and files exceeding [`MAX_TOML_FILE_BYTES`] (`4 MiB`).
 pub fn read_toml_or_default<T: DeserializeOwned + Default>(path: &Path) -> Result<T, AppError> {
-    match fs::read_to_string(path) {
-        Ok(raw) => toml::from_str(&raw)
-            .map_err(|e| AppError::config(format!("failed parsing {}: {e}", path.display()))),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
-        Err(err) => Err(AppError::config(format!(
-            "failed reading {}: {err}",
+    use std::io::Read;
+
+    let sym_meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
+        Err(err) => {
+            return Err(AppError::config(format!(
+                "failed inspecting {}: {err}",
+                path.display()
+            )));
+        }
+    };
+    if sym_meta.file_type().is_symlink() {
+        return Err(AppError::config(format!(
+            "refusing to read symlink config file {}",
             path.display()
-        ))),
+        )));
     }
+    if !sym_meta.file_type().is_file() {
+        return Err(AppError::config(format!(
+            "refusing to read non-regular config file {}",
+            path.display()
+        )));
+    }
+    if sym_meta.len() > MAX_TOML_FILE_BYTES {
+        return Err(AppError::config(format!(
+            "config file {} exceeds maximum size limit of {MAX_TOML_FILE_BYTES} bytes",
+            path.display()
+        )));
+    }
+    let file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
+        Err(err) => {
+            return Err(AppError::config(format!(
+                "failed reading {}: {err}",
+                path.display()
+            )));
+        }
+    };
+    let fd_meta = file
+        .metadata()
+        .map_err(|err| AppError::config(format!("failed inspecting {}: {err}", path.display())))?;
+    if !fd_meta.file_type().is_file() {
+        return Err(AppError::config(format!(
+            "refusing to read non-regular config file {}",
+            path.display()
+        )));
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_TOML_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|err| AppError::config(format!("failed reading {}: {err}", path.display())))?;
+    if buf.len() as u64 > MAX_TOML_FILE_BYTES {
+        return Err(AppError::config(format!(
+            "config file {} exceeds maximum size limit of {MAX_TOML_FILE_BYTES} bytes",
+            path.display()
+        )));
+    }
+    let raw = String::from_utf8(buf).map_err(|err| {
+        AppError::config(format!(
+            "failed decoding UTF-8 in {}: {err}",
+            path.display()
+        ))
+    })?;
+    toml::from_str(&raw)
+        .map_err(|e| AppError::config(format!("failed parsing {}: {e}", path.display())))
 }
 
 fn is_shared_parent_dir(parent: &Path) -> bool {
@@ -2206,6 +2425,8 @@ pub fn write_toml_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), App
             path.display()
         ))
     })?;
+    // On Unix, `tmp` was already chmod'd to 0o600 before atomic rename, so skip redundant chmod.
+    #[cfg(not(unix))]
     enforce_private_file_permissions(path)
         .map_err(|e| AppError::config(format!("failed setting 0600 on {}: {e}", path.display())))?;
     Ok(())
@@ -3230,6 +3451,9 @@ mod tests {
         assert!(idx_names.contains(&"idx_app_error_logs_time".to_owned()));
         assert!(idx_names.contains(&"idx_app_error_logs_sev_src".to_owned()));
         assert!(idx_names.contains(&"idx_app_error_logs_fingerprint_time".to_owned()));
+        assert!(idx_names.contains(&"idx_app_error_logs_cluster_time".to_owned()));
+        assert!(idx_names.contains(&"idx_app_error_logs_time_sev".to_owned()));
+        assert!(idx_names.contains(&"idx_app_error_logs_time_cluster_nonnull".to_owned()));
     }
 
     #[test]
@@ -3561,5 +3785,147 @@ mod tests {
                 .execute("DELETE FROM app_error_logs", [])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn retention_prune_helpers_and_sql_min_severity_filter_and_toml_bounds() {
+        use clustivo_types::{
+            BillingImportSummary, BillingProviderKind, BillingReconciliationReport,
+        };
+
+        let store = LocalStore::open_in_memory().unwrap();
+        let base_ts = 1_750_000_000_000_i64;
+
+        // 1. min_severity pushed into SQL matches exact semantics + LIMIT
+        for (idx, (sev, msg)) in [
+            (AppErrorSeverity::Info, "info msg"),
+            (AppErrorSeverity::Warn, "warn msg"),
+            (AppErrorSeverity::Error, "error msg"),
+            (AppErrorSeverity::Panic, "panic msg"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut e = sample_error_entry(base_ts + idx as i64 * 1_000, msg, Some("s1"));
+            e.severity = sev;
+            store.insert_or_collapse_app_error_log(&e).unwrap();
+        }
+        let (warn_up, total) = store
+            .list_app_error_logs(
+                &AppErrorLogFilter {
+                    min_severity: Some(AppErrorSeverity::Warn),
+                    ..AppErrorLogFilter::default()
+                },
+                Some("s1"),
+            )
+            .unwrap();
+        assert_eq!(total, 4);
+        assert_eq!(warn_up.len(), 3);
+        assert_eq!(warn_up[0].severity, AppErrorSeverity::Panic);
+        assert_eq!(warn_up[2].severity, AppErrorSeverity::Warn);
+
+        let (limited, _) = store
+            .list_app_error_logs(
+                &AppErrorLogFilter {
+                    min_severity: Some(AppErrorSeverity::Warn),
+                    limit: 2,
+                    ..AppErrorLogFilter::default()
+                },
+                Some("s1"),
+            )
+            .unwrap();
+        assert_eq!(limited.len(), 2);
+        assert_eq!(limited[0].severity, AppErrorSeverity::Panic);
+        assert_eq!(limited[1].severity, AppErrorSeverity::Error);
+
+        // current_session_id = None honors origin matching
+        let (live_rows, _) = store
+            .list_app_error_logs(
+                &AppErrorLogFilter {
+                    session: AppErrorSessionFilter::CurrentSession,
+                    ..AppErrorLogFilter::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(live_rows.len(), 4);
+
+        // 2. prune_audit_log_excess
+        let cid_a = ClusterId::from("cluster-a");
+        let cid_b = ClusterId::from("cluster-b");
+        for i in 0..5_i64 {
+            store
+                .record_audit(&cid_a, "apply", &format!("cm/{i}"), "ok", base_ts + i)
+                .unwrap();
+        }
+        assert_eq!(store.prune_audit_log_excess(2).unwrap(), 3);
+        let remaining_audits = store.list_audit_entries(Some(&cid_a), 10).unwrap();
+        assert_eq!(remaining_audits.len(), 2);
+        assert_eq!(remaining_audits[0].object_ref, "cm/4");
+        assert_eq!(remaining_audits[1].object_ref, "cm/3");
+
+        // 3. prune_config_snapshots_per_cluster
+        for (cid, prefix) in [(&cid_a, "a"), (&cid_b, "b")] {
+            for i in 0..4_i64 {
+                let meta = ConfigSnapshotMeta {
+                    id: format!("{prefix}-{i}"),
+                    cluster_id: cid.clone(),
+                    label: format!("snap {i}"),
+                    resource_count: 1,
+                    created_at_epoch_ms: base_ts + i,
+                };
+                store.save_config_snapshot(&meta, "{}").unwrap();
+            }
+        }
+        assert_eq!(store.prune_config_snapshots_per_cluster(2).unwrap(), 4);
+        assert_eq!(store.list_config_snapshots(&cid_a, 10).unwrap().len(), 2);
+        assert_eq!(store.list_config_snapshots(&cid_b, 10).unwrap().len(), 2);
+
+        // 4. prune_billing_imports_excess
+        for i in 0..4_i64 {
+            let report = BillingReconciliationReport {
+                summary: BillingImportSummary {
+                    import_id: format!("imp-{i}"),
+                    label: format!("Import {i}"),
+                    provider: BillingProviderKind::AutoDetect,
+                    source_filename: format!("bill-{i}.csv"),
+                    currency: "USD".to_owned(),
+                    period_start: None,
+                    period_end: None,
+                    total_rows_parsed: 1,
+                    skipped_rows: 0,
+                    total_billed_usd: 10.0,
+                    tagged_billed_usd: 10.0,
+                    untagged_or_orphan_usd: 0.0,
+                    imported_at_epoch_ms: base_ts + i,
+                },
+                ..BillingReconciliationReport::default()
+            };
+            store.save_billing_import(&report).unwrap();
+        }
+        assert_eq!(store.prune_billing_imports_excess(2).unwrap(), 2);
+        let remaining_imports = store.list_billing_imports().unwrap();
+        assert_eq!(remaining_imports.len(), 2);
+        assert_eq!(remaining_imports[0].import_id, "imp-3");
+        assert_eq!(remaining_imports[1].import_id, "imp-2");
+
+        // 5. optimize() succeeds
+        store.optimize().unwrap();
+
+        // 6. read_toml_or_default enforces size bound and rejects symlinks
+        let tmp = tempfile::tempdir().unwrap();
+        let big_toml = tmp.path().join("big.toml");
+        fs::write(&big_toml, vec![b'#'; (MAX_TOML_FILE_BYTES + 1) as usize]).unwrap();
+        assert!(read_toml_or_default::<AppConfig>(&big_toml).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let target = tmp.path().join("real.toml");
+            fs::write(&target, "").unwrap();
+            let link = tmp.path().join("link.toml");
+            symlink(&target, &link).unwrap();
+            assert!(read_toml_or_default::<AppConfig>(&link).is_err());
+        }
     }
 }

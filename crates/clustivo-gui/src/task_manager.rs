@@ -51,7 +51,7 @@ struct ActiveSlot {
 
 #[derive(Debug)]
 struct TerminalInputQueue {
-    tx: mpsc::UnboundedSender<Vec<u8>>,
+    tx: mpsc::Sender<Vec<u8>>,
     cancel: CancellationToken,
 }
 
@@ -59,6 +59,7 @@ fn merge_resource_batch(
     dst_is_reset: &mut bool,
     dst_upserts: &mut Vec<ResourceRecord>,
     dst_deletes: &mut Vec<ResourceUid>,
+    upsert_idx: &mut HashMap<ResourceUid, usize>,
     src_is_reset: bool,
     src_upserts: Vec<ResourceRecord>,
     src_deletes: Vec<ResourceUid>,
@@ -67,11 +68,23 @@ fn merge_resource_batch(
         *dst_is_reset = true;
         *dst_upserts = src_upserts;
         *dst_deletes = src_deletes;
+        upsert_idx.clear();
         return;
     }
     if !src_deletes.is_empty() {
-        let del_set: HashSet<&ResourceUid> = src_deletes.iter().collect();
-        dst_upserts.retain(|r| !del_set.contains(&r.key.uid));
+        if !upsert_idx.is_empty() {
+            for uid in &src_deletes {
+                if let Some(pos) = upsert_idx.remove(uid) {
+                    dst_upserts.swap_remove(pos);
+                    if pos < dst_upserts.len() {
+                        upsert_idx.insert(dst_upserts[pos].key.uid.clone(), pos);
+                    }
+                }
+            }
+        } else {
+            let del_set: HashSet<&ResourceUid> = src_deletes.iter().collect();
+            dst_upserts.retain(|r| !del_set.contains(&r.key.uid));
+        }
         let mut existing_del: HashSet<ResourceUid> = dst_deletes.iter().cloned().collect();
         for uid in src_deletes {
             if existing_del.insert(uid.clone()) {
@@ -80,14 +93,23 @@ fn merge_resource_batch(
         }
     }
     if !src_upserts.is_empty() {
-        let mut upsert_idx: HashMap<ResourceUid, usize> = dst_upserts
-            .iter()
-            .enumerate()
-            .map(|(i, r)| (r.key.uid.clone(), i))
-            .collect();
-        let mut incoming_uids: HashSet<ResourceUid> = HashSet::with_capacity(src_upserts.len());
+        if upsert_idx.is_empty() && !dst_upserts.is_empty() {
+            upsert_idx.reserve(dst_upserts.len() + src_upserts.len());
+            for (i, r) in dst_upserts.iter().enumerate() {
+                upsert_idx.insert(r.key.uid.clone(), i);
+            }
+        } else {
+            upsert_idx.reserve(src_upserts.len());
+        }
+        let mut incoming_uids: HashSet<ResourceUid> = if dst_deletes.is_empty() {
+            HashSet::new()
+        } else {
+            HashSet::with_capacity(src_upserts.len())
+        };
         for rec in src_upserts {
-            incoming_uids.insert(rec.key.uid.clone());
+            if !dst_deletes.is_empty() {
+                incoming_uids.insert(rec.key.uid.clone());
+            }
             if let Some(&idx) = upsert_idx.get(&rec.key.uid) {
                 dst_upserts[idx] = rec;
             } else {
@@ -139,6 +161,7 @@ pub(crate) fn coalesce_event_batch(batch: Vec<CoreEvent>) -> Vec<CoreEvent> {
         }
     }
     let mut last_rb_idx: HashMap<(ClusterId, String), usize> = HashMap::new();
+    let mut rb_upsert_indices: HashMap<usize, HashMap<ResourceUid, usize>> = HashMap::new();
     let mut out = Vec::with_capacity(batch.len());
     for (idx, ev) in batch.into_iter().enumerate() {
         match &ev {
@@ -182,10 +205,12 @@ pub(crate) fn coalesce_event_batch(batch: Vec<CoreEvent>) -> Vec<CoreEvent> {
                     ..
                 }) = out.get_mut(prev_idx)
             {
+                let upsert_idx = rb_upsert_indices.entry(prev_idx).or_default();
                 merge_resource_batch(
                     prev_reset,
                     prev_upserts,
                     prev_deletes,
+                    upsert_idx,
                     is_reset,
                     upserts,
                     deletes,
@@ -673,7 +698,7 @@ impl GuiTaskManager {
             .get(&session_id)
             .is_none_or(|q| q.tx.is_closed() || q.cancel.is_cancelled());
         if needs_spawn {
-            let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+            let (tx, mut rx) = mpsc::channel::<Vec<u8>>(256);
             let cancel = CancellationToken::new();
             self.terminal_input_queues.insert(
                 session_id.clone(),
@@ -686,19 +711,19 @@ impl GuiTaskManager {
             let handle = self.handle.clone();
             let sid = session_id.clone();
             self.rt.spawn(async move {
+                let (ev_tx, mut ev_rx) = mpsc::channel::<CoreEvent>(8);
                 while let Some(chunk) = tokio::select! {
                     biased;
                     () = cancel.cancelled() => None,
                     item = rx.recv() => item,
                 } {
-                    let (ev_tx, mut ev_rx) = mpsc::channel::<CoreEvent>(8);
                     let res = backend
                         .execute(
                             CoreCommand::TerminalInput {
                                 session_id: sid.clone(),
                                 data: chunk,
                             },
-                            ev_tx,
+                            ev_tx.clone(),
                             cancel.clone(),
                         )
                         .await;
@@ -731,8 +756,13 @@ impl GuiTaskManager {
             });
         }
 
-        if let Some(queue) = self.terminal_input_queues.get(&session_id) {
-            drop(queue.tx.send(data));
+        if let Some(queue) = self.terminal_input_queues.get(&session_id)
+            && let Err(mpsc::error::TrySendError::Full(_)) = queue.tx.try_send(data)
+        {
+            eprintln!(
+                "clustivo warning: terminal input queue full for session {}, dropping chunk",
+                session_id.0
+            );
         }
     }
 

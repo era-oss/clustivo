@@ -2,7 +2,7 @@
 //! -> `RoleBinding` / `ClusterRoleBinding` -> `Role` / `ClusterRole` -> Rules),
 //! plus reverse "Who can?" lookup and privilege-escalation risk detection.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use clustivo_types::{
@@ -11,7 +11,7 @@ use clustivo_types::{
 };
 use serde_json::Value;
 
-use crate::helpers::{json_str, resources_of_kind};
+use crate::helpers::{LabelSelectorIndex, json_str, resources_of_kind};
 
 /// Reverse RBAC lookup match answering "Who can `<verb>` `<resource>`?".
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,6 +81,13 @@ pub fn build_rbac_subject_tree(snapshot: &ClusterSnapshot) -> RbacSubjectTree {
                 .map(|rules| (r.key.name.as_str(), Arc::clone(rules)))
         })
         .collect();
+    let cr_label_index = (!aggregated_cluster_roles.is_empty()).then(|| {
+        let mut index = LabelSelectorIndex::new();
+        for (pos, candidate) in cluster_roles.iter().enumerate() {
+            index.insert_labels(pos, &candidate.labels);
+        }
+        index
+    });
     for agg in aggregated_cluster_roles {
         let Some(raw_selectors) = agg
             .summary_json
@@ -98,17 +105,43 @@ pub fn build_rbac_subject_tree(snapshot: &ClusterSnapshot) -> RbacSubjectTree {
             continue;
         }
         let mut merged_rules = Vec::new();
-        for candidate in &cluster_roles {
-            if candidate.key.name == agg.key.name {
-                continue;
+        let indexed_candidates: Option<BTreeSet<usize>> =
+            cr_label_index.as_ref().and_then(|index| {
+                let mut set = BTreeSet::new();
+                for spec in &parsed_selectors {
+                    let cands = index.candidates(spec)?;
+                    set.extend(cands.iter().copied());
+                }
+                Some(set)
+            });
+        if let Some(cands) = indexed_candidates {
+            for pos in cands {
+                let candidate = cluster_roles[pos];
+                if candidate.key.name == agg.key.name {
+                    continue;
+                }
+                if parsed_selectors
+                    .iter()
+                    .any(|spec| spec.matches(&candidate.labels))
+                    && let Some(cand_rules) =
+                        rules_by_cluster_role_name.get(candidate.key.name.as_str())
+                {
+                    merged_rules.extend(cand_rules.iter().cloned());
+                }
             }
-            if parsed_selectors
-                .iter()
-                .any(|spec| spec.matches(&candidate.labels))
-                && let Some(cand_rules) =
-                    rules_by_cluster_role_name.get(candidate.key.name.as_str())
-            {
-                merged_rules.extend(cand_rules.iter().cloned());
+        } else {
+            for candidate in &cluster_roles {
+                if candidate.key.name == agg.key.name {
+                    continue;
+                }
+                if parsed_selectors
+                    .iter()
+                    .any(|spec| spec.matches(&candidate.labels))
+                    && let Some(cand_rules) =
+                        rules_by_cluster_role_name.get(candidate.key.name.as_str())
+                {
+                    merged_rules.extend(cand_rules.iter().cloned());
+                }
             }
         }
         if !merged_rules.is_empty() {

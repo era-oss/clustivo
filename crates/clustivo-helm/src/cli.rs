@@ -5,16 +5,17 @@
 //! `CREATE_NO_WINDOW` on Windows via `clustivo_platform::process::command_no_window`,
 //! and hydrates macOS login-shell `PATH` when discovering the default binary.
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::future::{Future, poll_fn};
 use std::io::{ErrorKind as IoErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::pin::{Pin, pin};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use clustivo_platform::process::{command_no_window, resolve_login_shell_path};
 use clustivo_types::{
@@ -36,6 +37,22 @@ const DEFAULT_HELM_MUTATION_TIMEOUT: Duration = Duration::from_secs(120);
 const DEFAULT_HELM_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default maximum stdout/stderr capture size (`32 MiB`) per subprocess stream (`SEC-21`).
 const DEFAULT_MAX_HELM_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum number of binary-keyed major version entries retained in the process-wide cache.
+const MAX_HELM_VERSION_CACHE_ENTRIES: usize = 64;
+
+type HelmMajorVersionCacheKey = (PathBuf, Option<SystemTime>, Option<u64>);
+
+fn helm_major_version_cache() -> &'static Mutex<HashMap<HelmMajorVersionCacheKey, u8>> {
+    static CACHE: OnceLock<Mutex<HashMap<HelmMajorVersionCacheKey, u8>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn helm_binary_cache_key(binary: &Path) -> HelmMajorVersionCacheKey {
+    match std::fs::metadata(binary) {
+        Ok(meta) => (binary.to_path_buf(), meta.modified().ok(), Some(meta.len())),
+        Err(_) => (binary.to_path_buf(), None, None),
+    }
+}
 
 /// Cluster/namespace scoping flags explicitly pinned on every cluster-facing `helm` invocation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -270,11 +287,26 @@ impl HelmCli {
         if cached > 0 {
             return Some(u32::from(cached));
         }
+        let cache_key = helm_binary_cache_key(&self.binary);
+        if let Ok(guard) = helm_major_version_cache().lock()
+            && let Some(&major) = guard.get(&cache_key)
+            && major > 0
+        {
+            self.cached_major_version.store(major, Ordering::Relaxed);
+            return Some(u32::from(major));
+        }
         let raw = self.version().await.ok()?;
         let semver = parse_semver(&raw)?;
         let stored = u8::try_from(semver.major.min(u32::from(u8::MAX))).unwrap_or(0);
         if stored > 0 {
             self.cached_major_version.store(stored, Ordering::Relaxed);
+            if let Ok(mut guard) = helm_major_version_cache().lock() {
+                if guard.len() >= MAX_HELM_VERSION_CACHE_ENTRIES && !guard.contains_key(&cache_key)
+                {
+                    guard.clear();
+                }
+                guard.insert(cache_key, stored);
+            }
         }
         Some(semver.major)
     }
@@ -650,6 +682,10 @@ impl HelmCli {
     }
 
     /// Fetches chart README, default values YAML, and optional `values.schema.json` (`F-12.2`).
+    ///
+    /// For remote/non-directory charts, executes `helm show all` once and parses the combined
+    /// sections from stdout, falling back to individual `helm show` invocations if parsing finds
+    /// nothing usable.
     pub async fn show_chart_readme(
         &self,
         chart: &str,
@@ -658,6 +694,30 @@ impl HelmCli {
         validate_helm_arg("chart", chart)?;
         if let Some(ver) = version {
             validate_helm_arg("version", ver)?;
+        }
+        let local_path = Path::new(chart);
+        let is_local_dir_or_symlink = matches!(
+            std::fs::symlink_metadata(local_path),
+            Ok(meta) if meta.file_type().is_symlink() || meta.file_type().is_dir()
+        );
+        if !is_local_dir_or_symlink {
+            let args = build_show_args("all", chart, version);
+            match self.run(&args, None).await {
+                Ok(out) => {
+                    let parsed = parse_helm_show_all(&out.stdout);
+                    if parsed.has_content() {
+                        return Ok(HelmChartReadme {
+                            chart_ref: chart.to_owned(),
+                            version: version.map(str::to_owned),
+                            readme_markdown: parsed.readme_markdown,
+                            default_values_yaml: parsed.values_yaml,
+                            values_schema_json: parsed.schema_json,
+                        });
+                    }
+                }
+                Err(err @ HelmCliError::NotInstalled { .. }) => return Err(err),
+                Err(_) => {}
+            }
         }
         let (readme_markdown, default_values_yaml, values_schema_json) =
             join_chart_readme_short_circuit(
@@ -1306,13 +1366,22 @@ fn contains_slog_warn_level(lower: &str) -> bool {
     false
 }
 
-/// Scans `helm show all` output for an embedded JSON Schema document (`values.schema.json`).
-///
-/// Only accepts standalone JSON document sections (ignoring JSON code blocks inside `README.md`),
-/// survives `---` lines inside JSON string descriptions, and prefers the last section declaring
-/// `"$schema"` (falling back to the last standalone JSON Schema section).
-#[must_use]
-pub fn extract_schema_json_from_show_all(show_all_stdout: &str) -> Option<Value> {
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ParsedHelmShowAll {
+    values_yaml: String,
+    readme_markdown: String,
+    schema_json: Option<Value>,
+}
+
+impl ParsedHelmShowAll {
+    fn has_content(&self) -> bool {
+        !self.values_yaml.is_empty()
+            || !self.readme_markdown.is_empty()
+            || self.schema_json.is_some()
+    }
+}
+
+fn split_show_all_sections(show_all_stdout: &str) -> Vec<String> {
     let mut sections: Vec<String> = Vec::new();
     let mut current = String::new();
     for line in show_all_stdout.lines() {
@@ -1326,9 +1395,13 @@ pub fn extract_schema_json_from_show_all(show_all_stdout: &str) -> Option<Value>
         }
     }
     sections.push(current);
+    sections
+}
 
+fn extract_schema_json_and_ranges(sections: &[String]) -> (Option<Value>, Vec<(usize, usize)>) {
     let mut last_with_dollar_schema: Option<Value> = None;
     let mut last_schema_like: Option<Value> = None;
+    let mut schema_ranges: Vec<(usize, usize)> = Vec::new();
 
     let mut idx = 0usize;
     while idx < sections.len() {
@@ -1365,11 +1438,13 @@ pub fn extract_schema_json_from_show_all(show_all_stdout: &str) -> Option<Value>
             if val.is_object() {
                 if val.get("$schema").is_some() {
                     last_with_dollar_schema = Some(val);
+                    schema_ranges.push((idx, end_idx));
                 } else if val.get("properties").is_some()
                     || val.get("$defs").is_some()
                     || val.get("definitions").is_some()
                 {
                     last_schema_like = Some(val);
+                    schema_ranges.push((idx, end_idx));
                 }
             }
             idx = end_idx + 1;
@@ -1378,7 +1453,107 @@ pub fn extract_schema_json_from_show_all(show_all_stdout: &str) -> Option<Value>
         }
     }
 
-    last_with_dollar_schema.or(last_schema_like)
+    (last_with_dollar_schema.or(last_schema_like), schema_ranges)
+}
+
+fn looks_like_yaml_mapping_line(line: &str) -> bool {
+    let Some((key, _rest)) = line.split_once(':') else {
+        return false;
+    };
+    let key = key.trim();
+    !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn looks_like_markdown_readme(section: &str) -> bool {
+    let trimmed = section.trim_start();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with("[![")
+        || trimmed.starts_with("<div")
+        || trimmed.starts_with("<p")
+        || trimmed.starts_with("<h1")
+        || trimmed.starts_with("<h2")
+        || trimmed.starts_with("<!--")
+    {
+        return true;
+    }
+    let first_non_comment = section.lines().find(|line| {
+        let t = line.trim();
+        !t.is_empty() && !t.starts_with('#')
+    });
+    match first_non_comment {
+        Some(line) => !looks_like_yaml_mapping_line(line.trim()),
+        None => trimmed.starts_with("# ") || trimmed.starts_with("## "),
+    }
+}
+
+/// Parses `Chart.yaml`, `values.yaml`, `README.md`, and optional `values.schema.json` sections
+/// from a single `helm show all` stdout stream.
+fn parse_helm_show_all(show_all_stdout: &str) -> ParsedHelmShowAll {
+    if show_all_stdout.trim().is_empty() {
+        return ParsedHelmShowAll::default();
+    }
+    let sections = split_show_all_sections(show_all_stdout);
+    let (schema_json, schema_ranges) = extract_schema_json_and_ranges(&sections);
+    let non_schema: Vec<&str> = sections
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, sec)| {
+            let in_schema = schema_ranges
+                .iter()
+                .any(|&(start, end)| idx >= start && idx <= end);
+            (!in_schema).then_some(sec.as_str())
+        })
+        .collect();
+
+    if non_schema.is_empty() {
+        return ParsedHelmShowAll {
+            schema_json,
+            ..ParsedHelmShowAll::default()
+        };
+    }
+
+    let (values_yaml, readme_markdown) = match non_schema.len() {
+        0 | 1 => (String::new(), String::new()),
+        2 => {
+            if looks_like_markdown_readme(non_schema[1]) {
+                (String::new(), non_schema[1].trim_matches('\n').to_owned())
+            } else {
+                (non_schema[1].trim_matches('\n').to_owned(), String::new())
+            }
+        }
+        _ => {
+            if looks_like_markdown_readme(non_schema[1]) {
+                let readme = non_schema[1..].join("\n---\n");
+                (String::new(), readme.trim_matches('\n').to_owned())
+            } else {
+                let values = non_schema[1].trim_matches('\n').to_owned();
+                let readme = non_schema[2..].join("\n---\n");
+                (values, readme.trim_matches('\n').to_owned())
+            }
+        }
+    };
+
+    ParsedHelmShowAll {
+        values_yaml,
+        readme_markdown,
+        schema_json,
+    }
+}
+
+/// Scans `helm show all` output for an embedded JSON Schema document (`values.schema.json`).
+///
+/// Only accepts standalone JSON document sections (ignoring JSON code blocks inside `README.md`),
+/// survives `---` lines inside JSON string descriptions, and prefers the last section declaring
+/// `"$schema"` (falling back to the last standalone JSON Schema section).
+#[must_use]
+pub fn extract_schema_json_from_show_all(show_all_stdout: &str) -> Option<Value> {
+    let sections = split_show_all_sections(show_all_stdout);
+    extract_schema_json_and_ranges(&sections).0
 }
 
 /// Classifies a local directory as a Helm chart, Kustomize overlay, or plain YAML directory (`F-06.9`).
@@ -1754,5 +1929,111 @@ fn append_chart_options_with_major(
                 args.push("--atomic".to_owned());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_helm_show_all_splits_chart_values_readme_and_schema() {
+        let full = "\
+apiVersion: v2
+name: demo
+version: 1.0.0
+---
+# Default values for demo.
+replicaCount: 2
+image:
+  tag: latest
+---
+# Demo Chart
+
+Intro paragraph.
+---
+## Configuration
+---
+{\"$schema\":\"https://json-schema.org/draft-07/schema#\",\"properties\":{\"replicaCount\":{\"type\":\"integer\"}}}
+";
+        let parsed = parse_helm_show_all(full);
+        assert!(parsed.has_content());
+        assert!(parsed.values_yaml.contains("replicaCount: 2"));
+        assert!(parsed.readme_markdown.contains("# Demo Chart"));
+        assert!(parsed.readme_markdown.contains("## Configuration"));
+        assert!(parsed.schema_json.is_some());
+
+        let values_only = "name: demo\nversion: 1.0.0\n---\nreplicaCount: 3\n";
+        let p_vals = parse_helm_show_all(values_only);
+        assert_eq!(p_vals.values_yaml, "replicaCount: 3");
+        assert!(p_vals.readme_markdown.is_empty());
+
+        let readme_only = "name: demo\nversion: 1.0.0\n---\n# Demo\n\nDocs without values.\n";
+        let p_readme = parse_helm_show_all(readme_only);
+        assert!(p_readme.values_yaml.is_empty());
+        assert!(p_readme.readme_markdown.contains("# Demo"));
+
+        assert!(!parse_helm_show_all("").has_content());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detect_major_version_uses_process_wide_cache_and_show_chart_readme_runs_once() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("clustivo-helm-cli-cache-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let count_file = dir.join("calls.log");
+        let mock_helm = dir.join("mock-helm");
+        let script = format!(
+            "#!/bin/sh\n\
+echo \"$*\" >> '{}'\n\
+if [ \"$1\" = \"version\" ]; then\n\
+  echo \"v4.1.0+g000000\"\n\
+  exit 0\n\
+fi\n\
+if [ \"$1\" = \"show\" ] && [ \"$2\" = \"all\" ]; then\n\
+  printf 'apiVersion: v2\\nname: demo\\n---\\nreplicaCount: 1\\n---\\n# Demo\\n\\nHello\\n---\\n{{\"$schema\":\"https://json-schema.org/draft-07/schema#\",\"properties\":{{}}}}\\n'\n\
+  exit 0\n\
+fi\n\
+exit 1\n",
+            count_file.display()
+        );
+        std::fs::write(&mock_helm, script).expect("write mock helm");
+        let mut perms = std::fs::metadata(&mock_helm).expect("stat").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&mock_helm, perms).expect("chmod");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async {
+            let cli1 = HelmCli::with_binary(&mock_helm);
+            let cli2 = HelmCli::with_binary(&mock_helm);
+            assert_eq!(cli1.detect_major_version().await, Some(4));
+            assert_eq!(cli2.detect_major_version().await, Some(4));
+
+            let readme = cli1
+                .show_chart_readme("oci://example.invalid/charts/demo", Some("1.0.0"))
+                .await
+                .expect("show_chart_readme");
+            assert_eq!(readme.default_values_yaml, "replicaCount: 1");
+            assert!(readme.readme_markdown.contains("# Demo"));
+            assert!(readme.values_schema_json.is_some());
+        });
+
+        let calls = std::fs::read_to_string(&count_file).expect("read calls log");
+        let lines: Vec<&str> = calls.lines().collect();
+        let version_calls = lines.iter().filter(|l| l.starts_with("version ")).count();
+        let show_calls = lines.iter().filter(|l| l.starts_with("show ")).count();
+        assert_eq!(version_calls, 1, "calls: {lines:?}");
+        assert_eq!(show_calls, 1, "calls: {lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("show all ")));
+
+        drop(std::fs::remove_dir_all(&dir));
     }
 }

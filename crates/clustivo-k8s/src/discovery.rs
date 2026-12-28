@@ -3330,8 +3330,8 @@ async fn fetch_crd_metadata(
     BTreeMap<String, Vec<PrinterColumnSpec>>,
     BTreeMap<String, String>,
 ) {
-    const CRD_PAGE_LIMIT: u32 = 50;
-    const MAX_CRD_PAGES: usize = 20;
+    const CRD_PAGE_LIMIT: u32 = 500;
+    const MAX_CRD_PAGES: usize = 100;
 
     let crd_gvk = GroupVersionKind::gvk("apiextensions.k8s.io", "v1", "CustomResourceDefinition");
     let Some((crd_ar, caps)) = discovery.resolve_gvk(&crd_gvk) else {
@@ -3345,6 +3345,7 @@ async fn fetch_crd_metadata(
     let mut by_gvk = BTreeMap::new();
     let mut warnings_by_gvk = BTreeMap::new();
     let mut continue_token: Option<String> = None;
+    let mut seen_tokens: HashSet<String> = HashSet::new();
 
     for _ in 0..MAX_CRD_PAGES {
         let mut lp = ListParams::default().limit(CRD_PAGE_LIMIT);
@@ -3359,7 +3360,13 @@ async fn fetch_crd_metadata(
             extract_deprecation_warnings_from_crd(&crd.data, &mut warnings_by_gvk);
         }
         match list.metadata.continue_.filter(|t| !t.is_empty()) {
-            Some(next) => continue_token = Some(next),
+            Some(next) => {
+                if !seen_tokens.insert(next.clone()) {
+                    tracing::debug!("repeated continue token during CRD metadata fetch; stopping");
+                    break;
+                }
+                continue_token = Some(next);
+            }
             None => break,
         }
     }
@@ -3525,6 +3532,7 @@ pub async fn sweep_all_resources(
         .map(|s| now_epoch_ms().saturating_sub(s.saturating_mul(1000)));
 
     const SWEEP_PAGE_LIMIT: u32 = 500;
+    const MAX_SWEEP_PAGES: usize = 200;
     let sem = Arc::new(Semaphore::new(MAX_SWEEP_CONCURRENCY));
     let collected = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let truncated_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -3553,6 +3561,8 @@ pub async fn sweep_all_resources(
             };
             let mut batch = Vec::new();
             let mut continue_token: Option<String> = None;
+            let mut seen_tokens: HashSet<String> = HashSet::new();
+            let mut pages: usize = 0;
             loop {
                 if collected_ref.load(std::sync::atomic::Ordering::Relaxed) >= cap {
                     truncated_ref.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -3590,7 +3600,19 @@ pub async fn sweep_all_resources(
                                 .fetch_add(matched_this_page, std::sync::atomic::Ordering::Relaxed);
                         }
                         match next_tok {
-                            Some(tok) => continue_token = Some(tok),
+                            Some(tok) => {
+                                pages += 1;
+                                if pages >= MAX_SWEEP_PAGES || !seen_tokens.insert(tok.clone()) {
+                                    truncated_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    tracing::debug!(
+                                        kind = %res.kind_ref.canonical_key(),
+                                        pages,
+                                        "continue token cycle or page ceiling hit during :all sweep; marking truncated"
+                                    );
+                                    break;
+                                }
+                                continue_token = Some(tok);
+                            }
                             None => break,
                         }
                     }

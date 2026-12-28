@@ -17,8 +17,8 @@ use clustivo_types::{
 use serde_json::Value;
 
 use crate::helpers::{
-    LabelSelectorSpec, all_resources, extract_pod_spec, extract_workload_selector, json_at,
-    json_bool, json_str, owner_ref_tuples, resources_of_kind,
+    LabelSelectorIndex, LabelSelectorSpec, all_resources, extract_pod_spec,
+    extract_workload_selector, json_at, json_bool, json_str, owner_ref_tuples, resources_of_kind,
 };
 use crate::rbac::detect_rbac_escalation_risks;
 
@@ -1094,11 +1094,20 @@ fn augment_snapshot_adjacency(
         }
     }
 
-    // Service -> Pods & Workloads (indexed by namespace, precomputing controller template labels once)
+    // Service -> Pods & Workloads (indexed by namespace and inverted label index,
+    // precomputing controller template labels once).
     type CtrlWithTemplate<'a> = (&'a ResourceRecord, BTreeMap<String, String>);
     let mut pods_by_ns: HashMap<String, Vec<&ResourceRecord>> = HashMap::new();
+    let mut pod_idx_by_ns: HashMap<String, LabelSelectorIndex<'_>> = HashMap::new();
     for pod in resources_of_kind(snapshot, "Pod") {
-        pods_by_ns.entry(rec_ns(pod)).or_default().push(pod);
+        let ns = rec_ns(pod);
+        let list = pods_by_ns.entry(ns.clone()).or_default();
+        let pos = list.len();
+        list.push(pod);
+        pod_idx_by_ns
+            .entry(ns)
+            .or_insert_with(LabelSelectorIndex::new)
+            .insert_labels(pos, &pod.labels);
     }
     let mut ctrls_by_ns: HashMap<String, Vec<CtrlWithTemplate<'_>>> = HashMap::new();
     for k in ["Deployment", "StatefulSet", "DaemonSet"] {
@@ -1109,6 +1118,15 @@ fn augment_snapshot_adjacency(
                 .or_default()
                 .push((ctrl, tpl));
         }
+    }
+    let mut ctrl_idx_by_ns: HashMap<&str, LabelSelectorIndex<'_>> = HashMap::new();
+    for (ns, ns_ctrls) in &ctrls_by_ns {
+        let mut index = LabelSelectorIndex::new();
+        for (pos, (ctrl, template_labels)) in ns_ctrls.iter().enumerate() {
+            index.insert_labels(pos, template_labels);
+            index.insert_labels(pos, &ctrl.labels);
+        }
+        ctrl_idx_by_ns.insert(ns.as_str(), index);
     }
 
     for svc in svc_by_ns_name.values() {
@@ -1121,20 +1139,52 @@ fn augment_snapshot_adjacency(
         let ns = rec_ns(svc);
         let svc_ck = canonical_attack_object_key(&svc.key);
         if let Some(ns_ctrls) = ctrls_by_ns.get(&ns) {
-            for (ctrl, template_labels) in ns_ctrls {
-                if sel.matches(template_labels) || sel.matches(&ctrl.labels) {
-                    adj.entry(svc_ck.clone())
-                        .or_default()
-                        .push(canonical_attack_object_key(&ctrl.key));
+            let cands = ctrl_idx_by_ns
+                .get(ns.as_str())
+                .and_then(|idx| idx.candidates(&sel));
+            match cands {
+                Some(cands) => {
+                    for &pos in cands {
+                        let (ctrl, template_labels) = &ns_ctrls[pos];
+                        if sel.matches(template_labels) || sel.matches(&ctrl.labels) {
+                            adj.entry(svc_ck.clone())
+                                .or_default()
+                                .push(canonical_attack_object_key(&ctrl.key));
+                        }
+                    }
+                }
+                None => {
+                    for (ctrl, template_labels) in ns_ctrls {
+                        if sel.matches(template_labels) || sel.matches(&ctrl.labels) {
+                            adj.entry(svc_ck.clone())
+                                .or_default()
+                                .push(canonical_attack_object_key(&ctrl.key));
+                        }
+                    }
                 }
             }
         }
         if let Some(ns_pods) = pods_by_ns.get(&ns) {
-            for pod in ns_pods {
-                if sel.matches(&pod.labels) {
-                    adj.entry(svc_ck.clone())
-                        .or_default()
-                        .push(canonical_attack_object_key(&pod.key));
+            let cands = pod_idx_by_ns.get(&ns).and_then(|idx| idx.candidates(&sel));
+            match cands {
+                Some(cands) => {
+                    for &pos in cands {
+                        let pod = ns_pods[pos];
+                        if sel.matches(&pod.labels) {
+                            adj.entry(svc_ck.clone())
+                                .or_default()
+                                .push(canonical_attack_object_key(&pod.key));
+                        }
+                    }
+                }
+                None => {
+                    for pod in ns_pods {
+                        if sel.matches(&pod.labels) {
+                            adj.entry(svc_ck.clone())
+                                .or_default()
+                                .push(canonical_attack_object_key(&pod.key));
+                        }
+                    }
                 }
             }
         }

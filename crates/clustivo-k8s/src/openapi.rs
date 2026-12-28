@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use clustivo_types::{AppError, ClusterId, OpenApiFieldDoc, OpenApiSchemaDoc};
 use http::Request;
@@ -17,18 +18,95 @@ use crate::error::map_kube_error;
 
 /// Default number of parsed `(apiVersion, Kind)` schemas retained per cluster session.
 pub const DEFAULT_OPENAPI_CACHE_CAPACITY: usize = 64;
+/// Maximum approximate memory budget for cached raw `/openapi/v3` + `/openapi/v2` JSON documents (32 MiB).
+pub const DEFAULT_OPENAPI_RAW_DOC_MAX_BYTES: usize = 32 * 1024 * 1024;
+const OPENAPI_V3_RAW_DOC_TTL: Duration = Duration::from_secs(300);
+const OPENAPI_V2_RAW_DOC_TTL: Duration = Duration::from_secs(60);
 /// Maximum number of distinct referenced definitions bundled into [`OpenApiSchemaDoc::raw_schema_json`].
 pub const MAX_RAW_SCHEMA_DEFS: usize = 256;
 /// Maximum serialized byte size of [`OpenApiSchemaDoc::raw_schema_json`] (512 KiB).
 pub const MAX_RAW_SCHEMA_JSON_BYTES: usize = 512 * 1024;
 const MAX_SCHEMA_RECURSION_DEPTH: usize = 6;
 
+#[derive(Clone)]
+struct CachedRawDoc {
+    doc: Arc<Value>,
+    approx_bytes: usize,
+    expires_at: Instant,
+}
+
+struct V3DocCache {
+    entries: LruCache<String, CachedRawDoc>,
+    total_bytes: usize,
+    max_bytes: usize,
+}
+
+impl V3DocCache {
+    fn new(entry_cap: NonZeroUsize, max_bytes: usize) -> Self {
+        Self {
+            entries: LruCache::new(entry_cap),
+            total_bytes: 0,
+            max_bytes,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+
+    fn evict_expired(&mut self, now: Instant) {
+        let expired: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| now >= entry.expires_at)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in expired {
+            if let Some(removed) = self.entries.pop(&key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+            }
+        }
+    }
+
+    fn get(&mut self, key: &str, now: Instant) -> Option<Arc<Value>> {
+        self.evict_expired(now);
+        self.entries.get(key).map(|e| Arc::clone(&e.doc))
+    }
+
+    fn put(&mut self, key: String, doc: Arc<Value>, approx_bytes: usize, now: Instant) {
+        self.evict_expired(now);
+        if approx_bytes > self.max_bytes {
+            return;
+        }
+        if let Some(prev) = self.entries.pop(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.approx_bytes);
+        }
+        while self.total_bytes.saturating_add(approx_bytes) > self.max_bytes {
+            let Some((_, evicted)) = self.entries.pop_lru() else {
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.approx_bytes);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
+        let entry = CachedRawDoc {
+            doc,
+            approx_bytes,
+            expires_at: now + OPENAPI_V3_RAW_DOC_TTL,
+        };
+        if let Some((_, evicted)) = self.entries.push(key, entry) {
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.approx_bytes);
+        }
+    }
+}
+
 /// Per-cluster in-memory `/openapi/v3` + `/openapi/v2` schema fetcher and bounded LRU cache.
 pub struct OpenApiSchemaCache {
     schemas: Mutex<LruCache<(String, String), OpenApiSchemaDoc>>,
     v3_index: Mutex<Option<Arc<BTreeMap<String, String>>>>,
-    v3_docs: Mutex<LruCache<String, Arc<Value>>>,
-    v2_doc: Mutex<Option<Arc<Value>>>,
+    v3_docs: Mutex<V3DocCache>,
+    v2_doc: Mutex<Option<CachedRawDoc>>,
+    max_raw_doc_bytes: usize,
 }
 
 impl std::fmt::Debug for OpenApiSchemaCache {
@@ -51,12 +129,26 @@ impl OpenApiSchemaCache {
     #[must_use]
     pub fn new(capacity: usize) -> Self {
         let cap = NonZeroUsize::new(capacity.max(1)).unwrap_or(NonZeroUsize::MIN);
-        let doc_cap = NonZeroUsize::new(16).unwrap_or(NonZeroUsize::MIN);
+        let doc_cap = NonZeroUsize::new(8).unwrap_or(NonZeroUsize::MIN);
         Self {
             schemas: Mutex::new(LruCache::new(cap)),
             v3_index: Mutex::new(None),
-            v3_docs: Mutex::new(LruCache::new(doc_cap)),
+            v3_docs: Mutex::new(V3DocCache::new(doc_cap, DEFAULT_OPENAPI_RAW_DOC_MAX_BYTES)),
             v2_doc: Mutex::new(None),
+            max_raw_doc_bytes: DEFAULT_OPENAPI_RAW_DOC_MAX_BYTES,
+        }
+    }
+
+    /// Evicts any expired raw OpenAPI v2/v3 source documents to reclaim memory.
+    pub fn evict_expired_raw_docs(&self) {
+        let now = Instant::now();
+        if let Ok(mut g) = self.v3_docs.lock() {
+            g.evict_expired(now);
+        }
+        if let Ok(mut g) = self.v2_doc.lock()
+            && g.as_ref().is_some_and(|entry| now >= entry.expires_at)
+        {
+            *g = None;
         }
     }
 
@@ -134,17 +226,19 @@ impl OpenApiSchemaCache {
             return Ok(None);
         };
 
+        let now = Instant::now();
         let group_doc: Arc<Value> = if let Ok(mut guard) = self.v3_docs.lock()
-            && let Some(cached) = guard.get(&gv_path)
+            && let Some(cached) = guard.get(&gv_path, now)
         {
-            Arc::clone(cached)
+            cached
         } else {
             let body = match http_get_json(client, &server_relative_url).await {
                 Ok(v) => Arc::new(v),
                 Err(_) => return Ok(None),
             };
+            let approx_bytes = estimate_value_bytes(&body);
             if let Ok(mut guard) = self.v3_docs.lock() {
-                guard.put(gv_path, Arc::clone(&body));
+                guard.put(gv_path, Arc::clone(&body), approx_bytes, Instant::now());
             }
             body
         };
@@ -195,14 +289,26 @@ impl OpenApiSchemaCache {
         api_version: &str,
         kind: &str,
     ) -> Result<OpenApiSchemaDoc, AppError> {
-        let doc: Arc<Value> = if let Ok(guard) = self.v2_doc.lock()
-            && let Some(existing) = guard.as_ref()
-        {
-            Arc::clone(existing)
+        let now = Instant::now();
+        let cached: Option<Arc<Value>> = self.v2_doc.lock().ok().and_then(|mut guard| {
+            if guard.as_ref().is_some_and(|e| now >= e.expires_at) {
+                *guard = None;
+            }
+            guard.as_ref().map(|existing| Arc::clone(&existing.doc))
+        });
+        let doc: Arc<Value> = if let Some(existing) = cached {
+            existing
         } else {
             let fetched = Arc::new(http_get_json(client, "/openapi/v2").await?);
-            if let Ok(mut guard) = self.v2_doc.lock() {
-                *guard = Some(Arc::clone(&fetched));
+            let approx_bytes = estimate_value_bytes(&fetched);
+            if approx_bytes <= self.max_raw_doc_bytes
+                && let Ok(mut g) = self.v2_doc.lock()
+            {
+                *g = Some(CachedRawDoc {
+                    doc: Arc::clone(&fetched),
+                    approx_bytes,
+                    expires_at: Instant::now() + OPENAPI_V2_RAW_DOC_TTL,
+                });
             }
             fetched
         };
@@ -348,6 +454,7 @@ fn build_bounded_raw_schema_json(
     }
 
     let mut collected_defs: serde_json::Map<String, Value> = serde_json::Map::new();
+    let mut entry_costs: Vec<(String, usize)> = Vec::new();
     let mut visited_refs: HashSet<String> = HashSet::new();
     let mut min_explored_depth: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
@@ -366,6 +473,7 @@ fn build_bounded_raw_schema_json(
         &mut visited_refs,
         &mut min_explored_depth,
         &mut collected_defs,
+        &mut entry_costs,
         &mut running_bytes,
         0,
     );
@@ -382,27 +490,28 @@ fn build_bounded_raw_schema_json(
     }
 
     let mut bundle = Value::Object(root_obj);
-    // Final strict byte-size verification; trim definitions from the back if JSON overhead pushed
-    // the bundle past `MAX_RAW_SCHEMA_JSON_BYTES`.
-    while serialized_len(&bundle).is_none_or(|len| len > MAX_RAW_SCHEMA_JSON_BYTES) {
-        let removed = {
-            let defs_map_opt = if source_spec == "openapi/v2" {
-                bundle.get_mut("definitions").and_then(Value::as_object_mut)
-            } else {
-                bundle
-                    .pointer_mut("/components/schemas")
-                    .and_then(Value::as_object_mut)
-            };
-            let Some(defs_map) = defs_map_opt else {
-                break;
-            };
-            let Some(last_key) = defs_map.keys().next_back().cloned() else {
-                break;
-            };
-            defs_map.remove(&last_key).is_some()
+    // Single serialization check; if overhead pushed the bundle past `MAX_RAW_SCHEMA_JSON_BYTES`,
+    // trim definitions from the back using precomputed entry byte costs instead of re-serializing
+    // the entire bundle on every loop iteration.
+    let initial_len = serialized_len(&bundle)?;
+    if initial_len > MAX_RAW_SCHEMA_JSON_BYTES {
+        let mut excess = initial_len - MAX_RAW_SCHEMA_JSON_BYTES;
+        let defs_map_opt = if source_spec == "openapi/v2" {
+            bundle.get_mut("definitions").and_then(Value::as_object_mut)
+        } else {
+            bundle
+                .pointer_mut("/components/schemas")
+                .and_then(Value::as_object_mut)
         };
-        if !removed {
-            break;
+        if let Some(defs_map) = defs_map_opt {
+            while excess > 0 {
+                let Some((key, cost)) = entry_costs.pop() else {
+                    break;
+                };
+                if defs_map.remove(&key).is_some() {
+                    excess = excess.saturating_sub(cost);
+                }
+            }
         }
     }
 
@@ -434,12 +543,38 @@ fn serialized_len(val: &Value) -> Option<usize> {
     serde_json::to_vec(val).ok().map(|b| b.len())
 }
 
+fn estimate_value_bytes(val: &Value) -> usize {
+    match val {
+        Value::Null => 4,
+        Value::Bool(b) => {
+            if *b {
+                4
+            } else {
+                5
+            }
+        }
+        Value::Number(_) => 8,
+        Value::String(s) => s.len().saturating_add(2),
+        Value::Array(arr) => arr.iter().fold(2usize, |acc, item| {
+            acc.saturating_add(estimate_value_bytes(item))
+                .saturating_add(1)
+        }),
+        Value::Object(map) => map.iter().fold(2usize, |acc, (k, v)| {
+            acc.saturating_add(k.len())
+                .saturating_add(estimate_value_bytes(v))
+                .saturating_add(4)
+        }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_referenced_defs(
     node: &Value,
     table: &serde_json::Map<String, Value>,
     visited_refs: &mut HashSet<String>,
     min_explored_depth: &mut std::collections::HashMap<String, usize>,
     collected_defs: &mut serde_json::Map<String, Value>,
+    entry_costs: &mut Vec<(String, usize)>,
     running_bytes: &mut usize,
     depth: usize,
 ) {
@@ -469,6 +604,7 @@ fn collect_referenced_defs(
                         return;
                     }
                     *running_bytes = running_bytes.saturating_add(entry_cost);
+                    entry_costs.push((ref_name.to_owned(), entry_cost));
                     collected_defs.insert(ref_name.to_owned(), target.clone());
                 }
 
@@ -488,6 +624,7 @@ fn collect_referenced_defs(
                         visited_refs,
                         min_explored_depth,
                         collected_defs,
+                        entry_costs,
                         running_bytes,
                         next_depth,
                     );
@@ -504,6 +641,7 @@ fn collect_referenced_defs(
                     visited_refs,
                     min_explored_depth,
                     collected_defs,
+                    entry_costs,
                     running_bytes,
                     depth,
                 );
@@ -517,6 +655,7 @@ fn collect_referenced_defs(
                     visited_refs,
                     min_explored_depth,
                     collected_defs,
+                    entry_costs,
                     running_bytes,
                     depth,
                 );
@@ -917,5 +1056,27 @@ mod tests {
         assert!(doc.fields[0].field_type.starts_with("[]"));
         assert!(doc.fields[0].field_type.ends_with("[]any"));
         assert!(doc.fields[0].field_type.len() <= (MAX_SCHEMA_RECURSION_DEPTH + 2) * 2 + 5);
+    }
+
+    #[test]
+    fn v3_doc_cache_enforces_byte_budget_and_ttl() {
+        let now = Instant::now();
+        let cap = NonZeroUsize::new(8).unwrap();
+        let mut cache = V3DocCache::new(cap, 100);
+        let doc_a = Arc::new(json!({ "a": "12345678901234567890" }));
+        let doc_b = Arc::new(json!({ "b": "12345678901234567890" }));
+        cache.put("api/v1".to_owned(), doc_a, 60, now);
+        assert!(cache.get("api/v1", now).is_some());
+        cache.put("apis/apps/v1".to_owned(), doc_b, 60, now);
+        // Byte budget (100) forces eviction of the older entry (60 + 60 > 100).
+        assert!(cache.get("api/v1", now).is_none());
+        assert!(cache.get("apis/apps/v1", now).is_some());
+        // After TTL expiry, entry is evicted.
+        assert!(
+            cache
+                .get("apis/apps/v1", now + OPENAPI_V3_RAW_DOC_TTL)
+                .is_none()
+        );
+        assert_eq!(cache.total_bytes, 0);
     }
 }

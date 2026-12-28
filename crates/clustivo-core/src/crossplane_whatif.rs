@@ -120,7 +120,7 @@ impl RealCoreBackend {
             action.as_str(),
             key.display_qualified()
         );
-        drop(self.audit_mutation(cmd, &summary));
+        drop(self.audit_mutation_async(cmd, &summary).await);
         drop(
             events
                 .send(CoreEvent::MutationCompleted {

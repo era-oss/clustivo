@@ -1400,19 +1400,32 @@ impl DaemonSessionManager {
         }
 
         // Single-flight coalescing: if another task is already reconnecting, join its result!
-        let existing_rx = self
-            .reconnect_join
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().cloned());
-        if let Some(mut rx) = existing_rx {
-            let outcome = rx
-                .wait_for(|opt| opt.is_some())
-                .await
-                .map_err(|_| AppError::new(ErrorKind::Network, "daemon reconnect waiter dropped"))?
-                .clone();
-            if let Some(res) = outcome {
-                return res;
+        // Retry once if the leader was cancelled/dropped before publishing an outcome.
+        for attempt in 0..2_u8 {
+            let existing_rx = self
+                .reconnect_join
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().cloned());
+            let Some(mut rx) = existing_rx else {
+                break;
+            };
+            let waited = rx.wait_for(|opt| opt.is_some()).await.map(|g| g.clone());
+            match waited {
+                Ok(Some(res)) => return res,
+                Ok(None) => break,
+                Err(_) if attempt == 0 => {
+                    if let Some(conn) = self.current_connected() {
+                        return Ok(ConnectionAction::Connected(conn));
+                    }
+                    tokio::task::yield_now().await;
+                }
+                Err(_) => {
+                    return Err(AppError::new(
+                        ErrorKind::Network,
+                        "daemon reconnect waiter dropped",
+                    ));
+                }
             }
         }
 
@@ -1455,30 +1468,40 @@ impl DaemonSessionManager {
                         }
                         self.last_daemon_pid.store(pid, Ordering::SeqCst);
                         let conn = self.spawn_connection_tasks(hs.stream, pid, endpoint);
-                        if let Ok(mut slot) = self.slot.write() {
-                            *slot = ConnectionSlot::Connected(Arc::clone(&conn));
+                        let shutting_down = self.backend_shutdown.is_cancelled()
+                            || self.throttle.lock().is_ok_and(|t| t.explicit_shutdown);
+                        if shutting_down {
+                            conn.closed.cancel();
+                            Err(AppError::new(
+                                ErrorKind::Cancelled,
+                                "daemon client shut down during reconnect handshake",
+                            ))
+                        } else {
+                            if let Ok(mut slot) = self.slot.write() {
+                                *slot = ConnectionSlot::Connected(Arc::clone(&conn));
+                            }
+                            if let Ok(mut throttle) = self.throttle.lock() {
+                                throttle.record_success(Instant::now(), is_drop_recovery);
+                            }
+                            // Auto re-subscribe active Pub/Sub topics on recovered connection.
+                            let topics = self
+                                .subscribed_topics
+                                .read()
+                                .map(|g| *g)
+                                .unwrap_or(DaemonTopicSet::EMPTY);
+                            if !topics.is_empty() {
+                                let req_id = conn.alloc_req_id();
+                                drop(
+                                    conn.write_tx
+                                        .send(OutboundClientFrame {
+                                            frame: ClientFrame::SubscribeEvents { req_id, topics },
+                                            dispatched_to_socket: None,
+                                        })
+                                        .await,
+                                );
+                            }
+                            Ok(ConnectionAction::Connected(conn))
                         }
-                        if let Ok(mut throttle) = self.throttle.lock() {
-                            throttle.record_success(Instant::now(), is_drop_recovery);
-                        }
-                        // Auto re-subscribe active Pub/Sub topics on recovered connection.
-                        let topics = self
-                            .subscribed_topics
-                            .read()
-                            .map(|g| *g)
-                            .unwrap_or(DaemonTopicSet::EMPTY);
-                        if !topics.is_empty() {
-                            let req_id = conn.alloc_req_id();
-                            drop(
-                                conn.write_tx
-                                    .send(OutboundClientFrame {
-                                        frame: ClientFrame::SubscribeEvents { req_id, topics },
-                                        dispatched_to_socket: None,
-                                    })
-                                    .await,
-                            );
-                        }
-                        Ok(ConnectionAction::Connected(conn))
                     }
                     Err(err) => {
                         if let Ok(mut throttle) = self.throttle.lock() {

@@ -1229,9 +1229,9 @@ fn pods_table_captures_and_renders_cleanly_across_themes_and_narrow_pane() {
             if select_count > 0 {
                 let keys: Vec<_> = state
                     .filtered_resources(state.reference_now_ms.unwrap_or(0))
-                    .into_iter()
+                    .iter()
                     .take(select_count)
-                    .map(|r| r.record.key)
+                    .map(|r| r.record.key.clone())
                     .collect();
                 assert_eq!(keys.len(), select_count, "[{tag}] enough fixture rows");
                 state.table_selected_keys = keys;
