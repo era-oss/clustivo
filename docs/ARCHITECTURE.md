@@ -139,7 +139,7 @@ clustivo/
    - `clippy::await_holding_lock = "deny"`, `clippy::dbg_macro = "deny"`, `clippy::let_underscore_must_use = "deny"`, `clippy::undocumented_unsafe_blocks = "deny"`
    - `clippy::unwrap_used = "warn"`, `clippy::expect_used = "warn"`, `clippy::todo = "warn"` (tests allowed via `clippy.toml`).
 6. **Zero-`tokio` Default Features:** Workspace `tokio = { version = "1.54.2", default-features = false }`; crates opt into minimal feature subsets (`sync`, `time`, `io-util`, `net`, `process`, `fs`, `rt-multi-thread`, `macros`).
-7. **Deterministic `mise` Invocation:** Pin `rust = "1.100.1"`, `cargo:cargo-nextest = "0.9.154"`, `cargo:cargo-deny = "0.22.3"`, `cargo:cargo-audit = "0.23.0"`, `cargo:cargo-machete = "0.10.1"`, `taplo = "0.10.0"`, `zig = "0.17.1"`, `helm = "4.3.2"`, `k3d = "5.9.0"` in `mise.toml` and run `mise trust` during scaffolding.
+7. **Deterministic `mise` Invocation:** Pin `rust = "1.100.1"`, `cargo:cargo-nextest = "0.9.154"`, `cargo:cargo-deny = "0.22.3"`, `cargo:cargo-audit = "0.23.0"`, `cargo:cargo-machete = "0.10.1"`, `taplo = "0.10.0"`, `zig = "0.17.1"`, `helm = "4.3.3"`, `k3d = "5.9.0"` in `mise.toml` and run `mise trust` during scaffolding.
 
 ---
 

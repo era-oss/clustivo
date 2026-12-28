@@ -2208,7 +2208,7 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
             ctx,
             "tls_cert",
             tr(lang, "inspector.tls_cert"),
-            true,
+            crate::components::DEFAULT_INSPECTOR_SECTIONS_EXPANDED,
             None,
             tls_inner,
         ))
@@ -5601,7 +5601,7 @@ fn render_primary_kind_section<S: GuiHost>(
             ctx,
             "containers",
             &title,
-            true,
+            crate::components::DEFAULT_INSPECTOR_SECTIONS_EXPANDED,
             trailing,
             body,
         ));
@@ -5706,7 +5706,7 @@ fn render_primary_kind_section<S: GuiHost>(
             ctx,
             "derived_pods",
             tr(lang, "inspector.derived_pod_health"),
-            true,
+            crate::components::DEFAULT_INSPECTOR_SECTIONS_EXPANDED,
             Some(worst_pill),
             pod_body,
         ));
@@ -5800,13 +5800,18 @@ fn render_primary_kind_section<S: GuiHost>(
             }
             tpl_body = tpl_body.child(card);
         }
+        let cnt_str = template_containers.len().to_string();
         stack = stack.child(flat_collapsible_section(
             ctx,
             "pod_template",
-            "Pod Template",
-            true,
+            tr_key(lang, MsgKey::InspectorPodTemplate),
+            crate::components::DEFAULT_INSPECTOR_SECTIONS_EXPANDED,
             Some(chip_pill(
-                &format!("{} container(s)", template_containers.len()),
+                &tr_key_fmt(
+                    lang,
+                    MsgKey::InspectorContainerCount,
+                    &[("count", &cnt_str)],
+                ),
                 theme,
             )),
             tpl_body,
@@ -6786,7 +6791,7 @@ fn render_wide_recent_events_preview<S: GuiHost>(
         ctx,
         "wide_recent_events",
         tr(lang, "inspector.events"),
-        true,
+        crate::components::DEFAULT_INSPECTOR_SECTIONS_EXPANDED,
         Some(view_all_btn),
         body,
     )

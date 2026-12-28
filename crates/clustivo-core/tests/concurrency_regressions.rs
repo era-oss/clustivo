@@ -1346,6 +1346,7 @@ async fn background_plugin_stays_alive_after_execute_returns() {
         &AppConfig::default(),
         None,
         None,
+        false,
         Duration::from_secs(5),
     )
     .await

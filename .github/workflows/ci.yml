@@ -287,8 +287,8 @@ jobs:
 
       - name: Check Windows target (workspace + headless GUI)
         run: |
-          cargo check --locked --target x86_64-pc-windows-gnu --workspace
-          cargo check --locked --target x86_64-pc-windows-gnu -p clustivo-gui --no-default-features
+          cargo check --locked --target x86_64-pc-windows-gnu --workspace --all-targets
+          cargo check --locked --target x86_64-pc-windows-gnu -p clustivo-gui --no-default-features --all-targets
 
   macos-typecheck:
     name: macOS Target Typecheck

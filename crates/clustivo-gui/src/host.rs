@@ -482,7 +482,7 @@ impl RuneAppState {
                 && self.gui.active_view != ActiveView::Workloads
             {
                 let mut refresh_cmds = Vec::new();
-                enqueue_view_refresh(&self.gui, &mut refresh_cmds);
+                enqueue_view_refresh(&mut self.gui, &mut refresh_cmds);
                 for (slot, policy, group) in batch_commands_by_slot(refresh_cmds) {
                     self.tasks.spawn_commands(slot, policy, group);
                 }
@@ -2869,6 +2869,7 @@ fn apply_action_local_inner(
         GuiAction::RefreshCapacity => {
             let ids = gui.active_table_clusters();
             if !ids.is_empty() {
+                gui.pending_capacity_clusters = Some(ids.clone());
                 cmds.push((
                     TaskSlot::CapacityBuild,
                     SpawnPolicy::ReplacePrevious,
@@ -3489,12 +3490,14 @@ fn apply_action_local_inner(
             gui.sync_active_tab();
             gui.bump_revision();
             if gui.sweep_all.active {
+                let ids = gui.active_table_clusters();
+                gui.pending_sweep_all_clusters = Some(ids.clone());
                 cmds.push((
                     TaskSlot::SweepAll,
                     SpawnPolicy::ReplacePrevious,
                     CoreCommand::SweepAllResources {
                         filter: SweepAllFilter {
-                            cluster_ids: gui.active_table_clusters(),
+                            cluster_ids: ids,
                             namespace: gui.selected_single_namespace(),
                             exclude_kinds: gui.sweep_all.exclude_kinds.clone(),
                             label_selector: None,
@@ -3508,12 +3511,14 @@ fn apply_action_local_inner(
             gui.sweep_all.since_seconds = secs;
             gui.bump_revision();
             if gui.sweep_all.active {
+                let ids = gui.active_table_clusters();
+                gui.pending_sweep_all_clusters = Some(ids.clone());
                 cmds.push((
                     TaskSlot::SweepAll,
                     SpawnPolicy::ReplacePrevious,
                     CoreCommand::SweepAllResources {
                         filter: SweepAllFilter {
-                            cluster_ids: gui.active_table_clusters(),
+                            cluster_ids: ids,
                             namespace: gui.selected_single_namespace(),
                             exclude_kinds: gui.sweep_all.exclude_kinds.clone(),
                             label_selector: None,
@@ -3547,6 +3552,7 @@ fn apply_action_local_inner(
             if let Some(cid) = gui.active_cluster.clone()
                 && !trimmed.is_empty()
             {
+                gui.pending_jsonpath_cluster = Some(cid.clone());
                 cmds.push((
                     TaskSlot::JsonPathQuery,
                     SpawnPolicy::ReplacePrevious,
@@ -7477,6 +7483,7 @@ fn apply_action_local_inner(
                         .cloned()
                         .collect();
                     if !keys.is_empty() {
+                        gui.pending_orphan_delete_cluster = Some(cid.clone());
                         cmds.push((
                             TaskSlot::OrphanDelete,
                             SpawnPolicy::AlwaysRun,
@@ -7674,6 +7681,7 @@ fn apply_action_local_inner(
         }
         GuiAction::BuildIncidents => {
             if let Some(cid) = gui.active_cluster.clone() {
+                gui.pending_incidents_cluster = Some(cid.clone());
                 cmds.push((
                     TaskSlot::IncidentsBuild,
                     SpawnPolicy::ReplacePrevious,
@@ -7686,6 +7694,7 @@ fn apply_action_local_inner(
         }
         GuiAction::ComputePvcDiskUsage => {
             if let Some(cid) = gui.active_cluster.clone() {
+                gui.pending_pvc_disk_cluster = Some(cid.clone());
                 cmds.push((
                     TaskSlot::PvcDiskUsage,
                     SpawnPolicy::ReplacePrevious,
@@ -8016,6 +8025,12 @@ fn apply_action_local_inner(
             }
         }
         GuiAction::CreateGitOpsPr(req) => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                gui.pending_gitops_pr_clusters.push_back(cid);
+                while gui.pending_gitops_pr_clusters.len() > 32 {
+                    let _ = gui.pending_gitops_pr_clusters.pop_front();
+                }
+            }
             cmds.push((
                 TaskSlot::GitOpsPr,
                 SpawnPolicy::AlwaysRun,
@@ -9008,6 +9023,7 @@ fn apply_action_local_inner(
             output_dir,
         } => {
             if let Some(cid) = gui.active_cluster.clone() {
+                gui.pending_sliced_export_cluster = Some(cid.clone());
                 cmds.push((
                     TaskSlot::SlicedExport,
                     SpawnPolicy::ReplacePrevious,
@@ -11605,7 +11621,7 @@ fn resolve_port_forward_target(
 
 #[cfg(feature = "rune-ui")]
 fn enqueue_namespace_scope_refresh(
-    gui: &GuiState,
+    gui: &mut GuiState,
     cmds: &mut Vec<(TaskSlot, SpawnPolicy, CoreCommand)>,
 ) {
     if let Some(cid) = gui.active_cluster.clone() {
@@ -11638,7 +11654,7 @@ fn enqueue_namespace_scope_refresh(
 }
 
 #[cfg(feature = "rune-ui")]
-fn enqueue_view_refresh(gui: &GuiState, cmds: &mut Vec<(TaskSlot, SpawnPolicy, CoreCommand)>) {
+fn enqueue_view_refresh(gui: &mut GuiState, cmds: &mut Vec<(TaskSlot, SpawnPolicy, CoreCommand)>) {
     // DR-38: Cluster-independent views hydrate cleanly even when no cluster is active yet.
     match gui.active_view {
         ActiveView::ErrorLogs => {
@@ -11907,6 +11923,7 @@ fn enqueue_view_refresh(gui: &GuiState, cmds: &mut Vec<(TaskSlot, SpawnPolicy, C
             ));
         }
         ActiveView::Capacity => {
+            gui.pending_capacity_clusters = Some(connected_table_ids.clone());
             cmds.push((
                 TaskSlot::CapacityBuild,
                 SpawnPolicy::ReplacePrevious,
@@ -11993,6 +12010,7 @@ fn enqueue_view_refresh(gui: &GuiState, cmds: &mut Vec<(TaskSlot, SpawnPolicy, C
             ));
         }
         ActiveView::PvcDisk => {
+            gui.pending_pvc_disk_cluster = Some(cid.clone());
             cmds.push((
                 TaskSlot::PvcDiskUsage,
                 SpawnPolicy::ReplacePrevious,

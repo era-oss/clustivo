@@ -56,11 +56,12 @@ use crate::real_helpers::{
     LogStreamIndex, ShardedClusterSnapshot, SnapshotShardMap,
     apply_watch_batch_to_indexed_snapshot, build_local_pty_env_and_path, cached_events_for_pod,
     catalog_for_config, compute_used_by_refs, current_epoch_ms,
-    decoded_secret_entries_to_event_fields, extract_ephemeral_kubeconfig_details_from_paths,
-    format_resource_export, format_rfc3339_utc, hydrate_metrics_onto_snapshot, link_cancellation,
-    load_helm_releases_for_cluster, load_sanitizer_suppressions,
-    merge_metrics_series_with_scope_in_place, redact_helm_release_detail,
-    refresh_service_ready_ratios, strip_leading_rfc3339_timestamp, strip_volatile_yaml_fields,
+    decoded_secret_entries_to_event_fields, escape_promql_label_value,
+    extract_ephemeral_kubeconfig_details_from_paths, format_resource_export, format_rfc3339_utc,
+    hydrate_metrics_onto_snapshot, link_cancellation, load_helm_releases_for_cluster,
+    load_sanitizer_suppressions, merge_metrics_series_with_scope_in_place,
+    redact_helm_release_detail, refresh_service_ready_ratios, strip_leading_rfc3339_timestamp,
+    strip_volatile_yaml_fields,
 };
 use crate::runtime_sec::{FalcoWebhookReceiver, RuntimeAlertRing};
 use crate::safety::{
@@ -3385,7 +3386,10 @@ impl RealCoreBackend {
         // WITHOUT `image!=""` because containerd / k0s / CRI-O cAdvisor metrics frequently
         // leave the `image` label empty.
         let pod_selector = match ns_filter {
-            Some(ns) => format!("namespace=\"{ns}\",container!=\"\",container!=\"POD\""),
+            Some(ns) => format!(
+                "namespace=\"{}\",container!=\"\",container!=\"POD\"",
+                escape_promql_label_value(ns)
+            ),
             None => "container!=\"\",container!=\"POD\"".to_owned(),
         };
         let cpu_pod_q = format!(
@@ -3615,7 +3619,7 @@ impl RealCoreBackend {
         let mut cached_nodes: Vec<String> = Vec::new();
         let shard = self.snapshot_shard(&cluster_id);
         if let Ok(mut entry) = shard.write() {
-            hydrate_metrics_onto_snapshot(&mut entry.snapshot, &series);
+            hydrate_metrics_onto_snapshot(&mut entry.snapshot, &series, ns_filter);
             cached_nodes = entry
                 .snapshot
                 .resources_by_kind
@@ -4794,10 +4798,42 @@ impl RealCoreBackend {
                             }
                         }
                     }
-                    if let Ok(mut guard) = pf_cancels_bg.write()
+                    let is_current = if let Ok(mut guard) = pf_cancels_bg.write()
                         && matches!(guard.get(&pf_id_bg), Some(e) if e.gen_id == pf_gen)
                     {
                         guard.remove(&pf_id_bg);
+                        true
+                    } else {
+                        false
+                    };
+                    if is_current && let Ok(mut g) = pf_statuses_bg.write() {
+                        const MAX_RETAINED_ERROR_PFS: usize = 32;
+                        match g.get(&pf_id_bg).map(|s| &s.state) {
+                            Some(PortForwardState::Error(_)) => {
+                                let mut err_ids: Vec<(i64, PortForwardId)> = g
+                                    .iter()
+                                    .filter(|(_, s)| matches!(s.state, PortForwardState::Error(_)))
+                                    .map(|(id, s)| (s.started_at_epoch_ms, id.clone()))
+                                    .collect();
+                                if err_ids.len() > MAX_RETAINED_ERROR_PFS {
+                                    err_ids
+                                        .sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                                    let excess = err_ids.len() - MAX_RETAINED_ERROR_PFS;
+                                    for (_, old_id) in err_ids.into_iter().take(excess) {
+                                        g.remove(&old_id);
+                                    }
+                                }
+                            }
+                            Some(
+                                PortForwardState::Stopped
+                                | PortForwardState::Starting
+                                | PortForwardState::Active
+                                | PortForwardState::Rebinding(_),
+                            )
+                            | None => {
+                                g.remove(&pf_id_bg);
+                            }
+                        }
                     }
                 });
                 Ok(())

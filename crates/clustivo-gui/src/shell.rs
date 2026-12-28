@@ -8799,8 +8799,8 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(
 
     // 7. Wave 1B Pop-Out Pod Logs Modal (`logs-modal`, zero stream reconnects, explicit `.h(...)` + `.modal(true, ...)` AFTER `k.elevate(...)`)
     if gui.logs.presentation == LogsPresentationMode::Modal {
-        let modal_w = (root_size[0] - 64.0).clamp(640.0, 1240.0);
-        let modal_h = (root_size[1] - 64.0).clamp(440.0, 820.0);
+        let modal_w = (root_size[0] - 48.0).clamp(280.0, 1240.0);
+        let modal_h = (root_size[1] - 48.0).clamp(280.0, 820.0);
         let dialog = k
             .elevate(
                 col()
@@ -8858,8 +8858,8 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(
 
     // 8. Wave 1B Inspector Wide Modal (`inspector-wide-modal`, explicit `.h(...)` + `.modal(true, ...)` AFTER `k.elevate(...)`)
     if gui.inspector.open && gui.inspector.presentation == InspectorPresentationMode::WideModal {
-        let modal_w = (root_size[0] - 64.0).clamp(680.0, 1180.0);
-        let modal_h = (root_size[1] - 64.0).clamp(460.0, 820.0);
+        let modal_w = (root_size[0] - 48.0).clamp(280.0, 1180.0);
+        let modal_h = (root_size[1] - 48.0).clamp(280.0, 820.0);
         let wide_header = row()
             .key("inspector-wide-modal-bar")
             .w_full()

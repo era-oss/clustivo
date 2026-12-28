@@ -209,7 +209,6 @@ impl MetricsClient {
             }
         }
 
-        let mut pod_failed = false;
         match pods_res {
             Ok(list) => {
                 for pm in &list.items {
@@ -225,7 +224,6 @@ impl MetricsClient {
                 );
             }
             Err(err) => {
-                pod_failed = true;
                 let pod_err = map_kube_error("list PodMetrics", &err);
                 if series.is_empty() {
                     return Err(node_err.unwrap_or(pod_err));
@@ -237,8 +235,7 @@ impl MetricsClient {
             }
         }
 
-        if pod_failed
-            && series.is_empty()
+        if series.is_empty()
             && let Some(err) = node_err
         {
             return Err(err);
@@ -337,21 +334,42 @@ impl MetricsClient {
             |(ns_rank, ns)| {
                 let svcs: Api<Service> = Api::namespaced(client.clone(), ns);
                 async move {
-                    let items = svcs
-                        .list(&ListParams::default())
-                        .await
-                        .ok()
-                        .map(|l| l.items);
-                    (ns_rank, *ns, items)
+                    let res = svcs.list(&ListParams::default()).await;
+                    (ns_rank, *ns, res)
                 }
             },
         ))
         .await;
 
         let mut best: Option<(i32, DiscoveredPrometheusService)> = None;
-        for (ns_rank, ns, items_opt) in lists {
-            let Some(items) = items_opt else {
-                continue;
+        let mut any_definitive_ns = false;
+        let mut first_transient_err: Option<AppError> = None;
+        for (ns_rank, ns, res) in lists {
+            let items = match res {
+                Ok(list) => {
+                    any_definitive_ns = true;
+                    list.items
+                }
+                Err(kube::Error::Api(status)) if matches!(status.code, 403 | 404) => {
+                    any_definitive_ns = true;
+                    continue;
+                }
+                Err(err) => {
+                    let mapped = map_kube_error("list Services for Prometheus discovery", &err);
+                    if is_sign_in_error(&mapped) {
+                        self.invalidate_prometheus_cache();
+                        return Err(mapped);
+                    }
+                    tracing::debug!(
+                        namespace = ns,
+                        error = %mapped.message,
+                        "Prometheus service discovery list failed"
+                    );
+                    if first_transient_err.is_none() {
+                        first_transient_err = Some(mapped);
+                    }
+                    continue;
+                }
             };
             if let Some((score, mut found)) =
                 find_best_prometheus_in_services(ns, &items, tenant_org_id.clone())
@@ -374,6 +392,15 @@ impl MetricsClient {
             }
         }
         let discovered = best.map(|(_, found)| found);
+        if discovered.is_none() && !any_definitive_ns {
+            if let Some(err) = first_transient_err {
+                tracing::debug!(
+                    error = %err.message,
+                    "all candidate namespace Service lists failed during Prometheus discovery; skipping negative cache"
+                );
+            }
+            return Ok(None);
+        }
         if let Ok(mut guard) = self.prom_discovery_cache.lock() {
             *guard = Some(CachedPrometheusDiscovery {
                 key: cache_key,
@@ -1374,10 +1401,13 @@ pub fn parse_hubble_l7_prometheus_metrics(
     let mut summaries = Vec::with_capacity(by_edge.len());
     for ((src_ns, src_w, dst_ns, dst_w), acc) in by_edge {
         let total_rps = (acc.rps + acc.dropped_rps).max(0.0);
-        let error_rate_percent = if acc.error_ratio > 0.0 {
+        let error_rate_percent = if total_rps > 0.0 {
+            let http_error_rps = acc.rps.max(0.0) * acc.error_ratio;
+            compute_error_rate_percent(http_error_rps + acc.dropped_rps.max(0.0), total_rps)
+        } else if acc.error_ratio > 0.0 {
             (acc.error_ratio * 100.0).clamp(0.0, 100.0)
         } else {
-            compute_error_rate_percent(acc.dropped_rps, total_rps)
+            0.0
         };
         let forwarded_flows = acc.rps.round().max(0.0) as u64;
         let dropped_flows = acc.dropped_rps.round().max(0.0) as u64;
@@ -2926,7 +2956,7 @@ fn parse_prom_sample(pair: &Value) -> Option<MetricPoint> {
         .as_str()
         .and_then(|s| s.parse::<f64>().ok())
         .or_else(|| arr[1].as_f64())?;
-    if !val.is_finite() {
+    if !ts_secs.is_finite() || !val.is_finite() {
         return None;
     }
     Some(MetricPoint {
@@ -4232,5 +4262,86 @@ mod tests {
         assert!((node_out[0].points[0].value - 500.0).abs() < 1e-4);
         assert_eq!(node_out[1].id, "node:node-ok:memory");
         assert_eq!(node_out[1].points[0].value as u64, 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn parse_prom_sample_rejects_non_finite_timestamps_and_values() {
+        assert!(parse_prom_sample(&serde_json::json!([1_700_000_000.0, "42.5"])).is_some());
+        assert!(parse_prom_sample(&serde_json::json!([f64::NAN, "1.0"])).is_none());
+        assert!(parse_prom_sample(&serde_json::json!([f64::INFINITY, "1.0"])).is_none());
+        assert!(parse_prom_sample(&serde_json::json!([1_700_000_000.0, "NaN"])).is_none());
+        assert!(parse_prom_sample(&serde_json::json!([1_700_000_000.0, "+Inf"])).is_none());
+        assert!(parse_prom_sample(&serde_json::json!([1_700_000_000.0, "-Inf"])).is_none());
+    }
+
+    #[test]
+    fn parse_hubble_l7_combines_http_error_ratio_and_dropped_rps() {
+        let http_rps = r#"{
+            "status": "success",
+            "data": {
+                "resultType": "vector",
+                "result": [{
+                    "metric": {
+                        "source_namespace": "prod",
+                        "source_workload": "api",
+                        "destination_namespace": "prod",
+                        "destination_workload": "db"
+                    },
+                    "value": [1700000000, "80"]
+                }]
+            }
+        }"#;
+        let http_err_ratio = r#"{
+            "status": "success",
+            "data": {
+                "resultType": "vector",
+                "result": [{
+                    "metric": {
+                        "source_namespace": "prod",
+                        "source_workload": "api",
+                        "destination_namespace": "prod",
+                        "destination_workload": "db"
+                    },
+                    "value": [1700000000, "0.25"]
+                }]
+            }
+        }"#;
+        let drops = r#"{
+            "status": "success",
+            "data": {
+                "resultType": "vector",
+                "result": [{
+                    "metric": {
+                        "reason": "POLICY_DENIED",
+                        "source_namespace": "prod",
+                        "source_workload": "api",
+                        "destination_namespace": "prod",
+                        "destination_workload": "db"
+                    },
+                    "value": [1700000000, "20"]
+                }]
+            }
+        }"#;
+
+        let snap = parse_hubble_l7_prometheus_metrics(
+            Some(http_rps),
+            Some(http_err_ratio),
+            None,
+            None,
+            None,
+            Some(drops),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(snap.edges.len(), 1);
+        assert_eq!(snap.summaries.len(), 1);
+        // 80 forwarded (25% = 20 HTTP 5xx) + 20 dropped = 40 error RPS out of 100 total RPS => 40%
+        assert!((snap.edges[0].requests_per_sec - 100.0).abs() < 1e-6);
+        assert!((snap.edges[0].error_rate_percent - 40.0).abs() < 1e-6);
+        assert!((snap.summaries[0].error_rate_percent - 40.0).abs() < 1e-6);
+        assert_eq!(snap.summaries[0].forwarded_flows, 80);
+        assert_eq!(snap.summaries[0].dropped_flows, 20);
+        assert_eq!(snap.summaries[0].total_flows, 100);
     }
 }

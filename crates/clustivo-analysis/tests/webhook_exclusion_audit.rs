@@ -161,10 +161,7 @@ fn case2_fail_policy_leases_empty_selector_is_critical() {
     let entry = &report.entries[0];
     assert_eq!(entry.risk, WebhookRiskLevel::Critical);
     assert_eq!(entry.scope_class, WebhookScopeClass::CriticalCoreWildcard);
-    assert_eq!(
-        entry.scope_summary,
-        "Core/Wildcard: coordination.k8s.io/leases"
-    );
+    assert_eq!(entry.scope_summary, "Core: coordination.k8s.io/leases");
     assert!(entry.remediation.contains("kube-node-lease"));
 }
 
@@ -987,5 +984,1000 @@ fn cluster_scoped_only_core_nodes_sets_note_and_skips_namespace_selector() {
         !entry.remediation.contains("namespaceSelector"),
         "must not recommend namespaceSelector for cluster-scoped-only core resource: {}",
         entry.remediation
+    );
+}
+
+#[test]
+fn namespace_tier_guard_vap_is_not_false_positive_warning() {
+    let cid = ClusterId::new("passiontech-k0s-nonprod");
+    let vap = json!({
+        "apiVersion": "admissionregistration.k8s.io/v1",
+        "kind": "ValidatingAdmissionPolicy",
+        "metadata": {
+            "name": "namespace-tier-guard",
+            "labels": {
+                "kustomize.toolkit.fluxcd.io/name": "policies",
+                "kustomize.toolkit.fluxcd.io/namespace": "flux-system"
+            }
+        },
+        "spec": {
+            "failurePolicy": "Fail",
+            "matchConstraints": {
+                "resourceRules": [{
+                    "apiGroups": [""],
+                    "apiVersions": ["v1"],
+                    "resources": ["namespaces"],
+                    "operations": ["CREATE", "UPDATE"],
+                    "scope": "Cluster"
+                }]
+            },
+            "matchConditions": [{
+                "name": "exclude-deleting",
+                "expression": "!has(object.metadata.deletionTimestamp)"
+            }],
+            "validations": [
+                {
+                    "expression": "request.operation != 'CREATE' || object.metadata.name in ['default', 'kube-system', 'kube-public', 'kube-node-lease', 'flux-system']"
+                },
+                {
+                    "expression": "request.operation != 'UPDATE' || true"
+                }
+            ]
+        },
+        "status": {
+            "typeChecking": {}
+        }
+    });
+    let binding = json!({
+        "apiVersion": "admissionregistration.k8s.io/v1",
+        "kind": "ValidatingAdmissionPolicyBinding",
+        "metadata": {
+            "name": "namespace-tier-guard"
+        },
+        "spec": {
+            "policyName": "namespace-tier-guard",
+            "validationActions": ["Deny", "Audit"],
+            "matchResources": {}
+        }
+    });
+
+    let mut ctx = WebhookAuditContext::default();
+    insert_meta(&mut ctx, "", "v1", "namespaces", "Namespace", false);
+    let report =
+        analyze_webhook_objects_with_context(&cid, &[vap, binding], &[], &[], &[], &ctx, NOW_MS);
+    assert_eq!(report.entries.len(), 1);
+    assert_eq!(report.critical_count, 0);
+    assert_eq!(report.warning_count, 0);
+    assert_eq!(report.info_count, 1);
+    assert_eq!(report.webhook_fail_count, 0);
+    assert_eq!(report.policy_fail_count, 1);
+    assert_eq!(
+        report.summary_line(),
+        "CRITICAL: 0 | WARNING: 0 | INFO: 1 | PASS: 0 (Webhook Fail: 0 / Policy Fail: 1 / Ignore: 0)"
+    );
+
+    let entry = &report.entries[0];
+    assert_eq!(entry.kind, WebhookKind::ValidatingAdmissionPolicy);
+    assert_eq!(entry.risk, WebhookRiskLevel::Info);
+    assert_eq!(
+        entry.scope_summary,
+        "core/v1 namespaces [CREATE, UPDATE] (Cluster)"
+    );
+    assert!(!entry.scope_summary.contains("Wildcard"));
+    assert!(
+        entry
+            .match_conditions_summary
+            .as_deref()
+            .is_some_and(|s| s.contains("!has(object.metadata.deletionTimestamp)")),
+        "expected match_conditions_summary, got {:?}",
+        entry.match_conditions_summary
+    );
+    assert_eq!(
+        entry.validation_actions_summary.as_deref(),
+        Some("Deny, Audit")
+    );
+    assert!(
+        entry.existing_objects_in_kube_system.is_none(),
+        "namespace objects do not live inside kube-system"
+    );
+    assert_eq!(
+        entry.managed_by_hint.as_deref(),
+        Some("Flux (Kustomization: flux-system/policies)")
+    );
+    assert!(
+        entry.remediation.contains("Flux Kustomization") && entry.remediation.contains("Kustomize"),
+        "expected Flux Kustomization guidance, got: {}",
+        entry.remediation
+    );
+    assert!(
+        !entry.remediation.contains("Helm postRenderers"),
+        "plain Flux Kustomization must NOT suggest Helm postRenderers: {}",
+        entry.remediation
+    );
+    assert!(
+        entry
+            .remediation
+            .contains("Do NOT blindly add namespaceSelector NotIn"),
+        "must warn against blindly excluding kube-system/kube-node-lease on Namespace UPDATE guard: {}",
+        entry.remediation
+    );
+}
+
+#[test]
+fn vap_audit_only_binding_downgrades_severity_and_typechecking_warns() {
+    let cid = ClusterId::new("vap-edge-cases");
+    let vap_audit_only = json!({
+        "apiVersion": "admissionregistration.k8s.io/v1",
+        "kind": "ValidatingAdmissionPolicy",
+        "metadata": { "name": "audit-only-pods" },
+        "spec": {
+            "failurePolicy": "Fail",
+            "matchConstraints": {
+                "resourceRules": [{
+                    "apiGroups": [""],
+                    "apiVersions": ["v1"],
+                    "resources": ["pods"],
+                    "operations": ["CREATE"],
+                    "scope": "Namespaced"
+                }]
+            },
+            "validations": [{ "expression": "true" }]
+        }
+    });
+    let binding_audit_only = json!({
+        "apiVersion": "admissionregistration.k8s.io/v1",
+        "kind": "ValidatingAdmissionPolicyBinding",
+        "metadata": { "name": "audit-only-pods" },
+        "spec": {
+            "policyName": "audit-only-pods",
+            "validationActions": ["Audit", "Warn"],
+            "matchResources": {}
+        }
+    });
+    let vap_typecheck_warn = json!({
+        "apiVersion": "admissionregistration.k8s.io/v1",
+        "kind": "ValidatingAdmissionPolicy",
+        "metadata": {
+            "name": "bad-cel-policy",
+            "labels": {
+                "helm.toolkit.fluxcd.io/name": "platform-policies",
+                "helm.toolkit.fluxcd.io/namespace": "flux-system"
+            }
+        },
+        "spec": {
+            "failurePolicy": "Fail",
+            "matchConstraints": {
+                "resourceRules": [{
+                    "apiGroups": ["example.com"],
+                    "apiVersions": ["v1"],
+                    "resources": ["widgets"],
+                    "operations": ["CREATE"],
+                    "scope": "Namespaced"
+                }]
+            },
+            "validations": [{ "expression": "object.spec.missingField == 1" }]
+        },
+        "status": {
+            "typeChecking": {
+                "expressionWarnings": [{
+                    "fieldRef": "spec.validations[0].expression",
+                    "warning": "undefined field 'missingField'"
+                }]
+            }
+        }
+    });
+
+    let binding_typecheck_warn = json!({
+        "apiVersion": "admissionregistration.k8s.io/v1",
+        "kind": "ValidatingAdmissionPolicyBinding",
+        "metadata": { "name": "bad-cel-policy" },
+        "spec": {
+            "policyName": "bad-cel-policy",
+            "matchResources": {}
+        }
+    });
+
+    let report = analyze_webhook_objects_with_context(
+        &cid,
+        &[
+            vap_audit_only,
+            binding_audit_only,
+            vap_typecheck_warn,
+            binding_typecheck_warn,
+        ],
+        &[],
+        &[],
+        &[],
+        &WebhookAuditContext::default(),
+        NOW_MS,
+    );
+    let audit_entry = report
+        .entries
+        .iter()
+        .find(|e| e.config_name == "audit-only-pods")
+        .expect("audit-only entry");
+    assert_eq!(audit_entry.risk, WebhookRiskLevel::Info);
+    assert_eq!(
+        audit_entry.validation_actions_summary.as_deref(),
+        Some("Audit, Warn")
+    );
+
+    let tc_entry = report
+        .entries
+        .iter()
+        .find(|e| e.config_name == "bad-cel-policy")
+        .expect("typecheck entry");
+    assert_eq!(tc_entry.risk, WebhookRiskLevel::Warning);
+    assert!(tc_entry.finding.contains("typeChecking"));
+    assert_eq!(
+        tc_entry.managed_by_hint.as_deref(),
+        Some("Flux (HelmRelease: flux-system/platform-policies)")
+    );
+    assert!(tc_entry.remediation.contains("Helm values / postRenderers"));
+}
+
+#[test]
+fn map_ns_only_typechecking_flux_precedence_and_param_ref_checks() {
+    let cid = ClusterId::new("map-review");
+    let map_ns_only = json!({
+        "apiVersion": "admissionregistration.k8s.io/v1alpha1",
+        "kind": "MutatingAdmissionPolicy",
+        "metadata": {
+            "name": "map-ns-labeler",
+            "labels": {
+                // Flux HelmRelease alongside standard Helm labels: Flux must win!
+                "helm.toolkit.fluxcd.io/name": "ns-policies",
+                "helm.toolkit.fluxcd.io/namespace": "flux-system",
+                "app.kubernetes.io/managed-by": "Helm",
+                "helm.sh/chart": "ns-policies-1.0.0"
+            },
+            "annotations": {
+                "meta.helm.sh/release-name": "ns-policies"
+            }
+        },
+        "spec": {
+            "failurePolicy": "Fail",
+            "matchConstraints": {
+                "resourceRules": [{
+                    "apiGroups": [""],
+                    "apiVersions": ["*"],
+                    "resources": ["namespaces"],
+                    "operations": ["CREATE", "UPDATE"],
+                    "scope": "Cluster"
+                }]
+            },
+            "mutations": [{
+                "patchType": "ApplyConfiguration",
+                "applyConfiguration": { "expression": "Object{}" }
+            }]
+        }
+    });
+    let map_bad_param_and_tc = json!({
+        "apiVersion": "admissionregistration.k8s.io/v1alpha1",
+        "kind": "MutatingAdmissionPolicy",
+        "metadata": {
+            "name": "map-param-tc",
+            "labels": {
+                // Whitespace-only Flux namespace must not produce "Flux (Kustomization: /name)".
+                "kustomize.toolkit.fluxcd.io/name": "platform",
+                "kustomize.toolkit.fluxcd.io/namespace": "   "
+            }
+        },
+        "spec": {
+            "failurePolicy": "Fail",
+            "paramKind": { "apiVersion": "example.com/v1", "kind": "Config" },
+            "matchConstraints": {
+                "resourceRules": [{
+                    "apiGroups": ["example.com"],
+                    "apiVersions": ["v1"],
+                    "resources": ["widgets"],
+                    "operations": ["CREATE"],
+                    "scope": "Namespaced"
+                }]
+            },
+            "mutations": [{
+                "patchType": "ApplyConfiguration",
+                "applyConfiguration": { "expression": "Object{}" }
+            }]
+        },
+        "status": {
+            "typeChecking": {
+                "expressionWarnings": [{
+                    "fieldRef": "spec.mutations[0].applyConfiguration.expression",
+                    "warning": "type mismatch in mutation"
+                }]
+            }
+        }
+    });
+    let mapb_missing_param = json!({
+        "apiVersion": "admissionregistration.k8s.io/v1alpha1",
+        "kind": "MutatingAdmissionPolicyBinding",
+        "metadata": { "name": "map-param-tc-binding" },
+        "spec": {
+            "policyName": "map-param-tc"
+        }
+    });
+    let map_empty_flux_fallback_helm = json!({
+        "apiVersion": "admissionregistration.k8s.io/v1alpha1",
+        "kind": "MutatingAdmissionPolicy",
+        "metadata": {
+            "name": "map-empty-flux",
+            "labels": {
+                "helm.toolkit.fluxcd.io/name": "",
+                "helm.toolkit.fluxcd.io/namespace": "flux-system",
+                "app.kubernetes.io/managed-by": "Helm",
+                "helm.sh/chart": "fallback-0.1.0"
+            },
+            "annotations": {
+                "meta.helm.sh/release-name": "   "
+            }
+        },
+        "spec": {
+            "failurePolicy": "Fail",
+            "matchConstraints": {
+                "resourceRules": [{
+                    "apiGroups": ["example.com"],
+                    "apiVersions": ["v1"],
+                    "resources": ["widgets"],
+                    "operations": ["CREATE"]
+                }]
+            },
+            "mutations": [{
+                "patchType": "ApplyConfiguration",
+                "applyConfiguration": { "expression": "Object{}" }
+            }]
+        }
+    });
+    let map_core_literal_not_ns_only = json!({
+        "apiVersion": "admissionregistration.k8s.io/v1alpha1",
+        "kind": "MutatingAdmissionPolicy",
+        "metadata": { "name": "map-core-literal" },
+        "spec": {
+            "failurePolicy": "Fail",
+            "matchConstraints": {
+                "resourceRules": [{
+                    "apiGroups": ["core"],
+                    "apiVersions": ["v1"],
+                    "resources": ["namespaces"],
+                    "operations": ["UPDATE"]
+                }]
+            },
+            "mutations": [{
+                "patchType": "ApplyConfiguration",
+                "applyConfiguration": { "expression": "Object{}" }
+            }]
+        }
+    });
+
+    let mut ctx = WebhookAuditContext::default();
+    insert_meta(&mut ctx, "", "v1", "namespaces", "Namespace", false);
+    insert_meta(&mut ctx, "example.com", "v1", "widgets", "Widget", true);
+    let report = analyze_webhook_objects_with_context(
+        &cid,
+        &[
+            map_ns_only,
+            map_bad_param_and_tc,
+            mapb_missing_param,
+            map_empty_flux_fallback_helm,
+            map_core_literal_not_ns_only,
+        ],
+        &[],
+        &[],
+        &[],
+        &ctx,
+        NOW_MS,
+    );
+    let by_name = |name: &str| {
+        report
+            .entries
+            .iter()
+            .find(|e| e.config_name == name)
+            .unwrap_or_else(|| panic!("missing entry {name}"))
+    };
+
+    let ns_entry = by_name("map-ns-labeler");
+    assert_eq!(ns_entry.risk, WebhookRiskLevel::Info);
+    assert!(ns_entry.existing_objects_in_kube_system.is_none());
+    assert!(
+        ns_entry
+            .cluster_scoped_note
+            .as_deref()
+            .is_some_and(|n| n.contains("Namespace object's own labels"))
+    );
+    assert_eq!(
+        ns_entry.managed_by_hint.as_deref(),
+        Some("Flux (HelmRelease: flux-system/ns-policies)")
+    );
+
+    let tc_entry = by_name("map-param-tc");
+    assert_eq!(tc_entry.risk, WebhookRiskLevel::Warning);
+    assert!(tc_entry.finding.contains("typeChecking"));
+    assert!(tc_entry.finding.contains("spec.paramRef"));
+    assert_eq!(
+        tc_entry.managed_by_hint.as_deref(),
+        Some("Flux (Kustomization: platform)")
+    );
+
+    let mapb_entry = by_name("map-param-tc-binding");
+    assert_eq!(mapb_entry.risk, WebhookRiskLevel::Warning);
+    assert!(mapb_entry.finding.contains("spec.paramRef"));
+
+    let empty_flux = by_name("map-empty-flux");
+    assert_eq!(
+        empty_flux.managed_by_hint.as_deref(),
+        Some("Helm (chart: fallback-0.1.0)")
+    );
+
+    let core_lit = by_name("map-core-literal");
+    assert!(
+        !core_lit.finding.contains("targets only Namespace objects"),
+        "\"core\" is not Kubernetes' core API group (must be \"\"): {}",
+        core_lit.finding
+    );
+}
+
+#[test]
+fn mapb_ns_only_and_non_sensitive_crd_do_not_false_positive_warn() {
+    let cid = ClusterId::new("mapb-review");
+    let map_ns = json!({
+        "apiVersion": "admissionregistration.k8s.io/v1alpha1",
+        "kind": "MutatingAdmissionPolicy",
+        "metadata": { "name": "map-ns" },
+        "spec": {
+            "failurePolicy": "Fail",
+            "matchConstraints": {
+                "resourceRules": [{
+                    "apiGroups": [""],
+                    "apiVersions": ["v1"],
+                    "resources": ["namespaces"],
+                    "operations": ["UPDATE"],
+                    "scope": "Cluster"
+                }]
+            },
+            "mutations": [{
+                "patchType": "ApplyConfiguration",
+                "applyConfiguration": { "expression": "Object{}" }
+            }]
+        }
+    });
+    let mapb_ns = json!({
+        "apiVersion": "admissionregistration.k8s.io/v1alpha1",
+        "kind": "MutatingAdmissionPolicyBinding",
+        "metadata": { "name": "map-ns-binding" },
+        "spec": {
+            "policyName": "map-ns"
+        }
+    });
+    let map_widgets = json!({
+        "apiVersion": "admissionregistration.k8s.io/v1alpha1",
+        "kind": "MutatingAdmissionPolicy",
+        "metadata": { "name": "map-widgets" },
+        "spec": {
+            "failurePolicy": "Fail",
+            "matchConstraints": {
+                "resourceRules": [{
+                    "apiGroups": ["example.com"],
+                    "apiVersions": ["v1"],
+                    "resources": ["widgets"],
+                    "operations": ["CREATE"],
+                    "scope": "Namespaced"
+                }]
+            },
+            "mutations": [{
+                "patchType": "ApplyConfiguration",
+                "applyConfiguration": { "expression": "Object{}" }
+            }]
+        }
+    });
+    let mapb_widgets = json!({
+        "apiVersion": "admissionregistration.k8s.io/v1alpha1",
+        "kind": "MutatingAdmissionPolicyBinding",
+        "metadata": { "name": "map-widgets-binding" },
+        "spec": {
+            "policyName": "map-widgets"
+        }
+    });
+
+    let mut ctx = WebhookAuditContext::default();
+    insert_meta(&mut ctx, "", "v1", "namespaces", "Namespace", false);
+    insert_meta(&mut ctx, "example.com", "v1", "widgets", "Widget", true);
+    let report = analyze_webhook_objects_with_context(
+        &cid,
+        &[map_ns, mapb_ns, map_widgets, mapb_widgets],
+        &[],
+        &[],
+        &[],
+        &ctx,
+        NOW_MS,
+    );
+    let by_name = |name: &str| {
+        report
+            .entries
+            .iter()
+            .find(|e| e.config_name == name)
+            .unwrap_or_else(|| panic!("missing entry {name}"))
+    };
+
+    let ns_b = by_name("map-ns-binding");
+    assert_eq!(ns_b.risk, WebhookRiskLevel::Info);
+    assert!(ns_b.existing_objects_in_kube_system.is_none());
+    assert!(ns_b.cluster_scoped_note.is_some());
+    assert_eq!(ns_b.scope_summary, "core/v1 namespaces [UPDATE] (Cluster)");
+    assert!(
+        ns_b.remediation
+            .contains("Do NOT blindly add namespaceSelector NotIn")
+    );
+
+    let widgets_b = by_name("map-widgets-binding");
+    assert_eq!(
+        widgets_b.risk,
+        WebhookRiskLevel::Healthy,
+        "non-sensitive CRD binding must not warn: {}",
+        widgets_b.finding
+    );
+    assert_eq!(
+        widgets_b.scope_summary,
+        "example.com/v1 widgets [CREATE] (Namespaced)"
+    );
+}
+
+#[test]
+fn vap_per_binding_actions_unbound_and_empty_validation_actions() {
+    let cid = ClusterId::new("vap-per-binding");
+    let vap_mixed = json!({
+        "apiVersion": "admissionregistration.k8s.io/v1",
+        "kind": "ValidatingAdmissionPolicy",
+        "metadata": { "name": "vap-audit-ks-deny-safe" },
+        "spec": {
+            "failurePolicy": "Fail",
+            "matchConstraints": {
+                "resourceRules": [{
+                    "apiGroups": [""],
+                    "apiVersions": ["v1"],
+                    "resources": ["pods"],
+                    "operations": ["CREATE"]
+                }]
+            },
+            "validations": [{ "expression": "true" }]
+        }
+    });
+    let b_audit_broad = json!({
+        "apiVersion": "admissionregistration.k8s.io/v1",
+        "kind": "ValidatingAdmissionPolicyBinding",
+        "metadata": { "name": "b-audit-broad" },
+        "spec": {
+            "policyName": "vap-audit-ks-deny-safe",
+            "validationActions": ["Audit"],
+            "matchResources": {}
+        }
+    });
+    let b_deny_excluded = json!({
+        "apiVersion": "admissionregistration.k8s.io/v1",
+        "kind": "ValidatingAdmissionPolicyBinding",
+        "metadata": { "name": "b-deny-excluded" },
+        "spec": {
+            "policyName": "vap-audit-ks-deny-safe",
+            "validationActions": ["Deny"],
+            "matchResources": {
+                "namespaceSelector": {
+                    "matchExpressions": [{
+                        "key": "kubernetes.io/metadata.name",
+                        "operator": "NotIn",
+                        "values": ["kube-system", "kube-node-lease"]
+                    }]
+                }
+            }
+        }
+    });
+
+    let vap_unbound = json!({
+        "apiVersion": "admissionregistration.k8s.io/v1",
+        "kind": "ValidatingAdmissionPolicy",
+        "metadata": { "name": "vap-unbound-pods" },
+        "spec": {
+            "failurePolicy": "Fail",
+            "matchConstraints": {
+                "resourceRules": [{
+                    "apiGroups": [""],
+                    "apiVersions": ["v1"],
+                    "resources": ["pods"],
+                    "operations": ["CREATE"]
+                }]
+            },
+            "validations": [{ "expression": "true" }]
+        }
+    });
+
+    let vap_empty_actions = json!({
+        "apiVersion": "admissionregistration.k8s.io/v1",
+        "kind": "ValidatingAdmissionPolicy",
+        "metadata": { "name": "vap-empty-actions" },
+        "spec": {
+            "failurePolicy": "Fail",
+            "matchConstraints": {
+                "resourceRules": [{
+                    "apiGroups": ["apps"],
+                    "apiVersions": ["v1"],
+                    "resources": ["deployments"],
+                    "operations": ["CREATE"]
+                }]
+            },
+            "validations": [{ "expression": "true" }]
+        }
+    });
+    let b_empty_actions = json!({
+        "apiVersion": "admissionregistration.k8s.io/v1",
+        "kind": "ValidatingAdmissionPolicyBinding",
+        "metadata": { "name": "b-empty-actions" },
+        "spec": {
+            "policyName": "vap-empty-actions",
+            "validationActions": [],
+            "matchResources": {}
+        }
+    });
+
+    let report = analyze_webhook_objects_with_context(
+        &cid,
+        &[
+            vap_mixed,
+            b_audit_broad,
+            b_deny_excluded,
+            vap_unbound,
+            vap_empty_actions,
+            b_empty_actions,
+        ],
+        &[],
+        &[],
+        &[],
+        &WebhookAuditContext::default(),
+        NOW_MS,
+    );
+    let by_name = |name: &str| {
+        report
+            .entries
+            .iter()
+            .find(|e| e.config_name == name)
+            .unwrap_or_else(|| panic!("missing entry {name}"))
+    };
+
+    let mixed = by_name("vap-audit-ks-deny-safe");
+    assert_ne!(
+        mixed.risk,
+        WebhookRiskLevel::Warning,
+        "mixed Audit (broad) + Deny (excluded) must NOT warn: {}",
+        mixed.finding
+    );
+    assert_eq!(mixed.risk, WebhookRiskLevel::Info);
+
+    let unbound = by_name("vap-unbound-pods");
+    assert_eq!(unbound.risk, WebhookRiskLevel::Info);
+    assert!(
+        unbound
+            .finding
+            .contains("no ValidatingAdmissionPolicyBinding"),
+        "expected unbound note, got: {}",
+        unbound.finding
+    );
+
+    let empty_act = by_name("vap-empty-actions");
+    assert_eq!(
+        empty_act.risk,
+        WebhookRiskLevel::Warning,
+        "explicit empty validationActions: [] must be treated as invalid/default Deny"
+    );
+    assert!(
+        empty_act
+            .validation_actions_summary
+            .as_deref()
+            .is_some_and(|s| s.contains("Deny") && s.contains("empty"))
+    );
+}
+
+#[test]
+fn format_binding_selectors_summarizes_rules_and_match_policy() {
+    let cid = ClusterId::new("binding-fmt");
+    let vap = json!({
+        "apiVersion": "admissionregistration.k8s.io/v1",
+        "kind": "ValidatingAdmissionPolicy",
+        "metadata": { "name": "vap-fmt" },
+        "spec": {
+            "failurePolicy": "Fail",
+            "matchConstraints": {
+                "resourceRules": [{
+                    "apiGroups": ["example.com"],
+                    "apiVersions": ["v1"],
+                    "resources": ["widgets"],
+                    "operations": ["CREATE"]
+                }]
+            },
+            "validations": [{ "expression": "true" }]
+        }
+    });
+    let b_rules = json!({
+        "apiVersion": "admissionregistration.k8s.io/v1",
+        "kind": "ValidatingAdmissionPolicyBinding",
+        "metadata": { "name": "b-rules" },
+        "spec": {
+            "policyName": "vap-fmt",
+            "matchResources": {
+                "namespaceSelector": {},
+                "resourceRules": [{
+                    "apiGroups": ["apps"],
+                    "apiVersions": ["v1"],
+                    "resources": ["deployments"],
+                    "operations": ["CREATE"]
+                }],
+                "excludeResourceRules": [{
+                    "apiGroups": ["apps"],
+                    "apiVersions": ["v1"],
+                    "resources": ["replicasets"],
+                    "operations": ["DELETE"]
+                }],
+                "matchPolicy": "Exact"
+            }
+        }
+    });
+    let b_default_mp = json!({
+        "apiVersion": "admissionregistration.k8s.io/v1",
+        "kind": "ValidatingAdmissionPolicyBinding",
+        "metadata": { "name": "b-default-mp" },
+        "spec": {
+            "policyName": "vap-fmt",
+            "matchResources": {
+                "matchPolicy": "Equivalent"
+            }
+        }
+    });
+
+    let report = analyze_webhook_objects_with_context(
+        &cid,
+        &[vap, b_rules, b_default_mp],
+        &[],
+        &[],
+        &[],
+        &WebhookAuditContext::default(),
+        NOW_MS,
+    );
+    let summary = report.entries[0]
+        .binding_selector_summary
+        .as_deref()
+        .expect("binding_selector_summary");
+    assert!(summary.contains("namespaceSelector={} (matches all)"));
+    assert!(
+        !summary.contains("objectSelector="),
+        "absent sibling selector must not emit objectSelector={{}}: {summary}"
+    );
+    assert!(summary.contains("resourceRules=[apps/v1 deployments [CREATE]]"));
+    assert!(summary.contains("excludeResourceRules=[apps/v1 replicasets [DELETE]]"));
+    assert!(summary.contains("matchPolicy=Exact"));
+    assert!(
+        summary.contains("b-default-mp: matchResources={}"),
+        "default matchPolicy=Equivalent with empty selectors should emit matchResources={{}}: {summary}"
+    );
+}
+
+#[test]
+fn webhook_ns_only_excludes_and_semantics_core_bleed_and_subresource_wildcard() {
+    let cid = ClusterId::new("edge-review");
+    let (svc, eps) = svc_and_eps("guard-system", "guard-svc", &["10.0.0.1", "10.0.0.2"]);
+
+    // 1. VWC targeting solely core/v1 namespaces must emit INFO, not CRITICAL/WARNING.
+    let vwc_ns_only = json!({
+        "kind": "ValidatingWebhookConfiguration",
+        "metadata": { "name": "ns-only-vwc" },
+        "webhooks": [{
+            "name": "namespaces.guard.io",
+            "failurePolicy": "Fail",
+            "timeoutSeconds": 5,
+            "namespaceSelector": {},
+            "clientConfig": {
+                "service": { "namespace": "guard-system", "name": "guard-svc", "port": 443 }
+            },
+            "rules": [{
+                "apiGroups": [""],
+                "apiVersions": ["v1"],
+                "resources": ["namespaces"],
+                "operations": ["CREATE", "UPDATE"],
+                "scope": "Cluster"
+            }]
+        }]
+    });
+
+    // 2. excludes_namespace AND semantics when namespace_labels lacks target_ns.
+    let vwc_and_selector = json!({
+        "kind": "ValidatingWebhookConfiguration",
+        "metadata": { "name": "and-selector-vwc" },
+        "webhooks": [{
+            "name": "and.guard.io",
+            "failurePolicy": "Fail",
+            "timeoutSeconds": 5,
+            "namespaceSelector": {
+                "matchLabels": { "kubernetes.io/metadata.name": "kube-system" },
+                "matchExpressions": [{
+                    "key": "kubernetes.io/metadata.name",
+                    "operator": "NotIn",
+                    "values": ["kube-system", "kube-node-lease"]
+                }]
+            },
+            "clientConfig": {
+                "service": { "namespace": "guard-system", "name": "guard-svc", "port": 443 }
+            },
+            "rules": [{
+                "apiGroups": [""],
+                "apiVersions": ["v1"],
+                "resources": ["pods"],
+                "operations": ["CREATE"]
+            }]
+        }]
+    });
+
+    // 3. Core/Wildcard bleed check: Rule 1 core/v1 pods + Rule 2 example.com/* widgets.
+    let vwc_no_bleed = json!({
+        "kind": "ValidatingWebhookConfiguration",
+        "metadata": { "name": "no-bleed-vwc" },
+        "webhooks": [{
+            "name": "nobleed.guard.io",
+            "failurePolicy": "Fail",
+            "timeoutSeconds": 5,
+            "namespaceSelector": {
+                "matchExpressions": [{
+                    "key": "kubernetes.io/metadata.name",
+                    "operator": "NotIn",
+                    "values": ["kube-system", "kube-node-lease"]
+                }]
+            },
+            "clientConfig": {
+                "service": { "namespace": "guard-system", "name": "guard-svc", "port": 443 }
+            },
+            "rules": [
+                {
+                    "apiGroups": [""],
+                    "apiVersions": ["v1"],
+                    "resources": ["pods"],
+                    "operations": ["CREATE"]
+                },
+                {
+                    "apiGroups": ["example.com"],
+                    "apiVersions": ["*"],
+                    "resources": ["widgets"],
+                    "operations": ["CREATE"]
+                }
+            ]
+        }]
+    });
+
+    // 4. Wildcard subresource: pods/*.
+    let mwc_subres_wild = json!({
+        "kind": "MutatingWebhookConfiguration",
+        "metadata": { "name": "pods-subres-wild" },
+        "webhooks": [{
+            "name": "subres.guard.io",
+            "failurePolicy": "Fail",
+            "timeoutSeconds": 5,
+            "namespaceSelector": {
+                "matchExpressions": [{
+                    "key": "kubernetes.io/metadata.name",
+                    "operator": "NotIn",
+                    "values": ["kube-system", "kube-node-lease"]
+                }]
+            },
+            "clientConfig": {
+                "service": { "namespace": "guard-system", "name": "guard-svc", "port": 443 }
+            },
+            "rules": [{
+                "apiGroups": [""],
+                "apiVersions": ["v1"],
+                "resources": ["pods/*"],
+                "operations": ["CREATE"]
+            }]
+        }]
+    });
+
+    // 5. cel_expressions_mention_system_namespaces scans matchConditions and variables.
+    let vap_ns_vars = json!({
+        "apiVersion": "admissionregistration.k8s.io/v1",
+        "kind": "ValidatingAdmissionPolicy",
+        "metadata": { "name": "vap-ns-vars" },
+        "spec": {
+            "failurePolicy": "Fail",
+            "matchConstraints": {
+                "resourceRules": [{
+                    "apiGroups": [""],
+                    "apiVersions": ["v1"],
+                    "resources": ["namespaces"],
+                    "operations": ["UPDATE"],
+                    "scope": "Cluster"
+                }]
+            },
+            "variables": [{
+                "name": "isSys",
+                "expression": "object.metadata.name == 'kube-system'"
+            }],
+            "validations": [{ "expression": "!variables.isSys || true" }]
+        }
+    });
+
+    let mut ctx = WebhookAuditContext::default();
+    insert_meta(&mut ctx, "", "v1", "namespaces", "Namespace", false);
+    insert_meta(&mut ctx, "example.com", "v1", "widgets", "Widget", true);
+    let report = analyze_webhook_objects_with_context(
+        &cid,
+        &[
+            vwc_ns_only,
+            vwc_and_selector,
+            vwc_no_bleed,
+            mwc_subres_wild,
+            vap_ns_vars,
+        ],
+        &[svc],
+        &[eps],
+        &[],
+        &ctx,
+        NOW_MS,
+    );
+    let by_name = |name: &str| {
+        report
+            .entries
+            .iter()
+            .find(|e| e.config_name == name)
+            .unwrap_or_else(|| panic!("missing entry {name}"))
+    };
+
+    let ns_vwc = by_name("ns-only-vwc");
+    assert_eq!(ns_vwc.risk, WebhookRiskLevel::Info);
+    assert!(ns_vwc.existing_objects_in_kube_system.is_none());
+    assert!(
+        ns_vwc
+            .cluster_scoped_note
+            .as_deref()
+            .is_some_and(|n| n.contains("Namespace object's own labels"))
+    );
+    assert!(
+        ns_vwc
+            .remediation
+            .contains("Do NOT blindly add namespaceSelector NotIn")
+    );
+
+    let and_vwc = by_name("and-selector-vwc");
+    assert_eq!(
+        and_vwc.risk,
+        WebhookRiskLevel::Healthy,
+        "AND-ed matchLabels + NotIn matchExpressions must exclude kube-system: {}",
+        and_vwc.finding
+    );
+
+    let no_bleed = by_name("no-bleed-vwc");
+    assert!(
+        no_bleed.scope_summary.starts_with("Core: "),
+        "unrelated CRD wildcard apiVersion must not bleed into Core/Wildcard label: {}",
+        no_bleed.scope_summary
+    );
+
+    let subres = by_name("pods-subres-wild");
+    assert_eq!(subres.risk, WebhookRiskLevel::Warning);
+    assert!(
+        subres.scope_summary.starts_with("Core/Wildcard: "),
+        "pods/* must be Core/Wildcard: {}",
+        subres.scope_summary
+    );
+    assert!(
+        subres.finding.contains("subresource wildcard"),
+        "expected accurate subresource wildcard message: {}",
+        subres.finding
+    );
+    assert!(
+        !subres.finding.contains("*/*"),
+        "pods/* must not claim to intercept */*: {}",
+        subres.finding
+    );
+
+    let ns_vars = by_name("vap-ns-vars");
+    assert_eq!(ns_vars.risk, WebhookRiskLevel::Info);
+    assert!(
+        ns_vars
+            .finding
+            .contains("CEL validations reference built-in system namespaces"),
+        "expected variables expression scan to detect kube-system: {}",
+        ns_vars.finding
     );
 }

@@ -44,6 +44,7 @@ type ExecFuture<'a> = Pin<Box<dyn Future<Output = Result<(), AppError>> + Send +
 struct StreamingWatchMockBackend {
     watches_cancelled: Arc<AtomicUsize>,
     burst_events: usize,
+    home_dir: tempfile::TempDir,
 }
 
 impl CoreBackend for StreamingWatchMockBackend {
@@ -56,7 +57,7 @@ impl CoreBackend for StreamingWatchMockBackend {
     }
 
     fn paths(&self) -> clustivo_platform::StandardPaths {
-        clustivo_platform::StandardPaths::for_home(std::env::temp_dir().join("clustivo-test-home"))
+        clustivo_platform::StandardPaths::for_home(self.home_dir.path().to_path_buf())
     }
 
     fn execute<'life0, 'async_trait>(
@@ -194,6 +195,7 @@ async fn gui01_headless_snapshot_cancels_live_streaming_watches_and_completes() 
     let backend = StreamingWatchMockBackend {
         watches_cancelled: Arc::clone(&cancelled),
         burst_events: 0,
+        home_dir: tempfile::tempdir().expect("tempdir"),
     };
 
     let count = tokio::time::timeout(
@@ -230,6 +232,7 @@ async fn gui01_headless_sanitize_does_not_deadlock_on_more_than_512_events() {
     let backend = StreamingWatchMockBackend {
         watches_cancelled: Arc::clone(&cancelled),
         burst_events: 700,
+        home_dir: tempfile::tempdir().expect("tempdir"),
     };
 
     let (score, findings) = tokio::time::timeout(
@@ -2124,6 +2127,8 @@ fn wave_c1_f19_f20_f23_views_k9s_aliases_events_and_break_glass() {
     );
     assert!(gui.web_server_state.running);
 
+    gui.inspector.open = true;
+    gui.inspector.key = Some(pod_key.clone());
     gui.apply_core_event(CoreEvent::YamlBlameReady(Box::new(YamlBlameReport {
         key: pod_key.clone(),
         ..Default::default()

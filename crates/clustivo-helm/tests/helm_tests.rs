@@ -284,6 +284,7 @@ fn helm_cli_arg_builders_pin_scope_without_shell() {
         kubeconfig: Some(PathBuf::from("/etc/kube/config")),
         kube_context: Some("prod-eks".to_owned()),
         namespace: Some("payments".to_owned()),
+        ..HelmCliScope::default()
     };
     let opts = HelmChartOptions {
         version: Some("2.1.0".to_owned()),
@@ -1090,6 +1091,7 @@ fn helm_cli_rejects_flag_injection_in_release_chart_repo_and_query() {
             kubeconfig: None,
             kube_context: Some("--evil-ctx".to_owned()),
             namespace: None,
+            ..HelmCliScope::default()
         };
         assert!(
             cli.install(&bad_scope, "rel", "bitnami/nginx", &opts)
@@ -1100,9 +1102,37 @@ fn helm_cli_rejects_flag_injection_in_release_chart_repo_and_query() {
             kubeconfig: None,
             kube_context: None,
             namespace: Some("prod\r\n--evil".to_owned()),
+            ..HelmCliScope::default()
         };
         assert!(
             cli.uninstall(&bad_ns_scope, "rel", false, true)
+                .await
+                .is_err()
+        );
+        let bad_as_scope = HelmCliScope {
+            kube_as_user: Some("--admin".to_owned()),
+            ..HelmCliScope::default()
+        };
+        assert!(
+            cli.install(&bad_as_scope, "rel", "bitnami/nginx", &opts)
+                .await
+                .is_err()
+        );
+        let bad_group_scope = HelmCliScope {
+            kube_as_groups: vec!["ok".to_owned(), "bad\n--flag".to_owned()],
+            ..HelmCliScope::default()
+        };
+        assert!(
+            cli.install(&bad_group_scope, "rel", "bitnami/nginx", &opts)
+                .await
+                .is_err()
+        );
+        let bad_uid_scope = HelmCliScope {
+            kube_as_uid: Some("-uid".to_owned()),
+            ..HelmCliScope::default()
+        };
+        assert!(
+            cli.install(&bad_uid_scope, "rel", "bitnami/nginx", &opts)
                 .await
                 .is_err()
         );
@@ -1753,4 +1783,35 @@ fn decodes_helm_v3_secret_and_configmap_chart_schema_variants() {
         extract_helm_release_schema(&no_schema_cm).expect("extract none cm schema"),
         None
     );
+}
+
+#[test]
+fn helm_cli_scope_emits_impersonation_flags_and_escapes_set_values() {
+    let scope = HelmCliScope {
+        kubeconfig: Some(PathBuf::from("/etc/kube/config")),
+        kube_context: Some("prod".to_owned()),
+        namespace: Some("app".to_owned()),
+        kube_as_user: Some("alice@example.com".to_owned()),
+        kube_as_groups: vec!["devs".to_owned(), "sre".to_owned()],
+        kube_as_uid: Some("uid-42".to_owned()),
+    };
+    let opts = HelmChartOptions {
+        set_values: vec![
+            ("msg".to_owned(), r"a,b{c}d\e".to_owned()),
+            ("plain".to_owned(), "ok-1.2.3".to_owned()),
+        ],
+        ..HelmChartOptions::default()
+    };
+
+    let args = build_install_args(&scope, "rel", "repo/chart", &opts);
+    let pos = |flag: &str| args.iter().position(|a| a == flag).unwrap();
+    assert_eq!(args[pos("--kube-as") + 1], "alice@example.com");
+    assert_eq!(args[pos("--kube-as-uid") + 1], "uid-42");
+    let groups: Vec<&str> = args
+        .windows(2)
+        .filter_map(|w| (w[0] == "--kube-as-group").then_some(w[1].as_str()))
+        .collect();
+    assert_eq!(groups, vec!["devs", "sre"]);
+    assert!(args.contains(&r"msg=a\,b\{c\}d\\e".to_owned()));
+    assert!(args.contains(&"plain=ok-1.2.3".to_owned()));
 }

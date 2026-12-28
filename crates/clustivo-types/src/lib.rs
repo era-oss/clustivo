@@ -645,6 +645,7 @@ mod tests {
                         finding: "failurePolicy: Fail with 0 ready endpoints".to_owned(),
                         remediation: "Restore kyverno-svc pods or set failurePolicy: Ignore"
                             .to_owned(),
+                        ..Default::default()
                     }],
                     critical_count: 1,
                     warning_count: 0,
@@ -653,6 +654,7 @@ mod tests {
                     fail_policy_count: 1,
                     ignore_policy_count: 0,
                     scanned_at_epoch_ms: 1_750_000_000,
+                    ..Default::default()
                 },
             },
             CoreEvent::OperatorsReady {

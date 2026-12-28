@@ -370,6 +370,7 @@ fn webhook_audit_info_summary_verbose_toggle_and_narrow_pane_wrapping() {
             fail_policy_count: 0,
             ignore_policy_count: 1,
             scanned_at_epoch_ms: 1_735_000_000_000,
+            ..Default::default()
         };
 
         // Markdown export includes summary line, INFO badge, and all new audit detail fields.
@@ -397,6 +398,46 @@ fn webhook_audit_info_summary_verbose_toggle_and_narrow_pane_wrapping() {
             "missing cluster-scoped note in md: {md}"
         );
         assert!(md.contains("Managed By:"), "missing managed by in md: {md}");
+
+        // In-process ValidatingAdmissionPolicy markdown must show Execution: In-process (CEL)
+        // instead of Service: — (exists: false, ready endpoints: 0), plus Match Conditions & Validation Actions.
+        let vap_entry = clustivo_types::WebhookAuditEntry {
+            config_name: "namespace-tier-guard".to_owned(),
+            webhook_name: "namespace-tier-guard".to_owned(),
+            kind: clustivo_types::WebhookKind::ValidatingAdmissionPolicy,
+            failure_policy: "Fail".to_owned(),
+            service_exists: false,
+            ready_endpoints: 0,
+            risk: clustivo_types::WebhookRiskLevel::Info,
+            scope_class: clustivo_types::WebhookScopeClass::CriticalCoreWildcard,
+            scope_summary: "core/v1 namespaces [CREATE, UPDATE] (Cluster)".to_owned(),
+            match_conditions_summary: Some(
+                "exclude-deleting: !has(object.metadata.deletionTimestamp)".to_owned(),
+            ),
+            validation_actions_summary: Some("Deny, Audit".to_owned()),
+            binding_selector_summary: Some("namespace-tier-guard: matchResources={}".to_owned()),
+            managed_by_hint: Some("Flux (Kustomization: flux-system/policies)".to_owned()),
+            finding: "In-process CEL policy targets only Namespace objects".to_owned(),
+            remediation: "Managed by Flux (Kustomization: flux-system/policies): patch via Flux Kustomization / Kustomize overlay".to_owned(),
+            ..Default::default()
+        };
+        let vap_md = clustivo_gui::state::format_webhook_entries_markdown("nonprod", &[&vap_entry]);
+        assert!(
+            vap_md.contains("Execution:** In-process (CEL)"),
+            "expected in-process execution line in md: {vap_md}"
+        );
+        assert!(
+            !vap_md.contains("exists: false, ready endpoints: 0"),
+            "VAP markdown must not print fake Service/endpoints line: {vap_md}"
+        );
+        assert!(
+            vap_md.contains("Webhook Fail: 0 / Policy Fail: 1"),
+            "expected separated webhook vs policy Fail counts in md: {vap_md}"
+        );
+        assert!(
+            vap_md.contains("Match Conditions:") && vap_md.contains("Validation Actions:"),
+            "expected Match Conditions & Validation Actions in md: {vap_md}"
+        );
 
         let make_state = |expanded: bool, verbose: bool| {
             let mut s = build_mock_preview_state("workloads-inspector");
@@ -529,6 +570,50 @@ fn webhook_audit_info_summary_verbose_toggle_and_narrow_pane_wrapping() {
                 .any(|e| e.risk == clustivo_types::WebhookRiskLevel::Info),
             "visible_entries(false) must omit CRD-only Ignore INFO entry"
         );
+
+        // Render ValidatingAdmissionPolicy entry at 960x620 and verify in-process CEL badges,
+        // Namespace/Binding Selectors, Match Conditions, Validation Actions, and split Fail header pill.
+        let mut vap_entry_ui = vap_entry.clone();
+        vap_entry_ui.namespace_selector_summary = Some("matchLabels: env=nonprod".to_owned());
+        let vap_report = clustivo_types::WebhookAuditReport {
+            cluster_id: cid.clone(),
+            entries: vec![vap_entry_ui],
+            critical_count: 0,
+            warning_count: 1,
+            info_count: 0,
+            healthy_count: 0,
+            fail_policy_count: 1,
+            webhook_fail_count: 0,
+            policy_fail_count: 1,
+            ignore_policy_count: 0,
+            scanned_at_epoch_ms: 1_735_000_000_000,
+        };
+        let mut vap_state = build_mock_preview_state("workloads-inspector");
+        vap_state.webhooks_panel_expanded = true;
+        vap_state.webhooks_verbose = true;
+        vap_state.apply_core_event(clustivo_types::CoreEvent::WebhooksReady {
+            cluster_id: cid,
+            report: vap_report,
+        });
+        let mut rt_vap = Runtime::new(vap_state, view_gui, (960.0, 620.0), Env::new(true, 1.0));
+        rt_vap.frame(0.0);
+        rt_vap.settle_all();
+        rt_vap.frame(0.0);
+        let vap_els = rt_vap.elements();
+        let vap_texts: Vec<&str> = vap_els.iter().filter_map(|e| e.text.as_deref()).collect();
+        for expected in [
+            "CEL (in-process)",
+            "Namespace Selector",
+            "Binding Selector",
+            "Match Conditions",
+            "Validation Actions",
+            "Webhook Fail: 0 / Policy Fail: 1 / Ignore: 0",
+        ] {
+            assert!(
+                vap_texts.iter().any(|t| t.contains(expected)),
+                "missing `{expected}` in VAP UI render at 960x620: {vap_texts:?}"
+            );
+        }
     });
 }
 

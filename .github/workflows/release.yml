@@ -876,14 +876,19 @@ jobs:
             done
           )
 
-      - name: Backfill SHA-256 digests into packaging manifests
+      - name: Backfill SHA-256 digests and MSI ProductCodes into packaging manifests
         env:
           TAG: ${{ needs.plan.outputs.tag }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           SRC_TAR="/tmp/clustivo-${TAG}-src.tar.gz"
-          git archive --format=tar.gz --prefix="clustivo-${TAG#v}/" -o "$SRC_TAR" HEAD
-          bash scripts/backfill-release-checksums.sh "$TAG" target/distrib/SHA256SUMS /tmp/clustivo-packaging "$SRC_TAR"
+          SRC_URL="https://github.com/${REPO}/archive/refs/tags/${TAG}.tar.gz"
+          if ! curl -fsSL --retry 3 --retry-delay 2 "$SRC_URL" -o "$SRC_TAR"; then
+            echo "warning: could not fetch ${SRC_URL}; falling back to local git archive" >&2
+            git archive --format=tar.gz --prefix="clustivo-${TAG#v}/" -o "$SRC_TAR" HEAD
+          fi
+          bash scripts/backfill-release-checksums.sh "$TAG" target/distrib/SHA256SUMS /tmp/clustivo-packaging "$SRC_TAR" target/distrib
           rm -f "$SRC_TAR"
 
       - name: Upload checksummed packaging manifests

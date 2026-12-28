@@ -1895,10 +1895,10 @@ async fn route_api_json(
                 } else if !ctx.config.allowed_namespaces.is_empty() {
                     continue;
                 }
-                let safe_summary = rec
-                    .summary_json
-                    .as_deref()
-                    .map(SafetyGuard::redact_json_secrets);
+                let safe_summary = rec.summary_json.as_ref().map(|val| {
+                    let (ro_redacted, _) = crate::k8s_ro_proxy::redact_k8s_json_for_ro_proxy(val);
+                    SafetyGuard::redact_json_secrets(&ro_redacted)
+                });
                 rows.push(json!({
                     "kind": rec.key.kind.kind,
                     "namespace": rec.key.namespace,
@@ -2003,9 +2003,18 @@ async fn route_api_json(
                 json!({ "error": format!("resource `{kind_name}/{res_name}` not found") }),
             );
         };
-        // Unconditionally redact Kubernetes Secrets & inline credentials before returning.
-        let safe_yaml = SafetyGuard::redact_text_secrets(&SafetyGuard::redact_yaml_secrets(&yaml));
-        let safe_json = SafetyGuard::redact_json_secrets(&raw_json);
+        // Unconditionally redact Kubernetes Secrets, Pod env values, Helm release ConfigMaps,
+        // ExternalSecret/SealedSecret payloads, caBundle, and inline credentials consistently
+        // across both `object` and `yaml`.
+        let (ro_json, _) = crate::k8s_ro_proxy::redact_k8s_json_for_ro_proxy(&raw_json);
+        let safe_json = SafetyGuard::redact_json_secrets(&ro_json);
+        let rendered_yaml = if safe_json.is_object() {
+            clustivo_k8s::codec::json_to_yaml(&safe_json).unwrap_or_else(|_| yaml.clone())
+        } else {
+            yaml.clone()
+        };
+        let safe_yaml =
+            SafetyGuard::redact_text_secrets(&SafetyGuard::redact_yaml_secrets(&rendered_yaml));
         return (
             "200 OK",
             json!({
@@ -3180,5 +3189,178 @@ mod tests {
         .unwrap();
         assert!(truncated);
         assert_eq!(evs.len(), super::WEB_MAX_COLLECTED_EVENTS);
+    }
+
+    #[tokio::test]
+    async fn web_resources_and_yaml_redact_pod_env_and_cabundle_consistently() {
+        use async_trait::async_trait;
+        use clustivo_types::{
+            AppError, ClusterCatalogEntry, ClusterId, CoreCommand, CoreEvent, HealthLevel,
+            ObjectKey, ResourceKindRef, ResourceRecord, ResourceUid, SweepAllResult,
+            WebServerConfig,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+        use tokio::sync::mpsc;
+        use tokio_util::sync::CancellationToken;
+
+        use crate::CoreBackend;
+
+        struct RedactCheckBackend;
+
+        #[async_trait]
+        impl CoreBackend for RedactCheckBackend {
+            async fn execute(
+                &self,
+                cmd: CoreCommand,
+                events: mpsc::Sender<CoreEvent>,
+                _cancel: CancellationToken,
+            ) -> Result<(), AppError> {
+                let cid = ClusterId::from(crate::DEV_CLUSTER_ID);
+                let pod_json = serde_json::json!({
+                    "apiVersion": "v1",
+                    "kind": "Pod",
+                    "metadata": { "name": "api-pod", "namespace": "default" },
+                    "spec": {
+                        "containers": [{
+                            "name": "app",
+                            "env": [{ "name": "DB_PASSWORD", "value": "super-secret-db-pass" }]
+                        }]
+                    },
+                    "webhooks": [{ "clientConfig": { "caBundle": "BASE64CASECRET==" } }]
+                });
+                match cmd {
+                    CoreCommand::ReloadKubeconfigs => {
+                        drop(
+                            events
+                                .send(CoreEvent::CatalogUpdated(vec![ClusterCatalogEntry {
+                                    cluster_id: cid,
+                                    context_name: "dev".to_owned(),
+                                    ..ClusterCatalogEntry::default()
+                                }]))
+                                .await,
+                        );
+                    }
+                    CoreCommand::ConnectCluster { cluster_id } => {
+                        drop(
+                            events
+                                .send(CoreEvent::ClusterStateChanged {
+                                    cluster_id,
+                                    state: clustivo_types::ClusterConnectionState::Connected,
+                                    version: None,
+                                })
+                                .await,
+                        );
+                    }
+                    CoreCommand::SweepAllResources { .. } => {
+                        let rec = ResourceRecord {
+                            key: ObjectKey {
+                                cluster_id: cid,
+                                kind: ResourceKindRef {
+                                    version: "v1".to_owned(),
+                                    kind: "Pod".to_owned(),
+                                    plural: "pods".to_owned(),
+                                    namespaced: true,
+                                    ..ResourceKindRef::default()
+                                },
+                                namespace: Some("default".to_owned()),
+                                name: "api-pod".to_owned(),
+                                uid: ResourceUid::new("uid-1"),
+                            },
+                            health: HealthLevel::Healthy,
+                            summary_json: Some(Arc::new(pod_json)),
+                            ..ResourceRecord::default()
+                        };
+                        drop(
+                            events
+                                .send(CoreEvent::SweepAllResourcesReady(SweepAllResult {
+                                    records: vec![rec],
+                                    scanned_kinds: 1,
+                                    truncated: false,
+                                }))
+                                .await,
+                        );
+                    }
+                    CoreCommand::FetchResourceFull { key, .. } => {
+                        let raw_yaml = "apiVersion: v1\nkind: Pod\nmetadata:\n  name: api-pod\n  namespace: default\nspec:\n  containers:\n  - name: app\n    env:\n    - name: DB_PASSWORD\n      value: super-secret-db-pass\nwebhooks:\n- clientConfig:\n    caBundle: BASE64CASECRET==\n".to_owned();
+                        drop(
+                            events
+                                .send(CoreEvent::ResourceFullLoaded {
+                                    key: Box::new(key),
+                                    yaml: raw_yaml,
+                                    triage: None,
+                                    used_by: Vec::new(),
+                                    raw_json: pod_json,
+                                })
+                                .await,
+                        );
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+
+            fn profile(&self) -> clustivo_types::PlatformProfile {
+                clustivo_types::PlatformProfile::default()
+            }
+
+            fn config(&self) -> clustivo_types::AppConfig {
+                clustivo_types::AppConfig::default()
+            }
+
+            fn paths(&self) -> clustivo_platform::StandardPaths {
+                clustivo_platform::StandardPaths::for_home(std::env::temp_dir())
+            }
+        }
+
+        let server = super::WebConsoleServer::new();
+        let backend: Arc<dyn CoreBackend> = Arc::new(RedactCheckBackend);
+        let state = server
+            .start(
+                WebServerConfig {
+                    enabled: true,
+                    bind_address: "127.0.0.1:0".to_owned(),
+                    allow_remote: false,
+                    ..WebServerConfig::default()
+                },
+                backend,
+            )
+            .await
+            .unwrap();
+        let addr = state.bind_address.clone();
+        let token = server.active_auth_token().unwrap();
+        let cid = crate::DEV_CLUSTER_ID;
+
+        async fn send_http(addr: &str, raw: &str) -> String {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(raw.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            s.read_to_end(&mut buf).await.unwrap();
+            String::from_utf8_lossy(&buf).into_owned()
+        }
+
+        let res_resp = send_http(
+            &addr,
+            &format!(
+                "GET /api/v1/clusters/{cid}/resources/Pod HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(res_resp.starts_with("HTTP/1.1 200 OK"), "{res_resp}");
+        assert!(!res_resp.contains("super-secret-db-pass"), "{res_resp}");
+        assert!(!res_resp.contains("BASE64CASECRET=="), "{res_resp}");
+
+        let yaml_resp = send_http(
+            &addr,
+            &format!(
+                "GET /api/v1/clusters/{cid}/yaml/Pod/default/api-pod HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(yaml_resp.starts_with("HTTP/1.1 200 OK"), "{yaml_resp}");
+        assert!(!yaml_resp.contains("super-secret-db-pass"), "{yaml_resp}");
+        assert!(!yaml_resp.contains("BASE64CASECRET=="), "{yaml_resp}");
+
+        server.stop_async().await;
     }
 }

@@ -746,9 +746,27 @@ pub(crate) fn refresh_service_ready_ratios(snapshot: &mut ClusterSnapshot, batch
 /// scaled-to-zero workloads do not keep stale values (matching GUI
 /// `apply_metrics_to_cluster_resources`). Partial polls lacking authoritative series for a class
 /// preserve existing cached values for that class.
+/// Escapes a PromQL label matcher value (matching `clustivo-k8s`).
+pub(crate) fn escape_promql_label_value(raw: &str) -> String {
+    raw.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+}
+
+/// Hydrates authoritative usage series onto cached `Node` and `Pod` records inside `snapshot`
+/// (`T3-17`, `F-10.4`).
+///
+/// Expects the full merged cluster metrics cache:
+/// - When `polled_namespace` is `None` (cluster-wide poll), absent nodes and pods in all
+///   namespaces have a metric field cleared to `None` whenever `series` contains at least one
+///   valid point from an authoritative usage source for that class.
+/// - When `polled_namespace` is `Some(ns)`, only absent pods inside `ns` are cleared; nodes and
+///   pods in other namespaces are never cleared (present entries may still be updated).
 pub(crate) fn hydrate_metrics_onto_snapshot(
     snapshot: &mut ClusterSnapshot,
     series: &[MetricsSeries],
+    polled_namespace: Option<&str>,
 ) {
     if series.is_empty() {
         return;
@@ -810,13 +828,14 @@ pub(crate) fn hydrate_metrics_onto_snapshot(
 
     for (kind_key, records) in &mut snapshot.resources_by_kind {
         if kind_key.ends_with("/Node") {
+            let clear_absent = polled_namespace.is_none();
             for node in Arc::make_mut(records).iter_mut() {
-                if has_auth_node_cpu {
+                if clear_absent && has_auth_node_cpu {
                     node.cpu_usage_m = node_cpu.get(&node.key.name).copied();
                 } else if let Some(&cpu) = node_cpu.get(&node.key.name) {
                     node.cpu_usage_m = Some(cpu);
                 }
-                if has_auth_node_mem {
+                if clear_absent && has_auth_node_mem {
                     node.mem_usage_bytes = node_mem.get(&node.key.name).copied();
                 } else if let Some(&mem) = node_mem.get(&node.key.name) {
                     node.mem_usage_bytes = Some(mem);
@@ -825,13 +844,14 @@ pub(crate) fn hydrate_metrics_onto_snapshot(
         } else if kind_key.ends_with("/Pod") {
             for pod in Arc::make_mut(records).iter_mut() {
                 let ns = pod.key.namespace.as_deref().unwrap_or("default");
+                let in_scope = polled_namespace.is_none_or(|scope_ns| scope_ns == ns);
                 let key = (ns.to_owned(), pod.key.name.clone());
-                if has_auth_pod_cpu {
+                if in_scope && has_auth_pod_cpu {
                     pod.cpu_usage_m = pod_cpu.get(&key).copied();
                 } else if let Some(&cpu) = pod_cpu.get(&key) {
                     pod.cpu_usage_m = Some(cpu);
                 }
-                if has_auth_pod_mem {
+                if in_scope && has_auth_pod_mem {
                     pod.mem_usage_bytes = pod_mem.get(&key).copied();
                 } else if let Some(&mem) = pod_mem.get(&key) {
                     pod.mem_usage_bytes = Some(mem);
@@ -1578,13 +1598,15 @@ pub fn collect_gitops_apps_from_snapshot(snapshot: &ClusterSnapshot) -> Vec<GitO
     out
 }
 
-/// Builds a [`HelmCliScope`] pinned to the cluster's kubeconfig, context, and namespace.
+/// Builds a [`HelmCliScope`] pinned to the cluster's kubeconfig, context, namespace, and any
+/// active RBAC impersonation identity.
 #[must_use]
 pub fn build_helm_cli_scope(
     config: &AppConfig,
     catalog_entries: &[clustivo_types::ClusterCatalogEntry],
     cluster_id: &ClusterId,
     namespace: &str,
+    impersonation: Option<&clustivo_types::ImpersonationSpec>,
 ) -> HelmCliScope {
     let entry = catalog_entries.iter().find(|e| &e.cluster_id == cluster_id);
     let kubeconfig = entry
@@ -1593,10 +1615,29 @@ pub fn build_helm_cli_scope(
     let kube_context = entry
         .map(|e| e.context_name.clone())
         .or_else(|| Some(cluster_id.0.clone()));
+    let (kube_as_user, kube_as_groups, kube_as_uid) = match impersonation {
+        Some(spec) => (
+            (!spec.user.trim().is_empty()).then(|| spec.user.trim().to_owned()),
+            spec.groups
+                .iter()
+                .map(|g| g.trim().to_owned())
+                .filter(|g| !g.is_empty())
+                .collect(),
+            spec.uid
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .map(str::to_owned),
+        ),
+        None => (None, Vec::new(), None),
+    };
     HelmCliScope {
         kubeconfig,
         kube_context,
         namespace: (!namespace.is_empty()).then(|| namespace.to_owned()),
+        kube_as_user,
+        kube_as_groups,
+        kube_as_uid,
     }
 }
 
@@ -1986,15 +2027,35 @@ fn is_authoritative_usage_source(source: MetricsSourceKind) -> bool {
 /// first, `pod:*` second, `node:*` last), pair-atomic (`pod:<ns>/<name>:{cpu,memory}` and
 /// `node:<name>:{cpu,memory}` move together), and deterministic (timestamp ties break by canonical
 /// group ID, never insertion index).
+/// Classifies an authoritative `node:*`/`pod:*` series into `(tier, is_memory)`.
+fn metrics_freshness_class(id: &str) -> Option<(u8, bool)> {
+    if let Some(rest) = id.strip_prefix("node:") {
+        if rest.ends_with(":cpu") {
+            Some((2, false))
+        } else if rest.ends_with(":memory") {
+            Some((2, true))
+        } else {
+            None
+        }
+    } else if let Some(rest) = id.strip_prefix("pod:") {
+        if rest.ends_with(":cpu") {
+            Some((1, false))
+        } else if rest.ends_with(":memory") {
+            Some((1, true))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 pub(crate) fn merge_metrics_series_with_scope_in_place(
     out: &mut Vec<MetricsSeries>,
     incoming: Vec<MetricsSeries>,
     is_cluster_wide_poll: bool,
 ) {
-    let mut fresh_node_min_ts: Option<i64> = None;
-    let mut fresh_pod_min_ts: Option<i64> = None;
-    let mut fresh_node_ids: HashSet<String> = HashSet::new();
-    let mut fresh_pod_ids: HashSet<String> = HashSet::new();
+    let mut fresh_ids: HashSet<String> = HashSet::new();
 
     let mut index: HashMap<String, usize> = out
         .iter()
@@ -2002,16 +2063,12 @@ pub(crate) fn merge_metrics_series_with_scope_in_place(
         .map(|(i, s)| (s.id.clone(), i))
         .collect();
     for s in incoming {
-        if is_cluster_wide_poll && is_authoritative_usage_source(s.source) && !s.points.is_empty() {
-            let (tier, _) = metrics_eviction_group_key(&s.id);
-            let ts = latest_metric_ts(&s);
-            if tier == 2 {
-                fresh_node_min_ts = Some(fresh_node_min_ts.map_or(ts, |prev| prev.min(ts)));
-                fresh_node_ids.insert(s.id.clone());
-            } else if tier == 1 {
-                fresh_pod_min_ts = Some(fresh_pod_min_ts.map_or(ts, |prev| prev.min(ts)));
-                fresh_pod_ids.insert(s.id.clone());
-            }
+        if is_cluster_wide_poll
+            && is_authoritative_usage_source(s.source)
+            && !s.points.is_empty()
+            && metrics_freshness_class(&s.id).is_some()
+        {
+            fresh_ids.insert(s.id.clone());
         }
         if let Some(&pos) = index.get(&s.id) {
             out[pos] = s;
@@ -2022,21 +2079,51 @@ pub(crate) fn merge_metrics_series_with_scope_in_place(
         }
     }
 
-    if is_cluster_wide_poll && (fresh_node_min_ts.is_some() || fresh_pod_min_ts.is_some()) {
-        out.retain(|s| {
-            let (tier, _) = metrics_eviction_group_key(&s.id);
-            match tier {
-                2 => match fresh_node_min_ts {
-                    Some(cutoff) => fresh_node_ids.contains(&s.id) || latest_metric_ts(s) >= cutoff,
-                    None => true,
-                },
-                1 => match fresh_pod_min_ts {
-                    Some(cutoff) => fresh_pod_ids.contains(&s.id) || latest_metric_ts(s) >= cutoff,
-                    None => true,
-                },
-                _ => true,
+    if is_cluster_wide_poll && !fresh_ids.is_empty() {
+        let mut class_min_ts: HashMap<(u8, bool), i64> = HashMap::new();
+        let mut class_source_min_ts: HashMap<(u8, bool, MetricsSourceKind), i64> = HashMap::new();
+        for s in out.iter() {
+            if !fresh_ids.contains(&s.id) {
+                continue;
             }
-        });
+            let Some(class) = metrics_freshness_class(&s.id) else {
+                continue;
+            };
+            if !is_authoritative_usage_source(s.source) || s.points.is_empty() {
+                continue;
+            }
+            let ts = latest_metric_ts(s);
+            class_min_ts
+                .entry(class)
+                .and_modify(|prev| *prev = (*prev).min(ts))
+                .or_insert(ts);
+            class_source_min_ts
+                .entry((class.0, class.1, s.source))
+                .and_modify(|prev| *prev = (*prev).min(ts))
+                .or_insert(ts);
+        }
+
+        if !class_min_ts.is_empty() {
+            out.retain(|s| {
+                let Some(class) = metrics_freshness_class(&s.id) else {
+                    return true;
+                };
+                if !class_min_ts.contains_key(&class) || fresh_ids.contains(&s.id) {
+                    return true;
+                }
+                // Compare against the matching source's cutoff first so `T_prom` vs `T_now` skew
+                // cannot retain stale series from another source; fall back to the class cutoff
+                // when the poll switched sources entirely.
+                let cutoff = class_source_min_ts
+                    .get(&(class.0, class.1, s.source))
+                    .copied()
+                    .or_else(|| class_min_ts.get(&class).copied());
+                match cutoff {
+                    Some(min_ts) => latest_metric_ts(s) >= min_ts,
+                    None => true,
+                }
+            });
+        }
     }
 
     if out.len() > MAX_METRICS_SERIES_PER_CLUSTER {
@@ -2709,6 +2796,7 @@ users:
                 MetricsSourceKind::KubeletStats,
                 150.0,
             )],
+            None,
         );
         let nodes = &snapshot.resources_by_kind["/v1/Node"];
         assert_eq!(nodes[0].cpu_usage_m, Some(150));
@@ -2725,6 +2813,7 @@ users:
                 MetricsSourceKind::MetricsServer,
                 90.0,
             )],
+            None,
         );
         let pods = &snapshot.resources_by_kind["/v1/Pod"];
         assert_eq!(pods[0].cpu_usage_m, Some(90));
@@ -2752,11 +2841,112 @@ users:
                     4096.0,
                 ),
             ],
+            None,
         );
         let nodes = &snapshot.resources_by_kind["/v1/Node"];
         assert_eq!(nodes[0].cpu_usage_m, Some(250));
         assert_eq!(nodes[0].mem_usage_bytes, Some(4096));
         assert_eq!(nodes[1].cpu_usage_m, None);
         assert_eq!(nodes[1].mem_usage_bytes, None);
+
+        // Namespace-scoped poll clears only absent pods in that namespace and leaves nodes and
+        // other namespaces untouched.
+        snapshot.resources_by_kind.insert(
+            "/v1/Node".to_owned(),
+            Arc::new(vec![mk_node("n1", Some(111), Some(2222))]),
+        );
+        snapshot.resources_by_kind.insert(
+            "/v1/Pod".to_owned(),
+            Arc::new(vec![
+                mk_pod("app", "gone", Some(40), Some(400)),
+                mk_pod("other", "keep", Some(80), Some(800)),
+            ]),
+        );
+        hydrate_metrics_onto_snapshot(
+            &mut snapshot,
+            &[
+                mk_series(
+                    "pod:app/present:cpu",
+                    MetricUnit::Millicores,
+                    MetricsSourceKind::MetricsServer,
+                    12.0,
+                ),
+                mk_series(
+                    "node:other:cpu",
+                    MetricUnit::Millicores,
+                    MetricsSourceKind::MetricsServer,
+                    999.0,
+                ),
+            ],
+            Some("app"),
+        );
+        let pods = &snapshot.resources_by_kind["/v1/Pod"];
+        assert_eq!(pods[0].cpu_usage_m, None);
+        assert_eq!(pods[1].cpu_usage_m, Some(80));
+        assert_eq!(
+            snapshot.resources_by_kind["/v1/Node"][0].cpu_usage_m,
+            Some(111)
+        );
+    }
+
+    #[test]
+    fn merge_metrics_series_tracks_cutoffs_per_suffix_and_source() {
+        let mk = |id: &str, unit: MetricUnit, source: MetricsSourceKind, ts: i64| MetricsSeries {
+            id: id.to_owned(),
+            label: id.to_owned(),
+            unit,
+            source,
+            points: vec![MetricPoint {
+                timestamp_epoch_ms: ts,
+                value: 1.0,
+            }],
+        };
+
+        let mut cache = vec![
+            mk(
+                "pod:app/alive:cpu",
+                MetricUnit::Millicores,
+                MetricsSourceKind::MetricsServer,
+                1_000,
+            ),
+            mk(
+                "pod:app/alive:memory",
+                MetricUnit::Bytes,
+                MetricsSourceKind::MetricsServer,
+                1_000,
+            ),
+            mk(
+                "pod:app/gone:cpu",
+                MetricUnit::Millicores,
+                MetricsSourceKind::MetricsServer,
+                1_005,
+            ),
+        ];
+
+        // Partial :cpu poll with mixed PrometheusExternal (older ts) and MetricsServer (newer ts)
+        // must prune stale MetricsServer `gone:cpu` while preserving `:memory` series.
+        merge_metrics_series_with_scope_in_place(
+            &mut cache,
+            vec![
+                mk(
+                    "pod:app/prom-only:cpu",
+                    MetricUnit::Millicores,
+                    MetricsSourceKind::PrometheusExternal,
+                    990,
+                ),
+                mk(
+                    "pod:app/alive:cpu",
+                    MetricUnit::Millicores,
+                    MetricsSourceKind::MetricsServer,
+                    1_010,
+                ),
+            ],
+            true,
+        );
+        let ids: HashSet<&str> = cache.iter().map(|s| s.id.as_str()).collect();
+        assert!(ids.contains("pod:app/alive:cpu"));
+        assert!(ids.contains("pod:app/prom-only:cpu"));
+        assert!(ids.contains("pod:app/alive:memory"));
+        assert!(!ids.contains("pod:app/gone:cpu"));
     }
 }

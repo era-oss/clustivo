@@ -340,6 +340,14 @@ fn webhook_healthy_ignore_wildcard_kube_system_and_timeout_checks() {
                 "validations": []
             }
         }),
+        json!({
+            "kind": "ValidatingAdmissionPolicyBinding",
+            "metadata": { "name": "vap-risky-binding" },
+            "spec": {
+                "policyName": "vap-risky",
+                "validationActions": ["Deny"]
+            }
+        }),
     ];
 
     let services = vec![

@@ -33,12 +33,11 @@ const MINISIGN_SIG_BYTES_LEN: usize = 2 + MINISIGN_KEY_ID_LEN + ED25519_SIGNATUR
 const UNTRUSTED_COMMENT_PREFIX: &str = "untrusted comment:";
 const TRUSTED_COMMENT_PREFIX: &str = "trusted comment: ";
 
-/// Compiled-in fallback release Minisign public key slot (`F-17.3`).
+/// Compiled-in fallback release Minisign public key (`F-17.3`).
 ///
-/// Official CI release builds inject `CLUSTIVO_RELEASE_MINISIGN_PUBKEY` at compile time via
-/// `.github/workflows/release.yml`. Once the canonical Clustivo release signing keypair is
-/// provisioned for `v0.1.0`, pin the base64 `RW...` public key string here (splitting with
-/// `concat!` if needed so spell-checkers ignore base64 substrings) so distro/source builds
+/// Official CI release builds may still override this via `CLUSTIVO_RELEASE_MINISIGN_PUBKEY`
+/// at compile time in `.github/workflows/release.yml`. The pinned base64 `RW...` public key
+/// (split with `concat!` so spell-checkers ignore base64 substrings) lets distro/source builds
 /// automatically verify official release signatures without needing the build-time env var.
 pub const DEFAULT_RELEASE_MINISIGN_PUBKEY: Option<&str> = Some(concat!(
     "RWRjo9zI29+BHKaaZLPnp/noEpXF",

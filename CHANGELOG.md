@@ -5,6 +5,34 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.2] - 2026-12-28
+
+Patch release fixing Admission Webhook Audit false positives for in-process CEL policies (`ValidatingAdmissionPolicy`, `MutatingAdmissionPolicy`, `MutatingAdmissionPolicyBinding`), plus security, Helm impersonation, metrics/watch, GUI async state, i18n, and release pipeline fixes from a full four-pass codebase review.
+
+### Fixed
+
+- **Admission Webhook Audit for In-Process CEL Policies (`clustivo-types`, `clustivo-analysis`, `clustivo-gui`)**:
+  - Separated external webhook `Fail` counts from in-process CEL policy `Fail` counts (`Webhook Fail` / `Policy Fail`) and rendered `Execution: In-process (CEL)` / `CEL (in-process)` instead of bogus `exists: false, ready endpoints: 0`.
+  - Evaluated `validationActions` and `kube-system` / `kube-node-lease` exclusions per binding (handling mixed `Audit` + `Deny` bindings, unbound VAPs as `Info`, and empty `validationActions: []` as invalid/default `Deny`).
+  - Exempted `core/v1 namespaces`-only rules across VAP, MAP, MAPB, and VWC/MWC from blind `namespaceSelector` exclusion warnings (explaining Namespace-object label semantics).
+  - Fixed `Core/Wildcard` labeling bleed across mixed rules, explicit scope formatting, `format_binding_selectors` (`resourceRules`/`excludeResourceRules`/`matchPolicy`), `paramKind`/`paramRef` validation across VAP/MAP/MAPB, `cel_expressions_mention_system_namespaces` scanning `matchConditions`/`variables`, `excludes_namespace` AND semantics, and subresource wildcard detection.
+  - Prioritized Flux `HelmRelease` / `Kustomization` ownership hints over generic Helm labels so plain Flux Kustomizations advise Kustomize overlays instead of Helm `postRenderers`.
+  - Added wrapped `Namespace Selector`, `Binding Selector`, `Match Conditions`, and `Validation Actions` display across GUI cards and Markdown export.
+- **Security & Safety Hardening (`clustivo-core`, `clustivo-helm`, `clustivo-platform`)**:
+  - Redacted `binding_selector_summary`, `match_conditions_summary`, and `validation_actions_summary` in `.clustivo-case` bundle exports (`case_replay.rs`).
+  - Applied `redact_k8s_json_for_ro_proxy` before `redact_json_secrets` on Web Console `resources` and `yaml` endpoints and rendered YAML consistently from scrubbed JSON.
+  - Propagated active RBAC impersonation (`--kube-as`, `--kube-as-group`, `--kube-as-uid`) into `HelmCliScope`, escaped Helm `--set` metacharacters (`\`, `,`, `{`, `}`), and gated `HelmAddRepo`, `HelmUpdateRepos`, and remote chart refs behind `air_gapped` egress checks.
+  - Fixed HTTP `Bearer`/`Basic` redaction across multiple spaces/tabs, required cluster ID/alias confirmation for multi-document `ApplyYaml`, passed Break-Glass unlock state to `execute_plugin_action`, guarded `is_kubeconfig_yaml_file` against non-regular files/FIFOs, enabled safe `.json` kubeconfig sniffing, and normalized `~/` separators on Windows.
+- **Metrics, Watch & Port-Forward Reliability (`clustivo-k8s`, `clustivo-core`)**:
+  - Escaped PromQL `ns_filter` values, separated metrics freshness cutoffs per `(tier, metric_suffix, source)`, scoped `hydrate_metrics_onto_snapshot` clearing to the polled namespace, and bounded retained error port-forward statuses.
+  - Surfaced `NodeMetrics` errors when `PodMetrics` is empty, propagated `401 SignInNeeded` in Prometheus discovery without caching `None`, rejected non-finite Prometheus timestamps/values, and combined HTTP error ratio with dropped RPS in Hubble L7 metrics.
+  - Paginated multi-namespace watch fallbacks (`limit=500`), emitted `InitSettled` on first failed initial attempt, bounded `deferred_deltas`, and shrunk single-namespace fallback buffers after initial flush.
+- **GUI State, Modal Sizing & Localization (`clustivo-gui`, `clustivo-i18n`)**:
+  - Removed stale `|| !self.inspector.open` repopulation guards on late Inspector events, tracked originating cluster IDs across async `CoreEvent` handlers without changing wire format, cleared stale selections on `select_cluster_local`, pruned `table_selected_keys` on `ResourceBatch(is_reset: true)`, and cleared stale kubeconfig permission banners on clean `AuthHealthReportReady`.
+  - Fixed horizontal overflow of `logs-modal` and `inspector-wide-modal` at `640×600`, added narrow-pane truncation to `chip_pill`, pinned `ExternallyManaged` buttons and wrapped download progress in the Auto-Update modal, aligned remaining literal `true` Inspector collapsible defaults to `DEFAULT_INSPECTOR_SECTIONS_EXPANDED`, wrapped `settings.section.cli_overrides`, and localized webhook/table/update/inspector strings plus 6 remaining VI prose keys.
+- **Release & CI Pipeline (`.github/workflows/`, `scripts/`)**:
+  - Injected extracted Windows MSI `ProductCode`s into the WinGet manifest inside `scripts/backfill-release-checksums.sh`, fetched GitHub's tag tarball for Flatpak source SHA-256 (with local `git archive` fallback), and enabled `--all-targets` on `windows-typecheck`.
+
 ## [0.4.1] - 2026-12-28
 
 Patch release fixing live `PodMetrics` `timestamp: null` deserialization, scoping local kubeconfig `0600` checks to YAML kubeconfigs with combined `chmod 600` commands, unifying table auto-flex & Inspector section expansion across all resource kinds, and keeping the Auto-Update modal's `Download` button pinned without scrolling.

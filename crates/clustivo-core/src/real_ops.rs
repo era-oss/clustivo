@@ -128,6 +128,29 @@ use crate::wasm_registry::{
     remove_wasm_extension, set_wasm_extension_enabled,
 };
 
+fn is_remote_helm_chart_ref(chart_ref: &str) -> bool {
+    let trimmed = chart_ref.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("oci://")
+    {
+        return true;
+    }
+    if trimmed.starts_with('.')
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || (trimmed.len() >= 2
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':')
+        || Path::new(trimmed).exists()
+    {
+        return false;
+    }
+    trimmed.contains('/')
+}
+
 impl RealCoreBackend {
     pub(crate) async fn handle_sweep_all_resources(
         &self,
@@ -994,6 +1017,7 @@ impl RealCoreBackend {
         url: String,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
+        SafetyGuard::check_network_egress("Helm repo add", &self.config())?;
         let cli = self.helm_cli_for_cluster(None);
         let _ = cli.repo_add(&name, &url, true).await?;
         drop(
@@ -1011,6 +1035,7 @@ impl RealCoreBackend {
         &self,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
+        SafetyGuard::check_network_egress("Helm repo update", &self.config())?;
         let cli = self.helm_cli_for_cluster(None);
         let out = cli.repo_update(None).await?;
         drop(
@@ -1080,11 +1105,20 @@ impl RealCoreBackend {
         spec: &HelmInstallSpec,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
+        let cfg = self.config();
+        if is_remote_helm_chart_ref(&spec.chart_ref) {
+            SafetyGuard::check_network_egress("Helm install from remote chart", &cfg)?;
+        }
+        let imp_spec = self
+            .impersonation()
+            .get(&spec.cluster_id)
+            .and_then(|s| s.spec);
         let scope = build_helm_cli_scope(
-            &self.config(),
+            &cfg,
             &self.cached_catalog_entries(),
             &spec.cluster_id,
             &spec.namespace,
+            imp_spec.as_ref(),
         );
         let opts = HelmChartOptions {
             version: spec.version.clone(),
@@ -1141,11 +1175,20 @@ impl RealCoreBackend {
         spec: &HelmUpgradeSpec,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
+        let cfg = self.config();
+        if is_remote_helm_chart_ref(&spec.chart_ref) {
+            SafetyGuard::check_network_egress("Helm upgrade from remote chart", &cfg)?;
+        }
+        let imp_spec = self
+            .impersonation()
+            .get(&spec.cluster_id)
+            .and_then(|s| s.spec);
         let scope = build_helm_cli_scope(
-            &self.config(),
+            &cfg,
             &self.cached_catalog_entries(),
             &spec.cluster_id,
             &spec.namespace,
+            imp_spec.as_ref(),
         );
         let opts = HelmChartOptions {
             version: spec.version.clone(),
@@ -1204,11 +1247,13 @@ impl RealCoreBackend {
         revision: u32,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
+        let imp_spec = self.impersonation().get(cluster_id).and_then(|s| s.spec);
         let scope = build_helm_cli_scope(
             &self.config(),
             &self.cached_catalog_entries(),
             cluster_id,
             namespace,
+            imp_spec.as_ref(),
         );
         let _ = self
             .helm_rollback(cluster_id, &scope, release_name, revision)
@@ -1235,11 +1280,13 @@ impl RealCoreBackend {
         confirmation_name: Option<&str>,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
+        let imp_spec = self.impersonation().get(cluster_id).and_then(|s| s.spec);
         let scope = build_helm_cli_scope(
             &self.config(),
             &self.cached_catalog_entries(),
             cluster_id,
             namespace,
+            imp_spec.as_ref(),
         );
         let _ = self
             .helm_uninstall(
@@ -1269,6 +1316,12 @@ impl RealCoreBackend {
         values_yaml: String,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
+        if is_remote_helm_chart_ref(&chart_ref) {
+            SafetyGuard::check_network_egress(
+                "Helm template dry-run from remote chart",
+                &self.config(),
+            )?;
+        }
         let cli = self.helm_cli_for_cluster(None);
         let scope = clustivo_helm::HelmCliScope {
             namespace: (!namespace.is_empty()).then_some(namespace),
@@ -2267,12 +2320,17 @@ impl RealCoreBackend {
             ctx.context = Some(entry.context_name);
             ctx.kubeconfig_path = Some(PathBuf::from(entry.kubeconfig_path));
         }
+        let is_break_glass_unlocked = effective_cid.as_ref().is_some_and(|cid| {
+            !self.impersonation().is_forcing_read_only(cid)
+                && self.break_glass().is_unlocked_at(cid, current_epoch_ms())
+        });
         let result = execute_plugin_action(
             &def,
             &ctx,
             &cfg,
             effective_cid.as_ref(),
             confirmation_name.as_deref(),
+            is_break_glass_unlocked,
             DEFAULT_PLUGIN_TIMEOUT,
         )
         .await?;
@@ -2813,12 +2871,14 @@ impl RealCoreBackend {
         }
         let cfg = self.config();
         let catalog_entries = self.cached_catalog_entries();
+        let imp_spec = self.impersonation().get(&cluster_id).and_then(|s| s.spec);
         let mut opts = LocalDriftOptions {
             scope: build_helm_cli_scope(
                 &cfg,
                 &catalog_entries,
                 &cluster_id,
                 namespace.as_deref().unwrap_or(""),
+                imp_spec.as_ref(),
             ),
             include_cluster_only: false,
             ..LocalDriftOptions::default()
@@ -5821,11 +5881,13 @@ impl RealCoreBackend {
         let mut target_k8s_version: Option<String> = None;
         let mut live_manifests: Vec<Value> = Vec::new();
         if let Some(ref cid) = req.cluster_id {
+            let imp_spec = self.impersonation().get(cid).and_then(|s| s.spec);
             opts.scope = build_helm_cli_scope(
                 &cfg,
                 &catalog_entries,
                 cid,
                 req.namespace.as_deref().unwrap_or(""),
+                imp_spec.as_ref(),
             );
             if let Some(ov) = cfg.kube_binary_overrides.get(cid) {
                 if let Some(ref helm) = ov.helm_path
