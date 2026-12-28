@@ -664,6 +664,24 @@ fn audit_shard_13_modals_and_popovers_contained_in_960x620_vi_scaled() {
             update_scroll_h >= 250.0,
             "auto-update-scroll-body must not collapse to 0px height (got {update_scroll_h})"
         );
+        // Download button must stay pinned inside the visible modal bounds without scrolling.
+        if let (Some(modal_el), Some(dl_el)) = (
+            rt3.elements()
+                .iter()
+                .find(|e| e.key.as_deref() == Some("auto-update-modal")),
+            rt3.elements()
+                .iter()
+                .find(|e| e.key.as_deref() == Some("update-modal-download-btn")),
+        ) {
+            let modal_bottom = modal_el.rect[1] + modal_el.rect[3];
+            let dl_bottom = dl_el.rect[1] + dl_el.rect[3];
+            assert!(
+                dl_el.rect[1] >= modal_el.rect[1] && dl_bottom <= modal_bottom + 1.0,
+                "Download button must be immediately visible inside auto-update-modal without scrolling (modal={:?}, download={:?})",
+                modal_el.rect,
+                dl_el.rect
+            );
+        }
 
         // 4. Argo Sync Dialog
         let mut st4 = build_mock_preview_state("helm_diff");

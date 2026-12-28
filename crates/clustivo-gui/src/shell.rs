@@ -624,53 +624,86 @@ fn render_kubeconfig_perms_banner<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Opt
         .filter(|f| f.status == KubeconfigPermissionStatus::OverlyPermissive)
         .collect();
     let primary = bad.first()?;
-    let extra_count = bad.len().saturating_sub(1);
 
     let theme = ctx.theme;
     let k = &theme.kit;
     let lang = ctx.lang;
     let dispatch = ctx.dispatch;
 
-    let reason_text = if primary.reasons.is_empty() {
-        tr(lang, "kubeconfig_perms.reason.world_readable").to_owned()
-    } else {
-        primary
-            .reasons
-            .iter()
-            .map(|code| {
-                let key = match code.as_str() {
-                    "world-readable" => "kubeconfig_perms.reason.world_readable",
-                    "world-writable" => "kubeconfig_perms.reason.world_writable",
-                    "group-readable" => "kubeconfig_perms.reason.group_readable",
-                    "group-writable" => "kubeconfig_perms.reason.group_writable",
-                    "other-exec" => "kubeconfig_perms.reason.other_exec",
-                    "group-exec" => "kubeconfig_perms.reason.group_exec",
-                    _ => return code.clone(),
-                };
-                tr(lang, key).to_owned()
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-
-    let mode = primary.mode_octal.as_deref().unwrap_or("0644");
-    let full_cmd = primary.remediation_command.clone().unwrap_or_else(|| {
+    let full_cmd = clustivo_types::format_chmod_600_command_many(
+        bad.iter()
+            .map(|f| (f.path.as_str(), Some(f.display_path.as_str()))),
+    )
+    .unwrap_or_else(|| {
         clustivo_types::format_chmod_600_command(&primary.path, Some(&primary.display_path))
     });
-    let cmd_path = full_cmd
-        .strip_prefix("chmod 600 ")
-        .unwrap_or(&primary.display_path)
-        .to_owned();
-    let message = tr_fmt(
-        lang,
-        "kubeconfig_perms.banner",
-        &[
-            ("path", &primary.display_path),
-            ("mode", mode),
-            ("reason", &reason_text),
-            ("cmd_path", &cmd_path),
-        ],
-    );
+
+    let (message, copy_key) = if bad.len() == 1 {
+        let reason_text = if primary.reasons.is_empty() {
+            tr(lang, "kubeconfig_perms.reason.world_readable").to_owned()
+        } else {
+            primary
+                .reasons
+                .iter()
+                .map(|code| {
+                    let key = match code.as_str() {
+                        "world-readable" => "kubeconfig_perms.reason.world_readable",
+                        "world-writable" => "kubeconfig_perms.reason.world_writable",
+                        "group-readable" => "kubeconfig_perms.reason.group_readable",
+                        "group-writable" => "kubeconfig_perms.reason.group_writable",
+                        "other-exec" => "kubeconfig_perms.reason.other_exec",
+                        "group-exec" => "kubeconfig_perms.reason.group_exec",
+                        _ => return code.clone(),
+                    };
+                    tr(lang, key).to_owned()
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+
+        let mode = primary.mode_octal.as_deref().unwrap_or("0644");
+        let cmd_path = full_cmd
+            .strip_prefix("chmod 600 ")
+            .unwrap_or(&primary.display_path)
+            .to_owned();
+        (
+            tr_fmt(
+                lang,
+                "kubeconfig_perms.banner",
+                &[
+                    ("path", &primary.display_path),
+                    ("mode", mode),
+                    ("reason", &reason_text),
+                    ("cmd_path", &cmd_path),
+                ],
+            ),
+            "kubeconfig_perms.copy_chmod",
+        )
+    } else {
+        let details = bad
+            .iter()
+            .map(|f| {
+                format!(
+                    "{} ({})",
+                    f.display_path,
+                    f.mode_octal.as_deref().unwrap_or("0644")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        (
+            tr_fmt(
+                lang,
+                "kubeconfig_perms.banner_many",
+                &[
+                    ("count", &bad.len().to_string()),
+                    ("details", &details),
+                    ("cmd", &full_cmd),
+                ],
+            ),
+            "kubeconfig_perms.copy_chmod_all",
+        )
+    };
 
     let mut banner = row()
         .key("kubeconfig-perms-warning-banner")
@@ -699,19 +732,10 @@ fn render_kubeconfig_perms_banner<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Opt
                 .min_w(160.0),
         );
 
-    if extra_count > 0 {
-        let more_label = tr_fmt(
-            lang,
-            "kubeconfig_perms.more_count",
-            &[("count", &extra_count.to_string())],
-        );
-        banner = banner.child(status_pill(&more_label, theme.k8s.pending, theme));
-    }
-
-    let copy_label = tr(lang, "kubeconfig_perms.copy_chmod").to_owned();
+    let copy_label = tr(lang, copy_key).to_owned();
     banner = banner
         .child(
-            Button::new(tr(lang, "kubeconfig_perms.copy_chmod"))
+            Button::new(tr(lang, copy_key))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut S, tx: &mut Tx| {

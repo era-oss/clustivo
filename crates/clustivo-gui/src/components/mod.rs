@@ -34,3 +34,38 @@ pub use workbench::{
     ActionOverflowMenu, KpiItem, MenuSelectHandler, OverflowMenuItem, empty_state_with_action,
     kpi_strip, persistent_error_banner, workbench_header,
 };
+
+/// Single source of truth: Inspector collapsible sections default to expanded across all
+/// Kubernetes resource kinds (`Node`, `Pod`, `Deployment`, `Service`, CRDs, etc.) so sparse
+/// kinds show all available fields consistently.
+pub const DEFAULT_INSPECTOR_SECTIONS_EXPANDED: bool = true;
+
+/// Builds a content-bearing [`rune_kit::TableColumn`] that auto-expands proportionally across
+/// available table width while respecting `min_w` on narrow panes (`960x620`).
+#[cfg(feature = "rune-ui")]
+#[must_use]
+pub fn auto_flex_col(
+    id: impl Into<String>,
+    title: impl Into<String>,
+    weight: f32,
+    min_w: f32,
+) -> rune_kit::TableColumn {
+    rune_kit::TableColumn::new(id, title)
+        .flex(weight)
+        .min(min_w)
+}
+
+/// Builds a compact fixed-width [`rune_kit::TableColumn`] reserved strictly for atomic
+/// checkboxes, right-aligned numeric counters, durations, and compact action strips.
+#[cfg(feature = "rune-ui")]
+#[must_use]
+pub fn compact_fixed_col(
+    id: impl Into<String>,
+    title: impl Into<String>,
+    width: f32,
+    min_w: f32,
+) -> rune_kit::TableColumn {
+    rune_kit::TableColumn::new(id, title)
+        .width(width)
+        .min(min_w)
+}

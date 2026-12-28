@@ -19,7 +19,7 @@ use http::{HeaderName, HeaderValue, Request, Uri};
 use k8s_metrics::v1beta1::{NodeMetrics, PodMetrics};
 use k8s_openapi::api::core::v1::Service;
 use kube::Client;
-use kube::api::{Api, ListParams};
+use kube::api::{Api, ApiResource, DynamicObject, ListParams};
 use serde_json::Value;
 
 use crate::codec::{base64_encode, now_epoch_ms};
@@ -174,10 +174,15 @@ impl MetricsClient {
         let ts = now_epoch_ms();
         let mut series = Vec::new();
 
-        let nodes_api: Api<NodeMetrics> = Api::all(client.clone());
-        let pods_api: Api<PodMetrics> = match namespace {
-            Some(ns) if !ns.is_empty() => Api::namespaced(client.clone(), ns),
-            _ => Api::all(client.clone()),
+        // Use DynamicObject with canonical ApiResource metadata from `k8s-metrics` so a single
+        // pod/node returning `"timestamp": null` (e.g. restarting pod with `"containers": []`)
+        // never fails deserialization for the entire list or dumps raw JSON into logs.
+        let node_ar = ApiResource::erase::<NodeMetrics>(&());
+        let pod_ar = ApiResource::erase::<PodMetrics>(&());
+        let nodes_api: Api<DynamicObject> = Api::all_with(client.clone(), &node_ar);
+        let pods_api: Api<DynamicObject> = match namespace {
+            Some(ns) if !ns.is_empty() => Api::namespaced_with(client.clone(), ns, &pod_ar),
+            _ => Api::all_with(client.clone(), &pod_ar),
         };
         let list_params = ListParams::default();
         let (nodes_res, pods_res) =
@@ -186,35 +191,8 @@ impl MetricsClient {
         let mut node_err: Option<AppError> = None;
         match nodes_res {
             Ok(list) => {
-                for nm in list.items {
-                    let name = nm.metadata.name.clone().unwrap_or_default();
-                    if let Some(cpu_m) = parse_usage_cpu_millicores(&nm.usage.cpu.0, nm.cpu().ok())
-                    {
-                        series.push(MetricsSeries {
-                            id: format!("node:{name}:cpu"),
-                            label: format!("Node {name} CPU"),
-                            unit: MetricUnit::Millicores,
-                            source: MetricsSourceKind::MetricsServer,
-                            points: vec![MetricPoint {
-                                timestamp_epoch_ms: ts,
-                                value: cpu_m,
-                            }],
-                        });
-                    }
-                    if let Some(mem_bytes) =
-                        parse_usage_memory_bytes(&nm.usage.memory.0, nm.memory().ok())
-                    {
-                        series.push(MetricsSeries {
-                            id: format!("node:{name}:memory"),
-                            label: format!("Node {name} Memory"),
-                            unit: MetricUnit::Bytes,
-                            source: MetricsSourceKind::MetricsServer,
-                            points: vec![MetricPoint {
-                                timestamp_epoch_ms: ts,
-                                value: mem_bytes as f64,
-                            }],
-                        });
-                    }
+                for nm in &list.items {
+                    push_node_metrics_item(nm, ts, &mut series);
                 }
             }
             Err(kube::Error::Api(status)) if matches!(status.code, 403 | 404 | 503) => {
@@ -234,55 +212,8 @@ impl MetricsClient {
         let mut pod_failed = false;
         match pods_res {
             Ok(list) => {
-                for pm in list.items {
-                    let ns = pm
-                        .metadata
-                        .namespace
-                        .clone()
-                        .unwrap_or_else(|| "default".to_owned());
-                    let name = pm.metadata.name.clone().unwrap_or_default();
-                    let (cpu_sum, cpu_any, mem_sum, mem_any) = pm.containers.iter().fold(
-                        (0.0_f64, false, 0_u64, false),
-                        |(c_acc, c_ok, m_acc, m_ok), c| {
-                            let (nc, nok) =
-                                match parse_usage_cpu_millicores(&c.usage.cpu.0, c.cpu().ok()) {
-                                    Some(v) => (c_acc + v, true),
-                                    None => (c_acc, c_ok),
-                                };
-                            let (nm, mok) = match parse_usage_memory_bytes(
-                                &c.usage.memory.0,
-                                c.memory().ok(),
-                            ) {
-                                Some(v) => (m_acc.saturating_add(v), true),
-                                None => (m_acc, m_ok),
-                            };
-                            (nc, nok, nm, mok)
-                        },
-                    );
-                    if cpu_any {
-                        series.push(MetricsSeries {
-                            id: format!("pod:{ns}/{name}:cpu"),
-                            label: format!("Pod {ns}/{name} CPU"),
-                            unit: MetricUnit::Millicores,
-                            source: MetricsSourceKind::MetricsServer,
-                            points: vec![MetricPoint {
-                                timestamp_epoch_ms: ts,
-                                value: cpu_sum,
-                            }],
-                        });
-                    }
-                    if mem_any {
-                        series.push(MetricsSeries {
-                            id: format!("pod:{ns}/{name}:memory"),
-                            label: format!("Pod {ns}/{name} Memory"),
-                            unit: MetricUnit::Bytes,
-                            source: MetricsSourceKind::MetricsServer,
-                            points: vec![MetricPoint {
-                                timestamp_epoch_ms: ts,
-                                value: mem_sum as f64,
-                            }],
-                        });
-                    }
+                for pm in &list.items {
+                    push_pod_metrics_item(pm, ts, &mut series);
                 }
             }
             Err(kube::Error::Api(status)) if matches!(status.code, 403 | 404 | 503) => {
@@ -3016,6 +2947,102 @@ fn extract_metric_labels(val: Option<&Value>) -> BTreeMap<String, String> {
     map
 }
 
+fn push_node_metrics_item(nm: &DynamicObject, ts: i64, out: &mut Vec<MetricsSeries>) {
+    let Some(name) = nm.metadata.name.as_deref().filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let Some(usage) = nm.data.get("usage").and_then(Value::as_object) else {
+        return;
+    };
+    if let Some(raw_cpu) = usage.get("cpu").and_then(Value::as_str)
+        && let Some(cpu_m) = parse_usage_cpu_millicores(raw_cpu, None)
+    {
+        out.push(MetricsSeries {
+            id: format!("node:{name}:cpu"),
+            label: format!("Node {name} CPU"),
+            unit: MetricUnit::Millicores,
+            source: MetricsSourceKind::MetricsServer,
+            points: vec![MetricPoint {
+                timestamp_epoch_ms: ts,
+                value: cpu_m,
+            }],
+        });
+    }
+    if let Some(raw_mem) = usage.get("memory").and_then(Value::as_str)
+        && let Some(mem_bytes) = parse_usage_memory_bytes(raw_mem, None)
+    {
+        out.push(MetricsSeries {
+            id: format!("node:{name}:memory"),
+            label: format!("Node {name} Memory"),
+            unit: MetricUnit::Bytes,
+            source: MetricsSourceKind::MetricsServer,
+            points: vec![MetricPoint {
+                timestamp_epoch_ms: ts,
+                value: mem_bytes as f64,
+            }],
+        });
+    }
+}
+
+fn push_pod_metrics_item(pm: &DynamicObject, ts: i64, out: &mut Vec<MetricsSeries>) {
+    let Some(name) = pm.metadata.name.as_deref().filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let ns = pm.metadata.namespace.as_deref().unwrap_or("default");
+    let Some(containers) = pm.data.get("containers").and_then(Value::as_array) else {
+        return;
+    };
+    let (cpu_sum, cpu_any, mem_sum, mem_any) = containers.iter().fold(
+        (0.0_f64, false, 0_u64, false),
+        |(c_acc, c_ok, m_acc, m_ok), c| {
+            let Some(usage) = c.get("usage").and_then(Value::as_object) else {
+                return (c_acc, c_ok, m_acc, m_ok);
+            };
+            let (nc, nok) = match usage
+                .get("cpu")
+                .and_then(Value::as_str)
+                .and_then(|raw| parse_usage_cpu_millicores(raw, None))
+            {
+                Some(v) => (c_acc + v, true),
+                None => (c_acc, c_ok),
+            };
+            let (nm, mok) = match usage
+                .get("memory")
+                .and_then(Value::as_str)
+                .and_then(|raw| parse_usage_memory_bytes(raw, None))
+            {
+                Some(v) => (m_acc.saturating_add(v), true),
+                None => (m_acc, m_ok),
+            };
+            (nc, nok, nm, mok)
+        },
+    );
+    if cpu_any {
+        out.push(MetricsSeries {
+            id: format!("pod:{ns}/{name}:cpu"),
+            label: format!("Pod {ns}/{name} CPU"),
+            unit: MetricUnit::Millicores,
+            source: MetricsSourceKind::MetricsServer,
+            points: vec![MetricPoint {
+                timestamp_epoch_ms: ts,
+                value: cpu_sum,
+            }],
+        });
+    }
+    if mem_any {
+        out.push(MetricsSeries {
+            id: format!("pod:{ns}/{name}:memory"),
+            label: format!("Pod {ns}/{name} Memory"),
+            unit: MetricUnit::Bytes,
+            source: MetricsSourceKind::MetricsServer,
+            points: vec![MetricPoint {
+                timestamp_epoch_ms: ts,
+                value: mem_sum as f64,
+            }],
+        });
+    }
+}
+
 fn parse_usage_cpu_millicores(raw: &str, k8s_metrics_cores: Option<f64>) -> Option<f64> {
     if let Some(cores) = k8s_metrics_cores.filter(|v| v.is_finite() && *v >= 0.0) {
         return Some(cores * 1000.0);
@@ -4140,5 +4167,70 @@ mod tests {
         let scoped = promql_restart_spike_rate(Some("prod\"bad"), Some("api-0"));
         assert!(scoped.contains(r#"namespace="prod\"bad""#));
         assert!(scoped.contains(r#"pod="api-0""#));
+    }
+
+    #[test]
+    fn pod_and_node_metrics_tolerate_null_timestamp_and_empty_containers() {
+        let raw_pods = serde_json::json!([
+            {
+                "metadata": {"name": "rabbitmq-passiontech-server-0", "namespace": "rabbitmq"},
+                "timestamp": "2026-12-27T04:45:38Z",
+                "window": "39.218s",
+                "containers": [{"name": "rabbitmq", "usage": {"cpu": "49366923n", "memory": "319560Ki"}}]
+            },
+            {
+                "metadata": {"name": "rabbitmq-passiontech-server-1", "namespace": "rabbitmq"},
+                "timestamp": null,
+                "window": "0s",
+                "containers": []
+            },
+            {
+                "metadata": {"name": "rabbitmq-passiontech-server-2", "namespace": "rabbitmq"},
+                "timestamp": "2026-12-27T04:45:40Z",
+                "window": "36.138s",
+                "containers": [{"name": "rabbitmq", "usage": {"cpu": "44408434n", "memory": "104964Ki"}}]
+            }
+        ]);
+        let mut out = Vec::new();
+        for val in raw_pods.as_array().unwrap() {
+            let obj: DynamicObject = serde_json::from_value(val.clone()).unwrap();
+            push_pod_metrics_item(&obj, 1234, &mut out);
+        }
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[0].id, "pod:rabbitmq/rabbitmq-passiontech-server-0:cpu");
+        assert!((out[0].points[0].value - 49.366_923).abs() < 1e-4);
+        assert_eq!(
+            out[1].id,
+            "pod:rabbitmq/rabbitmq-passiontech-server-0:memory"
+        );
+        assert_eq!(out[1].points[0].value as u64, 319_560 * 1024);
+        assert_eq!(out[2].id, "pod:rabbitmq/rabbitmq-passiontech-server-2:cpu");
+        assert_eq!(
+            out[3].id,
+            "pod:rabbitmq/rabbitmq-passiontech-server-2:memory"
+        );
+
+        let raw_nodes = serde_json::json!([
+            {
+                "metadata": {"name": "node-bad"},
+                "timestamp": null,
+                "window": "0s"
+            },
+            {
+                "metadata": {"name": "node-ok"},
+                "timestamp": "2026-12-27T04:45:40Z",
+                "usage": {"cpu": "500m", "memory": "1024Mi"}
+            }
+        ]);
+        let mut node_out = Vec::new();
+        for val in raw_nodes.as_array().unwrap() {
+            let obj: DynamicObject = serde_json::from_value(val.clone()).unwrap();
+            push_node_metrics_item(&obj, 1234, &mut node_out);
+        }
+        assert_eq!(node_out.len(), 2);
+        assert_eq!(node_out[0].id, "node:node-ok:cpu");
+        assert!((node_out[0].points[0].value - 500.0).abs() < 1e-4);
+        assert_eq!(node_out[1].id, "node:node-ok:memory");
+        assert_eq!(node_out[1].points[0].value as u64, 1024 * 1024 * 1024);
     }
 }

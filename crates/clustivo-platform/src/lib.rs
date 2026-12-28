@@ -52,7 +52,7 @@ pub use keychain::{
 pub use kubeconfig_perms::classify_unix_mode;
 pub use kubeconfig_perms::{
     discover_kubeconfig_permission_paths, format_display_path, inspect_kubeconfig_permissions,
-    inspect_kubeconfig_permissions_with_home,
+    inspect_kubeconfig_permissions_with_home, is_kubeconfig_yaml_file,
 };
 pub use notifications::{is_within_quiet_hours, send_desktop_notification};
 pub use oci_archive::{

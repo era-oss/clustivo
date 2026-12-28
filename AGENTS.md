@@ -35,4 +35,5 @@ mise exec -- cargo nextest run -p clustivo-gui --no-default-features --locked --
 - Always set `CREATE_NO_WINDOW` (`0x0800_0000`) when spawning child CLI/exec processes on Windows (`clustivo_platform::process::command_no_window`).
 - Never use bare `std::thread::sleep` for readiness ordering in tests; synchronize via channels/`Notify` or bounded polling loops.
 - In narrow panes (`960x620`) and across macOS SF Pro / Windows Segoe UI metrics, text nodes must either wrap (`.wrap().w_full().min_w(0.0)`) or truncate (`.truncate().shrink().min_w(0.0)`), and pill/chip bars must wrap (`.flex_wrap().shrink().min_w(0.0)`).
+- Keep table column expansion and Inspector section defaults uniform across all resource kinds: content-bearing table columns must use `components::auto_flex_col` (reserve `compact_fixed_col` strictly for atomic checkboxes, counters, durations, and action strips), and Inspector collapsible sections must use `components::DEFAULT_INSPECTOR_SECTIONS_EXPANDED` (`true`).
 - Shard combinatorial GUI layout audit tests into focused parallel-safe tests so each finishes well under `30s`.

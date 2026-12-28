@@ -6,6 +6,7 @@
 //! On Windows, returns [`KubeconfigPermissionStatus::NotApplicable`] gracefully.
 
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use clustivo_types::{KubeconfigPermissionFinding, KubeconfigPermissionStatus};
@@ -13,12 +14,160 @@ use clustivo_types::{KubeconfigPermissionFinding, KubeconfigPermissionStatus};
 use crate::paths::resolve_os_home_dir;
 use crate::process::split_kubeconfig_env;
 
+const MAX_KUBECONFIG_SNIFF_BYTES: u64 = 256 * 1024;
+const SKIP_EXACT_NAMES: &[&str] = &[
+    ".ds_store",
+    "thumbs.db",
+    "desktop.ini",
+    "kubectx",
+    "kubens",
+    "known_hosts",
+    "readme",
+    "readme.txt",
+    "license",
+];
+const SKIP_SUFFIXES: &[&str] = &[
+    ".bak", ".backup", ".orig", ".swp", ".swo", ".swn", ".tmp", ".temp", ".lock", ".lck", ".log",
+    ".txt", ".md", ".json", ".toml", ".ini", ".sh", ".ps1", ".bat", ".png", ".jpg", ".jpeg",
+    ".gif", ".webp", ".svg", ".ico", ".pdf", ".zip", ".tar", ".gz", ".xz", ".bz2", ".zst", ".exe",
+    ".dll", ".so", ".dylib", ".dmg", ".bin", ".db", ".sqlite", ".sqlite3", ".crt", ".cer", ".der",
+    ".key", ".pem", ".p12", ".pfx", ".jks", ".pub",
+];
+
+fn is_skipped_kube_entry_name(path: &Path) -> bool {
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return true;
+    };
+    if file_name.is_empty()
+        || file_name.starts_with('.')
+        || file_name.ends_with('~')
+        || (file_name.starts_with('#') && file_name.ends_with('#'))
+    {
+        return true;
+    }
+    let lower = file_name.to_ascii_lowercase();
+    SKIP_EXACT_NAMES.contains(&lower.as_str())
+        || SKIP_SUFFIXES.iter().any(|suffix| lower.ends_with(suffix))
+}
+
+/// Returns `true` when `path` is a non-hidden, non-excluded file whose content looks like a
+/// YAML Kubernetes kubeconfig document.
+///
+/// Inspects up to 256 KiB of text strictly read-only, rejecting binary files (NUL byte or invalid
+/// UTF-8), non-`Config` Kubernetes manifests (e.g. `kind: Deployment`), and OS metadata files such
+/// as macOS `.DS_Store`.
+#[must_use]
+pub fn is_kubeconfig_yaml_file(path: &Path) -> bool {
+    if is_skipped_kube_entry_name(path) {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = Vec::new();
+    if file
+        .take(MAX_KUBECONFIG_SNIFF_BYTES)
+        .read_to_end(&mut buf)
+        .is_err()
+        || buf.is_empty()
+        || buf.contains(&0u8)
+    {
+        return false;
+    }
+    let text = match std::str::from_utf8(&buf) {
+        Ok(s) => s,
+        Err(err) if err.error_len().is_none() => {
+            // Valid UTF-8 truncated mid-codepoint at the sniff cap.
+            let Ok(prefix) = std::str::from_utf8(&buf[..err.valid_up_to()]) else {
+                return false;
+            };
+            prefix
+        }
+        Err(_) => return false,
+    };
+
+    let mut has_api_version = false;
+    let mut has_kind_config = false;
+    let mut has_other_kind = false;
+    let mut has_clusters = false;
+    let mut has_contexts = false;
+    let mut has_users = false;
+    let mut has_current_context = false;
+
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line = if idx == 0 {
+            raw_line.strip_prefix('\u{feff}').unwrap_or(raw_line)
+        } else {
+            raw_line
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed == "---" || trimmed == "..." {
+            continue;
+        }
+        // Only examine top-level YAML mapping keys.
+        if line.starts_with(' ') || line.starts_with('\t') || line.starts_with('-') {
+            continue;
+        }
+        let Some((raw_key, raw_val)) = line.split_once(':') else {
+            continue;
+        };
+        let raw_key_trimmed = raw_key.trim();
+        let key = raw_key_trimmed
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| {
+                raw_key_trimmed
+                    .strip_prefix('\'')
+                    .and_then(|s| s.strip_suffix('\''))
+            })
+            .unwrap_or(raw_key_trimmed);
+        let val_no_comment = raw_val
+            .split(" #")
+            .next()
+            .unwrap_or(raw_val)
+            .split("\t#")
+            .next()
+            .unwrap_or(raw_val)
+            .trim();
+        let val = val_no_comment
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| {
+                val_no_comment
+                    .strip_prefix('\'')
+                    .and_then(|s| s.strip_suffix('\''))
+            })
+            .unwrap_or(val_no_comment)
+            .trim();
+
+        match key {
+            "apiVersion" if !val.is_empty() => has_api_version = true,
+            "kind" if val == "Config" => has_kind_config = true,
+            "kind" if !val.is_empty() => has_other_kind = true,
+            "clusters" => has_clusters = true,
+            "contexts" => has_contexts = true,
+            "users" => has_users = true,
+            "current-context" => has_current_context = true,
+            _ => {}
+        }
+    }
+
+    let kube_sections = u8::from(has_clusters)
+        + u8::from(has_contexts)
+        + u8::from(has_users)
+        + u8::from(has_current_context);
+
+    !has_other_kind
+        && (has_kind_config || (has_api_version && kube_sections >= 1) || kube_sections >= 2)
+}
+
 /// Discovers kubeconfig candidate paths from `KUBECONFIG`, `~/.kube/*`, and explicit paths,
 /// deduplicating while preserving first-seen order.
 ///
-/// Inside `~/.kube/`, only top-level regular files and symlinks that do not resolve to a
-/// directory are included (broken symlinks are kept so they surface as
-/// [`KubeconfigPermissionStatus::Unreadable`]; subdirectories like `cache/` are skipped).
+/// Inside `~/.kube/`, dotfiles (such as macOS `.DS_Store`), known non-kubeconfig extensions, and
+/// non-YAML/non-kubeconfig files are skipped. Only top-level YAML kubeconfig files (plus
+/// non-hidden, non-excluded broken symlinks so they surface as
+/// [`KubeconfigPermissionStatus::Unreadable`]) are included.
 #[must_use]
 pub fn discover_kubeconfig_permission_paths(
     kubeconfig_env: Option<&str>,
@@ -45,12 +194,29 @@ pub fn discover_kubeconfig_permission_paths(
             let mut discovered = Vec::new();
             for entry in entries.flatten() {
                 let candidate = entry.path();
+                if is_skipped_kube_entry_name(&candidate) {
+                    continue;
+                }
                 let Ok(link_meta) = std::fs::symlink_metadata(&candidate) else {
                     continue;
                 };
                 let ft = link_meta.file_type();
-                if ft.is_file() || (ft.is_symlink() && !candidate.is_dir()) {
-                    discovered.push(candidate);
+                if ft.is_file() {
+                    if is_kubeconfig_yaml_file(&candidate) {
+                        discovered.push(candidate);
+                    }
+                } else if ft.is_symlink() {
+                    match std::fs::metadata(&candidate) {
+                        Ok(target_meta) => {
+                            if target_meta.is_file() && is_kubeconfig_yaml_file(&candidate) {
+                                discovered.push(candidate);
+                            }
+                        }
+                        Err(_) => {
+                            // Keep non-hidden broken symlinks so they report Unreadable.
+                            discovered.push(candidate);
+                        }
+                    }
                 }
             }
             discovered.sort();
