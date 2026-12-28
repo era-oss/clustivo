@@ -1488,6 +1488,13 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
         container = container.child(bulk_bar);
     }
 
+    let has_ephemeral = !sweep_mode
+        && kind_name == "Pod"
+        && rec_refs.iter().any(|r| {
+            r.extra_columns
+                .get("Ephemeral")
+                .is_some_and(|v| !v.is_empty() && v != "0")
+        });
     let mut table = Table::new(
         |s: &S| &s.gui().widgets.resources_table,
         |s: &mut S| &mut s.gui_mut().widgets.resources_table,
@@ -1498,282 +1505,20 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                 .map(|r| Cow::Owned(r.record.key.uid.0.clone()))
                 .unwrap_or(Cow::Borrowed(""))
         },
-    )
-    .column(
-        TableColumn::new("select", "")
-            .width(34.0)
-            .min(34.0)
-            .align(Align::Center),
-    )
-    .column(
-        TableColumn::new("name", tr(lang, "col.name"))
-            .flex(2.0)
-            .min(120.0)
-            .sortable(),
     );
-
-    if sweep_mode {
-        table = table.column(
-            TableColumn::new("kind", tr_key(lang, MsgKey::ColKind))
-                .width(120.0)
-                .min(84.0)
-                .sortable(),
-        );
-    }
-    if multi_cluster {
-        table = table.column(
-            TableColumn::new("cluster", tr(lang, "col.cluster"))
-                .width(120.0)
-                .min(84.0)
-                .sortable(),
-        );
-    }
-    if namespaced {
-        table = table.column(
-            TableColumn::new("namespace", tr(lang, "col.namespace"))
-                .width(108.0)
-                .min(72.0)
-                .sortable(),
-        );
-    }
-
-    if !sweep_mode {
-        match kind_name.as_str() {
-            "Pod" => {
-                table = table
-                    .column(
-                        TableColumn::new("containers", tr(lang, "col.containers"))
-                            .width(96.0)
-                            .min(72.0),
-                    )
-                    .column(
-                        TableColumn::new("ready", tr(lang, "col.ready"))
-                            .width(60.0)
-                            .min(48.0)
-                            .align(Align::End),
-                    )
-                    .column(
-                        TableColumn::new("restarts", tr(lang, "col.restarts"))
-                            .width(72.0)
-                            .min(56.0)
-                            .align(Align::End)
-                            .sortable(),
-                    )
-                    .column(
-                        TableColumn::new("cpu", tr(lang, "col.cpu"))
-                            .width(64.0)
-                            .min(50.0)
-                            .align(Align::End)
-                            .sortable(),
-                    )
-                    .column(
-                        TableColumn::new("memory", tr(lang, "col.memory"))
-                            .width(74.0)
-                            .min(56.0)
-                            .align(Align::End)
-                            .sortable(),
-                    )
-                    .column(
-                        TableColumn::new("controlled_by", tr(lang, "col.controlled_by"))
-                            .width(122.0)
-                            .min(88.0),
-                    )
-                    .column(
-                        TableColumn::new("node", tr(lang, "col.node"))
-                            .flex(1.1)
-                            .min(100.0)
-                            .sortable(),
-                    )
-                    .column(
-                        TableColumn::new("pod_last_exit", tr_key(lang, MsgKey::ColLastExit))
-                            .width(116.0)
-                            .min(84.0),
-                    );
-                if rec_refs.iter().any(|r| {
-                    r.extra_columns
-                        .get("Ephemeral")
-                        .is_some_and(|v| !v.is_empty() && v != "0")
-                }) {
-                    table = table.column(
-                        TableColumn::new("pod_ephemeral", tr_key(lang, MsgKey::ColEphemeral))
-                            .width(82.0)
-                            .min(64.0)
-                            .align(Align::End),
-                    );
-                }
-            }
-            "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" | "Job" => {
-                table = table
-                    .column(
-                        TableColumn::new("ready", tr(lang, "col.ready"))
-                            .width(76.0)
-                            .min(58.0)
-                            .align(Align::End),
-                    )
-                    .column(
-                        TableColumn::new("restarts", tr(lang, "col.restarts"))
-                            .width(82.0)
-                            .min(62.0)
-                            .align(Align::End)
-                            .sortable(),
-                    );
-            }
-            "CronJob" => {
-                table = table
-                    .column(
-                        TableColumn::new("cj_schedule", tr_key(lang, MsgKey::ColSchedule))
-                            .width(126.0)
-                            .min(90.0),
-                    )
-                    .column(
-                        TableColumn::new("cj_suspend", tr(lang, "action.suspend"))
-                            .width(78.0)
-                            .min(60.0),
-                    )
-                    .column(
-                        TableColumn::new("ready", tr(lang, "col.ready"))
-                            .width(76.0)
-                            .min(58.0)
-                            .align(Align::End),
-                    )
-                    .column(
-                        TableColumn::new("restarts", tr(lang, "col.restarts"))
-                            .width(82.0)
-                            .min(62.0)
-                            .align(Align::End)
-                            .sortable(),
-                    );
-            }
-            "Node" => {
-                table = table
-                    .column(
-                        TableColumn::new("node_cpu_bar", tr_key(lang, MsgKey::ColCpuAlloc))
-                            .width(136.0)
-                            .min(108.0)
-                            .sortable(),
-                    )
-                    .column(
-                        TableColumn::new("node_mem_bar", tr_key(lang, MsgKey::ColMemAlloc))
-                            .width(136.0)
-                            .min(108.0)
-                            .sortable(),
-                    )
-                    .column(
-                        TableColumn::new("node_disk_bar", tr_key(lang, MsgKey::ColDisk))
-                            .width(142.0)
-                            .min(112.0)
-                            .sortable(),
-                    )
-                    .column(
-                        TableColumn::new("node_runtime", tr_key(lang, MsgKey::ColRuntime))
-                            .width(132.0)
-                            .min(92.0),
-                    )
-                    .column(
-                        TableColumn::new("node_os", tr_key(lang, MsgKey::ColOs))
-                            .width(136.0)
-                            .min(92.0),
-                    );
-            }
-            "Service" => {
-                table = table
-                    .column(
-                        TableColumn::new("ip", tr(lang, "col.ip"))
-                            .width(116.0)
-                            .min(84.0),
-                    )
-                    .column(
-                        TableColumn::new("svc_endpoints", tr_key(lang, MsgKey::ColEndpoints))
-                            .width(126.0)
-                            .min(96.0),
-                    );
-            }
-            "Event" => {
-                table = table
-                    .column(
-                        TableColumn::new("event_reason", tr_key(lang, MsgKey::ColReason))
-                            .width(124.0)
-                            .min(88.0),
-                    )
-                    .column(
-                        TableColumn::new("event_object", tr_key(lang, MsgKey::ColObject))
-                            .width(156.0)
-                            .min(100.0),
-                    )
-                    .column(
-                        TableColumn::new("event_count", tr_key(lang, MsgKey::ColCount))
-                            .width(62.0)
-                            .min(48.0)
-                            .align(Align::End),
-                    )
-                    .column(
-                        TableColumn::new("event_message", tr_key(lang, MsgKey::ColMessage))
-                            .flex(2.5)
-                            .min(180.0),
-                    );
-            }
-            _ => {}
-        }
-
-        // Dynamic CRD `additionalPrinterColumns` (`F-05.5`)
-        for extra_col in &dynamic_extra_cols {
-            let col_id = format!("extra:{extra_col}");
-            table = table.column(
-                TableColumn::new(col_id, extra_col.clone())
-                    .width(108.0)
-                    .min(72.0),
-            );
-        }
-
-        // Custom Promoted Label / Annotation Columns (`F-03.5`, `T4-60`)
-        for lbl_key in &custom_label_cols {
-            let col_id = format!("label:{lbl_key}");
-            let header_label = if let Some(ann) = lbl_key
-                .strip_prefix("ann:")
-                .or_else(|| lbl_key.strip_prefix("annotation:"))
-            {
-                format!("ann:{ann}")
-            } else {
-                format!("lbl:{lbl_key}")
-            };
-            table = table.column(
-                TableColumn::new(col_id, header_label)
-                    .width(116.0)
-                    .min(78.0)
-                    .sortable(),
-            );
-        }
-    }
-
-    if jp_open {
-        table = table.column(
-            TableColumn::new("jsonpath_val", "JSONPath")
-                .width(160.0)
-                .min(100.0),
-        );
-    }
-
-    table = table
-        .column(
-            TableColumn::new("status", tr(lang, "col.status"))
-                .width(136.0)
-                .min(96.0)
-                .sortable(),
-        )
-        .column(
-            TableColumn::new("age", tr(lang, "col.age"))
-                .width(70.0)
-                .min(52.0)
-                .align(Align::End)
-                .sortable(),
-        );
-    if !sweep_mode && kind_name == "Event" {
-        table = table.column(
-            TableColumn::new("event_actions", "")
-                .width(124.0)
-                .min(108.0)
-                .align(Align::End),
-        );
+    let columns = resource_table_columns(
+        lang,
+        &kind_name,
+        sweep_mode,
+        multi_cluster,
+        namespaced,
+        has_ephemeral,
+        &dynamic_extra_cols,
+        &custom_label_cols,
+        jp_open,
+    );
+    for col_spec in columns {
+        table = table.column(col_spec);
     }
     let base_row_h = if theme.dense {
         chrome::TABLE_ROW_H_DENSE
@@ -4136,6 +3881,241 @@ fn mount_bulk_table_modal<S: GuiHost>(
     );
 }
 
+/// Builds the ordered [`TableColumn`] specification for any Kubernetes resource kind using the
+/// uniform auto-expand policy (`components::auto_flex_col` for content columns;
+/// `components::compact_fixed_col` strictly for atomic checkboxes, counters, durations, and
+/// compact action strips).
+#[allow(clippy::too_many_arguments)]
+fn resource_table_columns(
+    lang: clustivo_types::Language,
+    kind_name: &str,
+    sweep_mode: bool,
+    multi_cluster: bool,
+    namespaced: bool,
+    has_ephemeral: bool,
+    dynamic_extra_cols: &[String],
+    custom_label_cols: &[String],
+    jp_open: bool,
+) -> Vec<TableColumn> {
+    use crate::components::{auto_flex_col, compact_fixed_col};
+
+    let mut cols = vec![
+        compact_fixed_col("select", "", 34.0, 34.0).align(Align::Center),
+        auto_flex_col("name", tr(lang, "col.name"), 2.0, 120.0).sortable(),
+    ];
+
+    if sweep_mode {
+        cols.push(auto_flex_col("kind", tr_key(lang, MsgKey::ColKind), 1.0, 84.0).sortable());
+    }
+    if multi_cluster {
+        cols.push(auto_flex_col("cluster", tr(lang, "col.cluster"), 1.0, 84.0).sortable());
+    }
+    if namespaced {
+        cols.push(
+            auto_flex_col("namespace", tr(lang, "col.namespace"), 0.9, 72.0)
+                .max(220.0)
+                .sortable(),
+        );
+    }
+
+    if !sweep_mode {
+        match kind_name {
+            "Pod" => {
+                cols.push(auto_flex_col(
+                    "containers",
+                    tr(lang, "col.containers"),
+                    0.9,
+                    72.0,
+                ));
+                cols.push(
+                    compact_fixed_col("ready", tr(lang, "col.ready"), 60.0, 48.0).align(Align::End),
+                );
+                cols.push(
+                    compact_fixed_col("restarts", tr(lang, "col.restarts"), 72.0, 56.0)
+                        .align(Align::End)
+                        .sortable(),
+                );
+                cols.push(
+                    compact_fixed_col("cpu", tr(lang, "col.cpu"), 64.0, 50.0)
+                        .align(Align::End)
+                        .sortable(),
+                );
+                cols.push(
+                    compact_fixed_col("memory", tr(lang, "col.memory"), 74.0, 56.0)
+                        .align(Align::End)
+                        .sortable(),
+                );
+                cols.push(auto_flex_col(
+                    "controlled_by",
+                    tr(lang, "col.controlled_by"),
+                    1.0,
+                    88.0,
+                ));
+                cols.push(auto_flex_col("node", tr(lang, "col.node"), 1.2, 100.0).sortable());
+                cols.push(auto_flex_col(
+                    "pod_last_exit",
+                    tr_key(lang, MsgKey::ColLastExit),
+                    1.0,
+                    84.0,
+                ));
+                if has_ephemeral {
+                    cols.push(
+                        compact_fixed_col(
+                            "pod_ephemeral",
+                            tr_key(lang, MsgKey::ColEphemeral),
+                            82.0,
+                            64.0,
+                        )
+                        .align(Align::End),
+                    );
+                }
+            }
+            "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" | "Job" => {
+                cols.push(
+                    compact_fixed_col("ready", tr(lang, "col.ready"), 76.0, 58.0).align(Align::End),
+                );
+                cols.push(
+                    compact_fixed_col("restarts", tr(lang, "col.restarts"), 82.0, 62.0)
+                        .align(Align::End)
+                        .sortable(),
+                );
+            }
+            "CronJob" => {
+                cols.push(auto_flex_col(
+                    "cj_schedule",
+                    tr_key(lang, MsgKey::ColSchedule),
+                    1.1,
+                    90.0,
+                ));
+                cols.push(compact_fixed_col(
+                    "cj_suspend",
+                    tr(lang, "action.suspend"),
+                    78.0,
+                    60.0,
+                ));
+                cols.push(
+                    compact_fixed_col("ready", tr(lang, "col.ready"), 76.0, 58.0).align(Align::End),
+                );
+                cols.push(
+                    compact_fixed_col("restarts", tr(lang, "col.restarts"), 82.0, 62.0)
+                        .align(Align::End)
+                        .sortable(),
+                );
+            }
+            "Node" => {
+                cols.push(
+                    auto_flex_col(
+                        "node_cpu_bar",
+                        tr_key(lang, MsgKey::ColCpuAlloc),
+                        1.1,
+                        108.0,
+                    )
+                    .sortable(),
+                );
+                cols.push(
+                    auto_flex_col(
+                        "node_mem_bar",
+                        tr_key(lang, MsgKey::ColMemAlloc),
+                        1.1,
+                        108.0,
+                    )
+                    .sortable(),
+                );
+                cols.push(
+                    auto_flex_col("node_disk_bar", tr_key(lang, MsgKey::ColDisk), 1.15, 112.0)
+                        .sortable(),
+                );
+                cols.push(auto_flex_col(
+                    "node_runtime",
+                    tr_key(lang, MsgKey::ColRuntime),
+                    1.0,
+                    92.0,
+                ));
+                cols.push(auto_flex_col(
+                    "node_os",
+                    tr_key(lang, MsgKey::ColOs),
+                    1.0,
+                    92.0,
+                ));
+            }
+            "Service" => {
+                cols.push(auto_flex_col("ip", tr(lang, "col.ip"), 1.0, 84.0));
+                cols.push(auto_flex_col(
+                    "svc_endpoints",
+                    tr_key(lang, MsgKey::ColEndpoints),
+                    1.0,
+                    96.0,
+                ));
+            }
+            "Event" => {
+                cols.push(auto_flex_col(
+                    "event_reason",
+                    tr_key(lang, MsgKey::ColReason),
+                    1.0,
+                    88.0,
+                ));
+                cols.push(auto_flex_col(
+                    "event_object",
+                    tr_key(lang, MsgKey::ColObject),
+                    1.3,
+                    100.0,
+                ));
+                cols.push(
+                    compact_fixed_col("event_count", tr_key(lang, MsgKey::ColCount), 62.0, 48.0)
+                        .align(Align::End),
+                );
+                cols.push(auto_flex_col(
+                    "event_message",
+                    tr_key(lang, MsgKey::ColMessage),
+                    2.5,
+                    180.0,
+                ));
+            }
+            _ => {}
+        }
+
+        // Dynamic CRD `additionalPrinterColumns` (`F-05.5`)
+        for extra_col in dynamic_extra_cols {
+            let col_id = format!("extra:{extra_col}");
+            cols.push(auto_flex_col(col_id, extra_col.clone(), 1.0, 72.0));
+        }
+
+        // Custom Promoted Label / Annotation Columns (`F-03.5`, `T4-60`)
+        for lbl_key in custom_label_cols {
+            let col_id = format!("label:{lbl_key}");
+            let header_label = if let Some(ann) = lbl_key
+                .strip_prefix("ann:")
+                .or_else(|| lbl_key.strip_prefix("annotation:"))
+            {
+                format!("ann:{ann}")
+            } else {
+                format!("lbl:{lbl_key}")
+            };
+            cols.push(auto_flex_col(col_id, header_label, 1.0, 78.0).sortable());
+        }
+    }
+
+    if jp_open {
+        cols.push(auto_flex_col("jsonpath_val", "JSONPath", 1.3, 100.0));
+    }
+
+    cols.push(
+        auto_flex_col("status", tr(lang, "col.status"), 0.95, 96.0)
+            .max(220.0)
+            .sortable(),
+    );
+    cols.push(
+        compact_fixed_col("age", tr(lang, "col.age"), 70.0, 52.0)
+            .align(Align::End)
+            .sortable(),
+    );
+    if !sweep_mode && kind_name == "Event" {
+        cols.push(compact_fixed_col("event_actions", "", 124.0, 108.0).align(Align::End));
+    }
+
+    cols
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4438,5 +4418,76 @@ mod tests {
         // Scrolling manually back near top re-engages sticky-top
         gui.update_table_scroll_offset(2.0);
         assert!(gui.table_pinned_top);
+    }
+
+    #[test]
+    fn resource_table_columns_enforce_auto_flex_across_all_kinds() {
+        const COMPACT_FIXED_IDS: &[&str] = &[
+            "select",
+            "ready",
+            "restarts",
+            "cpu",
+            "memory",
+            "pod_ephemeral",
+            "cj_suspend",
+            "event_count",
+            "age",
+            "event_actions",
+        ];
+
+        for (kind, namespaced, extras, labels, jp_open) in [
+            ("Pod", true, vec![], vec![], false),
+            ("Node", false, vec![], vec![], false),
+            (
+                "Deployment",
+                true,
+                vec!["REPLICAS".to_owned(), "STRATEGY".to_owned()],
+                vec![],
+                false,
+            ),
+            ("StatefulSet", true, vec![], vec![], false),
+            ("DaemonSet", true, vec![], vec![], false),
+            ("ReplicaSet", true, vec![], vec![], false),
+            ("Job", true, vec![], vec![], false),
+            ("CronJob", true, vec![], vec![], false),
+            ("Service", true, vec![], vec![], false),
+            ("Event", true, vec![], vec![], false),
+            ("ConfigMap", true, vec![], vec![], false),
+            ("Secret", true, vec![], vec![], false),
+            ("PersistentVolumeClaim", true, vec![], vec![], false),
+            (
+                "Widget",
+                true,
+                vec!["Phase".to_owned(), "Endpoint".to_owned()],
+                vec!["app".to_owned()],
+                true,
+            ),
+        ] {
+            let cols = resource_table_columns(
+                clustivo_types::Language::En,
+                kind,
+                false,
+                false,
+                namespaced,
+                kind == "Pod",
+                &extras,
+                &labels,
+                jp_open,
+            );
+            let flex_count = cols.iter().filter(|c| c.flex_weight().is_some()).count();
+            assert!(
+                flex_count >= 2,
+                "kind {kind} must auto-expand at least 2 content columns, got {flex_count}"
+            );
+            for col in &cols {
+                if !COMPACT_FIXED_IDS.contains(&col.id()) {
+                    assert!(
+                        col.flex_weight().is_some(),
+                        "content column `{}` on kind `{kind}` must use auto_flex_col()",
+                        col.id()
+                    );
+                }
+            }
+        }
     }
 }

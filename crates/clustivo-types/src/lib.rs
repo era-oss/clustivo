@@ -156,7 +156,8 @@ pub use intelligence::{
 };
 pub use kubectl::{
     KubectlCommandKind, KubectlCommandSpec, build_kubectl_argv, build_kubectl_command_for_object,
-    format_chmod_600_command, format_kubectl_command, shell_quote_if_needed, shell_quote_posix,
+    format_chmod_600_command, format_chmod_600_command_many, format_kubectl_command,
+    shell_quote_if_needed, shell_quote_posix,
 };
 pub use kueue::{
     JobSetReplicatedJobSummary, JobSetRow, KueueClusterQueueRow, KueueDashboardReport,

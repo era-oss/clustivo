@@ -856,6 +856,7 @@ fn mount_update_modal<S: GuiHost>(
         );
 
     let mut body_col = col().w_full().min_w(0.0).gap(12.0);
+    let mut pinned_state_actions: Option<El> = None;
     let snap = &gui.update_status;
 
     // Version comparison tiles (current vs latest) — always shown so the user sees which
@@ -1174,8 +1175,9 @@ fn mount_update_modal<S: GuiHost>(
                 )
                 .child(
                     col()
+                        .key("update-available-release-notes")
                         .w_full()
-                        .max_h(200.0)
+                        .max_h(260.0)
                         .min_w(0.0)
                         .padding(10.0)
                         .radius(6.0)
@@ -1186,50 +1188,47 @@ fn mount_update_modal<S: GuiHost>(
                         })
                         .child(Markdown::new(notes).build(k))
                         .scroll_bar(k),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .min_w(0.0)
-                        .gap(6.0)
-                        .flex_wrap()
-                        .shrink()
-                        .center_y()
-                        .child(
-                            Button::new(tr(lang, "update.download_btn"))
-                                .help(tr(lang, "update.download_and_restart_btn"))
-                                .variant(ButtonVariant::Submit)
-                                .control_size(ControlSize::Small)
-                                .on_press(move |s: &mut S, tx: &mut Tx| {
-                                    dispatch(s, tx, GuiAction::DownloadAndStageUpdate);
-                                })
-                                .build(k)
-                                .key("update-modal-download-btn"),
-                        )
-                        .child(
-                            Button::new(tr(lang, "update.open_release_btn"))
-                                .variant(ButtonVariant::Outline)
-                                .control_size(ControlSize::Small)
-                                .on_press(move |s: &mut S, tx: &mut Tx| {
-                                    dispatch(
-                                        s,
-                                        tx,
-                                        GuiAction::OpenExternalUrl(release_url.clone()),
-                                    );
-                                })
-                                .build(k),
-                        )
-                        .child(spacer())
-                        .child(
-                            Button::new(tr(lang, "update.skip_version_btn"))
-                                .variant(ButtonVariant::Ghost)
-                                .control_size(ControlSize::Small)
-                                .on_press(move |s: &mut S, tx: &mut Tx| {
-                                    dispatch(s, tx, GuiAction::SkipUpdateVersion(skip_ver.clone()));
-                                })
-                                .build(k),
-                        ),
                 );
+            pinned_state_actions = Some(
+                row()
+                    .key("update-modal-pinned-actions")
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .flex_wrap()
+                    .shrink()
+                    .center_y()
+                    .child(
+                        Button::new(tr(lang, "update.download_btn"))
+                            .help(tr(lang, "update.download_and_restart_btn"))
+                            .variant(ButtonVariant::Submit)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::DownloadAndStageUpdate);
+                            })
+                            .build(k)
+                            .key("update-modal-download-btn"),
+                    )
+                    .child(
+                        Button::new(tr(lang, "update.open_release_btn"))
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::OpenExternalUrl(release_url.clone()));
+                            })
+                            .build(k),
+                    )
+                    .child(spacer())
+                    .child(
+                        Button::new(tr(lang, "update.skip_version_btn"))
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::SkipUpdateVersion(skip_ver.clone()));
+                            })
+                            .build(k),
+                    ),
+            );
         }
         UpdateState::Downloading(prog) => {
             let p = gui.update_progress.as_ref().unwrap_or(prog);
@@ -1275,26 +1274,27 @@ fn mount_update_modal<S: GuiHost>(
                         .wrap()
                         .w_full()
                         .min_w(0.0),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .min_w(0.0)
-                        .gap(8.0)
-                        .flex_wrap()
-                        .shrink()
-                        .child(
-                            Button::new(tr(lang, "update.cancel_download_btn"))
-                                .variant(ButtonVariant::Danger)
-                                .control_size(ControlSize::Small)
-                                .disabled(cancel_disabled)
-                                .on_press(move |s: &mut S, tx: &mut Tx| {
-                                    dispatch(s, tx, GuiAction::CancelUpdate);
-                                })
-                                .build(k)
-                                .key("update-modal-cancel-btn"),
-                        ),
                 );
+            pinned_state_actions = Some(
+                row()
+                    .key("update-modal-pinned-actions")
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .flex_wrap()
+                    .shrink()
+                    .child(
+                        Button::new(tr(lang, "update.cancel_download_btn"))
+                            .variant(ButtonVariant::Danger)
+                            .control_size(ControlSize::Small)
+                            .disabled(cancel_disabled)
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::CancelUpdate);
+                            })
+                            .build(k)
+                            .key("update-modal-cancel-btn"),
+                    ),
+            );
         }
         UpdateState::Verifying { detail } => {
             let cancel_disabled = gui.update_progress.as_ref().is_some_and(|p| {
@@ -1317,26 +1317,27 @@ fn mount_update_modal<S: GuiHost>(
                         .wrap()
                         .w_full()
                         .min_w(0.0),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .min_w(0.0)
-                        .gap(8.0)
-                        .flex_wrap()
-                        .shrink()
-                        .child(
-                            Button::new(tr(lang, "update.cancel_download_btn"))
-                                .variant(ButtonVariant::Outline)
-                                .control_size(ControlSize::Small)
-                                .disabled(cancel_disabled)
-                                .on_press(move |s: &mut S, tx: &mut Tx| {
-                                    dispatch(s, tx, GuiAction::CancelUpdate);
-                                })
-                                .build(k)
-                                .key("update-modal-cancel-verify-btn"),
-                        ),
                 );
+            pinned_state_actions = Some(
+                row()
+                    .key("update-modal-pinned-actions")
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .flex_wrap()
+                    .shrink()
+                    .child(
+                        Button::new(tr(lang, "update.cancel_download_btn"))
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .disabled(cancel_disabled)
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::CancelUpdate);
+                            })
+                            .build(k)
+                            .key("update-modal-cancel-verify-btn"),
+                    ),
+            );
         }
         UpdateState::StagedReady {
             target_version,
@@ -1423,7 +1424,7 @@ fn mount_update_modal<S: GuiHost>(
                         .min_w(0.0),
                 );
             }
-            body_col = body_col.child(staged_actions);
+            pinned_state_actions = Some(staged_actions.key("update-modal-pinned-actions"));
         }
         UpdateState::ExternallyManaged { origin, release } => {
             let mgr = origin
@@ -1627,16 +1628,16 @@ fn mount_update_modal<S: GuiHost>(
                 .key("update-modal-check-btn"),
         );
 
-    let upd_w = 580.0_f32.min((root_size[0] - 32.0).max(280.0));
-    let upd_max_h = (root_size[1] - 64.0).clamp(260.0, 540.0);
-    let upd_h = 520.0_f32.min(upd_max_h);
+    let upd_w = 640.0_f32.min((root_size[0] - 32.0).max(280.0));
+    let upd_max_h = (root_size[1] - 48.0).clamp(320.0, 660.0);
+    let upd_h = 600.0_f32.min(upd_max_h);
 
-    let card = col()
+    let mut card = col()
         .key("auto-update-modal")
         .role("dialog")
         .label(tr(lang, "update.title"))
         .w(upd_w)
-        .max_w(640.0)
+        .max_w(680.0)
         .h(upd_h)
         .max_h(upd_max_h)
         .padding(16.0)
@@ -1659,8 +1660,11 @@ fn mount_update_modal<S: GuiHost>(
                 .child(body_col)
                 .scroll_bar(k),
         )
-        .child(h_divider(k.c.border_weak))
-        .child(footer_bar);
+        .child(h_divider(k.c.border_weak));
+    if let Some(actions_row) = pinned_state_actions {
+        card = card.child(actions_row);
+    }
+    let card = card.child(footer_bar);
 
     let card = k
         .elevate(card, &k.elevation.overlay)

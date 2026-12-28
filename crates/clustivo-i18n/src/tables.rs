@@ -7669,10 +7669,20 @@ define_i18n_catalog! {
         "Local security: {path} has permissions {mode} ({reason}) — consider running chmod 600 {cmd_path}.",
         "Bảo mật máy local: {path} đang có quyền {mode} ({reason}) — nên chạy chmod 600 {cmd_path}."
     ),
+    KubeconfigPermBannerMany => (
+        "kubeconfig_perms.banner_many",
+        "Local security: {count} kubeconfig files have permissions wider than 0600 ({details}) — consider running {cmd}.",
+        "Bảo mật máy local: {count} tệp kubeconfig đang có quyền quá rộng ({details}) — nên chạy {cmd}."
+    ),
     KubeconfigPermCopyChmod => (
         "kubeconfig_perms.copy_chmod",
         "Copy chmod 600",
         "Sao chép chmod 600"
+    ),
+    KubeconfigPermCopyChmodAll => (
+        "kubeconfig_perms.copy_chmod_all",
+        "Copy chmod 600 (All)",
+        "Sao chép chmod 600 (Tất cả)"
     ),
     KubeconfigPermDismiss => (
         "kubeconfig_perms.dismiss",

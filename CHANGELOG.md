@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-28
+
+Patch release fixing live `PodMetrics` `timestamp: null` deserialization, scoping local kubeconfig `0600` checks to YAML kubeconfigs with combined `chmod 600` commands, unifying table auto-flex & Inspector section expansion across all resource kinds, and keeping the Auto-Update modal's `Download` button pinned without scrolling.
+
+### Changed
+
+- **Uniform Auto-Expand Policy (`clustivo-gui`, `AGENTS.md`)**: Introduced `components::{DEFAULT_INSPECTOR_SECTIONS_EXPANDED, auto_flex_col, compact_fixed_col}`, migrated all resource table content columns (`Node`, `Pod`, `Deployment`, `StatefulSet`, `DaemonSet`, `ReplicaSet`, `Job`, `CronJob`, `Service`, `Event`, `extra:*`, `label:*`, `jsonpath_val`, `namespace`, `kind`, `cluster`, `status`) to proportional `.flex(...)`, defaulted all 9 Inspector collapsible sections to expanded across every resource kind, and added contract test `resource_table_columns_enforce_auto_flex_across_all_kinds`.
+- **Multi-File Kubeconfig `chmod 600` Remediation (`clustivo-types`, `clustivo-i18n`, `clustivo-gui`)**: Added `format_chmod_600_command_many` (preserving POSIX quoting and `--` flag guards) plus `kubeconfig_perms.banner_many` / `kubeconfig_perms.copy_chmod_all` EN/VI keys (`3,007 → 3,009` `MsgKey`s). The warning banner, `Auth Health`, and `Settings › General` now display and copy one combined `chmod 600` command covering all overly permissive kubeconfig files while preserving the original singular message for a single file.
+
+### Fixed
+
+- **`PodMetrics` Failing Entire Cluster on `"timestamp": null` (`clustivo-k8s`)**: Replaced strict `Api<PodMetrics>` / `Api<NodeMetrics>` deserialization in `poll_metrics_server` with `Api<DynamicObject>` (preserving canonical `ApiResource::erase::<NodeMetrics/PodMetrics>()` metadata) and tolerant `push_node_metrics_item` / `push_pod_metrics_item` parsers so a single pod returning `"timestamp": null, "window": "0s", "containers": []` is skipped cleanly instead of dropping metrics for all pods and dumping raw JSON into logs.
+- **Kubeconfig Permission Check Scanning `.DS_Store` & Non-YAML Files (`clustivo-platform`)**: Added `is_kubeconfig_yaml_file` (with quoted-key and UTF-8 sniff-boundary handling) so auto-discovery inside `~/.kube/` skips macOS `.DS_Store`, dotfiles, binary files, non-YAML extensions, and non-`Config` Kubernetes manifests.
+- **Auto-Update Modal Hiding `Download` Button Below the Fold (`clustivo-gui`)**: Pinned primary state action rows (`Download`/`Open Release`/`Skip Version`, `Restart Now`/`Remind Later`, `Cancel`) outside the scrollable body inside the Auto-Update modal and enlarged modal bounds (`640×600`, clamped to viewport) so `Download` is always visible immediately without scrolling.
+
 ## [0.4.0] - 2026-12-28
 
 Major feature, UI redesign, localization, security, and reliability release covering the full desktop redesign, P0–P2 roadmap capabilities, upgraded Admission Webhook auditing, Pod/Node metrics stability, and three independent review passes plus P0–P2 screenshot QA.

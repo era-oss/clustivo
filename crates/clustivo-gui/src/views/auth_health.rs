@@ -295,17 +295,59 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         &gui.kubeconfig_permission_findings
     };
     if !perm_findings.is_empty() {
-        let mut perms_card = card_shell(theme)
-            .key("auth-health-kubeconfig-perms-card")
+        let bad_perm_findings: Vec<&KubeconfigPermissionFinding> = perm_findings
+            .iter()
+            .filter(|f| f.status == KubeconfigPermissionStatus::OverlyPermissive)
+            .collect();
+        let all_chmod_cmd = (bad_perm_findings.len() > 1)
+            .then(|| {
+                clustivo_types::format_chmod_600_command_many(
+                    bad_perm_findings
+                        .iter()
+                        .map(|f| (f.path.as_str(), Some(f.display_path.as_str()))),
+                )
+            })
+            .flatten();
+        let mut header_row = row()
+            .w_full()
+            .min_w(0.0)
             .gap(6.0)
+            .flex_wrap()
+            .shrink()
+            .center_y()
             .child(
                 text(tr_key(lang, MsgKey::KubeconfigPermTitle))
                     .font(theme.ty_section)
                     .color(k.c.text_base)
                     .truncate()
-                    .shrink()
+                    .grow(1.0)
                     .min_w(0.0),
             );
+        if let Some(all_cmd) = all_chmod_cmd {
+            let copy_all_label = tr_key(lang, MsgKey::KubeconfigPermCopyChmodAll).to_owned();
+            header_row = header_row.child(
+                Button::new(tr_key(lang, MsgKey::KubeconfigPermCopyChmodAll))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::CopyText {
+                                label: copy_all_label.clone(),
+                                text: all_cmd.clone(),
+                                sensitive: false,
+                            },
+                        );
+                    })
+                    .build(k)
+                    .key("auth-health-copy-chmod-all"),
+            );
+        }
+        let mut perms_card = card_shell(theme)
+            .key("auth-health-kubeconfig-perms-card")
+            .gap(6.0)
+            .child(header_row);
         for (pidx, finding) in perm_findings.iter().enumerate() {
             let (lbl, glyph, colors) = perm_badge(lang, finding, theme);
             let mut prow = row()

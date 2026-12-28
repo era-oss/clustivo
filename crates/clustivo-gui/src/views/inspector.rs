@@ -6134,18 +6134,9 @@ fn render_startup_waterfall_section<S: GuiHost>(
     let dispatch = ctx.dispatch;
     let wf_key = key.clone();
 
-    let pod_unhealthy = record.is_some_and(|r| {
-        matches!(
-            r.health,
-            HealthLevel::Error | HealthLevel::Warning | HealthLevel::Pending
-        )
-    });
-    let wf_slow_or_unready = gui
-        .inspector
-        .startup_waterfall
-        .as_ref()
-        .is_some_and(|wf| !wf.is_ready || wf.total_duration_ms > 10_000);
-    let default_open = pod_unhealthy || wf_slow_or_unready;
+    // Collapsed/expanded policy is uniform across all resource kinds.
+    let _ = record;
+    let default_open = crate::components::DEFAULT_INSPECTOR_SECTIONS_EXPANDED;
 
     let trailing = gui
         .inspector
@@ -6430,7 +6421,7 @@ fn render_labels_and_annotations_section<S: GuiHost>(
         ctx,
         "labels_annotations",
         tr(lang, "inspector.labels_annotations"),
-        false,
+        crate::components::DEFAULT_INSPECTOR_SECTIONS_EXPANDED,
         Some(count_badge),
         body,
     )
@@ -6593,8 +6584,7 @@ fn render_relationships_section<S: GuiHost>(
             ),
     );
 
-    let default_open =
-        !owners.is_empty() || !gui.inspector.used_by.is_empty() || is_orphan_candidate;
+    let default_open = crate::components::DEFAULT_INSPECTOR_SECTIONS_EXPANDED;
     let trailing = if !gui.inspector.used_by.is_empty() {
         Some(chip_pill(
             &format!("Used by {}", gui.inspector.used_by.len()),
@@ -6616,7 +6606,7 @@ fn render_relationships_section<S: GuiHost>(
     )
 }
 
-/// External Deep Links section (collapsed by default; suppresses fake `grafana.local`/`jaeger.local`).
+/// External Deep Links section (auto-expanded by default; suppresses fake `grafana.local`/`jaeger.local`).
 fn render_external_links_section<S: GuiHost>(
     ctx: &ViewRenderCtx<'_, S>,
     key: &ObjectKey,
@@ -6688,7 +6678,7 @@ fn render_external_links_section<S: GuiHost>(
         ctx,
         "external_links",
         tr(lang, "settings.external_links"),
-        false,
+        crate::components::DEFAULT_INSPECTOR_SECTIONS_EXPANDED,
         trailing,
         body,
     )

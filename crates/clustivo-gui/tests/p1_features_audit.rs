@@ -957,6 +957,7 @@ fn sec_kc_kubeconfig_perms_banner_copy_dismiss_and_views() {
                     "kubeconfig-perms-copy-chmod-btn",
                     "kubeconfig-perms-dismiss-btn",
                     "auth-health-kubeconfig-perms-card",
+                    "auth-health-copy-chmod-all",
                     "auth-health-perm-row-0",
                     "auth-health-copy-chmod-0",
                 ],
@@ -964,29 +965,26 @@ fn sec_kc_kubeconfig_perms_banner_copy_dismiss_and_views() {
             );
             assert_no_debug_leaks(&rt, &tag);
 
-            let expected_reason = tr(lang, "kubeconfig_perms.reason.world_readable");
+            let combined_cmd = "chmod 600 ~/.kube/config ~/.kube/staging.yaml";
             let expected_msg = tr_fmt(
                 lang,
-                "kubeconfig_perms.banner",
+                "kubeconfig_perms.banner_many",
                 &[
-                    ("path", "~/.kube/config"),
-                    ("mode", "0644"),
-                    ("reason", expected_reason),
-                    ("cmd_path", "~/.kube/config"),
+                    ("count", "2"),
+                    (
+                        "details",
+                        "~/.kube/config (0644), ~/.kube/staging.yaml (0644)",
+                    ),
+                    ("cmd", combined_cmd),
                 ],
             );
-            let expected_more = tr_fmt(lang, "kubeconfig_perms.more_count", &[("count", "1")]);
             let all_text = collect_all_text(&rt);
             assert!(
                 all_text.contains(&expected_msg),
-                "[{tag}] missing exact banner message `{expected_msg}`"
-            );
-            assert!(
-                all_text.contains(&expected_more),
-                "[{tag}] missing `+N more` pill `{expected_more}`"
+                "[{tag}] missing exact multi-file banner message `{expected_msg}`"
             );
 
-            // Settings › General must also display kubeconfig permission rows.
+            // Settings › General must also display kubeconfig permission rows + Copy All button.
             rt.update(|s, _tx| {
                 s.active_view = ActiveView::Settings;
                 s.settings_sub_tab = SettingsSubTab::General;
@@ -998,27 +996,48 @@ fn sec_kc_kubeconfig_perms_banner_copy_dismiss_and_views() {
                 NARROW_VIEWPORT.0,
                 &[
                     "settings-kubeconfig-perms-section",
+                    "settings-copy-chmod-all",
                     "settings-kubeconfig-perm-row-0",
                     "settings-copy-chmod-0",
                 ],
                 &settings_tag,
             );
 
-            // Copy behavior populates clipboard with `chmod 600 ~/.kube/config` without mutating files.
+            // Copy behavior populates clipboard with combined `chmod 600` without mutating files.
             rt.update(|s, tx| {
                 dispatch_headless(
                     s,
                     tx,
                     GuiAction::CopyText {
-                        label: tr(lang, "kubeconfig_perms.copy_chmod").to_owned(),
-                        text: primary_cmd.clone(),
+                        label: tr(lang, "kubeconfig_perms.copy_chmod_all").to_owned(),
+                        text: combined_cmd.to_owned(),
                         sensitive: false,
                     },
                 );
             });
-            assert_eq!(
-                rt.state.last_clipboard_text.as_deref(),
-                Some("chmod 600 ~/.kube/config")
+            assert_eq!(rt.state.last_clipboard_text.as_deref(), Some(combined_cmd));
+
+            // Single insecure file preserves exact original singular banner wording.
+            rt.update(|s, _tx| {
+                s.apply_core_event(CoreEvent::KubeconfigPermissionsChecked(vec![
+                    findings[0].clone(),
+                ]));
+            });
+            settle_frames(&mut rt);
+            let expected_reason = tr(lang, "kubeconfig_perms.reason.world_readable");
+            let expected_single = tr_fmt(
+                lang,
+                "kubeconfig_perms.banner",
+                &[
+                    ("path", "~/.kube/config"),
+                    ("mode", "0644"),
+                    ("reason", expected_reason),
+                    ("cmd_path", "~/.kube/config"),
+                ],
+            );
+            assert!(
+                collect_all_text(&rt).contains(&expected_single),
+                "[{tag}] missing exact single-file banner message `{expected_single}`"
             );
 
             // Dismiss hides the banner until findings change.

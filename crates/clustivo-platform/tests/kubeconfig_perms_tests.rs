@@ -2,7 +2,7 @@ use std::path::Path;
 
 use clustivo_platform::{
     discover_kubeconfig_permission_paths, format_display_path, inspect_kubeconfig_permissions,
-    inspect_kubeconfig_permissions_with_home,
+    inspect_kubeconfig_permissions_with_home, is_kubeconfig_yaml_file,
 };
 use clustivo_types::KubeconfigPermissionStatus;
 
@@ -65,8 +65,108 @@ mod unix_tests {
 
     #[allow(clippy::expect_used)]
     fn write_with_mode(path: &Path, mode: u32) {
-        std::fs::write(path, "apiVersion: v1\n").expect("write kubeconfig");
+        std::fs::write(path, "apiVersion: v1\nkind: Config\n").expect("write kubeconfig");
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+    }
+
+    #[test]
+    fn skips_ds_store_non_yaml_and_non_config_manifests_in_kube_dir() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path();
+        let kube = home.join(".kube");
+        std::fs::create_dir_all(kube.join("cache")).expect("mkdir cache");
+
+        // Non-kubeconfig files that MUST be skipped.
+        let ds_store = kube.join(".DS_Store");
+        std::fs::write(&ds_store, b"\x00\x00\x00\x01Bud1").expect("write .DS_Store");
+        std::fs::set_permissions(&ds_store, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+
+        let dot_hidden = kube.join(".switch_state");
+        std::fs::write(&dot_hidden, "apiVersion: v1\nkind: Config\n").expect("write hidden");
+
+        let notes_txt = kube.join("notes.txt");
+        std::fs::write(&notes_txt, "remember to rotate certs").expect("write txt");
+
+        let cache_json = kube.join("cluster.json");
+        std::fs::write(&cache_json, r#"{"kind":"Config","apiVersion":"v1"}"#).expect("write json");
+
+        let deploy_yaml = kube.join("deployment.yaml");
+        std::fs::write(
+            &deploy_yaml,
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\n",
+        )
+        .expect("write deployment yaml");
+
+        let misc_yaml = kube.join("misc.yaml");
+        std::fs::write(&misc_yaml, "owner: alice\nenv: dev\n").expect("write misc yaml");
+
+        let binary_no_ext = kube.join("kubecache");
+        std::fs::write(&binary_no_ext, b"binary\x00payload").expect("write bin");
+
+        // Valid kubeconfig YAML files that MUST be included.
+        let cfg_default = kube.join("config");
+        std::fs::write(
+            &cfg_default,
+            "apiVersion: v1\nkind: Config\ncurrent-context: dev\n",
+        )
+        .expect("write config");
+        std::fs::set_permissions(&cfg_default, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod");
+
+        let cfg_no_kind = kube.join("passiontech-k0s.yaml");
+        std::fs::write(
+            &cfg_no_kind,
+            "clusters:\n  - name: nonprod\ncontexts:\n  - name: nonprod\nusers:\n  - name: u\n",
+        )
+        .expect("write no-kind kubeconfig");
+        std::fs::set_permissions(&cfg_no_kind, std::fs::Permissions::from_mode(0o640))
+            .expect("chmod");
+
+        let cfg_partial = kube.join("partial.yml");
+        std::fs::write(
+            &cfg_partial,
+            "---\napiVersion: v1\nclusters:\n  - name: c\n",
+        )
+        .expect("write partial");
+
+        let cfg_quoted = kube.join("quoted.yaml");
+        std::fs::write(
+            &cfg_quoted,
+            "\"apiVersion\": \"v1\"\n\"kind\": \"Config\"\n",
+        )
+        .expect("write quoted");
+
+        // Valid kubeconfig whose multibyte UTF-8 comment crosses the 256 KiB sniff boundary.
+        let cfg_utf8_boundary = kube.join("utf8-boundary.yaml");
+        let mut utf8_bytes = b"apiVersion: v1\nkind: Config\n# ".to_vec();
+        utf8_bytes.resize(256 * 1024 - 1, b'a');
+        utf8_bytes.extend_from_slice("é".as_bytes());
+        std::fs::write(&cfg_utf8_boundary, &utf8_bytes).expect("write utf8 boundary");
+
+        assert!(!is_kubeconfig_yaml_file(&ds_store));
+        assert!(!is_kubeconfig_yaml_file(&dot_hidden));
+        assert!(!is_kubeconfig_yaml_file(&notes_txt));
+        assert!(!is_kubeconfig_yaml_file(&cache_json));
+        assert!(!is_kubeconfig_yaml_file(&deploy_yaml));
+        assert!(!is_kubeconfig_yaml_file(&misc_yaml));
+        assert!(!is_kubeconfig_yaml_file(&binary_no_ext));
+        assert!(is_kubeconfig_yaml_file(&cfg_default));
+        assert!(is_kubeconfig_yaml_file(&cfg_no_kind));
+        assert!(is_kubeconfig_yaml_file(&cfg_partial));
+        assert!(is_kubeconfig_yaml_file(&cfg_quoted));
+        assert!(is_kubeconfig_yaml_file(&cfg_utf8_boundary));
+
+        let discovered = discover_kubeconfig_permission_paths(None, Some(home), &[]);
+        assert_eq!(
+            discovered,
+            vec![
+                cfg_default,
+                cfg_partial,
+                cfg_no_kind,
+                cfg_quoted,
+                cfg_utf8_boundary,
+            ]
+        );
     }
 
     #[allow(clippy::expect_used)]

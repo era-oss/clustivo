@@ -125,18 +125,48 @@ pub fn shell_quote_if_needed(arg: &str) -> String {
 /// when `full_path` starts with `-`.
 #[must_use]
 pub fn format_chmod_600_command(full_path: &str, display_path: Option<&str>) -> String {
-    if let Some(disp) = display_path
-        && is_bare_safe_tilde_path(disp)
-    {
-        return format!("chmod 600 {disp}");
+    format_chmod_600_command_many([(full_path, display_path)])
+        .unwrap_or_else(|| "chmod 600 ''".to_owned())
+}
+
+/// Formats a single copy-safe `chmod 600` remediation command covering one or more kubeconfig
+/// files (`SEC-KC`).
+///
+/// Each entry uses bare `~/.kube/...` when `display_path` contains only bare-safe characters
+/// (`[A-Za-z0-9_./-]`) so tilde expansion works in POSIX shells, and POSIX single-quoting
+/// otherwise. If any quoted path starts with `-`, inserts `--` before all path arguments so
+/// `chmod` never parses a filename as an option flag.
+#[must_use]
+pub fn format_chmod_600_command_many<'a>(
+    paths: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+) -> Option<String> {
+    let mut args = Vec::new();
+    let mut needs_double_dash = false;
+    for (full_path, display_path) in paths {
+        if let Some(disp) = display_path
+            && is_bare_safe_tilde_path(disp)
+        {
+            args.push(disp.to_owned());
+            continue;
+        }
+        let clean = strip_control_chars(full_path);
+        if clean.is_empty() {
+            continue;
+        }
+        if clean.starts_with('-') {
+            needs_double_dash = true;
+        }
+        args.push(shell_quote_posix(&clean));
     }
-    let clean = strip_control_chars(full_path);
-    let quoted = shell_quote_posix(&clean);
-    if clean.starts_with('-') {
-        format!("chmod 600 -- {quoted}")
+    if args.is_empty() {
+        return None;
+    }
+    let prefix = if needs_double_dash {
+        "chmod 600 -- "
     } else {
-        format!("chmod 600 {quoted}")
-    }
+        "chmod 600 "
+    };
+    Some(format!("{prefix}{}", args.join(" ")))
 }
 
 fn push_eq_flag(argv: &mut Vec<String>, flag: &str, raw: Option<&str>) {
@@ -437,6 +467,33 @@ mod tests {
         assert_eq!(
             format_chmod_600_command("/tmp/a\nb", Some("~/.kube/bad\nname")),
             "chmod 600 '/tmp/ab'"
+        );
+    }
+
+    #[test]
+    fn format_chmod_600_command_many_joins_and_guards_flags() {
+        assert_eq!(format_chmod_600_command_many([]), None);
+        assert_eq!(
+            format_chmod_600_command_many([("/home/alice/.kube/config", Some("~/.kube/config"))]),
+            Some("chmod 600 ~/.kube/config".to_owned())
+        );
+        assert_eq!(
+            format_chmod_600_command_many([
+                ("/home/alice/.kube/a.yaml", Some("~/.kube/a.yaml")),
+                ("/home/alice/.kube/b.yaml", Some("~/.kube/b.yaml")),
+            ]),
+            Some("chmod 600 ~/.kube/a.yaml ~/.kube/b.yaml".to_owned())
+        );
+        assert_eq!(
+            format_chmod_600_command_many([
+                ("/home/alice/.kube/a.yaml", Some("~/.kube/a.yaml")),
+                ("/home/alice/.kube/my cluster", Some("~/.kube/my cluster")),
+                ("-weird/config", None),
+            ]),
+            Some(
+                "chmod 600 -- ~/.kube/a.yaml '/home/alice/.kube/my cluster' '-weird/config'"
+                    .to_owned()
+            )
         );
     }
 
